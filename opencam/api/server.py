@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shutil
+import sys
 import uuid
 from pathlib import Path
 from typing import Any, Optional
@@ -18,7 +19,16 @@ from opencam.mcp import OpenCAMMCPServer, create_mcp_router
 from opencam.models import HolderSpec, MachineProfile, MaterialSpec, ProjectSpec, ToolSpec
 from opencam.service import OpenCAMService
 
-_FRONTEND_DIR = Path(__file__).resolve().parent.parent.parent / "frontend"
+
+def _resolve_frontend_dir() -> Path:
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        bundled = Path(sys._MEIPASS) / "frontend"
+        if bundled.exists():
+            return bundled
+    return Path(__file__).resolve().parent.parent.parent / "frontend"
+
+
+_FRONTEND_DIR = _resolve_frontend_dir()
 
 
 class GeneratePartRequest(BaseModel):
