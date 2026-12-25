@@ -1,0 +1,102 @@
+"""OpenCAM open project file schema (.ocam.json)."""
+
+from __future__ import annotations
+
+from enum import Enum
+from pathlib import Path
+from typing import Any, Optional
+
+from pydantic import BaseModel, Field
+
+from .tools import CuttingConditions, ToolSpec, default_turnmill_tool_library
+
+
+class StockKind(str, Enum):
+    CYLINDER = "cylinder"
+    HEX_BAR = "hex_bar"
+    BOX = "box"
+
+
+class StockSpec(BaseModel):
+    kind: StockKind = StockKind.CYLINDER
+    diameter: float = Field(default=40.0, gt=0.0, description="Outer diameter (mm) for cylinder, or across-flats S (mm) for hex_bar")
+    length: float = Field(default=82.0, gt=0.0)
+    width: float = Field(default=100.0, gt=0.0, description="Box X width (mm)")
+    depth: float = Field(default=100.0, gt=0.0, description="Box Y depth (mm)")
+    height: float = Field(default=30.0, gt=0.0, description="Box Z height (mm)")
+    face_allowance: float = Field(default=1.0, ge=0.0)
+    inner_diameter: float = Field(default=0.0, ge=0.0)
+    material: str = "steel_45"
+
+
+class WorkpieceCoordinateSystem(BaseModel):
+    code: str = "G54"
+    origin_z: float = 0.0
+    part_z_length: float = 60.0
+    flipped: bool = False
+    chuck_z_limit: float = -45.0
+
+
+class OperationKind(str, Enum):
+    LATHE_FACE = "lathe_face"
+    LATHE_OD_ROUGH = "lathe_od_rough"
+    LATHE_OD_FINISH = "lathe_od_finish"
+    LATHE_ID_BORE = "lathe_id_bore"
+    LATHE_OD_GROOVE = "lathe_od_groove"
+    LATHE_OD_THREAD = "lathe_od_thread"
+    LATHE_DRILL = "lathe_drill"
+    MILL_2D_CONTOUR = "mill_2d_contour"
+    MILL_2D_POCKET = "mill_2d_pocket"
+    MILLTURN_HEX_C_AXIS = "millturn_hex_c_axis"
+    MILLTURN_ENGRAVE_C_AXIS = "millturn_engrave_c_axis"
+    MILL_3D_DROPCUTTER = "mill_3d_dropcutter"
+    MILL_3D_WATERLINE = "mill_3d_waterline"
+
+
+class OperationSpec(BaseModel):
+    id: str
+    name: str
+    kind: OperationKind
+    enabled: bool = True
+    tool_id: str
+    cutting: Optional[CuttingConditions] = None
+    params: dict[str, Any] = Field(default_factory=dict)
+
+
+class SetupSpec(BaseModel):
+    id: str
+    name: str
+    program_number: int = 2021
+    wcs: WorkpieceCoordinateSystem = Field(default_factory=WorkpieceCoordinateSystem)
+    stock: StockSpec = Field(default_factory=StockSpec)
+    operations: list[OperationSpec] = Field(default_factory=list)
+
+
+class ProjectSpec(BaseModel):
+    """Top-level OpenCAM project serialized as .ocam.json."""
+
+    schema_version: str = "1.0"
+    name: str = "Untitled OpenCAM Project"
+    part_file: Optional[str] = None
+    machine_key: str = "haas_sl30"
+    postprocessor: str = "haas"
+    units: str = "mm"
+    tools: list[ToolSpec] = Field(default_factory=default_turnmill_tool_library)
+    setups: list[SetupSpec] = Field(default_factory=list)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+    def get_tool(self, tool_id: str) -> ToolSpec:
+        for t in self.tools:
+            if t.id == tool_id:
+                return t
+        raise KeyError(f"Tool '{tool_id}' not found in project library")
+
+    def save(self, path: str | Path) -> Path:
+        out = Path(path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(self.model_dump_json(indent=2), encoding="utf-8")
+        return out
+
+    @classmethod
+    def load(cls, path: str | Path) -> "ProjectSpec":
+        return cls.model_validate_json(Path(path).read_text(encoding="utf-8"))
