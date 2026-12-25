@@ -1,0 +1,12 @@
+{
+  "name": "opencam-studio-web",
+  "version": "0.2.0",
+  "private": true,
+  "description": "Interactive Three.js WebGL 3D Studio frontend for OpenCAM",
+  "license": "Apache-2.0",
+  "author": "Vladislav Zyuzin <vlados9597@mail.ru>",
+  "type": "module",
+  "scripts": {
+    "dev": "opencam serve --host 127.0.0.1 --port 8760 --reload"
+  }
+}
