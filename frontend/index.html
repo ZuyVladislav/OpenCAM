@@ -98,15 +98,26 @@
         </div>
         <div class="layer-toggles">
           <label><input type="checkbox" id="visPart" checked /> Part</label>
-          <label><input type="checkbox" id="visStock" checked /> Stock (Rust)</label>
-          <label><input type="checkbox" id="visChuck" checked /> Chuck</label>
+          <label><input type="checkbox" id="visStock" checked /> Stock</label>
+          <label><input type="checkbox" id="visChuck" checked /> Fixtures/Kin.</label>
           <label><input type="checkbox" id="visPaths" checked /> Toolpaths</label>
           <label><input type="checkbox" id="visTool" checked /> Tool</label>
-          <label title="Real-time WebAssembly Rust Dexel cutting"><input type="checkbox" id="chkLiveCut" checked /> Live Cut (WASM)</label>
+          <label title="Gouge / In-Tolerance / Rest Stock Deviation Colormap"><input type="checkbox" id="chkGougeMap" /> Gouge Map</label>
+          <label title="Real-time WebAssembly Rust Dexel cutting"><input type="checkbox" id="chkLiveCut" checked /> Live Cut</label>
         </div>
       </div>
 
       <div id="viewport3d" class="viewport-3d"></div>
+
+      <div id="deviationLegend" class="dev-legend" style="display:none">
+        <div class="dev-title">Deviation Map (Gouge / Tol / Rest)</div>
+        <div class="dev-bar">
+          <span class="dev-c-red">Gouge</span>
+          <span class="dev-c-green">In-Tol</span>
+          <span class="dev-c-blue">Rest Stock</span>
+        </div>
+        <div id="devStats" class="mono dev-stats">--</div>
+      </div>
 
       <div id="faceInspector" class="face-inspector">
         <div class="face-header">

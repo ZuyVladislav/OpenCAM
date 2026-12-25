@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/ZuyVladislav/OpenCAM/actions/workflows/ci.yml/badge.svg)](https://github.com/ZuyVladislav/OpenCAM/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/ZuyVladislav/OpenCAM?include_prereleases)](https://github.com/ZuyVladislav/OpenCAM/releases)
-[![Status](https://img.shields.io/badge/Status-v0.6.0--beta-f59e0b.svg)](#current-limitations--safety-notice)
+[![Status](https://img.shields.io/badge/Status-v0.7.0--beta-f59e0b.svg)](#current-limitations--safety-notice)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](pyproject.toml)
 [![Rust](https://img.shields.io/badge/Rust-opencam--sim-DEA584.svg)](crates/opencam-sim/Cargo.toml)
@@ -16,16 +16,16 @@
 
 ## Current Limitations & Safety Notice
 
-> **Beta Software Warning:** OpenCAM `v0.6.0-beta` is under active development and has **not yet been validated in live metal cutting on shop-floor CNC machines**. Always verify generated G-code in a controller-certified simulator (e.g., SinuTrain, Fanuc NCGuide, CIMCO, Vericut) and perform a dry run / single-block check before machining.
+> **Beta Software Warning:** OpenCAM `v0.7.0-beta` is under active development and has **not yet been validated in live metal cutting on shop-floor CNC machines**. Always verify generated G-code in a controller-certified simulator (e.g., SinuTrain, Fanuc NCGuide, CIMCO, Vericut) and perform a dry run / single-block check before machining.
 
-- **Turning & C-Axis Mill-Turn (most mature):** core multi-pass turning, grooving, threading (`G32`/`G76`), peck drilling, tapping, TNRC (`G41`/`G42`), and C-axis polar milling/engraving are geometry-verified against reference programs, but still lack full machine-room fixture modeling (tailstock, steady rest, turret indexing envelope).
-- **5-Axis & Multi-Channel (experimental prototype):** inverse kinematics (`AC_TABLE`/`BC_TABLE`/`B_HEAD_TURNMILL`), `G68.2`/`CYCLE800`, `G43.4`/`G234`/`TRAORI`, and `WAITM`/`M200+N` channel splitting work at the CLData/G-code level, but do **not yet** perform full 3D spindle-head/holder collision avoidance or time-synchronized dual-turret interference simulation.
-- **Dexel Simulation Limits:** the Rust polar-radial & Z-heightmap Dexel engine handles turning and 3-axis milling well, but does **not** represent true 5-axis undercuts (requires volumetric SDF/Octree or tri-dexel kernel) or full articulated 3D machine kinematics.
-- **Missing Shop-Floor CAM Strategies:** adaptive/trochoidal HSM clearing, true 3D rest machining (IPW carry-over across arbitrary setups), NURBS/G05.1/CYCLE832 path smoothing, and controller-specific custom postprocessor scripting are planned for future milestones.
+- **Turning & C-Axis Mill-Turn (most mature):** core multi-pass turning, grooving, threading (`G32`/`G76`), peck drilling, tapping, TNRC (`G41`/`G42`), and C-axis polar milling/engraving are geometry-verified against reference programs, with 3D chuck/tailstock/turret visualization and Rust BVH holder-vs-fixture collision detection.
+- **Volumetric 3D IPW & Deviation Map (`v0.7.0`):** Rust `VoxelIpwStock` (3D SDF + Surface Nets) supports true 5-axis undercuts and Setup 1→2 IPW flip carry-over, while `TriangleBvh` + `compute_mesh_deviation_map` generate real Gouge/In-Tolerance/Rest deviation color maps (`GET /api/projects/{id}/simulation/{setup_id}/deviation`) and check 3D tool-holder & spindle-head interference against vises, chucks, and CAD parts.
+- **5-Axis & Multi-Channel (experimental prototype):** inverse kinematics (`AC_TABLE`/`BC_TABLE`/`B_HEAD_TURNMILL`), `G68.2`/`CYCLE800`, `G43.4`/`G234`/`TRAORI`, and `WAITM`/`M200+N` channel splitting work at the CLData/G-code level, but do **not yet** perform automatic 5-axis collision-avoidance tilting or time-synchronized dual-turret Gantt interference simulation.
+- **Missing Shop-Floor CAM Strategies:** adaptive/trochoidal HSM clearing, automatic 3D rest machining from live IPW stock, NURBS/G05.1/CYCLE832 path smoothing, and controller-specific custom postprocessor scripting are planned for `v0.8.0`–`v1.0.0`.
 
 ### Roadmap Toward v1.0 (Shop-Floor Grade)
 
-1. **`v0.7.0` — Volumetric Simulation & True 3D Machine Kinematics:** replace 2.5D Z-heightmap with tri-dexel / SDF voxel engine (undercuts + 3D IPW rest machining) and full kinematic 3D machine assemblies (turret, chuck, tailstock, vises, rotary trunnion) with exact BVH collision checks.
+1. ~~**`v0.7.0` — Volumetric Simulation, Deviation Map & 3D Machine Kinematics:**~~ **(Completed in `v0.7.0-beta.0`)** Rust 3D SDF/Voxel IPW with 5-axis undercuts & Surface Nets, AABB-BVH holder/spindle/fixture collision detection, Gouge/Rest deviation colormap, and 3D Studio kinematic visualization (vise, chuck, turret, tailstock, 5-axis trunnion).
 2. **`v0.8.0` — High-Speed Milling (HSM) & Rest Machining:** constant-engagement trochoidal/adaptive clearing, automatic rest roughing from live IPW stock, helical/ramp entry guards, and spline/arc fitting (`G02`/`G03`, `G05.1`/`CYCLE832`).
 3. **`v0.9.0` — Real 5-Axis Collision Avoidance & Multi-Channel Gantt Sync:** 3D tool+holder+head tilting away from obstacles on arbitrary STEP meshes, plus time-based multi-channel Gantt scheduler & dual-turret collision verification.
 4. **`v1.0.0` — Controller & Shop-Floor Validation:** benchmark test suite verified on SinuTrain / NCGuide / HAAS NGC simulators and documented live test cuts on real CNC hardware, plus customizable postprocessor config/scripting SDK.
