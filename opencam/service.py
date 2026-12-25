@@ -102,6 +102,8 @@ class GenerateToolpathResponse(BaseModel):
 class SimulateSetupSummary(BaseModel):
     setup_id: str
     engine: str
+    is_5axis: bool = False
+    is_volumetric_ipw: bool = False
     initial_volume_mm3: float
     removed_volume_mm3: float
     final_volume_mm3: float
@@ -110,6 +112,9 @@ class SimulateSetupSummary(BaseModel):
     collision_count: int
     collisions: list[dict[str, Any]] = Field(default_factory=list)
     frame_count: int
+    in_tolerance_percent: Optional[float] = None
+    max_gouge_mm: Optional[float] = None
+    max_rest_mm: Optional[float] = None
     snapshot_path: Optional[str] = None
 
 
@@ -552,6 +557,12 @@ class OpenCAMService:
             self.generate_toolpath(project_id)
 
         machine = get_machine_profile(sess.project.machine_key)
+        part_mesh_tuple: Optional[tuple[list[float], list[int]]] = None
+        if sess.part_id and sess.part_id in self._parts:
+            mp = self.get_part_mesh_payload(sess.part_id)
+            if mp["vertices"] and mp["indices"]:
+                part_mesh_tuple = (mp["vertices"], mp["indices"])
+
         summaries: list[SimulateSetupSummary] = []
         all_free = True
 
@@ -559,7 +570,14 @@ class OpenCAMService:
             if setup_id and setup.id != setup_id:
                 continue
             stp = sess.toolpaths[setup.id]
-            sim = simulate_setup(setup, stp, sess.project, machine, include_mesh=include_mesh)
+            sim = simulate_setup(
+                setup,
+                stp,
+                sess.project,
+                machine,
+                include_mesh=include_mesh,
+                part_mesh=part_mesh_tuple,
+            )
             sess.simulations[setup.id] = sim
             if not sim.collision_free:
                 all_free = False
@@ -574,6 +592,8 @@ class OpenCAMService:
                 SimulateSetupSummary(
                     setup_id=setup.id,
                     engine=sim.engine,
+                    is_5axis=sim.is_5axis,
+                    is_volumetric_ipw=sim.is_volumetric_ipw,
                     initial_volume_mm3=sim.initial_volume_mm3,
                     removed_volume_mm3=sim.removed_volume_mm3,
                     final_volume_mm3=sim.final_volume_mm3,
@@ -582,6 +602,9 @@ class OpenCAMService:
                     collision_count=len(sim.collisions),
                     collisions=[c.model_dump() for c in sim.collisions],
                     frame_count=len(sim.frames),
+                    in_tolerance_percent=sim.deviation_map.in_tolerance_percent if sim.deviation_map else None,
+                    max_gouge_mm=sim.deviation_map.max_gouge_mm if sim.deviation_map else None,
+                    max_rest_mm=sim.deviation_map.max_rest_mm if sim.deviation_map else None,
                     snapshot_path=snap_str,
                 )
             )
@@ -592,6 +615,43 @@ class OpenCAMService:
         if setup_id not in sess.simulations:
             self.simulate(project_id, setup_id=setup_id, include_mesh=True)
         return sess.simulations[setup_id]
+
+    def get_deviation_map(
+        self,
+        project_id: str,
+        setup_id: str,
+        tolerance_mm: float = 0.08,
+    ) -> dict[str, Any]:
+        """Compute or return the Gouge/In-Tolerance/Rest deviation color map for a setup at custom tolerance."""
+        if project_id not in self._projects:
+            raise KeyError(f"Unknown project_id '{project_id}'")
+        sess = self._projects[project_id]
+        if not sess.toolpaths:
+            self.generate_toolpath(project_id)
+        setup = next((s for s in sess.project.setups if s.id == setup_id), None)
+        if setup is None:
+            raise KeyError(f"Setup '{setup_id}' not found")
+        machine = get_machine_profile(sess.project.machine_key)
+        part_mesh_tuple: Optional[tuple[list[float], list[int]]] = None
+        if sess.part_id and sess.part_id in self._parts:
+            mp = self.get_part_mesh_payload(sess.part_id)
+            if mp["vertices"] and mp["indices"]:
+                part_mesh_tuple = (mp["vertices"], mp["indices"])
+        sim = simulate_setup(
+            setup,
+            sess.toolpaths[setup.id],
+            sess.project,
+            machine,
+            include_mesh=True,
+            part_mesh=part_mesh_tuple,
+            deviation_tolerance_mm=tolerance_mm,
+        )
+        sess.simulations[setup.id] = sim
+        return {
+            "project_id": project_id,
+            "setup_id": setup_id,
+            "deviation_map": sim.deviation_map.model_dump() if sim.deviation_map else None,
+        }
 
     def postprocess(
         self,

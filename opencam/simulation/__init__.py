@@ -1,15 +1,29 @@
 from .engine import (
+    DeviationMapSummary,
     SimulationCollision,
     SimulationFrame,
     SimulationResult,
     simulate_setup,
 )
+from .kinematics import (
+    BoxFixture,
+    MachineKinematicAssembly,
+    build_machine_assembly,
+    check_kinematic_bvh_collisions,
+    forward_tool_axis,
+)
 from .snapshot import render_simulation_snapshot
 
 __all__ = [
+    "BoxFixture",
+    "DeviationMapSummary",
+    "MachineKinematicAssembly",
     "SimulationCollision",
     "SimulationFrame",
     "SimulationResult",
+    "build_machine_assembly",
+    "check_kinematic_bvh_collisions",
+    "forward_tool_axis",
     "render_simulation_snapshot",
     "simulate_setup",
 ]
