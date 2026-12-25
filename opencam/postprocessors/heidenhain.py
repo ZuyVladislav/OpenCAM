@@ -20,6 +20,7 @@ from .base import (
     PostProcessorConfig,
     register_postprocessor,
     sanitize_comment,
+    tilted_plane_zyx_angles,
 )
 
 
@@ -261,11 +262,9 @@ class HeidenhainPostProcessor(PostProcessor):
             return cur_feed
 
         if m == MotionType.TILTED_PLANE_ON:
-            ia = b.a if b.a is not None else 0.0
-            jb = b.b if b.b is not None else 0.0
-            kc = b.c if b.c is not None else 0.0
+            rz, ry, rx = tilted_plane_zyx_angles(b.tool_axis, b.a, b.b, b.c, ctx.machine.five_axis_kinematics)
             ctx.lines.append(
-                f"PLANE SPATIAL SPA{_fmt_hh(ia)} SPB{_fmt_hh(jb)} SPC{_fmt_hh(kc)} TURN FMAX SEQ- TABLE ROT"
+                f"PLANE SPATIAL SPA{_fmt_hh(rx)} SPB{_fmt_hh(ry)} SPC{_fmt_hh(rz)} TURN FMAX SEQ- TABLE ROT"
             )
             ctx.tilted_plane_active = True
             ctx.reset_motion_modals()

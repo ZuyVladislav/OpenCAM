@@ -506,8 +506,9 @@ def optimize_5axis_tool_axes(
         pa, pb, pc = 0.0, 0.0, 0.0
         pax = (0.0, 0.0, 1.0)
         have_prev_5ax = False
+        prev_b_idx_pre: Optional[int] = None
         in_rtcp_pre = False
-        seg_samples: list[tuple[int, list[tuple[tuple[float, float, float], tuple[float, float, float]]]]] = []
+        seg_samples: list[tuple[int, Optional[int], list[tuple[tuple[float, float, float], tuple[float, float, float]]]]] = []
         flat_pre_poses: list[tuple[tuple[float, float, float], tuple[float, float, float]]] = []
         pre_ranges: list[tuple[int, int, int]] = []  # (block_idx, start_in_flat, count)
 
@@ -515,15 +516,18 @@ def optimize_5axis_tool_axes(
             if b.motion == MotionType.RTCP_ON:
                 in_rtcp_pre = True
                 have_prev_5ax = False
+                prev_b_idx_pre = None
                 continue
             if b.motion == MotionType.RTCP_OFF:
                 in_rtcp_pre = False
                 have_prev_5ax = False
+                prev_b_idx_pre = None
                 continue
             if b.motion == MotionType.TOOL_CHANGE:
                 pz = z_top_pre + 22.0
                 pax = (0.0, 0.0, 1.0)
                 have_prev_5ax = False
+                prev_b_idx_pre = None
                 continue
             if b.motion not in {MotionType.RAPID, MotionType.LINEAR, MotionType.ARC_CW, MotionType.ARC_CCW}:
                 continue
@@ -566,17 +570,18 @@ def optimize_5axis_tool_axes(
                     start_f = len(flat_pre_poses)
                     flat_pre_poses.extend(s_list)
                     pre_ranges.append((b_idx_pre, start_f, len(s_list)))
-                    seg_samples.append((b_idx_pre, s_list))
+                    seg_samples.append((b_idx_pre, prev_b_idx_pre, s_list))
 
             px, py, pz = nx, ny, nz
             pa, pb, pc = na, nb, nc
             pax = nax
             have_prev_5ax = has_5ax
+            prev_b_idx_pre = b_idx_pre if has_5ax else None
 
         if flat_pre_poses:
             pre_res = _eval_batch(flat_pre_poses, margin=cfg.safety_margin_mm)
-            hits_by_blk: dict[int, list[tuple[tuple[float, float, float], tuple[float, float, float]]]] = {}
-            samples_map = dict(seg_samples)
+            hits_by_blk: dict[int, tuple[Optional[int], list[tuple[tuple[float, float, float], tuple[float, float, float]]]]] = {}
+            samples_map = {bi: (pbi, sl) for bi, pbi, sl in seg_samples}
             for b_idx_pre, start_f, cnt in pre_ranges:
                 if any(pre_res[k][0] for k in range(start_f, start_f + cnt)):
                     hits_by_blk[b_idx_pre] = samples_map[b_idx_pre]
@@ -585,7 +590,14 @@ def optimize_5axis_tool_axes(
                 subdivided_blocks: list[ToolpathBlock] = []
                 for orig_idx, b in enumerate(optimized.blocks):
                     if orig_idx in hits_by_blk:
-                        s_list = hits_by_blk[orig_idx]
+                        prev_idx_hit, s_list = hits_by_blk[orig_idx]
+                        n_sub_hit = len(s_list) + 1
+                        prev_wn = (
+                            swarf_wall_normals.get(prev_idx_hit)
+                            if (swarf_wall_normals and prev_idx_hit is not None)
+                            else None
+                        )
+                        orig_wn = swarf_wall_normals.get(orig_idx) if swarf_wall_normals else None
                         for sk_idx, (st, sa_v) in enumerate(s_list):
                             mid_blk = b.model_copy(deep=True)
                             mid_blk.x = round(st[0], 3)
@@ -594,13 +606,22 @@ def optimize_5axis_tool_axes(
                             mid_blk.tool_axis = (round(sa_v[0], 6), round(sa_v[1], 6), round(sa_v[2], 6))
                             if sk_idx > 0:
                                 mid_blk.coolant = None
-                            if swarf_wall_normals and orig_idx in swarf_wall_normals:
-                                remapped_normals[len(subdivided_blocks)] = swarf_wall_normals[orig_idx]
+                            if prev_wn is not None and orig_wn is not None:
+                                t_s = (sk_idx + 1) / n_sub_hit
+                                remapped_normals[len(subdivided_blocks)] = _normalize_vec3(
+                                    (
+                                        (1.0 - t_s) * prev_wn[0] + t_s * orig_wn[0],
+                                        (1.0 - t_s) * prev_wn[1] + t_s * orig_wn[1],
+                                        (1.0 - t_s) * prev_wn[2] + t_s * orig_wn[2],
+                                    )
+                                )
+                            elif orig_wn is not None:
+                                remapped_normals[len(subdivided_blocks)] = orig_wn
                             subdivided_blocks.append(mid_blk)
                         b_tail = b.model_copy(deep=True)
                         b_tail.coolant = None
-                        if swarf_wall_normals and orig_idx in swarf_wall_normals:
-                            remapped_normals[len(subdivided_blocks)] = swarf_wall_normals[orig_idx]
+                        if orig_wn is not None:
+                            remapped_normals[len(subdivided_blocks)] = orig_wn
                         subdivided_blocks.append(b_tail)
                     else:
                         if swarf_wall_normals and orig_idx in swarf_wall_normals:
@@ -1484,9 +1505,14 @@ def generate_millturn_baxis_feature_toolpath(
         req_c = float(params.get("c_angle_deg", 0.0))
         axis_vec = _normalize_vec3(forward_tool_axis(0.0, req_b, req_c, "B_HEAD_TURNMILL"))
 
-    a_deg, b_deg, c_deg, in_limits = solve_5axis_ik_within_limits(axis_vec, machine, prev_a=0.0, prev_b=0.0, prev_c=0.0)
+    ik_machine = (
+        machine
+        if machine.five_axis_kinematics == "B_HEAD_TURNMILL"
+        else machine.model_copy(update={"five_axis_kinematics": "B_HEAD_TURNMILL"})
+    )
+    _, b_deg, c_deg, in_limits = solve_5axis_ik_within_limits(axis_vec, ik_machine, prev_a=0.0, prev_b=0.0, prev_c=0.0)
+    a_deg = None
     if b_deg is None:
-        # Fallback if a non-B-head profile was passed
         b_deg = float(params.get("b_angle_deg", 45.0))
 
     max_rpm = machine.live_tool_max_rpm if machine.live_tool_max_rpm > 0 else machine.spindle_max_rpm
@@ -1499,6 +1525,11 @@ def generate_millturn_baxis_feature_toolpath(
     )
 
     warnings: list[str] = []
+    if machine.five_axis_kinematics != "B_HEAD_TURNMILL":
+        warnings.append(
+            f"Machine '{machine.key}' uses '{machine.five_axis_kinematics}' kinematics rather than B_HEAD_TURNMILL; "
+            "generated B-axis head tilt may require a B-head turn-mill center."
+        )
     if not in_limits:
         warnings.append(
             f"Requested B-axis orientation (B={b_deg:.2f} deg, C={c_deg:.2f} deg) exceeds machine limits "

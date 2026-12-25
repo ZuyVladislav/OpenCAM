@@ -197,6 +197,7 @@ def build_machine_assembly(machine: MachineProfile, setup: SetupSpec) -> Machine
     return MachineKinematicAssembly(
         machine_key=machine.key,
         machine_kind=machine.kind.value,
+        five_axis_kinematics=machine.five_axis_kinematics if machine.supports_5axis_rtcp else "NONE",
         has_chuck=True,
         chuck_z_face=z_chuck,
         chuck_outer_diameter=round(outer_r * 2.0, 1),

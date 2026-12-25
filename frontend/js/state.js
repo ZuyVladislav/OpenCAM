@@ -56,6 +56,15 @@ export function clearHistory() {
   state.redoStack = [];
 }
 
+export function popUndoSnapshot(restoreProject = false) {
+  if (!state.undoStack.length) return null;
+  const snap = state.undoStack.pop();
+  if (restoreProject && snap?.project) {
+    state.project = cloneProjectSnapshot(snap.project);
+  }
+  return snap;
+}
+
 export const EXPERIMENTAL_MACHINES = new Set([
   "dmu50_5axis",
   "haas_umc750_5axis",

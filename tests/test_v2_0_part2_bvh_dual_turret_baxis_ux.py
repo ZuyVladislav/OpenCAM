@@ -679,3 +679,283 @@ def test_studio_undo_redo_put_roundtrip_and_offline_ux_contracts(tmp_path: Path)
         ("viewport3d.js", vp_js),
     ]:
         assert not _EXTERNAL_URL_RE.search(content), f"External URL found in frontend/{fname}"
+
+
+def test_rust_bvh_batch_handles_nan_and_inf_safely() -> None:
+    """Native Rust TriangleBvh rejects NaN/Inf radii & coordinates without panics or false hits."""
+    box = BoxFixture(name="block", bmin=(-10.0, -10.0, 0.0), bmax=(10.0, 10.0, 20.0))
+    verts, idxs = boxes_to_mesh([box])
+    bvh = _rust_sim.TriangleBvh(verts, idxs)
+
+    nan = float("nan")
+    inf = float("inf")
+    batch = bvh.check_capsules_batch(
+        [
+            ((0.0, 0.0, 10.0), (0.0, 0.0, 25.0), nan),
+            ((0.0, 0.0, 10.0), (0.0, 0.0, 25.0), inf),
+            ((nan, 0.0, 10.0), (0.0, 0.0, 25.0), 5.0),
+            ((0.0, 0.0, 10.0), (0.0, inf, 25.0), 5.0),
+            ((0.0, 0.0, 18.0), (0.0, 0.0, 35.0), 5.0),  # valid hit
+        ]
+    )
+    assert len(batch) == 5
+    for k in range(4):
+        assert batch[k][0] is False and batch[k][1] == 0.0
+    assert batch[4][0] is True and batch[4][1] > 1.0
+
+
+def test_tilted_plane_euler_zxz_and_cycle800_zyx_match_simulator_basis() -> None:
+    """G68.2 (Z-X-Z Euler) and CYCLE800 MODE=57 (Z-Y-X) accurately reconstruct arbitrary (B, C) tool axes,
+    non-B-head machines emit clean warnings without double A+B tilt, and mixed turn-mill setups verify cleanly."""
+    import numpy as np
+
+    def _rz(deg: float) -> np.ndarray:
+        r = math.radians(deg)
+        c, s = math.cos(r), math.sin(r)
+        return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+
+    def _rx(deg: float) -> np.ndarray:
+        r = math.radians(deg)
+        c, s = math.cos(r), math.sin(r)
+        return np.array([[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]])
+
+    def _ry(deg: float) -> np.ndarray:
+        r = math.radians(deg)
+        c, s = math.cos(r), math.sin(r)
+        return np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]])
+
+    tools = default_turnmill_tool_library()
+    em = next(t for t in tools if t.category.value == "endmill")
+    drill = next(t for t in tools if t.category.value == "drill")
+    turn = next(t for t in tools if t.category.value == "turning_rough")
+
+    orientations = [(45.0, 90.0), (30.0, 0.0), (60.0, -45.0)]
+    for mk, pk, expect_warn in [
+        ("mazak_integrex_i200", "mazak", False),
+        ("okuma_multus_u3000", "okuma", False),
+        ("dual_turret_subspindle", "sinumerik", False),
+        ("sinumerik_840d_turnmill", "sinumerik", True),
+        ("fanuc_0itf_turnmill", "fanuc", True),
+    ]:
+        mach = get_machine_profile(mk)
+        for b_ang, c_ang in orientations:
+            setup = SetupSpec(
+                id="s_euler",
+                name="Euler Check",
+                stock=StockSpec(kind=StockKind.CYLINDER, diameter=50.0, length=80.0),
+                wcs=WorkpieceCoordinateSystem(code="G54", part_z_length=70.0, chuck_z_limit=-65.0),
+                operations=[
+                    OperationSpec(
+                        id="op_b",
+                        name="B-Axis Feature",
+                        kind=OperationKind.MILLTURN_BAXIS_FEATURE,
+                        tool_id=em.id,
+                        params={
+                            "feature_type": "flat",
+                            "b_angle_deg": b_ang,
+                            "c_angle_deg": c_ang,
+                            "plane_origin": [20.0, 0.0, -20.0],
+                        },
+                    )
+                ],
+            )
+            proj = ProjectSpec(name="EulerTest", machine_key=mk, postprocessor=pk, tools=tools, setups=[setup])
+            stp = calculate_setup(setup, proj, machine_profile=mach)
+            tilt_blk = next(b for b in stp.operations[0].blocks if b.motion == MotionType.TILTED_PLANE_ON)
+            assert tilt_blk.a is None, f"{mk} produced invalid simultaneous A+B tilt (a={tilt_blk.a}, b={tilt_blk.b})"
+            if expect_warn:
+                assert stp.operations[0].warnings, f"Expected non-B-head warning on {mk}"
+            else:
+                assert not stp.operations[0].warnings
+
+            nc = get_postprocessor(pk).post_process(stp, mach)
+            ver = verify_gcode(nc, pk)
+            assert ver.valid, f"{mk}/{pk} invalid G-code: {ver.issues}"
+
+            expected_n = np.array(tilt_blk.tool_axis, dtype=float)
+            if pk in ("mazak", "okuma", "fanuc"):
+                m = re.search(r"G68\.2\s+X[^\s]+\s+Y[^\s]+\s+Z[^\s]+\s+I([-\d.]+)\s+J([-\d.]+)\s+K([-\d.]+)", nc)
+                assert m, f"Missing G68.2 in {mk}/{pk}:\n{nc}"
+                got_n = (_rz(float(m.group(1))) @ _rx(float(m.group(2))) @ _rz(float(m.group(3))))[:, 2]
+            else:
+                m = re.search(
+                    r'CYCLE800\(1,"(HEAD|TABLE)",100000,57,[^,]+,[^,]+,[^,]+,([-\d.]+),([-\d.]+),([-\d.]+)',
+                    nc,
+                )
+                assert m, f"Missing CYCLE800 in {mk}/{pk}:\n{nc}"
+                got_n = (_rz(float(m.group(2))) @ _ry(float(m.group(3))) @ _rx(float(m.group(4))))[:, 2]
+            assert float(np.linalg.norm(got_n - expected_n)) < 1e-3, (
+                f"{mk}/{pk} ({b_ang}, {c_ang}): expected axis {expected_n}, reconstructed {got_n}"
+            )
+
+    # Combined setup: OD turning + B-axis flat + B-axis drill + C-axis hex on Mazak Integrex
+    mach_mz = get_machine_profile("mazak_integrex_i200")
+    combo_setup = SetupSpec(
+        id="s_combo",
+        name="Turn-Mill Combo",
+        stock=StockSpec(kind=StockKind.CYLINDER, diameter=50.0, length=80.0, material="steel_45"),
+        wcs=WorkpieceCoordinateSystem(code="G54", part_z_length=70.0, chuck_z_limit=-65.0),
+        operations=[
+            OperationSpec(
+                id="op_od",
+                name="OD Rough",
+                kind=OperationKind.LATHE_OD_ROUGH,
+                tool_id=turn.id,
+                params={"profile": [(22.0, 0.0), (22.0, -35.0), (25.0, -35.0)], "stock_radius": 25.0},
+            ),
+            OperationSpec(
+                id="op_bflat",
+                name="B-Axis Flat",
+                kind=OperationKind.MILLTURN_BAXIS_FEATURE,
+                tool_id=em.id,
+                params={"feature_type": "flat", "b_angle_deg": 45.0, "c_angle_deg": 90.0, "plane_origin": [0.0, 22.0, -20.0]},
+            ),
+            OperationSpec(
+                id="op_bdrill",
+                name="B-Axis Drill",
+                kind=OperationKind.MILLTURN_BAXIS_FEATURE,
+                tool_id=drill.id,
+                params={"feature_type": "drill", "b_angle_deg": 30.0, "c_angle_deg": 0.0, "plane_origin": [22.0, 0.0, -25.0], "hole_depth": 10.0},
+            ),
+            OperationSpec(
+                id="op_hex",
+                name="Hex C-Axis",
+                kind=OperationKind.MILLTURN_HEX_C_AXIS,
+                tool_id=em.id,
+                params={"across_flats": 38.0, "z_start": -35.0, "z_end": -48.0},
+            ),
+        ],
+    )
+    proj_combo = ProjectSpec(name="Combo", machine_key="mazak_integrex_i200", postprocessor="mazak", tools=tools, setups=[combo_setup])
+    stp_combo = calculate_setup(combo_setup, proj_combo, machine_profile=mach_mz)
+    nc_combo = get_postprocessor("mazak").post_process(stp_combo, mach_mz)
+    ver_combo = verify_gcode(nc_combo, "mazak")
+    assert ver_combo.valid, f"Combo G-code failed verification: {ver_combo.issues}"
+    sim_combo = simulate_setup(combo_setup, stp_combo, proj_combo, mach_mz, include_mesh=False, use_volumetric_ipw=True)
+    assert sim_combo.collision_free, f"Combo VoxelIPW simulation had collisions: {sim_combo.collisions}"
+    assert sim_combo.kinematic_assembly is not None
+    assert sim_combo.kinematic_assembly["five_axis_kinematics"] == "B_HEAD_TURNMILL"
+
+
+def test_swarf_gouge_guard_subdivision_interpolates_wall_normals() -> None:
+    """Pre-pass subdivision on coarse Swarf paths interpolates ruled-wall normals so subdivided segments never gouge."""
+    from opencam.cam.five_axis import _normalize_vec3
+
+    mach_bc = get_machine_profile("haas_umc750_5axis")
+    tools = default_mill_tool_library()
+    em12 = next(t for t in tools if t.id == "M02_ENDMILL_12")
+    clamp = {"name": "mid_seg_clamp", "bmin": [14.0, -10.0, 48.0], "bmax": [48.0, 10.0, 92.0]}
+    setup = SetupSpec(
+        id="sw_subdiv",
+        name="Swarf Coarse Subdiv",
+        wcs=WorkpieceCoordinateSystem(code="G54", origin_z=0.0, part_z_length=35.0),
+        stock=StockSpec(kind=StockKind.BOX, width=80.0, depth=80.0, height=30.0),
+        fixture_boxes=[clamp],
+        operations=[
+            OperationSpec(
+                id="op_sw",
+                name="Swarf BC Coarse",
+                kind=OperationKind.MILL_5AXIS_SWARF,
+                tool_id=em12.id,
+                params={
+                    "steps": 8,
+                    "bottom_radius": 22.0,
+                    "top_radius": 18.0,
+                    "z_bottom": 4.0,
+                    "z_top": 24.0,
+                    "z_safe": 48.0,
+                    "auto_tilt_optimize": True,
+                    "swarf_gouge_guard": True,
+                    "swarf_max_side_tilt_deg": 5.0,
+                    "swarf_max_gouge_mm": 0.04,
+                },
+            )
+        ],
+    )
+    proj = ProjectSpec(name="SwarfSubdiv", machine_key="haas_umc750_5axis", postprocessor="haas", tools=tools, setups=[setup])
+    stp = calculate_setup(setup, proj, machine_profile=mach_bc)
+    assert len(stp.operations[0].blocks) > 25, "Expected pre-pass subdivision to split long Swarf segments"
+
+    contact_len = math.hypot(18.0 - 22.0, 24.0 - 4.0)
+    max_gouge = 0.0
+    max_side = 0.0
+    for b in stp.operations[0].blocks:
+        if b.motion != MotionType.LINEAR or b.tool_axis is None or b.x is None or b.y is None:
+            continue
+        ang = math.atan2(b.y, b.x)
+        ca, sa = math.cos(ang), math.sin(ang)
+        wn = _normalize_vec3((20.0 * ca, 20.0 * sa, 4.0))
+        n_comp = b.tool_axis[0] * wn[0] + b.tool_axis[1] * wn[1] + b.tool_axis[2] * wn[2]
+        side_deg = math.degrees(math.asin(max(-1.0, min(1.0, abs(n_comp)))))
+        gouge = contact_len * (-n_comp) if n_comp < 0.0 else 0.0
+        max_gouge = max(max_gouge, gouge)
+        max_side = max(max_side, side_deg)
+
+    assert max_gouge <= 0.05, f"Subdivided Swarf gouged wall by {max_gouge:.3f} mm"
+    assert max_side <= 6.0, f"Subdivided Swarf exceeded side deviation bound: {max_side:.2f} deg"
+
+
+def test_subspindle_swept_3jaw_catches_axial_and_off_axis_azimuth_collisions() -> None:
+    """Sub-spindle 3-jaw swept envelope catches collisions with axial drills and off-axis (30 deg) radial tools."""
+    mach = get_machine_profile("dual_turret_subspindle")
+    setup = SetupSpec(
+        id="mc_jaw_edge",
+        name="Sub-Spindle Jaw Edge",
+        stock=StockSpec(kind=StockKind.CYLINDER, diameter=40.0, length=80.0),
+        wcs=WorkpieceCoordinateSystem(code="G54", part_z_length=60.0, chuck_z_limit=-55.0),
+    )
+
+    # Case 1: Axial drill on CH1 colliding with approaching sub-spindle
+    op_ax = OperationToolpath(
+        operation_id="ch1_drill",
+        operation_name="CH1 Axial Drill",
+        operation_kind="lathe_drill",
+        tool_id="T1",
+        tool_number=1,
+        tool_offset=1,
+        channel=1,
+        blocks=[
+            ToolpathBlock(motion=MotionType.RAPID, x=0.0, z=20.0, channel=1),
+            ToolpathBlock(motion=MotionType.LINEAR, x=0.0, z=-10.0, feed=0.08, channel=1),
+        ],
+    )
+    op_sub = OperationToolpath(
+        operation_id="ch2_sub",
+        operation_name="CH2 Sub-Spindle",
+        operation_kind="lathe_subspindle_transfer",
+        tool_id="T2",
+        tool_number=2,
+        tool_offset=2,
+        channel=2,
+        blocks=[
+            ToolpathBlock(motion=MotionType.RAPID, w=90.0, channel=2),
+            ToolpathBlock(motion=MotionType.LINEAR, w=18.0, feed=1200.0, feed_mode="G98", channel=2),
+            ToolpathBlock(motion=MotionType.SUBSPINDLE_SYNC, subspindle_action="clamp", channel=2),
+        ],
+    )
+    res_ax = simulate_dual_turret_gantt(SetupToolpath(setup_id="mc_jaw_edge", setup_name="MC", operations=[op_ax, op_sub]), mach, setup)
+    assert not res_ax.interference_free and len(res_ax.interferences) >= 1
+
+    # Case 2: CH1 radial tool dwelling at Z=0 (protruding jaw zone: W=18 -> jaw front at Z=-4)
+    # Tested across multiple CH2 azimuth angles including 30 deg (between 0 and 60 deg lobes)
+    op_rad = OperationToolpath(
+        operation_id="ch1_rad",
+        operation_name="CH1 Radial Slow Cut",
+        operation_kind="lathe_od_rough",
+        tool_id="T1",
+        tool_number=1,
+        tool_offset=1,
+        channel=1,
+        blocks=[
+            ToolpathBlock(motion=MotionType.RAPID, x=24.0, z=10.0, channel=1),
+            ToolpathBlock(motion=MotionType.LINEAR, x=24.0, z=-10.0, feed=0.04, channel=1),
+        ],
+    )
+    for az in (30.0, 90.0, 180.0):
+        res_rad = simulate_dual_turret_gantt(
+            SetupToolpath(setup_id="mc_jaw_edge", setup_name="MC", operations=[op_rad, op_sub]),
+            mach,
+            setup,
+            ch2_azimuth_deg=az,
+        )
+        assert not res_rad.interference_free, f"Missed sub-spindle jaw collision at az={az} deg"
