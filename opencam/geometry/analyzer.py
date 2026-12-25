@@ -121,6 +121,7 @@ class DetectedHex(BaseModel):
     z_start: float
     z_end: float
     width: float
+    phase_angle_deg: float = 0.0
 
 
 class DetectedHole(BaseModel):
@@ -762,6 +763,24 @@ def _analyze_brep_faces(
             }
             if len(unique_dirs) == 6:
                 s_val = round(2.0 * dist_r, 3)
+                # Compute circular mean of flat normal angles modulo 60 deg.
+                # Default hex orientation (corners at k*60 deg) has flat normals at 30 + k*60 deg.
+                sin_sum = 0.0
+                cos_sum = 0.0
+                seen_buckets: set[int] = set()
+                for p in grp:
+                    ang_deg = math.degrees(math.atan2(p[1], p[0])) % 360.0
+                    bucket = int(round(ang_deg / 5.0) * 5) % 360
+                    if bucket in seen_buckets:
+                        continue
+                    seen_buckets.add(bucket)
+                    a6 = math.radians((ang_deg % 60.0) * 6.0)
+                    sin_sum += math.sin(a6)
+                    cos_sum += math.cos(a6)
+                flat_mod60 = (math.degrees(math.atan2(sin_sum, cos_sum)) / 6.0) % 60.0
+                phase_deg = round((flat_mod60 - 30.0) % 60.0, 3)
+                if phase_deg >= 59.999 or phase_deg <= 0.001:
+                    phase_deg = 0.0
                 hex_features.append(
                     DetectedHex(
                         sides=6,
@@ -770,6 +789,7 @@ def _analyze_brep_faces(
                         z_start=gz0,
                         z_end=gz1,
                         width=round(gz1 - gz0, 3),
+                        phase_angle_deg=phase_deg,
                     )
                 )
 

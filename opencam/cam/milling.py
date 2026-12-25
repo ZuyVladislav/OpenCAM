@@ -197,6 +197,8 @@ def generate_millturn_hex_toolpath(
     z_approach = float(params.get("z_approach", z_top + 7.0))
     use_polar = bool(params.get("use_polar", True))
     radial_step = float(params.get("radial_step", max(1.5, tool.diameter * 0.35)))
+    phase_deg = float(params.get("phase_angle_deg", 0.0))
+    phase_rad = math.radians(phase_deg)
 
     cond = op.cutting or compute_cutting_conditions(
         tool,
@@ -227,13 +229,13 @@ def generate_millturn_hex_toolpath(
         circum_r = apoth / math.cos(math.pi / sides)
         verts: list[tuple[float, float]] = []
         for k in range(sides):
-            ang = 2.0 * math.pi * k / sides
+            ang = 2.0 * math.pi * k / sides + phase_rad
             verts.append((round(circum_r * math.cos(ang), 3), round(circum_r * math.sin(ang), 3)))
         verts.append(verts[0])
 
         p0 = verts[0]
-        entry_x = round(max(safe_approach_r, circum_r + 2.0), 3)
-        entry_y = 0.0
+        entry_x = round(max(safe_approach_r, circum_r + 2.0) * math.cos(phase_rad), 3)
+        entry_y = round(max(safe_approach_r, circum_r + 2.0) * math.sin(phase_rad), 3)
         if use_polar:
             # In G112/G12.1 polar mode: X is virtual Cartesian X, C is virtual Cartesian Y (mm)
             blocks.append(

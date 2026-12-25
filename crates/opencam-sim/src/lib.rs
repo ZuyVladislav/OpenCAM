@@ -34,7 +34,8 @@ mod py_bindings {
     #[pymethods]
     impl PyLatheDexelStock {
         #[new]
-        #[pyo3(signature = (z_min, z_max, stock_radius, inner_radius=0.0, is_hex_bar=false, n_z=320, n_theta=72))]
+        #[allow(clippy::too_many_arguments)]
+        #[pyo3(signature = (z_min, z_max, stock_radius, inner_radius=0.0, is_hex_bar=false, n_z=320, n_theta=72, hex_phase_deg=0.0))]
         fn new(
             z_min: f64,
             z_max: f64,
@@ -43,9 +44,10 @@ mod py_bindings {
             is_hex_bar: bool,
             n_z: usize,
             n_theta: usize,
+            hex_phase_deg: f64,
         ) -> Self {
             Self {
-                inner: LatheDexelStock::new(
+                inner: LatheDexelStock::new_with_phase(
                     z_min,
                     z_max,
                     stock_radius,
@@ -53,6 +55,7 @@ mod py_bindings {
                     is_hex_bar,
                     n_z,
                     n_theta,
+                    hex_phase_deg,
                 ),
             }
         }
@@ -288,7 +291,8 @@ mod py_bindings {
         }
 
         #[staticmethod]
-        #[pyo3(signature = (z_min, z_max, stock_radius, nx=56, ny=56, nz=72, is_hex_bar=false))]
+        #[allow(clippy::too_many_arguments)]
+        #[pyo3(signature = (z_min, z_max, stock_radius, nx=56, ny=56, nz=72, is_hex_bar=false, hex_phase_deg=0.0))]
         fn new_cylinder(
             z_min: f64,
             z_max: f64,
@@ -297,10 +301,11 @@ mod py_bindings {
             ny: usize,
             nz: usize,
             is_hex_bar: bool,
+            hex_phase_deg: f64,
         ) -> Self {
             Self {
                 inner: if is_hex_bar {
-                    VoxelIpwStock::new_hex_bar(z_min, z_max, stock_radius, nx, ny, nz)
+                    VoxelIpwStock::new_hex_bar_with_phase(z_min, z_max, stock_radius, hex_phase_deg, nx, ny, nz)
                 } else {
                     VoxelIpwStock::new_cylinder(z_min, z_max, stock_radius, nx, ny, nz)
                 },
@@ -308,7 +313,7 @@ mod py_bindings {
         }
 
         #[staticmethod]
-        #[pyo3(signature = (z_min, z_max, apothem, nx=56, ny=56, nz=72))]
+        #[pyo3(signature = (z_min, z_max, apothem, nx=56, ny=56, nz=72, hex_phase_deg=0.0))]
         fn new_hex_bar(
             z_min: f64,
             z_max: f64,
@@ -316,9 +321,10 @@ mod py_bindings {
             nx: usize,
             ny: usize,
             nz: usize,
+            hex_phase_deg: f64,
         ) -> Self {
             Self {
-                inner: VoxelIpwStock::new_hex_bar(z_min, z_max, apothem, nx, ny, nz),
+                inner: VoxelIpwStock::new_hex_bar_with_phase(z_min, z_max, apothem, hex_phase_deg, nx, ny, nz),
             }
         }
 
@@ -722,5 +728,13 @@ mod tests {
         assert!(ipw.sample_sdf([0.0, 0.0, -10.0]) > 0.5, "Flipped through-bore should be at Z=-10");
         assert!(ipw.sample_sdf([6.0, 0.0, -52.0]) > 0.5, "Flipped ID bore should be at Z=-52");
         assert!(ipw.sample_sdf([11.5, 0.0, -52.0]) < -0.5, "Flipped wall between R=9 and R=13.5 stays solid");
+
+        // 3. Hex bar phase rotation (30 deg => flats at x=±16, corners at y=±18.475)
+        let hex30 = VoxelIpwStock::new_hex_bar_with_phase(-20.0, 0.0, 16.0, 30.0, 48, 48, 24);
+        assert!(hex30.sample_sdf([17.5, 0.0, -10.0]) > 0.0);
+        assert!(hex30.sample_sdf([0.0, 17.5, -10.0]) < 0.0);
+        let dhex30 = LatheDexelStock::new_with_phase(-20.0, 0.0, 16.0, 0.0, true, 40, 72, 30.0);
+        assert!((dhex30.outer_r[0] - 16.0).abs() < 0.05); // theta=0 is flat!
+        assert!((dhex30.outer_r[18] - 16.0 / (std::f64::consts::FRAC_PI_6.cos())).abs() < 0.05); // theta=90 is corner!
     }
 }

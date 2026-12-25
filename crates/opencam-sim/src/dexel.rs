@@ -46,14 +46,38 @@ impl LatheDexelStock {
         n_z: usize,
         n_theta: usize,
     ) -> Self {
+        Self::new_with_phase(
+            z_min,
+            z_max,
+            stock_radius,
+            inner_radius,
+            is_hex_bar,
+            n_z,
+            n_theta,
+            0.0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_phase(
+        z_min: f64,
+        z_max: f64,
+        stock_radius: f64,
+        inner_radius: f64,
+        is_hex_bar: bool,
+        n_z: usize,
+        n_theta: usize,
+        hex_phase_deg: f64,
+    ) -> Self {
         let nz = n_z.max(20);
         let nt = n_theta.max(18);
         let mut outer_r = vec![stock_radius; nz * nt];
         if is_hex_bar {
             let apothem = stock_radius;
+            let phase_rad = hex_phase_deg.to_radians();
             for it in 0..nt {
                 let theta = 2.0 * PI * (it as f64) / (nt as f64);
-                let sector = (theta % (PI / 3.0)) - (PI / 6.0);
+                let sector = (theta - phase_rad).rem_euclid(PI / 3.0) - (PI / 6.0);
                 let r_hex = apothem / sector.cos().max(0.5);
                 for iz in 0..nz {
                     outer_r[iz * nt + it] = r_hex;

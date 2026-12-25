@@ -212,6 +212,14 @@ def build_auto_project(
     # Orientation-invariant determination of Setup 1 front face (max_z vs min_z)
     u1_at_max_z = _detect_setup1_at_max_z(analysis)
     u2_at_max_z = not u1_at_max_z
+    hex_phase_global = float(hex_f.phase_angle_deg) if hex_f else 0.0
+    # When setup.wcs.flipped is False (origin at min_z), viewport maps (x, y, z) -> (-x, y, -z), reflecting hex phase.
+    hex_phase_u1 = round(hex_phase_global % 60.0, 3) if u1_at_max_z else round((-hex_phase_global) % 60.0, 3)
+    hex_phase_u2 = round(hex_phase_global % 60.0, 3) if u2_at_max_z else round((-hex_phase_global) % 60.0, 3)
+    if hex_phase_u1 >= 59.999 or hex_phase_u1 <= 0.001:
+        hex_phase_u1 = 0.0
+    if hex_phase_u2 >= 59.999 or hex_phase_u2 <= 0.001:
+        hex_phase_u2 = 0.0
 
     if hex_f:
         h1_a = _to_local_z(hex_f.z_start, u1_at_max_z, analysis.min_z, analysis.max_z)
@@ -336,24 +344,31 @@ def build_auto_project(
 
     # Axial holes ordered smallest first (through pilot before large counterbore)
     axial_holes = sorted([h for h in analysis.holes if h.is_axial], key=lambda h: h.diameter)
+    tools_by_id = {t.id: t for t in tools}
     back_z = analysis.min_z if u1_at_max_z else analysis.max_z
     for h in axial_holes:
         tool_id = "T01_DRILL_5" if h.diameter <= 10.0 else "T02_DRILL_18"
+        drill_tool = tools_by_id.get(tool_id)
         reaches_back_face = h.is_through or (abs(h.z_start - back_z) <= 0.6 or abs(h.z_end - back_z) <= 0.6)
         if reaches_back_face:
             z_bot = round(-(L + 3.0), 3)
         else:
             ha = _to_local_z(h.z_start, u1_at_max_z, analysis.min_z, analysis.max_z)
             hb = _to_local_z(h.z_end, u1_at_max_z, analysis.min_z, analysis.max_z)
-            z_bot = min(ha, hb)
+            cyl_bot = min(ha, hb)
+            z_bot = cyl_bot
             # Extend depth to include any mating internal bottom cone (e.g. 70deg drill seat)
             for cn in analysis.cones:
                 if cn.is_internal:
                     c1 = _to_local_z(cn.z1, u1_at_max_z, analysis.min_z, analysis.max_z)
                     c2 = _to_local_z(cn.z2, u1_at_max_z, analysis.min_z, analysis.max_z)
                     c_hi, c_lo = max(c1, c2), min(c1, c2)
-                    if abs(c_hi - z_bot) < 1.5 and c_lo < z_bot:
+                    if abs(c_hi - cyl_bot) < 1.5 and c_lo < cyl_bot:
                         z_bot = c_lo
+                        # When drill point angle matches the mating cone angle (e.g. 140deg drill on 70deg half-angle seat),
+                        # push tip to cyl_bot - tip_height so full diameter reaches exact shoulder depth.
+                        if drill_tool is not None and abs(cn.half_angle_deg - drill_tool.tip_angle_deg * 0.5) <= 5.0:
+                            z_bot = min(z_bot, round(cyl_bot - drill_tool.tip_height, 3))
         u1_ops.append(
             OperationSpec(
                 id=f"u1_op{op_idx:02d}_drill_{int(round(h.diameter))}",
@@ -412,6 +427,7 @@ def build_auto_project(
             diameter=stock_d,
             length=analysis.recommended_stock_length,
             face_allowance=1.0,
+            hex_phase_deg=hex_phase_u1 if stock_kind == StockKind.HEX_BAR else 0.0,
         ),
         operations=u1_ops,
     )
@@ -508,6 +524,7 @@ def build_auto_project(
                         "z_top": z_hex_u2_top,
                         "z_bottom": z_hex_u2_bot,
                         "z_step": 3.0,
+                        "phase_angle_deg": hex_phase_u2,
                         "use_polar": machine.supports_polar_interpolation,
                     },
                 )
@@ -610,6 +627,7 @@ def build_auto_project(
                 diameter=stock_d,
                 length=L + 1.0,
                 face_allowance=1.0,
+                hex_phase_deg=hex_phase_u2 if stock_kind == StockKind.HEX_BAR else 0.0,
             ),
             operations=u2_ops,
         )

@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from opencam.models.cldata import MotionType, SetupToolpath
 from opencam.models.machines import MachineKind, MachineProfile
 from opencam.models.project import ProjectSpec, SetupSpec, StockKind
+from opencam.models.tools import default_holder_library
 
 from .kinematics import (
     build_machine_assembly,
@@ -403,6 +404,29 @@ def simulate_setup(
     )
 
 
+def _resolve_op_holders(
+    setup_tp: SetupToolpath,
+    project: ProjectSpec,
+) -> dict[str, dict[str, float]]:
+    """Build per-operation HolderSpec envelope dimensions from project tool holder assignments."""
+    holders_by_id = {h.id: h for h in default_holder_library()}
+    op_holders: dict[str, dict[str, float]] = {}
+    for op_tp in setup_tp.operations:
+        try:
+            tool = project.get_tool(op_tp.tool_id)
+        except KeyError:
+            continue
+        if tool.holder_id and tool.holder_id in holders_by_id:
+            h = holders_by_id[tool.holder_id]
+            op_holders[op_tp.operation_id] = {
+                "gauge_length_mm": float(h.gauge_length_mm),
+                "body_diameter_mm": float(h.body_diameter_mm),
+                "collet_diameter_mm": float(h.collet_diameter_mm),
+                "flute_length_mm": float(tool.flute_length),
+            }
+    return op_holders
+
+
 def _simulate_turnmill(
     setup: SetupSpec,
     setup_tp: SetupToolpath,
@@ -420,6 +444,7 @@ def _simulate_turnmill(
     z_min = round(-setup.wcs.part_z_length, 3)
     stock_r = setup.stock.diameter / 2.0
     is_hex = setup.stock.kind == StockKind.HEX_BAR
+    hex_phase_deg = float(getattr(setup.stock, "hex_phase_deg", 0.0))
     chuck_limit = setup.wcs.chuck_z_limit
     carried_over = False
     is_voxel = False
@@ -438,14 +463,14 @@ def _simulate_turnmill(
             engine_name = "Python NumPy Fallback (IPW Carry-Over)"
     elif use_volumetric_ipw and HAS_RUST_VOXEL:
         if is_hex:
-            stock = _rust_sim.VoxelIpwStock.new_hex_bar(z_min, z_max, stock_r, 64, 64, 96)
+            stock = _rust_sim.VoxelIpwStock.new_hex_bar(z_min, z_max, stock_r, 64, 64, 96, hex_phase_deg)
         else:
             stock = _rust_sim.VoxelIpwStock.new_cylinder(z_min, z_max, stock_r, 64, 64, 96)
         is_voxel = True
         engine_name = "Rust opencam-sim (Volumetric 3D SDF/Voxel IPW)"
     elif HAS_RUST_SIM:
         stock = _rust_sim.LatheDexelStock(
-            z_min, z_max, stock_r, setup.stock.inner_diameter / 2.0, is_hex, n_z, n_theta
+            z_min, z_max, stock_r, setup.stock.inner_diameter / 2.0, is_hex, n_z, n_theta, hex_phase_deg
         )
         engine_name = "Rust opencam-sim (Dexel Polar 3D)"
     else:
@@ -643,7 +668,14 @@ def _simulate_turnmill(
     local_part_mesh: Optional[tuple[list[float], list[int]]] = None
     if part_mesh and part_mesh[0] and part_mesh[1]:
         local_part_mesh = (_transform_part_verts_for_setup(part_mesh[0], setup, is_mill=False), part_mesh[1])
-    raw_colls.extend(check_kinematic_bvh_collisions(frames, assembly, part_mesh=local_part_mesh))
+    raw_colls.extend(
+        check_kinematic_bvh_collisions(
+            frames,
+            assembly,
+            part_mesh=local_part_mesh,
+            tool_holders=_resolve_op_holders(setup_tp, project),
+        )
+    )
     collisions = [SimulationCollision(**c) for c in raw_colls]
     verts, idxs = stock.to_mesh() if include_mesh else ([], [])
 
@@ -786,7 +818,14 @@ def _simulate_mill_3axis(
         rem_v = round(float(stock.removed_volume_mm3()), 2)
         fin_v = round(max(0.0, init_v - rem_v), 2)
         raw_colls = json.loads(stock.collisions_json())
-        raw_colls.extend(check_kinematic_bvh_collisions(frames, assembly, part_mesh=part_mesh))
+        raw_colls.extend(
+            check_kinematic_bvh_collisions(
+                frames,
+                assembly,
+                part_mesh=part_mesh,
+                tool_holders=_resolve_op_holders(setup_tp, project),
+            )
+        )
         collisions = [SimulationCollision(**c) for c in raw_colls]
         verts, idxs = stock.to_mesh() if include_mesh else ([], [])
     else:
@@ -953,7 +992,14 @@ def _simulate_5axis_volumetric(
     pct = round(100.0 * max(0.0, init_v - fin_v) / max(init_v, 1.0), 2)
 
     raw_colls = json.loads(ipw.collisions_json())
-    raw_colls.extend(check_kinematic_bvh_collisions(frames, assembly, part_mesh=part_mesh))
+    raw_colls.extend(
+        check_kinematic_bvh_collisions(
+            frames,
+            assembly,
+            part_mesh=part_mesh,
+            tool_holders=_resolve_op_holders(setup_tp, project),
+        )
+    )
     collisions = [SimulationCollision(**c) for c in raw_colls]
     verts, idxs = ipw.to_mesh() if include_mesh else ([], [])
 

@@ -194,7 +194,7 @@ impl VoxelIpwStock {
         ny: usize,
         nz: usize,
     ) -> Self {
-        Self::new_rotational_bar(z_min, z_max, stock_radius, false, nx, ny, nz)
+        Self::new_rotational_bar(z_min, z_max, stock_radius, false, 0.0, nx, ny, nz)
     }
 
     /// Create a hexagonal bar IPW along Z in [z_min..z_max] with inscribed radius `apothem` (= across_flats / 2).
@@ -206,14 +206,29 @@ impl VoxelIpwStock {
         ny: usize,
         nz: usize,
     ) -> Self {
-        Self::new_rotational_bar(z_min, z_max, apothem, true, nx, ny, nz)
+        Self::new_rotational_bar(z_min, z_max, apothem, true, 0.0, nx, ny, nz)
     }
 
+    /// Create a hexagonal bar IPW rotated by `hex_phase_deg` around Z (0 deg = corners at k * 60 deg).
+    pub fn new_hex_bar_with_phase(
+        z_min: f64,
+        z_max: f64,
+        apothem: f64,
+        hex_phase_deg: f64,
+        nx: usize,
+        ny: usize,
+        nz: usize,
+    ) -> Self {
+        Self::new_rotational_bar(z_min, z_max, apothem, true, hex_phase_deg, nx, ny, nz)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn new_rotational_bar(
         z_min: f64,
         z_max: f64,
         stock_radius: f64,
         is_hex_bar: bool,
+        hex_phase_deg: f64,
         nx: usize,
         ny: usize,
         nz: usize,
@@ -242,6 +257,9 @@ impl VoxelIpwStock {
 
         let cz = 0.5 * (z_min + z_max);
         let hz = 0.5 * (z_max - z_min);
+        let phase_rad = hex_phase_deg.to_radians();
+        let cos_p = phase_rad.cos();
+        let sin_p = phase_rad.sin();
 
         let mut sdf = vec![0.0_f32; nx * ny * nz];
         for iz in 0..nz {
@@ -253,7 +271,9 @@ impl VoxelIpwStock {
                 for ix in 0..nx {
                     let x = gx0 + ix as f64 * dx;
                     let dr = if is_hex_bar {
-                        hex_sdf_2d(x, y, stock_radius)
+                        let rx = x * cos_p + y * sin_p;
+                        let ry = -x * sin_p + y * cos_p;
+                        hex_sdf_2d(rx, ry, stock_radius)
                     } else {
                         (x * x + y * y).sqrt() - stock_radius
                     };
