@@ -121,6 +121,13 @@ pub unsafe extern "C" fn wasm_lathe_polar_mill(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn wasm_lathe_flip_for_setup2(ptr: *mut WasmLatheHandle, part_z_length: f64) {
+    if let Some(h) = unsafe { ptr.as_mut() } {
+        h.stock.flip_for_setup2(part_z_length);
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn wasm_lathe_rebuild_mesh(ptr: *mut WasmLatheHandle) -> u32 {
     if let Some(h) = unsafe { ptr.as_mut() } {
         h.mesh = h.stock.to_mesh_arrays();

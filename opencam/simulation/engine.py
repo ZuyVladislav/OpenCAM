@@ -8,7 +8,7 @@ import re
 from typing import Any, Optional
 
 import numpy as np
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from opencam.models.cldata import MotionType, SetupToolpath
 from opencam.models.machines import MachineKind, MachineProfile
@@ -87,6 +87,8 @@ class SimulationFrame(BaseModel):
 class SimulationResult(BaseModel):
     """Full simulation output: stock volume removal, collision report, animation frames, deviation map & 3D stock mesh."""
 
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
     setup_id: str
     engine: str
     is_mill_3axis: bool = False
@@ -107,6 +109,8 @@ class SimulationResult(BaseModel):
     mesh_indices: list[int] = Field(default_factory=list)
     kinematic_assembly: Optional[dict[str, Any]] = None
     deviation_map: Optional[DeviationMapSummary] = None
+    carried_ipw: Optional[Any] = Field(default=None, exclude=True)
+    ipw_carried_over: bool = False
 
 
 class _FallbackLatheStock:
@@ -200,6 +204,21 @@ class _FallbackLatheStock:
 
     def apply_polar_mill_segment(self, *args: Any, **kwargs: Any) -> None:
         pass
+
+    def flip_for_setup2(self, part_z_length: float) -> None:
+        z_old = np.clip(-part_z_length - self.zs, self.z_min, self.z_max)
+        self.outer = np.interp(z_old, self.zs, self.outer)
+        self.inner = np.interp(z_old, self.zs, self.inner)
+        self.collisions.clear()
+
+    def clone_stock(self) -> "_FallbackLatheStock":
+        c = _FallbackLatheStock(self.z_min, self.z_max, 0.0, 0.0, n_z=self.n_z)
+        c.outer = self.outer.copy()
+        c.inner = self.inner.copy()
+        c.initial_vol = self.initial_vol
+        c.removed_vol = self.removed_vol
+        c.collisions = list(self.collisions)
+        return c
 
     def initial_volume_mm3(self) -> float:
         return self.initial_vol
@@ -340,6 +359,7 @@ def simulate_setup(
     part_mesh: Optional[tuple[list[float], list[int]]] = None,
     deviation_tolerance_mm: float = 0.08,
     use_volumetric_ipw: Optional[bool] = None,
+    initial_ipw: Optional[Any] = None,
 ) -> SimulationResult:
     """Execute 3D Dexel or Volumetric SDF/Voxel IPW simulation & BVH collision detection for a CNC setup."""
     is_5axis = machine.kind == MachineKind.MILL_5AXIS
@@ -355,6 +375,7 @@ def simulate_setup(
             include_mesh=include_mesh,
             part_mesh=part_mesh,
             deviation_tolerance_mm=deviation_tolerance_mm,
+            initial_ipw=initial_ipw,
         )
     if is_mill:
         return _simulate_mill_3axis(
@@ -377,6 +398,8 @@ def simulate_setup(
         n_theta=n_theta,
         part_mesh=part_mesh,
         deviation_tolerance_mm=deviation_tolerance_mm,
+        use_volumetric_ipw=volumetric,
+        initial_ipw=initial_ipw,
     )
 
 
@@ -390,21 +413,47 @@ def _simulate_turnmill(
     n_theta: int = 72,
     part_mesh: Optional[tuple[list[float], list[int]]] = None,
     deviation_tolerance_mm: float = 0.08,
+    use_volumetric_ipw: bool = False,
+    initial_ipw: Optional[Any] = None,
 ) -> SimulationResult:
     z_max = round(setup.stock.face_allowance, 3)
     z_min = round(-setup.wcs.part_z_length, 3)
     stock_r = setup.stock.diameter / 2.0
     is_hex = setup.stock.kind == StockKind.HEX_BAR
     chuck_limit = setup.wcs.chuck_z_limit
+    carried_over = False
+    is_voxel = False
 
-    if HAS_RUST_SIM:
-        stock: Any = _rust_sim.LatheDexelStock(
+    if initial_ipw is not None and hasattr(initial_ipw, "clone_stock") and hasattr(initial_ipw, "flip_for_setup2"):
+        stock: Any = initial_ipw.clone_stock()
+        stock.flip_for_setup2(float(setup.wcs.part_z_length))
+        carried_over = True
+        is_voxel = HAS_RUST_VOXEL and isinstance(stock, _rust_sim.VoxelIpwStock)
+        engine_name = (
+            "Rust opencam-sim (Volumetric 3D SDF/Voxel IPW Carry-Over)"
+            if is_voxel
+            else "Rust opencam-sim (Dexel Polar 3D + IPW Carry-Over)"
+        )
+        if not HAS_RUST_SIM:
+            engine_name = "Python NumPy Fallback (IPW Carry-Over)"
+    elif use_volumetric_ipw and HAS_RUST_VOXEL:
+        if is_hex:
+            stock = _rust_sim.VoxelIpwStock.new_hex_bar(z_min, z_max, stock_r, 64, 64, 96)
+        else:
+            stock = _rust_sim.VoxelIpwStock.new_cylinder(z_min, z_max, stock_r, 64, 64, 96)
+        is_voxel = True
+        engine_name = "Rust opencam-sim (Volumetric 3D SDF/Voxel IPW)"
+    elif HAS_RUST_SIM:
+        stock = _rust_sim.LatheDexelStock(
             z_min, z_max, stock_r, setup.stock.inner_diameter / 2.0, is_hex, n_z, n_theta
         )
         engine_name = "Rust opencam-sim (Dexel Polar 3D)"
     else:
         stock = _FallbackLatheStock(z_min, z_max, stock_r, setup.stock.inner_diameter / 2.0, n_z=n_z)
         engine_name = "Python NumPy Fallback"
+
+    init_v = round(float(stock.current_volume_mm3() if carried_over else stock.initial_volume_mm3()), 2)
+    removed_before = float(stock.removed_volume_mm3()) if carried_over else 0.0
 
     frames: list[SimulationFrame] = []
     cur_x, cur_y, cur_z, cur_c = stock_r + 10.0, 0.0, 15.0, 0.0
@@ -586,8 +635,7 @@ def _simulate_turnmill(
 
             cur_x, cur_y, cur_z, cur_c = nx, ny, nz, nc
 
-    init_v = round(float(stock.initial_volume_mm3()), 2)
-    rem_v = round(float(stock.removed_volume_mm3()), 2)
+    rem_v = round(max(0.0, float(stock.removed_volume_mm3()) - removed_before), 2)
     fin_v = round(float(stock.current_volume_mm3()), 2)
     pct = round(100.0 * max(0.0, init_v - fin_v) / max(init_v, 1.0), 2)
     raw_colls = json.loads(stock.collisions_json())
@@ -600,7 +648,10 @@ def _simulate_turnmill(
     verts, idxs = stock.to_mesh() if include_mesh else ([], [])
 
     dev_map: Optional[DeviationMapSummary] = None
-    if (
+    if is_voxel and local_part_mesh is not None and local_part_mesh[0]:
+        dev_raw = json.loads(stock.compute_deviation_json(local_part_mesh[0], deviation_tolerance_mm))
+        dev_map = DeviationMapSummary(**dev_raw)
+    elif (
         include_mesh
         and local_part_mesh is not None
         and verts
@@ -613,24 +664,29 @@ def _simulate_turnmill(
         )
         dev_map = DeviationMapSummary(**dev_raw)
 
+    carried_handle = stock.clone_stock() if hasattr(stock, "clone_stock") else None
+    rad_profile = stock.radial_profile() if hasattr(stock, "radial_profile") else []
+
     return SimulationResult(
         setup_id=setup.id,
         engine=engine_name,
         is_mill_3axis=False,
         is_5axis=False,
-        is_volumetric_ipw=False,
+        is_volumetric_ipw=is_voxel,
         initial_volume_mm3=init_v,
         removed_volume_mm3=rem_v,
         final_volume_mm3=fin_v,
         removal_percent=pct,
         collision_free=len(collisions) == 0,
         collisions=collisions,
-        radial_profile=stock.radial_profile(),
+        radial_profile=rad_profile,
         frames=frames,
         mesh_vertices=verts,
         mesh_indices=idxs,
         kinematic_assembly=assembly.model_dump(),
         deviation_map=dev_map,
+        carried_ipw=carried_handle,
+        ipw_carried_over=carried_over,
     )
 
 
@@ -782,6 +838,7 @@ def _simulate_5axis_volumetric(
     include_mesh: bool = True,
     part_mesh: Optional[tuple[list[float], list[int]]] = None,
     deviation_tolerance_mm: float = 0.08,
+    initial_ipw: Optional[Any] = None,
 ) -> SimulationResult:
     """True 3D Volumetric SDF/Voxel IPW simulation with 5-axis undercut support and BVH collision detection."""
     w = setup.stock.width / 2.0
@@ -790,7 +847,13 @@ def _simulate_5axis_volumetric(
     z_bot = setup.wcs.origin_z
     z_top = z_bot + h
 
-    ipw = _rust_sim.VoxelIpwStock.new_box(-w, w, -d, d, z_bot, z_top, 56, 56, 40)
+    carried_over = False
+    if initial_ipw is not None and hasattr(initial_ipw, "clone_stock"):
+        ipw = initial_ipw.clone_stock()
+        ipw.flip_for_setup2()
+        carried_over = True
+    else:
+        ipw = _rust_sim.VoxelIpwStock.new_box(-w, w, -d, d, z_bot, z_top, 56, 56, 40)
     assembly = build_machine_assembly(machine, setup)
 
     frames: list[SimulationFrame] = []
@@ -916,4 +979,6 @@ def _simulate_5axis_volumetric(
         mesh_indices=idxs,
         kinematic_assembly=assembly.model_dump(),
         deviation_map=dev_map,
+        carried_ipw=ipw.clone_stock() if hasattr(ipw, "clone_stock") else None,
+        ipw_carried_over=carried_over,
     )

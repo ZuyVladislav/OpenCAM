@@ -359,7 +359,14 @@ impl TriangleBvh {
             let a = [vertices[i0] as f64, vertices[i0 + 1] as f64, vertices[i0 + 2] as f64];
             let b = [vertices[i1] as f64, vertices[i1 + 1] as f64, vertices[i1 + 2] as f64];
             let c = [vertices[i2] as f64, vertices[i2 + 1] as f64, vertices[i2 + 2] as f64];
-            let normal = v_norm(v_cross(v_sub(b, a), v_sub(c, a)));
+            let e1 = v_sub(b, a);
+            let e2 = v_sub(c, a);
+            let cr = v_cross(e1, e2);
+            // Skip degenerate zero-area triangles so collapsed rings never corrupt signed distance normals.
+            if v_len_sq(cr) <= 1e-18 {
+                continue;
+            }
+            let normal = v_norm(cr);
             let centroid = [
                 (a[0] + b[0] + c[0]) / 3.0,
                 (a[1] + b[1] + c[1]) / 3.0,
