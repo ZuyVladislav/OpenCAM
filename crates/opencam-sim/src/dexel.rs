@@ -341,6 +341,96 @@ impl LatheDexelStock {
         }
     }
 
+    /// Check 3D tool-holder clearance against unmachined stock shoulders and chuck jaws.
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_holder_clearance(
+        &mut self,
+        tip_r: f64,
+        tip_z: f64,
+        holder_width: f64,
+        holder_setback_r: f64,
+        chuck_z_face: f64,
+        jaw_outer_r: f64,
+        op_id: &str,
+        block_index: usize,
+    ) {
+        // Holder body occupies radial zone [tip_r + holder_setback_r .. +inf] and axial zone [tip_z - holder_width .. tip_z]
+        let holder_r_min = tip_r + holder_setback_r;
+        let holder_z_back = tip_z - holder_width;
+        if holder_z_back < chuck_z_face && holder_r_min < jaw_outer_r {
+            self.collisions.push(CollisionEvent {
+                severity: "error".into(),
+                code: "HOLDER_COLLISION".into(),
+                operation_id: op_id.into(),
+                block_index,
+                x: tip_r * 2.0,
+                y: 0.0,
+                z: tip_z,
+                message: format!(
+                    "Tool holder back Z={holder_z_back:.2} hits chuck jaw face {chuck_z_face:.2} at R={holder_r_min:.2}"
+                ),
+            });
+        }
+    }
+
+    /// Compare machined Dexel outer envelope against target CAD profile [(z, target_r)] to detect gouges.
+    pub fn check_part_gouge(&mut self, target_profile: &[(f64, f64)], tol_mm: f64) -> f64 {
+        if target_profile.len() < 2 {
+            return 0.0;
+        }
+        let mut pts = target_profile.to_vec();
+        pts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        let dz = self.dz();
+        let mut max_gouge = 0.0_f64;
+
+        for iz in 0..self.n_z {
+            let z = self.z_min + (iz as f64) * dz;
+            if z < pts[0].0 + 0.3 || z > pts[pts.len() - 1].0 - 0.3 {
+                continue;
+            }
+            // Linear interpolation of target radius at Z
+            let mut target_r = pts[0].1;
+            for w in pts.windows(2) {
+                if w[0].0 <= z && z <= w[1].0 {
+                    let span = (w[1].0 - w[0].0).abs();
+                    target_r = if span < 1e-6 {
+                        w[0].1.min(w[1].1)
+                    } else {
+                        let t = (z - w[0].0) / (w[1].0 - w[0].0);
+                        w[0].1 + t * (w[1].1 - w[0].1)
+                    };
+                    break;
+                }
+            }
+            let base = iz * self.n_theta;
+            let min_machined_r = self.outer_r[base..base + self.n_theta]
+                .iter()
+                .copied()
+                .fold(f64::INFINITY, f64::min);
+            let gouge = target_r - min_machined_r;
+            if gouge > tol_mm {
+                if gouge > max_gouge {
+                    max_gouge = gouge;
+                }
+                if self.collisions.iter().filter(|c| c.code == "PART_GOUGE").count() < 5 {
+                    self.collisions.push(CollisionEvent {
+                        severity: "warning".into(),
+                        code: "PART_GOUGE".into(),
+                        operation_id: "gouge_audit".into(),
+                        block_index: iz,
+                        x: min_machined_r * 2.0,
+                        y: 0.0,
+                        z,
+                        message: format!(
+                            "Part gouge {gouge:.3} mm at Z={z:.2} (target R={target_r:.2}, machined R={min_machined_r:.2})"
+                        ),
+                    });
+                }
+            }
+        }
+        max_gouge
+    }
+
     /// Return simplified 2D profile [(z, max_outer_r, inner_r)] for fast UI charts/snapshots.
     pub fn radial_profile(&self) -> Vec<(f64, f64, f64)> {
         let dz = self.dz();

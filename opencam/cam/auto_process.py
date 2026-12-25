@@ -1,4 +1,4 @@
-"""Auto-CAM process planner: converts AFR PartAnalysis directly into a complete multi-setup .ocam.json project."""
+"""Auto-CAM process planner: orientation-invariant conversion of AFR PartAnalysis into multi-setup .ocam.json."""
 
 from __future__ import annotations
 
@@ -21,26 +21,44 @@ from opencam.models.tools import (
 )
 
 
+def _to_local_z(z_global: float, origin_is_max_z: bool, min_z: float, max_z: float) -> float:
+    """Map global part Z in [min_z..max_z] to setup-local lathe Z <= 0 (Z=0 at front face)."""
+    return round(z_global - max_z, 3) if origin_is_max_z else round(min_z - z_global, 3)
+
+
 def _extract_setup_profile(
     analysis: PartAnalysis,
-    flip_from_max_z: bool,
+    origin_is_max_z: bool,
     z_limit_abs: float,
 ) -> list[list[float]]:
     """Convert global Z outer profile [min_z..max_z] into setup-local [radius, z<=0] list."""
     pts: list[tuple[float, float]] = []
-    z_max = analysis.max_z
-    z_min = analysis.min_z
     for p in analysis.outer_profile:
-        local_z = round(p.z - z_max, 3) if flip_from_max_z else round(z_min - p.z, 3)
+        local_z = _to_local_z(p.z, origin_is_max_z, analysis.min_z, analysis.max_z)
         if local_z >= z_limit_abs - 0.5:
             pts.append((round(p.radius, 3), local_z))
     pts.sort(key=lambda item: item[1], reverse=True)
-    # Remove duplicate consecutive points
     cleaned: list[list[float]] = []
     for r, z in pts:
         if not cleaned or abs(r - cleaned[-1][0]) > 0.05 or abs(z - cleaned[-1][1]) > 0.05:
             cleaned.append([r, z])
     return cleaned
+
+
+def _detect_setup1_at_max_z(analysis: PartAnalysis) -> bool:
+    """Automatically determine whether Setup 1 (primary threaded/counterbored end) lies at max_z or min_z."""
+    z_mid = 0.5 * (analysis.min_z + analysis.max_z)
+    if analysis.threads:
+        th = analysis.threads[0]
+        th_mid = 0.5 * (th.z_start + th.z_end)
+        return th_mid >= z_mid
+    # Fallback: prefer the end with the larger counterbore
+    axial = [h for h in analysis.holes if h.is_axial and not h.is_through]
+    if axial:
+        big = max(axial, key=lambda h: h.diameter)
+        h_mid = 0.5 * (big.z_start + big.z_end)
+        return h_mid >= z_mid
+    return True
 
 
 def build_auto_project(
@@ -52,9 +70,10 @@ def build_auto_project(
     engraving_text: str = "OC-2026",
     use_g71: bool = False,
     use_g76: bool = False,
+    use_tnrc: bool = False,
     program_base: int = 2021,
 ) -> ProjectSpec:
-    """Automatically generate a full industrial CNC process plan from a PartAnalysis."""
+    """Automatically generate an orientation-invariant industrial CNC process plan from a PartAnalysis."""
     machine = get_machine_profile(machine_key)
     post = postprocessor or machine.default_postprocessor
 
@@ -72,12 +91,20 @@ def build_auto_project(
     hex_f = analysis.hex_features[0] if analysis.hex_features else None
     thread_f = analysis.threads[0] if analysis.threads else None
 
-    # Determine split between Setup 1 (threaded/bore side near max_z) and Setup 2 (tail/hex side near min_z)
+    # Orientation-invariant determination of Setup 1 front face (max_z vs min_z)
+    u1_at_max_z = _detect_setup1_at_max_z(analysis)
+    u2_at_max_z = not u1_at_max_z
+
     if hex_f:
-        z_hex_u1_face = round(hex_f.z_end - analysis.max_z, 3)  # e.g. -19.0
-        z_u1_limit = round(z_hex_u1_face - 0.5, 3)
-        z_hex_u2_top = round(analysis.min_z - hex_f.z_start, 3)  # e.g. -32.0
-        z_hex_u2_bot = round(analysis.min_z - hex_f.z_end, 3)  # e.g. -41.0
+        h1_a = _to_local_z(hex_f.z_start, u1_at_max_z, analysis.min_z, analysis.max_z)
+        h1_b = _to_local_z(hex_f.z_end, u1_at_max_z, analysis.min_z, analysis.max_z)
+        z_hex_u1_front = max(h1_a, h1_b)  # closest to Z=0 in Setup 1 (e.g. -19.0)
+        z_u1_limit = round(z_hex_u1_front - 0.5, 3)
+
+        h2_a = _to_local_z(hex_f.z_start, u2_at_max_z, analysis.min_z, analysis.max_z)
+        h2_b = _to_local_z(hex_f.z_end, u2_at_max_z, analysis.min_z, analysis.max_z)
+        z_hex_u2_top = max(h2_a, h2_b)  # e.g. -32.0
+        z_hex_u2_bot = min(h2_a, h2_b)  # e.g. -41.0
         z_u2_limit = round(z_hex_u2_bot - 0.5, 3)
     else:
         z_u1_limit = round(-L * 0.65, 3)
@@ -86,7 +113,7 @@ def build_auto_project(
         z_hex_u2_bot = round(-L * 0.65, 3)
 
     # ---- SETUP 1 ----
-    u1_profile = _extract_setup_profile(analysis, flip_from_max_z=True, z_limit_abs=z_u1_limit)
+    u1_profile = _extract_setup_profile(analysis, origin_is_max_z=u1_at_max_z, z_limit_abs=z_u1_limit)
     u1_ops: list[OperationSpec] = [
         OperationSpec(
             id="u1_op01_face",
@@ -108,6 +135,7 @@ def build_auto_project(
                 "allowance_z": 0.15,
                 "z_min_limit": z_u1_limit,
                 "use_g71": use_g71,
+                "no_plunge": True,
             },
         ),
         OperationSpec(
@@ -115,16 +143,21 @@ def build_auto_project(
             name="03 OD Finish Turning & Chamfers",
             kind=OperationKind.LATHE_OD_FINISH,
             tool_id="T04_OD_FINISH",
-            params={"profile": u1_profile, "z_min_limit": z_u1_limit},
+            params={
+                "profile": u1_profile,
+                "z_min_limit": z_u1_limit,
+                "use_tnrc": use_tnrc,
+                "no_plunge": True,
+            },
         ),
     ]
 
-    # Add grooves falling in Setup 1 zone
     op_idx = 4
     for g in analysis.grooves:
-        g_z0 = round(g.z_end - analysis.max_z, 3)
-        g_z1 = round(g.z_start - analysis.max_z, 3)
-        if g_z1 >= z_u1_limit - 1.0:
+        ga = _to_local_z(g.z_start, u1_at_max_z, analysis.min_z, analysis.max_z)
+        gb = _to_local_z(g.z_end, u1_at_max_z, analysis.min_z, analysis.max_z)
+        g_hi, g_lo = max(ga, gb), min(ga, gb)
+        if g_lo >= z_u1_limit - 1.5 and g_hi <= 0.5:
             u1_ops.append(
                 OperationSpec(
                     id=f"u1_op{op_idx:02d}_groove",
@@ -132,8 +165,8 @@ def build_auto_project(
                     kind=OperationKind.LATHE_OD_GROOVE,
                     tool_id="T07_GROOVE_2",
                     params={
-                        "z_start": g_z0,
-                        "z_end": g_z1,
+                        "z_start": g_hi,
+                        "z_end": g_lo,
                         "outer_diameter": g.shoulder_diameter,
                         "bottom_diameter": g.bottom_diameter,
                         "stock_radius": stock_d / 2.0,
@@ -142,9 +175,10 @@ def build_auto_project(
             )
             op_idx += 1
 
-    # Add external thread in Setup 1
     if thread_f:
-        th_z_end = round(thread_f.z_start - analysis.max_z, 3)
+        ta = _to_local_z(thread_f.z_start, u1_at_max_z, analysis.min_z, analysis.max_z)
+        tb = _to_local_z(thread_f.z_end, u1_at_max_z, analysis.min_z, analysis.max_z)
+        th_z_end = min(ta, tb)
         u1_ops.append(
             OperationSpec(
                 id=f"u1_op{op_idx:02d}_thread",
@@ -163,19 +197,26 @@ def build_auto_project(
         )
         op_idx += 1
 
-    # Add axial holes (smallest through-hole first, then larger counterbore)
+    # Axial holes ordered smallest first (through pilot before large counterbore)
     axial_holes = sorted([h for h in analysis.holes if h.is_axial], key=lambda h: h.diameter)
+    back_z = analysis.min_z if u1_at_max_z else analysis.max_z
     for h in axial_holes:
         tool_id = "T01_DRILL_5" if h.diameter <= 10.0 else "T02_DRILL_18"
-        reaches_back_face = h.is_through or (h.z_start <= analysis.min_z + 0.5)
+        reaches_back_face = h.is_through or (abs(h.z_start - back_z) <= 0.6 or abs(h.z_end - back_z) <= 0.6)
         if reaches_back_face:
             z_bot = round(-(L + 3.0), 3)
         else:
-            z_bot = round(h.z_start - analysis.max_z, 3)
-            # Check if an internal cone extends below this counterbore
+            ha = _to_local_z(h.z_start, u1_at_max_z, analysis.min_z, analysis.max_z)
+            hb = _to_local_z(h.z_end, u1_at_max_z, analysis.min_z, analysis.max_z)
+            z_bot = min(ha, hb)
+            # Extend depth to include any mating internal bottom cone (e.g. 70deg drill seat)
             for cn in analysis.cones:
-                if cn.is_internal and abs(max(cn.z1, cn.z2) - h.z_start) < 1.5:
-                    z_bot = round(min(cn.z1, cn.z2) - analysis.max_z, 3)
+                if cn.is_internal:
+                    c1 = _to_local_z(cn.z1, u1_at_max_z, analysis.min_z, analysis.max_z)
+                    c2 = _to_local_z(cn.z2, u1_at_max_z, analysis.min_z, analysis.max_z)
+                    c_hi, c_lo = max(c1, c2), min(c1, c2)
+                    if abs(c_hi - z_bot) < 1.5 and c_lo < z_bot:
+                        z_bot = c_lo
         u1_ops.append(
             OperationSpec(
                 id=f"u1_op{op_idx:02d}_drill_{int(round(h.diameter))}",
@@ -198,9 +239,9 @@ def build_auto_project(
         program_number=program_base,
         wcs=WorkpieceCoordinateSystem(
             code="G54",
-            origin_z=analysis.max_z,
+            origin_z=analysis.max_z if u1_at_max_z else analysis.min_z,
             part_z_length=L,
-            flipped=True,
+            flipped=u1_at_max_z,
             chuck_z_limit=round(z_u1_limit - 12.0, 3),
         ),
         stock=StockSpec(
@@ -214,10 +255,10 @@ def build_auto_project(
 
     setups = [setup1]
 
-    # ---- SETUP 2 (if hex or secondary tail features exist) ----
+    # ---- SETUP 2 ----
     need_setup2 = hex_f is not None or len(analysis.cylinders) >= 3
     if need_setup2:
-        u2_profile = _extract_setup_profile(analysis, flip_from_max_z=False, z_limit_abs=z_u2_limit)
+        u2_profile = _extract_setup_profile(analysis, origin_is_max_z=u2_at_max_z, z_limit_abs=z_u2_limit)
         u2_ops: list[OperationSpec] = [
             OperationSpec(
                 id="u2_op01_face",
@@ -239,6 +280,7 @@ def build_auto_project(
                     "allowance_z": 0.15,
                     "z_min_limit": z_u2_limit,
                     "use_g71": use_g71,
+                    "no_plunge": True,
                 },
             ),
             OperationSpec(
@@ -246,14 +288,20 @@ def build_auto_project(
                 name="03 OD Finish Turning Tail",
                 kind=OperationKind.LATHE_OD_FINISH,
                 tool_id="T04_OD_FINISH",
-                params={"profile": u2_profile, "z_min_limit": z_u2_limit},
+                params={
+                    "profile": u2_profile,
+                    "z_min_limit": z_u2_limit,
+                    "use_tnrc": use_tnrc,
+                    "no_plunge": True,
+                },
             ),
         ]
         idx2 = 4
         for g in analysis.grooves:
-            g_z0 = round(analysis.min_z - g.z_start, 3)
-            g_z1 = round(analysis.min_z - g.z_end, 3)
-            if g_z1 >= z_u2_limit - 1.0 and g_z0 > -L * 0.55:
+            ga = _to_local_z(g.z_start, u2_at_max_z, analysis.min_z, analysis.max_z)
+            gb = _to_local_z(g.z_end, u2_at_max_z, analysis.min_z, analysis.max_z)
+            g_hi, g_lo = max(ga, gb), min(ga, gb)
+            if g_lo >= z_u2_limit - 1.0 and g_hi > z_hex_u2_top + 1.0:
                 u2_ops.append(
                     OperationSpec(
                         id=f"u2_op{idx2:02d}_groove",
@@ -261,8 +309,8 @@ def build_auto_project(
                         kind=OperationKind.LATHE_OD_GROOVE,
                         tool_id="T07_GROOVE_2",
                         params={
-                            "z_start": g_z0,
-                            "z_end": g_z1,
+                            "z_start": g_hi,
+                            "z_end": g_lo,
                             "outer_diameter": g.shoulder_diameter,
                             "bottom_diameter": g.bottom_diameter,
                             "stock_radius": stock_d / 2.0,
@@ -318,9 +366,9 @@ def build_auto_project(
             program_number=program_base + 1,
             wcs=WorkpieceCoordinateSystem(
                 code="G54",
-                origin_z=analysis.min_z,
+                origin_z=analysis.max_z if u2_at_max_z else analysis.min_z,
                 part_z_length=L,
-                flipped=False,
+                flipped=u2_at_max_z,
                 chuck_z_limit=round(z_u2_limit - 12.0, 3),
             ),
             stock=StockSpec(
@@ -344,6 +392,7 @@ def build_auto_project(
             "afr_summary": {
                 "total_length": analysis.total_length,
                 "max_od": analysis.max_outer_diameter,
+                "setup1_origin": "max_z" if u1_at_max_z else "min_z",
                 "threads": [t.designation for t in analysis.threads],
                 "hex": [f"S{h.across_flats:g}" for h in analysis.hex_features],
                 "holes": [f"D{h.diameter:g}" for h in analysis.holes],

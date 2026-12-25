@@ -25,6 +25,9 @@ from .turning import (
     generate_od_groove_toolpath,
     generate_od_rough_toolpath,
     generate_od_thread_toolpath,
+    generate_parting_toolpath,
+    generate_radial_drill_toolpath,
+    generate_tap_toolpath,
 )
 
 
@@ -49,14 +52,20 @@ def calculate_operation(
         return generate_id_bore_toolpath(op, setup, tool, same_tool_as_prev=same_tool_as_prev)
     if k == OperationKind.LATHE_OD_GROOVE:
         return generate_od_groove_toolpath(op, setup, tool, same_tool_as_prev=same_tool_as_prev)
+    if k == OperationKind.LATHE_PARTING:
+        return generate_parting_toolpath(op, setup, tool, same_tool_as_prev=same_tool_as_prev)
     if k == OperationKind.LATHE_OD_THREAD:
         return generate_od_thread_toolpath(op, setup, tool, same_tool_as_prev=same_tool_as_prev)
     if k == OperationKind.LATHE_DRILL:
         return generate_drill_toolpath(op, setup, tool, same_tool_as_prev=same_tool_as_prev)
+    if k == OperationKind.LATHE_TAP:
+        return generate_tap_toolpath(op, setup, tool, same_tool_as_prev=same_tool_as_prev)
     if k == OperationKind.MILLTURN_HEX_C_AXIS:
         return generate_millturn_hex_toolpath(op, setup, tool, same_tool_as_prev=same_tool_as_prev)
     if k == OperationKind.MILLTURN_ENGRAVE_C_AXIS:
         return generate_engraving_toolpath(op, setup, tool, same_tool_as_prev=same_tool_as_prev)
+    if k == OperationKind.MILLTURN_RADIAL_DRILL:
+        return generate_radial_drill_toolpath(op, setup, tool, same_tool_as_prev=same_tool_as_prev)
     if k == OperationKind.MILL_2D_CONTOUR:
         return generate_2d_contour_toolpath(op, setup, tool, same_tool_as_prev=same_tool_as_prev)
     if k == OperationKind.MILL_2D_POCKET:

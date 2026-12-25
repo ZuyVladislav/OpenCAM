@@ -176,6 +176,29 @@ class FanucPostProcessor(PostProcessor):
             ctx.reset_motion_modals()
             return
 
+        if m == MotionType.TAP_CYCLE and b.tap_cycle:
+            tc = b.tap_cycle
+            ctx.lines.append(f"M29 S{tc.rpm}")
+            g_tap = "G84" if tc.right_hand else "G74"
+            parts = [g_tap, f"Z{fmt_num(tc.z_bottom)}", f"R{fmt_num(tc.r_plane)}", f"F{fmt_num(tc.pitch)}"]
+            if b.coolant == CoolantMode.FLOOD and not ctx.coolant_on:
+                parts.append("M08")
+                ctx.coolant_on = True
+            ctx.lines.append(" ".join(parts))
+            ctx.lines.append("G80")
+            ctx.reset_motion_modals()
+            return
+
+        if m == MotionType.C_INDEX:
+            if b.brake_clamp is False:
+                ctx.lines.append("M69")
+            if b.c is not None:
+                ctx.lines.append(f"G00 C{fmt_num(b.c)}")
+                ctx.modal_c = b.c
+            if b.brake_clamp is True:
+                ctx.lines.append("M68")
+            return
+
         if m == MotionType.ROUGH_CYCLE and b.rough_cycle:
             rc = b.rough_cycle
             ctx.lines.append(f"G71 U{fmt_num(rc.depth_of_cut)} R{fmt_num(rc.retract)}")
@@ -220,6 +243,13 @@ class FanucPostProcessor(PostProcessor):
         if g_code != ctx.modal_g or g_code == "G32":
             words.append(g_code)
             ctx.modal_g = g_code
+
+        if b.comp_mode == "left":
+            words.append("G41")
+        elif b.comp_mode == "right":
+            words.append("G42")
+        elif b.comp_mode == "off":
+            words.append("G40")
 
         x_scale = diam_mult if not is_mill3 else 1.0
         if b.x is not None:

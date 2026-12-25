@@ -16,9 +16,11 @@ class MotionType(str, Enum):
     ARC_CCW = "arc_ccw"
     THREAD_PASS = "thread_pass"
     DRILL_CYCLE = "drill_cycle"
+    TAP_CYCLE = "tap_cycle"
     ROUGH_CYCLE = "rough_cycle"
     POLAR_ON = "polar_on"
     POLAR_OFF = "polar_off"
+    C_INDEX = "c_index"
     SPINDLE = "spindle"
     COOLANT = "coolant"
     TOOL_CHANGE = "tool_change"
@@ -45,6 +47,14 @@ class CycleDrillData(BaseModel):
     peck_q: float = 5.0
     feed: float = 0.10
     retract_mode: str = "chip_breaking"  # G83 peck vs G81 simple
+
+
+class CycleTapData(BaseModel):
+    z_bottom: float
+    r_plane: float = 5.0
+    pitch: float = 1.25
+    rpm: int = 400
+    right_hand: bool = True
 
 
 class CycleThreadData(BaseModel):
@@ -93,8 +103,11 @@ class ToolpathBlock(BaseModel):
     tool_offset: Optional[int] = None
     live_tool: bool = False
     is_polar_coords: bool = False
+    comp_mode: Optional[str] = Field(default=None, description="Cutter/TNRC compensation: 'left' (G41), 'right' (G42), 'off' (G40)")
+    brake_clamp: Optional[bool] = Field(default=None, description="Spindle C-axis brake clamp state")
     comment: Optional[str] = None
     drill_cycle: Optional[CycleDrillData] = None
+    tap_cycle: Optional[CycleTapData] = None
     thread_cycle: Optional[CycleThreadData] = None
     rough_cycle: Optional[CycleRoughTurnData] = None
 

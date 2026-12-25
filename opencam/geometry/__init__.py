@@ -1,6 +1,7 @@
 from .analyzer import (
     DetectedCone,
     DetectedCylinder,
+    DetectedFillet,
     DetectedGroove,
     DetectedHex,
     DetectedHole,
@@ -29,6 +30,7 @@ from .loader import (
 __all__ = [
     "DetectedCone",
     "DetectedCylinder",
+    "DetectedFillet",
     "DetectedGroove",
     "DetectedHex",
     "DetectedHole",

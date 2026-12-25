@@ -9,6 +9,7 @@ from opencam.models.cldata import (
     CoolantMode,
     CycleDrillData,
     CycleRoughTurnData,
+    CycleTapData,
     CycleThreadData,
     MotionType,
     OperationToolpath,
@@ -17,6 +18,29 @@ from opencam.models.cldata import (
 )
 from opencam.models.project import OperationSpec, SetupSpec
 from opencam.models.tools import CuttingConditions, ToolSpec, compute_cutting_conditions
+
+
+def _filter_no_plunge_profile(
+    profile: list[tuple[float, float]],
+    lead_angle_deg: float = 95.0,
+    clearance_angle_deg: float = 5.0,
+) -> list[tuple[float, float]]:
+    """Prevent turning insert back-edge gouging by bridging recessed grooves steeper than insert clearance."""
+    if len(profile) <= 2:
+        return list(profile)
+    pts = sorted(profile, key=lambda p: p[1], reverse=True)
+    max_back_slope = math.tan(math.radians(max(clearance_angle_deg, 2.0)))
+    filtered: list[tuple[float, float]] = [pts[0]]
+    running_max_r = pts[0][0]
+    for r, z in pts[1:]:
+        dz = abs(filtered[-1][1] - z)
+        if r >= running_max_r - 1e-4:
+            filtered.append((r, z))
+            running_max_r = r
+        else:
+            clamped_r = max(r, running_max_r - dz * max_back_slope)
+            filtered.append((round(clamped_r, 3), z))
+    return filtered
 
 
 def _interp_profile_radius(profile: list[tuple[float, float]], z_query: float) -> float:
@@ -196,7 +220,13 @@ def generate_od_rough_toolpath(
     use_g71 = bool(params.get("use_g71", False))
 
     # Build offset roughing profile (radial + allow_r, axial + allow_z)
-    offset_profile = [(round(r + allow_r, 3), round(min(0.3, z + allow_z), 3)) for r, z in profile]
+    no_plunge = bool(params.get("no_plunge", True))
+    base_profile = (
+        _filter_no_plunge_profile(profile, tool.lead_angle_deg, tool.clearance_angle_deg)
+        if no_plunge
+        else profile
+    )
+    offset_profile = [(round(r + allow_r, 3), round(min(0.3, z + allow_z), 3)) for r, z in base_profile]
     min_r = min(p[0] for p in offset_profile)
 
     cond = op.cutting or compute_cutting_conditions(tool, setup.stock.material, stock_r * 2.0)
@@ -311,12 +341,19 @@ def generate_od_finish_toolpath(
     if not raw_profile:
         raw_profile = [[9.0, 0.0], [11.8, 0.0], [13.5, -1.7], [13.5, -19.0], [18.5, -19.0]]
     z_min_limit = float(params.get("z_min_limit", -1000.0))
+    use_tnrc = bool(params.get("use_tnrc", False))
+    no_plunge = bool(params.get("no_plunge", True))
+
+    if no_plunge and raw_profile and not isinstance(raw_profile[0], dict):
+        tuples = [(float(p[0]), float(p[1])) for p in raw_profile]
+        raw_profile = [[r, z] for r, z in _filter_no_plunge_profile(tuples, tool.lead_angle_deg, tool.clearance_angle_deg)]
 
     cond = op.cutting or compute_cutting_conditions(tool, setup.stock.material, setup.stock.diameter)
     blocks = _turning_header_blocks(op, tool, cond, same_tool_as_prev=same_tool_as_prev)
 
     first_pt = raw_profile[0]
-    r0, z0 = float(first_pt[0]), float(first_pt[1])
+    r0 = float(first_pt["r"]) if isinstance(first_pt, dict) else float(first_pt[0])
+    z0 = float(first_pt["z"]) if isinstance(first_pt, dict) else float(first_pt[1])
     blocks.append(
         ToolpathBlock(
             motion=MotionType.RAPID,
@@ -331,6 +368,7 @@ def generate_od_finish_toolpath(
             z=round(z0, 3),
             feed=cond.feed_per_rev,
             coolant=CoolantMode.FLOOD,
+            comp_mode="right" if use_tnrc else None,
         )
     )
 
@@ -358,12 +396,13 @@ def generate_od_finish_toolpath(
             blocks.append(ToolpathBlock(motion=MotionType.LINEAR, x=round(pr, 3), z=round(pz, 3)))
         last_r, last_z = pr, pz
 
-    # Safe angular lead-out
+    # Safe angular lead-out (cancel G42/G41 with G40 when TNRC was active)
     blocks.append(
         ToolpathBlock(
             motion=MotionType.LINEAR,
             x=round(last_r + 2.0, 3),
             z=round(last_z - 1.0, 3),
+            comp_mode="off" if use_tnrc else None,
         )
     )
 
@@ -601,12 +640,15 @@ def generate_od_thread_toolpath(
                     coolant=CoolantMode.FLOOD if first else None,
                 )
             )
-            # 45-deg pull-out chamfer at end of thread
+            # 45-deg synchronized pull-out chamfer above major diameter before rapid retract
+            pullout_r = round(major_d / 2.0 + 0.8, 3)
+            pullout_dz = round(max(0.5, pullout_r - pass_r), 3)
             blocks.append(
                 ToolpathBlock(
-                    motion=MotionType.RAPID,
-                    x=round(pass_r + 0.7, 3),
-                    z=round(z_end - 0.7, 3),
+                    motion=MotionType.THREAD_PASS,
+                    x=pullout_r,
+                    z=round(z_end - pullout_dz * 0.5, 3),
+                    feed=pitch,
                 )
             )
             blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=retract_r))
@@ -680,6 +722,184 @@ def generate_drill_toolpath(
         tool_number=tool.number,
         tool_offset=tool.offset,
         tool_comment=tool.comment or tool.name,
+        blocks=blocks,
+    )
+    tp.recompute_metrics()
+    return tp
+
+
+def generate_parting_toolpath(
+    op: OperationSpec,
+    setup: SetupSpec,
+    tool: ToolSpec,
+    same_tool_as_prev: bool = False,
+) -> OperationToolpath:
+    """Cutoff / parting operation with reduced core feed near centerline and nose overtravel."""
+    params = op.params
+    z_cut = float(params.get("z_cut", -(setup.wcs.part_z_length + tool.width)))
+    outer_r = float(params.get("outer_diameter", setup.stock.diameter)) / 2.0
+    core_r = float(params.get("core_diameter", 6.0)) / 2.0
+    retract_r = round(outer_r + 2.0, 3)
+    overtravel_r = -max(0.3, tool.nose_radius * 1.5)
+
+    cond = op.cutting or compute_cutting_conditions(tool, setup.stock.material, outer_r * 2.0)
+    blocks = _turning_header_blocks(op, tool, cond, same_tool_as_prev=same_tool_as_prev)
+
+    blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=retract_r, z=round(z_cut, 3)))
+    blocks.append(
+        ToolpathBlock(
+            motion=MotionType.LINEAR,
+            x=round(core_r, 3),
+            feed=cond.feed_per_rev,
+            coolant=CoolantMode.FLOOD,
+        )
+    )
+    blocks.append(
+        ToolpathBlock(
+            motion=MotionType.LINEAR,
+            x=round(overtravel_r, 3),
+            feed=round(max(0.03, cond.feed_per_rev * 0.5), 3),
+        )
+    )
+    blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=retract_r))
+
+    tp = OperationToolpath(
+        operation_id=op.id,
+        operation_name=op.name,
+        operation_kind=op.kind.value,
+        tool_id=tool.id,
+        tool_number=tool.number,
+        tool_offset=tool.offset,
+        tool_comment=tool.comment or tool.name,
+        blocks=blocks,
+    )
+    tp.recompute_metrics()
+    return tp
+
+
+def generate_tap_toolpath(
+    op: OperationSpec,
+    setup: SetupSpec,
+    tool: ToolSpec,
+    same_tool_as_prev: bool = False,
+) -> OperationToolpath:
+    """Rigid axial tapping cycle (G84 / CYCLE84) with synchronized pitch feed."""
+    params = op.params
+    pitch = float(params.get("pitch", tool.default_feed))
+    z_bottom = float(params.get("z_bottom", -18.0))
+    r_plane = float(params.get("r_plane", 5.0))
+    rpm = int(params.get("rpm", 450))
+    right_hand = bool(params.get("right_hand", True))
+
+    cond = op.cutting or compute_cutting_conditions(
+        tool, setup.stock.material, tool.diameter, feed_override=pitch, rpm_override=rpm
+    )
+    blocks = _turning_header_blocks(op, tool, cond, same_tool_as_prev=same_tool_as_prev)
+    blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=0.0, z=round(r_plane, 3)))
+    blocks.append(
+        ToolpathBlock(
+            motion=MotionType.TAP_CYCLE,
+            x=0.0,
+            z=round(z_bottom, 3),
+            coolant=CoolantMode.FLOOD,
+            tap_cycle=CycleTapData(
+                z_bottom=round(z_bottom, 3),
+                r_plane=round(r_plane, 3),
+                pitch=round(pitch, 3),
+                rpm=rpm,
+                right_hand=right_hand,
+            ),
+        )
+    )
+
+    tp = OperationToolpath(
+        operation_id=op.id,
+        operation_name=op.name,
+        operation_kind=op.kind.value,
+        tool_id=tool.id,
+        tool_number=tool.number,
+        tool_offset=tool.offset,
+        tool_comment=tool.comment or tool.name,
+        blocks=blocks,
+    )
+    tp.recompute_metrics()
+    return tp
+
+
+def generate_radial_drill_toolpath(
+    op: OperationSpec,
+    setup: SetupSpec,
+    tool: ToolSpec,
+    same_tool_as_prev: bool = False,
+) -> OperationToolpath:
+    """Radial live-tool drilling on OD at indexed C-axis angles with spindle brake clamp."""
+    params = op.params
+    z_pos = float(params.get("z_pos", -20.0))
+    outer_r = float(params.get("outer_diameter", setup.stock.diameter)) / 2.0
+    depth = float(params.get("depth", 8.0))
+    angles = [float(a) for a in params.get("angles_deg", [0.0, 90.0, 180.0, 270.0])]
+    rpm = int(params.get("rpm", 2500))
+    feed_mm_min = float(params.get("feed", 180.0))
+
+    r_safe = round(outer_r + 4.0, 3)
+    r_bottom = round(max(1.0, outer_r - depth), 3)
+
+    blocks: list[ToolpathBlock] = [
+        ToolpathBlock(motion=MotionType.COMMENT, comment=op.name),
+    ]
+    if not same_tool_as_prev:
+        blocks.append(
+            ToolpathBlock(
+                motion=MotionType.TOOL_CHANGE,
+                tool_number=tool.number,
+                tool_offset=tool.offset,
+                live_tool=True,
+                feed_mode="G98",
+                comment=tool.comment or tool.name,
+            )
+        )
+    blocks.append(
+        ToolpathBlock(
+            motion=MotionType.SPINDLE,
+            spindle_mode=SpindleMode.LIVE,
+            spindle_speed=float(rpm),
+            spindle_dir="CW",
+            live_tool=True,
+        )
+    )
+    first = True
+    for ang in angles:
+        blocks.append(
+            ToolpathBlock(
+                motion=MotionType.C_INDEX,
+                c=round(ang, 3),
+                brake_clamp=True,
+                live_tool=True,
+            )
+        )
+        blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=r_safe, z=round(z_pos, 3), live_tool=True))
+        blocks.append(
+            ToolpathBlock(
+                motion=MotionType.LINEAR,
+                x=r_bottom,
+                feed=feed_mm_min if first else None,
+                coolant=CoolantMode.FLOOD if first else None,
+                live_tool=True,
+            )
+        )
+        blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=r_safe, live_tool=True))
+        blocks.append(ToolpathBlock(motion=MotionType.C_INDEX, brake_clamp=False, live_tool=True))
+        first = False
+
+    tp = OperationToolpath(
+        operation_id=op.id,
+        operation_name=op.name,
+        operation_kind=op.kind.value,
+        tool_id=tool.id,
+        tool_number=tool.number,
+        tool_offset=tool.offset,
+        tool_comment=tool.comment or tool.name,
+        live_tool=True,
         blocks=blocks,
     )
     tp.recompute_metrics()

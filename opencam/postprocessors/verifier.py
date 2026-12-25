@@ -68,6 +68,8 @@ def verify_gcode(
             polar_depth -= 1
         if "CYCLE83" in code:
             cycles.add("CYCLE83")
+        if "CYCLE84" in code:
+            cycles.add("CYCLE84")
         if "CYCLE97" in code:
             cycles.add("CYCLE97")
         if re.search(r'\bT="', code) or re.search(r"\bT\d{2,4}\b", code):
@@ -84,7 +86,7 @@ def verify_gcode(
                     cycles.add(f"G{val:g}")
                 elif abs(val - 113.0) < 1e-3 or abs(val - 13.1) < 1e-3:
                     polar_depth -= 1
-                elif val in {32.0, 33.0, 70.0, 71.0, 76.0, 81.0, 83.0}:
+                elif val in {32.0, 33.0, 70.0, 71.0, 74.0, 76.0, 81.0, 83.0, 84.0}:
                     cycles.add(f"G{int(val)}")
             elif letter == "M":
                 mi = int(round(val))
