@@ -1,0 +1,592 @@
+//! High-speed Dexel & Polar-Grid 3D CNC material removal and collision detection engine.
+
+use serde::{Deserialize, Serialize};
+use std::f64::consts::PI;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CollisionEvent {
+    pub severity: String,
+    pub code: String,
+    pub operation_id: String,
+    pub block_index: usize,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeshData {
+    pub vertices: Vec<f32>,
+    pub indices: Vec<u32>,
+}
+
+/// Polar-radial Dexel workpiece model for CNC Turning and Mill-Turn (C-axis) simulation.
+/// Stores outer radius R_outer(iz, itheta) and inner bore radius R_inner(iz).
+#[derive(Debug, Clone)]
+pub struct LatheDexelStock {
+    pub z_min: f64,
+    pub z_max: f64,
+    pub n_z: usize,
+    pub n_theta: usize,
+    pub initial_volume_mm3: f64,
+    pub removed_volume_mm3: f64,
+    pub outer_r: Vec<f64>,
+    pub inner_r: Vec<f64>,
+    pub collisions: Vec<CollisionEvent>,
+}
+
+impl LatheDexelStock {
+    pub fn new(
+        z_min: f64,
+        z_max: f64,
+        stock_radius: f64,
+        inner_radius: f64,
+        is_hex_bar: bool,
+        n_z: usize,
+        n_theta: usize,
+    ) -> Self {
+        let nz = n_z.max(20);
+        let nt = n_theta.max(18);
+        let mut outer_r = vec![stock_radius; nz * nt];
+        if is_hex_bar {
+            let apothem = stock_radius;
+            for it in 0..nt {
+                let theta = 2.0 * PI * (it as f64) / (nt as f64);
+                let sector = (theta % (PI / 3.0)) - (PI / 6.0);
+                let r_hex = apothem / sector.cos().max(0.5);
+                for iz in 0..nz {
+                    outer_r[iz * nt + it] = r_hex;
+                }
+            }
+        }
+        let inner_r = vec![inner_radius.max(0.0); nz];
+        let mut s = Self {
+            z_min,
+            z_max,
+            n_z: nz,
+            n_theta: nt,
+            initial_volume_mm3: 0.0,
+            removed_volume_mm3: 0.0,
+            outer_r,
+            inner_r,
+            collisions: Vec::new(),
+        };
+        s.initial_volume_mm3 = s.current_volume_mm3();
+        s
+    }
+
+    #[inline]
+    fn dz(&self) -> f64 {
+        (self.z_max - self.z_min) / ((self.n_z - 1) as f64)
+    }
+
+    #[inline]
+    fn z_to_idx(&self, z: f64) -> Option<usize> {
+        if z < self.z_min - 1e-6 || z > self.z_max + 1e-6 {
+            return None;
+        }
+        let frac = ((z - self.z_min) / (self.z_max - self.z_min)).clamp(0.0, 1.0);
+        Some((frac * ((self.n_z - 1) as f64)).round() as usize)
+    }
+
+    pub fn current_volume_mm3(&self) -> f64 {
+        let dz = self.dz();
+        let dtheta = 2.0 * PI / (self.n_theta as f64);
+        let mut vol = 0.0;
+        for iz in 0..self.n_z {
+            let ri2 = self.inner_r[iz] * self.inner_r[iz];
+            let base = iz * self.n_theta;
+            for it in 0..self.n_theta {
+                let ro = self.outer_r[base + it];
+                let ro2 = ro * ro;
+                if ro2 > ri2 {
+                    vol += 0.5 * (ro2 - ri2) * dtheta * dz;
+                }
+            }
+        }
+        vol
+    }
+
+    /// Apply a turning (or facing/grooving/threading/boring) linear segment in (r, z).
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_turning_segment(
+        &mut self,
+        r0: f64,
+        z0: f64,
+        r1: f64,
+        z1: f64,
+        nose_radius: f64,
+        is_rapid: bool,
+        is_internal: bool,
+        chuck_z_limit: f64,
+        op_id: &str,
+        block_index: usize,
+    ) {
+        let dist = ((r1 - r0).powi(2) + (z1 - z0).powi(2)).sqrt();
+        let steps = ((dist / 0.15).ceil() as usize).clamp(1, 4000);
+        let dz = self.dz();
+        let dtheta = 2.0 * PI / (self.n_theta as f64);
+        let mut rapid_reported = false;
+        let mut chuck_reported = false;
+
+        for s in 0..=steps {
+            let t = (s as f64) / (steps as f64);
+            let r = (r0 + t * (r1 - r0)).max(0.0);
+            let z = z0 + t * (z1 - z0);
+
+            if z < chuck_z_limit - 0.1 && !chuck_reported {
+                self.collisions.push(CollisionEvent {
+                    severity: "error".into(),
+                    code: "CHUCK_COLLISION".into(),
+                    operation_id: op_id.into(),
+                    block_index,
+                    x: r * 2.0,
+                    y: 0.0,
+                    z,
+                    message: format!("Tool Z={z:.2} penetrated chuck limit {chuck_z_limit:.2}"),
+                });
+                chuck_reported = true;
+            }
+
+            if let Some(iz) = self.z_to_idx(z) {
+                let base = iz * self.n_theta;
+                let max_ro = self.outer_r[base..base + self.n_theta]
+                    .iter()
+                    .copied()
+                    .fold(0.0_f64, f64::max);
+                let ri = self.inner_r[iz];
+
+                if is_rapid {
+                    // Rapid move through solid stock (with 0.45mm safety tolerance for lead-ins)
+                    if r < max_ro - 0.45 && r > ri + 0.45 && !rapid_reported {
+                        self.collisions.push(CollisionEvent {
+                            severity: "error".into(),
+                            code: "RAPID_IN_STOCK".into(),
+                            operation_id: op_id.into(),
+                            block_index,
+                            x: r * 2.0,
+                            y: 0.0,
+                            z,
+                            message: format!(
+                                "Rapid G00 move inside stock at X(diam)={:.2}, Z={:.2} (stock D={:.2})",
+                                r * 2.0,
+                                z,
+                                max_ro * 2.0
+                            ),
+                        });
+                        rapid_reported = true;
+                    }
+                    continue;
+                }
+
+                // Facing pass near Z=0..z_max removes slices completely if cutting across center
+                if !is_internal {
+                    // Also sweep small nose_radius neighborhood along Z
+                    let span = ((nose_radius.max(0.15)) / dz).ceil() as isize;
+                    let iz_i = iz as isize;
+                    for d_iz in -span..=span {
+                        let jz = iz_i + d_iz;
+                        if jz < 0 || jz >= self.n_z as isize {
+                            continue;
+                        }
+                        let jzu = jz as usize;
+                        let z_slice = self.z_min + (jzu as f64) * dz;
+                        let dz_local = (z_slice - z).abs();
+                        if dz_local > nose_radius.max(0.15) {
+                            continue;
+                        }
+                        let b = jzu * self.n_theta;
+                        for it in 0..self.n_theta {
+                            let old_r = self.outer_r[b + it];
+                            if r < old_r {
+                                let new_r = r.max(self.inner_r[jzu]);
+                                self.removed_volume_mm3 +=
+                                    0.5 * (old_r * old_r - new_r * new_r) * dtheta * dz;
+                                self.outer_r[b + it] = new_r;
+                            }
+                        }
+                    }
+                } else if r > ri {
+                    let new_ri = r.min(max_ro);
+                    self.removed_volume_mm3 += PI * (new_ri * new_ri - ri * ri) * dz;
+                    self.inner_r[iz] = new_ri;
+                }
+            }
+        }
+    }
+
+    /// Apply axial drilling from z_start down to z_bottom with point cone angle.
+    pub fn apply_drill(
+        &mut self,
+        z_start: f64,
+        z_bottom: f64,
+        drill_radius: f64,
+        tip_angle_deg: f64,
+    ) {
+        let half_rad = (tip_angle_deg * 0.5).to_radians();
+        let tip_h = drill_radius / half_rad.tan().max(0.05);
+        let dz = self.dz();
+        let z_hi = z_start.max(z_bottom);
+        let z_lo = z_start.min(z_bottom);
+
+        for iz in 0..self.n_z {
+            let z = self.z_min + (iz as f64) * dz;
+            if z > z_hi || z < z_lo {
+                continue;
+            }
+            let dist_from_tip = z - z_lo;
+            let r_cut = if dist_from_tip < tip_h {
+                drill_radius * (dist_from_tip / tip_h).clamp(0.0, 1.0)
+            } else {
+                drill_radius
+            };
+            let old_ri = self.inner_r[iz];
+            if r_cut > old_ri {
+                let base = iz * self.n_theta;
+                let max_ro = self.outer_r[base..base + self.n_theta]
+                    .iter()
+                    .copied()
+                    .fold(0.0_f64, f64::max);
+                let new_ri = r_cut.min(max_ro);
+                if new_ri > old_ri {
+                    self.removed_volume_mm3 += PI * (new_ri * new_ri - old_ri * old_ri) * dz;
+                    self.inner_r[iz] = new_ri;
+                }
+            }
+        }
+    }
+
+    /// Apply a Mill-Turn C-axis face/polar milling segment in Cartesian (x, y, z).
+    /// Carves real hexagonal flats and face engravings into the polar Dexel grid!
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_polar_mill_segment(
+        &mut self,
+        x0: f64,
+        y0: f64,
+        z0: f64,
+        x1: f64,
+        y1: f64,
+        z1: f64,
+        tool_radius: f64,
+        is_rapid: bool,
+        chuck_z_limit: f64,
+        op_id: &str,
+        block_index: usize,
+    ) {
+        let dist = ((x1 - x0).powi(2) + (y1 - y0).powi(2) + (z1 - z0).powi(2)).sqrt();
+        let steps = ((dist / 0.25).ceil() as usize).clamp(1, 2000);
+        let dz = self.dz();
+        let dtheta = 2.0 * PI / (self.n_theta as f64);
+        let tr2 = tool_radius * tool_radius;
+
+        for s in 0..=steps {
+            let t = (s as f64) / (steps as f64);
+            let cx = x0 + t * (x1 - x0);
+            let cy = y0 + t * (y1 - y0);
+            let cz = z0 + t * (z1 - z0);
+
+            if cz < chuck_z_limit - 0.1 {
+                self.collisions.push(CollisionEvent {
+                    severity: "error".into(),
+                    code: "CHUCK_COLLISION".into(),
+                    operation_id: op_id.into(),
+                    block_index,
+                    x: cx,
+                    y: cy,
+                    z: cz,
+                    message: format!("Live mill Z={cz:.2} exceeded chuck limit {chuck_z_limit:.2}"),
+                });
+                break;
+            }
+            if is_rapid || cz > self.z_max {
+                continue;
+            }
+
+            // Tool cuts axially from cz upward (flutes extend toward +Z)
+            let iz_start = self.z_to_idx(cz).unwrap_or(0);
+            let c2 = cx * cx + cy * cy;
+
+            for it in 0..self.n_theta {
+                let theta = 2.0 * PI * (it as f64) / (self.n_theta as f64);
+                let ux = theta.cos();
+                let uy = theta.sin();
+                // Ray P(r) = (r*ux, r*uy), intersection with circle (cx, cy, tool_radius):
+                // r^2 - 2*proj*r + (c2 - tr2) = 0
+                let proj = cx * ux + cy * uy;
+                let disc = proj * proj - (c2 - tr2);
+                if disc <= 0.0 {
+                    continue;
+                }
+                let root = disc.sqrt();
+                let r_near = (proj - root).max(0.0);
+                let r_far = proj + root;
+                if r_far <= 0.0 {
+                    continue;
+                }
+                // If tool touches outer rim of this sector, trim outer_r down to r_near
+                for iz in iz_start..self.n_z {
+                    let idx = iz * self.n_theta + it;
+                    let old_r = self.outer_r[idx];
+                    if r_near < old_r && r_far >= old_r - tool_radius * 2.0 {
+                        let new_r = r_near.max(self.inner_r[iz]);
+                        if new_r < old_r {
+                            self.removed_volume_mm3 +=
+                                0.5 * (old_r * old_r - new_r * new_r) * dtheta * dz;
+                            self.outer_r[idx] = new_r;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Return simplified 2D profile [(z, max_outer_r, inner_r)] for fast UI charts/snapshots.
+    pub fn radial_profile(&self) -> Vec<(f64, f64, f64)> {
+        let dz = self.dz();
+        let mut out = Vec::with_capacity(self.n_z);
+        for iz in 0..self.n_z {
+            let z = self.z_min + (iz as f64) * dz;
+            let base = iz * self.n_theta;
+            let max_ro = self.outer_r[base..base + self.n_theta]
+                .iter()
+                .copied()
+                .fold(0.0_f64, f64::max);
+            out.push((z, max_ro, self.inner_r[iz]));
+        }
+        out
+    }
+
+    /// Generate a watertight 3D triangle mesh (flat vertices + indices) for Three.js WebGL rendering.
+    pub fn to_mesh_arrays(&self) -> MeshData {
+        let dz = self.dz();
+        let nz = self.n_z;
+        let nt = self.n_theta;
+
+        let mut vertices: Vec<f32> = Vec::with_capacity((nz * nt * 2) * 3);
+        let mut indices: Vec<u32> = Vec::with_capacity((nz * nt * 6) * 2);
+
+        // 1. Outer surface vertices: ring iz in 0..nz, angle it in 0..nt
+        for iz in 0..nz {
+            let z = (self.z_min + (iz as f64) * dz) as f32;
+            let base = iz * nt;
+            for it in 0..nt {
+                let theta = 2.0 * PI * (it as f64) / (nt as f64);
+                let r = self.outer_r[base + it] as f32;
+                vertices.push(r * (theta.cos() as f32));
+                vertices.push(r * (theta.sin() as f32));
+                vertices.push(z);
+            }
+        }
+
+        // Outer quads
+        for iz in 0..(nz - 1) {
+            for it in 0..nt {
+                let it_next = (it + 1) % nt;
+                let a = (iz * nt + it) as u32;
+                let b = (iz * nt + it_next) as u32;
+                let c = ((iz + 1) * nt + it_next) as u32;
+                let d = ((iz + 1) * nt + it) as u32;
+                indices.extend_from_slice(&[a, b, c, a, c, d]);
+            }
+        }
+
+        // 2. Inner bore surface vertices
+        let inner_base_v = (nz * nt) as u32;
+        for iz in 0..nz {
+            let z = (self.z_min + (iz as f64) * dz) as f32;
+            let r = self.inner_r[iz] as f32;
+            for it in 0..nt {
+                let theta = 2.0 * PI * (it as f64) / (nt as f64);
+                vertices.push(r * (theta.cos() as f32));
+                vertices.push(r * (theta.sin() as f32));
+                vertices.push(z);
+            }
+        }
+
+        // Inner quads (inward facing normals)
+        for iz in 0..(nz - 1) {
+            for it in 0..nt {
+                let it_next = (it + 1) % nt;
+                let a = inner_base_v + (iz * nt + it) as u32;
+                let b = inner_base_v + (iz * nt + it_next) as u32;
+                let c = inner_base_v + ((iz + 1) * nt + it_next) as u32;
+                let d = inner_base_v + ((iz + 1) * nt + it) as u32;
+                indices.extend_from_slice(&[a, c, b, a, d, c]);
+            }
+        }
+
+        // 3. End caps at iz = 0 (back face) and iz = nz - 1 (front face)
+        for it in 0..nt {
+            let it_next = (it + 1) % nt;
+            // Back cap (iz = 0)
+            let o0 = it as u32;
+            let o1 = it_next as u32;
+            let i0 = inner_base_v + it as u32;
+            let i1 = inner_base_v + it_next as u32;
+            indices.extend_from_slice(&[o0, i0, i1, o0, i1, o1]);
+
+            // Front cap (iz = nz - 1)
+            let last = ((nz - 1) * nt) as u32;
+            let fo0 = last + it as u32;
+            let fo1 = last + it_next as u32;
+            let fi0 = inner_base_v + last + it as u32;
+            let fi1 = inner_base_v + last + it_next as u32;
+            indices.extend_from_slice(&[fo0, fo1, fi1, fo0, fi1, fi0]);
+        }
+
+        MeshData { vertices, indices }
+    }
+}
+
+/// 3-Axis Milling Z-Dexel (Heightmap) material removal simulator.
+#[derive(Debug, Clone)]
+pub struct MillDexelStock {
+    pub x_min: f64,
+    pub x_max: f64,
+    pub y_min: f64,
+    pub y_max: f64,
+    pub z_min: f64,
+    pub z_max: f64,
+    pub nx: usize,
+    pub ny: usize,
+    pub z_top: Vec<f64>,
+    pub initial_volume_mm3: f64,
+    pub removed_volume_mm3: f64,
+    pub collisions: Vec<CollisionEvent>,
+}
+
+impl MillDexelStock {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        x_min: f64,
+        x_max: f64,
+        y_min: f64,
+        y_max: f64,
+        z_min: f64,
+        z_max: f64,
+        nx: usize,
+        ny: usize,
+    ) -> Self {
+        let nx_c = nx.max(16);
+        let ny_c = ny.max(16);
+        let vol = (x_max - x_min).abs() * (y_max - y_min).abs() * (z_max - z_min).abs();
+        Self {
+            x_min,
+            x_max,
+            y_min,
+            y_max,
+            z_min,
+            z_max,
+            nx: nx_c,
+            ny: ny_c,
+            z_top: vec![z_max; nx_c * ny_c],
+            initial_volume_mm3: vol,
+            removed_volume_mm3: 0.0,
+            collisions: Vec::new(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_mill_segment(
+        &mut self,
+        x0: f64,
+        y0: f64,
+        z0: f64,
+        x1: f64,
+        y1: f64,
+        z1: f64,
+        tool_radius: f64,
+        is_ball: bool,
+        is_rapid: bool,
+        op_id: &str,
+        block_index: usize,
+    ) {
+        let dx = (self.x_max - self.x_min) / ((self.nx - 1) as f64);
+        let dy = (self.y_max - self.y_min) / ((self.ny - 1) as f64);
+        let cell_area = dx * dy;
+        let dist = ((x1 - x0).powi(2) + (y1 - y0).powi(2) + (z1 - z0).powi(2)).sqrt();
+        let steps = ((dist / (dx.min(dy) * 0.6).max(0.2)).ceil() as usize).clamp(1, 3000);
+        let r2 = tool_radius * tool_radius;
+        let mut rapid_reported = false;
+
+        for s in 0..=steps {
+            let t = (s as f64) / (steps as f64);
+            let cx = x0 + t * (x1 - x0);
+            let cy = y0 + t * (y1 - y0);
+            let cz = z0 + t * (z1 - z0);
+
+            let ix0 = (((cx - tool_radius - self.x_min) / dx).floor() as isize).clamp(0, (self.nx - 1) as isize) as usize;
+            let ix1 = (((cx + tool_radius - self.x_min) / dx).ceil() as isize).clamp(0, (self.nx - 1) as isize) as usize;
+            let iy0 = (((cy - tool_radius - self.y_min) / dy).floor() as isize).clamp(0, (self.ny - 1) as isize) as usize;
+            let iy1 = (((cy + tool_radius - self.y_min) / dy).ceil() as isize).clamp(0, (self.ny - 1) as isize) as usize;
+
+            for iy in iy0..=iy1 {
+                let py = self.y_min + (iy as f64) * dy;
+                let dy2 = (py - cy).powi(2);
+                for ix in ix0..=ix1 {
+                    let px = self.x_min + (ix as f64) * dx;
+                    let d2 = (px - cx).powi(2) + dy2;
+                    if d2 > r2 {
+                        continue;
+                    }
+                    let tool_z = if is_ball {
+                        cz + tool_radius - (r2 - d2).sqrt()
+                    } else {
+                        cz
+                    };
+                    let idx = iy * self.nx + ix;
+                    let old_z = self.z_top[idx];
+                    if is_rapid {
+                        if tool_z < old_z - 0.5 && !rapid_reported {
+                            self.collisions.push(CollisionEvent {
+                                severity: "error".into(),
+                                code: "RAPID_IN_STOCK".into(),
+                                operation_id: op_id.into(),
+                                block_index,
+                                x: cx,
+                                y: cy,
+                                z: cz,
+                                message: format!("Rapid G00 move into mill stock at ({cx:.2}, {cy:.2}, {cz:.2})"),
+                            });
+                            rapid_reported = true;
+                        }
+                        continue;
+                    }
+                    if tool_z < old_z {
+                        let new_z = tool_z.max(self.z_min);
+                        self.removed_volume_mm3 += (old_z - new_z) * cell_area;
+                        self.z_top[idx] = new_z;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn to_mesh_arrays(&self) -> MeshData {
+        let dx = (self.x_max - self.x_min) / ((self.nx - 1) as f64);
+        let dy = (self.y_max - self.y_min) / ((self.ny - 1) as f64);
+        let mut vertices = Vec::with_capacity(self.nx * self.ny * 3);
+        let mut indices = Vec::with_capacity((self.nx - 1) * (self.ny - 1) * 6);
+
+        for iy in 0..self.ny {
+            let y = (self.y_min + (iy as f64) * dy) as f32;
+            for ix in 0..self.nx {
+                let x = (self.x_min + (ix as f64) * dx) as f32;
+                let z = self.z_top[iy * self.nx + ix] as f32;
+                vertices.extend_from_slice(&[x, y, z]);
+            }
+        }
+
+        for iy in 0..(self.ny - 1) {
+            for ix in 0..(self.nx - 1) {
+                let a = (iy * self.nx + ix) as u32;
+                let b = (iy * self.nx + ix + 1) as u32;
+                let c = ((iy + 1) * self.nx + ix + 1) as u32;
+                let d = ((iy + 1) * self.nx + ix) as u32;
+                indices.extend_from_slice(&[a, b, c, a, c, d]);
+            }
+        }
+        MeshData { vertices, indices }
+    }
+}

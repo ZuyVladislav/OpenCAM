@@ -17,6 +17,30 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
+  rust-sim:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Cargo dependencies & target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/opencam-sim
+
+      - name: Run Rust unit tests (opencam-sim)
+        run: cargo test --manifest-path crates/opencam-sim/Cargo.toml -- --nocapture
+
+      - name: Run Clippy lints
+        run: cargo clippy --manifest-path crates/opencam-sim/Cargo.toml --all-targets -- -D warnings
+
   lint-and-test:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -32,28 +56,30 @@ jobs:
           cache: pip
           cache-dependency-path: pyproject.toml
 
+      - name: Set up Rust stable for PyO3 native extension
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/opencam-sim
+
       - name: Install system OpenGL/X11 libraries for OpenCASCADE
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq libgl1 libxrender1 libxext6 libglu1-mesa
 
-      - name: Install OpenCAM with full CAD/CAM engines
+      - name: Install OpenCAM + build native Rust PyO3 simulation module
         run: |
-          python -m pip install --upgrade pip
+          python -m pip install --upgrade pip maturin
           pip install -e ".[full,dev]"
+          maturin develop --release --features python --manifest-path crates/opencam-sim/Cargo.toml
 
       - name: Lint with Ruff
-        run: |
-          if [ -d "tests" ]; then
-            ruff check opencam tests
-          else
-            ruff check opencam
-          fi
+        run: ruff check opencam tests
 
-      - name: Run pytest suite
-        run: |
-          if [ -d "tests" ] && [ -n "$(find tests -name 'test_*.py' -print -quit)" ]; then
-            pytest -v
-          else
-            python -c "import opencam; print('OpenCAM', opencam.__version__)"
-          fi
+      - name: Verify native Rust module import
+        run: python -c "import opencam_sim; print('Rust PyO3 exports:', dir(opencam_sim))"
+
+      - name: Run full pytest suite
+        run: pytest -v
