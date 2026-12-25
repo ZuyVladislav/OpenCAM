@@ -348,6 +348,7 @@ class OpenCAMService:
                 "extension": d.file_extension or ".nc",
                 "declarative": True,
                 "base_dialect": d.base_dialect,
+                "effective_config": d.resolved_config().model_dump(),
             }
             for d in self.libraries.list_post_definitions()
         ]
@@ -891,6 +892,7 @@ class OpenCAMService:
             self.generate_toolpath(project_id)
 
         machine = self._resolve_machine(sess.project.machine_key)
+        user_holders = self.libraries.list_holders()
         part_mesh_tuple: Optional[tuple[list[float], list[int]]] = None
         if sess.part_id and sess.part_id in self._parts:
             mp = self.get_part_mesh_payload(sess.part_id)
@@ -926,6 +928,7 @@ class OpenCAMService:
                 include_mesh=include_mesh,
                 part_mesh=part_mesh_tuple,
                 initial_ipw=use_prev,
+                holders=user_holders,
             )
             sess.simulations[setup.id] = sim
             prev_ipw = sim.carried_ipw
@@ -973,7 +976,11 @@ class OpenCAMService:
         if cache_key not in sess.gcodes:
             self.postprocess(project_id, setup_id=setup_id, postprocessor=post_key)
         if cache_key in sess.gcodes:
-            bind_frames_to_gcode_lines(sim.frames, sess.gcodes[cache_key], dialect=post_key)
+            try:
+                _, verify_dialect = self._resolve_postprocessor(post_key)
+            except KeyError:
+                verify_dialect = post_key
+            bind_frames_to_gcode_lines(sim.frames, sess.gcodes[cache_key], dialect=verify_dialect)
         return sim
 
     def get_deviation_map(
@@ -1017,6 +1024,7 @@ class OpenCAMService:
             part_mesh=part_mesh_tuple,
             deviation_tolerance_mm=tolerance_mm,
             initial_ipw=initial_ipw,
+            holders=self.libraries.list_holders(),
         )
         sess.simulations[setup.id] = sim
         return {

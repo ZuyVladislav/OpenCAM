@@ -343,8 +343,44 @@ def check_kinematic_bvh_collisions(
         )
 
         # 1. Holder vs Fixture BVH collision (vise jaws / chuck body / 3 protruding jaws)
+        # Build flat lower-face cross capsules for wide collet nuts so spherical capsule rounding
+        # never misses lateral jaw/fixture hits near h_face.
+        face_capsules: list[tuple[tuple[float, float, float], tuple[float, float, float], float]] = []
+        if is_mill and h_spec is not None:
+            collet_r = 0.5 * float(h_spec.get("collet_diameter_mm", h_rad_eff * 2.0))
+            if collet_r > 6.0:
+                r_rim = min(2.5, collet_r * 0.25)
+                arm = max(0.5, collet_r - r_rim)
+                ref = (1.0, 0.0, 0.0) if abs(ax[0]) < 0.9 else (0.0, 1.0, 0.0)
+                # u1 = normalize(cross(ax, ref)), u2 = cross(ax, u1)
+                u1x = ax[1] * ref[2] - ax[2] * ref[1]
+                u1y = ax[2] * ref[0] - ax[0] * ref[2]
+                u1z = ax[0] * ref[1] - ax[1] * ref[0]
+                u1l = math.sqrt(u1x * u1x + u1y * u1y + u1z * u1z) or 1.0
+                u1 = (u1x / u1l, u1y / u1l, u1z / u1l)
+                u2 = (
+                    ax[1] * u1[2] - ax[2] * u1[1],
+                    ax[2] * u1[0] - ax[0] * u1[2],
+                    ax[0] * u1[1] - ax[1] * u1[0],
+                )
+                fc = (
+                    tip[0] + ax[0] * (h_face + r_rim),
+                    tip[1] + ax[1] * (h_face + r_rim),
+                    tip[2] + ax[2] * (h_face + r_rim) + shank_z_shift,
+                )
+                for u in (u1, u2):
+                    p0 = (fc[0] - u[0] * arm, fc[1] - u[1] * arm, fc[2] - u[2] * arm)
+                    p1 = (fc[0] + u[0] * arm, fc[1] + u[1] * arm, fc[2] + u[2] * arm)
+                    face_capsules.append((p0, p1, r_rim))
+
         if fix_bvh is not None and (f.op_id, "HOLDER_FIXTURE_COLLISION") not in seen_op_codes:
             res = json.loads(fix_bvh.check_capsule_json(h0, h1, h_rad_eff))
+            if not (res.get("hit") and res.get("penetration_mm", 0.0) > 0.35):
+                for fp0, fp1, fr in face_capsules:
+                    cand = json.loads(fix_bvh.check_capsule_json(fp0, fp1, fr))
+                    if cand.get("hit") and cand.get("penetration_mm", 0.0) > 0.35:
+                        res = cand
+                        break
             if res.get("hit") and res.get("penetration_mm", 0.0) > 0.35:
                 cp = res["contact_point"]
                 seen_op_codes.add((f.op_id, "HOLDER_FIXTURE_COLLISION"))
@@ -510,7 +546,7 @@ def check_rotary_and_axis_limits(
             checks.append(("A", a_val, float(limits.a_min), float(limits.a_max)))
         if abs(b_val) > tol:
             checks.append(("B", b_val, float(limits.b_min), float(limits.b_max)))
-        if (not limits.c_continuous) and abs(c_val) > 360.0 + tol:
+        if (not limits.c_continuous) and (not getattr(f, "is_polar", False)) and abs(c_val) > 360.0 + tol:
             checks.append(("C", c_val, -360.0, 360.0))
 
         violated_axes: set[tuple[str, str]] = set()

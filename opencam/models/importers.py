@@ -303,47 +303,84 @@ def _parse_iso13399_xml_records(content: str, entity_kind: Literal["tools", "hol
     except ET.ParseError as exc:
         raise ValueError(f"Invalid ISO 13399 XML catalog: {exc}") from exc
 
-    target_tags = (
-        {"cuttingtool", "tool", "toolassembly", "cuttingitem"}
-        if entity_kind == "tools"
-        else {"adaptiveitem", "holder", "toolholder"}
-    )
+    tool_tags = {"cuttingtool", "tool", "toolassembly", "cuttingitem"}
+    holder_tags = {"adaptiveitem", "holder", "toolholder"}
+    target_tags = tool_tags if entity_kind == "tools" else holder_tags
+    param_tags = {"parameter", "property", "dimension", "feature", "gtcparameter"}
 
+    # Collect top-level matching entities without double-counting nested sub-components
+    # (e.g. a <CuttingItem> nested inside a <CuttingTool> belongs to that tool, not a separate record).
     elements: list[ET.Element] = []
-    root_tag = _strip_ns(root.tag).lower()
-    if root_tag in target_tags:
-        elements.append(root)
-    else:
-        for elem in root.iter():
-            if elem is root:
+
+    def _collect(node: ET.Element) -> None:
+        tag = _strip_ns(node.tag).lower()
+        if tag in target_tags:
+            elements.append(node)
+            return
+        for ch in node:
+            _collect(ch)
+
+    _collect(root)
+
+    def _extract_param(node: ET.Element) -> Optional[tuple[str, str]]:
+        pname = (
+            node.attrib.get("name")
+            or node.attrib.get("code")
+            or node.attrib.get("id")
+            or node.attrib.get("symbol")
+        )
+        pval = node.attrib.get("value")
+        if pval is None and node.text and node.text.strip():
+            pval = node.text.strip()
+        if pname and pval is not None:
+            return _norm_key(pname), pval.strip()
+        return None
+
+    def _walk_fields(node: ET.Element, rec: dict[str, Any], *, inherit_only: bool = False) -> None:
+        for child in node:
+            ctag = _strip_ns(child.tag).lower()
+            if entity_kind == "tools" and ctag in holder_tags:
+                # Link nested AdaptiveItem/Holder ID to tool without leaking holder dimensions into tool fields
+                if not _pick_alias(rec, _TOOL_FIELD_ALIASES["holder_id"]):
+                    h_id = (
+                        child.attrib.get("id")
+                        or child.attrib.get("item_id")
+                        or child.attrib.get("gtc_id")
+                        or child.attrib.get("code")
+                    )
+                    if h_id and h_id.strip():
+                        rec["holder_id"] = h_id.strip()
                 continue
-            if _strip_ns(elem.tag).lower() in target_tags:
-                elements.append(elem)
+            if entity_kind == "tools" and ctag in tool_tags:
+                # Nested <CuttingItem> / <CuttingTool> inside <ToolAssembly>: inherit missing geometry only
+                for attr_k, attr_v in child.attrib.items():
+                    nk = _norm_key(_strip_ns(attr_k))
+                    if nk not in {"id", "item_id", "gtc_id", "code", "name", "designation", "title"}:
+                        rec.setdefault(nk, attr_v.strip())
+                _walk_fields(child, rec, inherit_only=True)
+                continue
+            if ctag in param_tags:
+                kv = _extract_param(child)
+                if kv is not None:
+                    if inherit_only:
+                        rec.setdefault(kv[0], kv[1])
+                    else:
+                        rec[kv[0]] = kv[1]
+            elif len(child) == 0 and child.text and child.text.strip():
+                nk = _norm_key(ctag)
+                if inherit_only:
+                    rec.setdefault(nk, child.text.strip())
+                else:
+                    rec[nk] = child.text.strip()
+            else:
+                _walk_fields(child, rec, inherit_only=inherit_only)
 
     records: list[dict[str, Any]] = []
     for elem in elements:
         rec: dict[str, Any] = {}
         for attr_k, attr_v in elem.attrib.items():
             rec[_norm_key(_strip_ns(attr_k))] = attr_v.strip()
-        for child in elem.iter():
-            if child is elem:
-                continue
-            ctag = _strip_ns(child.tag).lower()
-            # GTC / ISO 13399 <Parameter name="DC" value="12.0"/> or <Property code="OAL">75</Property>
-            if ctag in {"parameter", "property", "dimension", "feature", "gtcparameter"}:
-                pname = (
-                    child.attrib.get("name")
-                    or child.attrib.get("code")
-                    or child.attrib.get("id")
-                    or child.attrib.get("symbol")
-                )
-                pval = child.attrib.get("value")
-                if pval is None and child.text and child.text.strip():
-                    pval = child.text.strip()
-                if pname and pval is not None:
-                    rec[_norm_key(pname)] = pval
-            elif len(child) == 0 and child.text and child.text.strip():
-                rec[_norm_key(ctag)] = child.text.strip()
+        _walk_fields(elem, rec, inherit_only=False)
         records.append(rec)
     return records
 
@@ -549,10 +586,23 @@ def import_tools(
 
     tools: list[ToolSpec] = []
     errors: list[ImportIssue] = []
+    seen_ids: set[str] = set()
     for idx, rec in enumerate(records):
         raw_id = str(_pick_alias(rec, _TOOL_FIELD_ALIASES["id"]) or "") or None if isinstance(rec, dict) else None
         try:
-            tools.append(_build_tool_spec(rec, idx))
+            spec = _build_tool_spec(rec, idx)
+            if spec.id in seen_ids:
+                errors.append(
+                    ImportIssue(
+                        index=idx,
+                        field="id",
+                        raw_id=spec.id,
+                        message=f"Duplicate tool id '{spec.id}' in import payload",
+                    )
+                )
+                continue
+            seen_ids.add(spec.id)
+            tools.append(spec)
         except (ValueError, ValidationError) as exc:
             errors.append(ImportIssue(index=idx, raw_id=raw_id, message=str(exc)))
 
@@ -587,10 +637,23 @@ def import_holders(
 
     holders: list[HolderSpec] = []
     errors: list[ImportIssue] = []
+    seen_ids: set[str] = set()
     for idx, rec in enumerate(records):
         raw_id = str(_pick_alias(rec, _HOLDER_FIELD_ALIASES["id"]) or "") or None if isinstance(rec, dict) else None
         try:
-            holders.append(_build_holder_spec(rec, idx))
+            spec = _build_holder_spec(rec, idx)
+            if spec.id in seen_ids:
+                errors.append(
+                    ImportIssue(
+                        index=idx,
+                        field="id",
+                        raw_id=spec.id,
+                        message=f"Duplicate holder id '{spec.id}' in import payload",
+                    )
+                )
+                continue
+            seen_ids.add(spec.id)
+            holders.append(spec)
         except (ValueError, ValidationError) as exc:
             errors.append(ImportIssue(index=idx, raw_id=raw_id, message=str(exc)))
 

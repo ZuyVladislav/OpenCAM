@@ -13,7 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from opencam.models.cldata import MotionType, SetupToolpath
 from opencam.models.machines import MachineKind, MachineProfile
 from opencam.models.project import ProjectSpec, SetupSpec, StockKind
-from opencam.models.tools import default_holder_library
+from opencam.models.tools import HolderSpec, default_holder_library
 
 from .kinematics import (
     build_machine_assembly,
@@ -356,6 +356,8 @@ def _transform_part_verts_for_setup(
 def _attach_collision_frame_indices(
     raw_colls: list[dict[str, Any]],
     frames: list[SimulationFrame],
+    block_to_frame: Optional[dict[tuple[str, int], int]] = None,
+    is_lathe: bool = False,
 ) -> list[dict[str, Any]]:
     """Ensure every collision dict carries valid frame_index / frame_end_index for UI slider inspection."""
     if not raw_colls or not frames:
@@ -371,23 +373,31 @@ def _attach_collision_frame_indices(
         c = dict(item)
         fi = c.get("frame_index")
         if fi is None:
-            candidates = op_frames.get(str(c.get("operation_id", "")), [])
-            if candidates:
-                cx = float(c.get("x", 0.0))
-                cy = float(c.get("y", 0.0))
-                cz = float(c.get("z", 0.0))
-                best_idx = min(
-                    candidates,
-                    key=lambda i: (
-                        (frames[i].x - cx) ** 2
-                        + (frames[i].y - cy) ** 2
-                        + (frames[i].z - cz) ** 2
-                    ),
-                )
-                fi = best_idx
+            op_id = str(c.get("operation_id", ""))
+            b_idx = int(c.get("block_index", 0) or 0)
+            mapped = block_to_frame.get((op_id, b_idx)) if block_to_frame else None
+            if mapped is not None:
+                fi = mapped
             else:
-                b_idx = int(c.get("block_index", 0) or 0)
-                fi = max(0, min(max_idx, b_idx))
+                candidates = op_frames.get(op_id, [])
+                if candidates:
+                    cx = float(c.get("x", 0.0))
+                    # LatheDexelStock reports diameter X (2*r) for CHUCK_COLLISION / RAPID_IN_STOCK,
+                    # whereas SimulationFrame.x stores radius r.
+                    if is_lathe and c.get("code") in {"CHUCK_COLLISION", "RAPID_IN_STOCK"}:
+                        cx *= 0.5
+                    cy = float(c.get("y", 0.0))
+                    cz = float(c.get("z", 0.0))
+                    fi = min(
+                        candidates,
+                        key=lambda i: (
+                            (frames[i].x - cx) ** 2
+                            + (frames[i].y - cy) ** 2
+                            + (frames[i].z - cz) ** 2
+                        ),
+                    )
+                else:
+                    fi = max(0, min(max_idx, b_idx))
         else:
             fi = max(0, min(max_idx, int(fi)))
 
@@ -411,6 +421,7 @@ def simulate_setup(
     deviation_tolerance_mm: float = 0.08,
     use_volumetric_ipw: Optional[bool] = None,
     initial_ipw: Optional[Any] = None,
+    holders: Optional[list[HolderSpec]] = None,
 ) -> SimulationResult:
     """Execute 3D Dexel or Volumetric SDF/Voxel IPW simulation & BVH collision detection for a CNC setup."""
     is_5axis = machine.kind == MachineKind.MILL_5AXIS
@@ -427,6 +438,7 @@ def simulate_setup(
             part_mesh=part_mesh,
             deviation_tolerance_mm=deviation_tolerance_mm,
             initial_ipw=initial_ipw,
+            holders=holders,
         )
     if is_mill:
         return _simulate_mill_3axis(
@@ -438,6 +450,7 @@ def simulate_setup(
             is_5axis=is_5axis,
             part_mesh=part_mesh,
             deviation_tolerance_mm=deviation_tolerance_mm,
+            holders=holders,
         )
     return _simulate_turnmill(
         setup,
@@ -451,15 +464,20 @@ def simulate_setup(
         deviation_tolerance_mm=deviation_tolerance_mm,
         use_volumetric_ipw=volumetric,
         initial_ipw=initial_ipw,
+        holders=holders,
     )
 
 
 def _resolve_op_holders(
     setup_tp: SetupToolpath,
     project: ProjectSpec,
+    holders: Optional[list[HolderSpec]] = None,
 ) -> dict[str, dict[str, float]]:
-    """Build per-operation HolderSpec envelope dimensions from project tool holder assignments."""
+    """Build per-operation HolderSpec envelope dimensions from built-in and user-imported holder libraries."""
     holders_by_id = {h.id: h for h in default_holder_library()}
+    if holders:
+        for h in holders:
+            holders_by_id[h.id] = h
     op_holders: dict[str, dict[str, float]] = {}
     for op_tp in setup_tp.operations:
         try:
@@ -489,6 +507,7 @@ def _simulate_turnmill(
     deviation_tolerance_mm: float = 0.08,
     use_volumetric_ipw: bool = False,
     initial_ipw: Optional[Any] = None,
+    holders: Optional[list[HolderSpec]] = None,
 ) -> SimulationResult:
     z_max = round(setup.stock.face_allowance, 3)
     z_min = round(-setup.wcs.part_z_length, 3)
@@ -531,6 +550,7 @@ def _simulate_turnmill(
     removed_before = float(stock.removed_volume_mm3()) if carried_over else 0.0
 
     frames: list[SimulationFrame] = []
+    block_to_frame: dict[tuple[str, int], int] = {}
     cur_x, cur_y, cur_z, cur_c = stock_r + 10.0, 0.0, 15.0, 0.0
     cur_feed, cur_rpm = 0.0, 0.0
 
@@ -558,6 +578,7 @@ def _simulate_turnmill(
             if b.motion == MotionType.DRILL_CYCLE and b.drill_cycle:
                 dc = b.drill_cycle
                 stock.apply_drill(dc.r_plane, dc.z_bottom, tool.diameter / 2.0, tool.tip_angle_deg)
+                block_to_frame.setdefault((op_tp.operation_id, b_idx), len(frames))
                 frames.append(
                     SimulationFrame(
                         op_id=op_tp.operation_id,
@@ -585,6 +606,7 @@ def _simulate_turnmill(
                     stock.apply_turning_segment(
                         r0, pz0, r1, pz1, tool.nose_radius, False, False, chuck_limit, op_tp.operation_id, b_idx
                     )
+                    block_to_frame.setdefault((op_tp.operation_id, b_idx), len(frames))
                     frames.append(
                         SimulationFrame(
                             op_id=op_tp.operation_id,
@@ -614,6 +636,7 @@ def _simulate_turnmill(
                     op_tp.operation_id,
                     b_idx,
                 )
+                block_to_frame.setdefault((op_tp.operation_id, b_idx), len(frames))
                 frames.append(
                     SimulationFrame(
                         op_id=op_tp.operation_id,
@@ -659,6 +682,7 @@ def _simulate_turnmill(
                     op_tp.operation_id,
                     b_idx,
                 )
+                block_to_frame.setdefault((op_tp.operation_id, b_idx), len(frames))
                 frames.append(
                     SimulationFrame(
                         op_id=op_tp.operation_id,
@@ -689,6 +713,7 @@ def _simulate_turnmill(
                     op_tp.operation_id,
                     b_idx,
                 )
+                block_to_frame.setdefault((op_tp.operation_id, b_idx), len(frames))
                 frames.append(
                     SimulationFrame(
                         op_id=op_tp.operation_id,
@@ -723,11 +748,14 @@ def _simulate_turnmill(
             frames,
             assembly,
             part_mesh=local_part_mesh,
-            tool_holders=_resolve_op_holders(setup_tp, project),
+            tool_holders=_resolve_op_holders(setup_tp, project, holders=holders),
         )
     )
     raw_colls.extend(check_rotary_and_axis_limits(frames, machine))
-    collisions = [SimulationCollision(**c) for c in _attach_collision_frame_indices(raw_colls, frames)]
+    collisions = [
+        SimulationCollision(**c)
+        for c in _attach_collision_frame_indices(raw_colls, frames, block_to_frame=block_to_frame, is_lathe=True)
+    ]
     verts, idxs = stock.to_mesh() if include_mesh else ([], [])
 
     dev_map: Optional[DeviationMapSummary] = None
@@ -783,6 +811,7 @@ def _simulate_mill_3axis(
     is_5axis: bool = False,
     part_mesh: Optional[tuple[list[float], list[int]]] = None,
     deviation_tolerance_mm: float = 0.08,
+    holders: Optional[list[HolderSpec]] = None,
 ) -> SimulationResult:
     w = setup.stock.width / 2.0
     d = setup.stock.depth / 2.0
@@ -798,6 +827,7 @@ def _simulate_mill_3axis(
         engine_name = "Python Kinematic Playback"
 
     frames: list[SimulationFrame] = []
+    block_to_frame: dict[tuple[str, int], int] = {}
     cur_x, cur_y, cur_z = 0.0, 0.0, z_top + 15.0
     cur_a, cur_b, cur_c = 0.0, 0.0, 0.0
     cur_feed, cur_rpm = 0.0, 0.0
@@ -842,6 +872,7 @@ def _simulate_mill_3axis(
                     op_tp.operation_id,
                     b_idx,
                 )
+            block_to_frame.setdefault((op_tp.operation_id, b_idx), len(frames))
             frames.append(
                 SimulationFrame(
                     op_id=op_tp.operation_id,
@@ -875,11 +906,14 @@ def _simulate_mill_3axis(
                 frames,
                 assembly,
                 part_mesh=part_mesh,
-                tool_holders=_resolve_op_holders(setup_tp, project),
+                tool_holders=_resolve_op_holders(setup_tp, project, holders=holders),
             )
         )
         raw_colls.extend(check_rotary_and_axis_limits(frames, machine))
-        collisions = [SimulationCollision(**c) for c in _attach_collision_frame_indices(raw_colls, frames)]
+        collisions = [
+            SimulationCollision(**c)
+            for c in _attach_collision_frame_indices(raw_colls, frames, block_to_frame=block_to_frame)
+        ]
         verts, idxs = stock.to_mesh() if include_mesh else ([], [])
     else:
         init_v = round(setup.stock.width * setup.stock.depth * setup.stock.height, 2)
@@ -934,6 +968,7 @@ def _simulate_5axis_volumetric(
     part_mesh: Optional[tuple[list[float], list[int]]] = None,
     deviation_tolerance_mm: float = 0.08,
     initial_ipw: Optional[Any] = None,
+    holders: Optional[list[HolderSpec]] = None,
 ) -> SimulationResult:
     """True 3D Volumetric SDF/Voxel IPW simulation with 5-axis undercut support and BVH collision detection."""
     w = setup.stock.width / 2.0
@@ -952,6 +987,7 @@ def _simulate_5axis_volumetric(
     assembly = build_machine_assembly(machine, setup)
 
     frames: list[SimulationFrame] = []
+    block_to_frame: dict[tuple[str, int], int] = {}
     cur_x, cur_y, cur_z = 0.0, 0.0, z_top + 22.0
     cur_a, cur_b, cur_c = 0.0, 0.0, 0.0
     cur_ax = (0.0, 0.0, 1.0)
@@ -1016,6 +1052,7 @@ def _simulate_5axis_volumetric(
                     b_idx,
                 )
 
+            block_to_frame.setdefault((op_tp.operation_id, b_idx), len(frames))
             frames.append(
                 SimulationFrame(
                     op_id=op_tp.operation_id,
@@ -1053,11 +1090,14 @@ def _simulate_5axis_volumetric(
             frames,
             assembly,
             part_mesh=part_mesh,
-            tool_holders=_resolve_op_holders(setup_tp, project),
+            tool_holders=_resolve_op_holders(setup_tp, project, holders=holders),
         )
     )
     raw_colls.extend(check_rotary_and_axis_limits(frames, machine))
-    collisions = [SimulationCollision(**c) for c in _attach_collision_frame_indices(raw_colls, frames)]
+    collisions = [
+        SimulationCollision(**c)
+        for c in _attach_collision_frame_indices(raw_colls, frames, block_to_frame=block_to_frame)
+    ]
     verts, idxs = ipw.to_mesh() if include_mesh else ([], [])
 
     dev_map: Optional[DeviationMapSummary] = None

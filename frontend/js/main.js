@@ -42,6 +42,15 @@ window.addEventListener("opencam:toast", (e) => showToast(e.detail, false));
 
 let activeIssueIdx = -1;
 
+function setActiveIssueHighlight(idx) {
+  document.querySelectorAll(".issue-card").forEach((el) => {
+    el.classList.toggle("active-issue", Number(el.dataset.issueIdx) === idx);
+  });
+  document.querySelectorAll(".sim-collision-marker").forEach((el) => {
+    el.classList.toggle("active-issue", Number(el.dataset.issueIdx) === idx);
+  });
+}
+
 function jumpToCollision(issue, idx = -1) {
   if (!issue) return;
   state.playing = false;
@@ -51,6 +60,7 @@ function jumpToCollision(issue, idx = -1) {
   const frameIdx = Number(issue.frame_index ?? issue.block_index ?? 0);
   updatePlaybackFrame(frameIdx);
   highlightCollisionPoint(issue, true);
+  setActiveIssueHighlight(idx);
   showToast(`${issue.code} @ frame ${frameIdx + 1}: ${issue.message}`, true);
 }
 
@@ -61,11 +71,26 @@ function stepCollisionIssue(delta) {
   jumpToCollision(issues[next], next);
 }
 
+function syncPostConfigControls(postKey) {
+  const entry = (state.postprocessors || []).find((p) => p.key === postKey);
+  if (!entry || !entry.declarative || !entry.effective_config) return;
+  const cfg = entry.effective_config;
+  const arcEl = document.getElementById("cfgArcFmt");
+  const retEl = document.getElementById("cfgRetract");
+  const lnEl = document.getElementById("cfgLineNums");
+  const hsmEl = document.getElementById("cfgHsmSmooth");
+  if (arcEl && cfg.arc_format) arcEl.value = cfg.arc_format;
+  if (retEl && cfg.retract_mode) retEl.value = cfg.retract_mode;
+  if (lnEl && typeof cfg.use_line_numbers === "boolean") lnEl.checked = cfg.use_line_numbers;
+  if (hsmEl && typeof cfg.hsm_smoothing_enabled === "boolean") hsmEl.checked = cfg.hsm_smoothing_enabled;
+}
+
 async function refreshPostprocessorSelect(selectedKey = null) {
   const sel = document.getElementById("postSelect");
   if (!sel) return;
   const prev = selectedKey || sel.value;
   const list = await apiJson("/api/postprocessors");
+  state.postprocessors = list;
   sel.innerHTML = list
     .map((p) => {
       const tag = p.declarative ? "[YAML] " : "";
@@ -75,6 +100,7 @@ async function refreshPostprocessorSelect(selectedKey = null) {
   if (list.some((p) => p.key === prev)) {
     sel.value = prev;
   }
+  syncPostConfigControls(sel.value);
 }
 
 function updateMaturityBadge() {
@@ -92,6 +118,7 @@ function updateMaturityBadge() {
 
 async function selectSetup(setupId) {
   state.activeSetupId = setupId;
+  activeIssueIdx = -1;
   const tpSummary = await apiJson(`/api/projects/${state.projectId}/calculate`, { method: "POST" });
   renderProjectTree(tpSummary);
   state.simPayload = await apiJson(`/api/projects/${state.projectId}/simulation/${setupId}`);
@@ -198,7 +225,10 @@ async function loadPresetPart() {
 // ---- Wire Controls ----
 document.getElementById("btnGenerate").addEventListener("click", () => runSafe(loadPresetPart));
 document.getElementById("btnRecalc").addEventListener("click", () => runSafe(() => planAndCalculate(true)));
-document.getElementById("postSelect").addEventListener("change", () => runSafe(refreshGCode));
+document.getElementById("postSelect").addEventListener("change", (e) => {
+  syncPostConfigControls(e.target.value);
+  runSafe(refreshGCode);
+});
 document.getElementById("cfgArcFmt")?.addEventListener("change", () => runSafe(refreshGCode));
 document.getElementById("cfgRetract")?.addEventListener("change", () => runSafe(refreshGCode));
 document.getElementById("cfgLineNums")?.addEventListener("change", () => runSafe(refreshGCode));
