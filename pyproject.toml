@@ -7,7 +7,8 @@ name = "opencam"
 version = "0.2.0"
 description = "Open-Source Turning, Milling & Mill-Turn CNC CAM Platform (OpenCASCADE + OpenCAMLib + Clipper2 + Three.js)"
 readme = "README.md"
-license = { file = "LICENSE" }
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
 authors = [{ name = "Vladislav Zyuzin", email = "vlados9597@mail.ru" }]
 requires-python = ">=3.10"
 keywords = [
@@ -28,7 +29,6 @@ classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Manufacturing",
     "Intended Audience :: Science/Research",
-    "License :: OSI Approved :: Apache Software License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",

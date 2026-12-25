@@ -1,0 +1,180 @@
+"""Controller-neutral Cutter Location Data (CLData / IR) representation."""
+
+from __future__ import annotations
+
+import math
+from enum import Enum
+from typing import Optional
+
+from pydantic import BaseModel, Field
+
+
+class MotionType(str, Enum):
+    RAPID = "rapid"
+    LINEAR = "linear"
+    ARC_CW = "arc_cw"
+    ARC_CCW = "arc_ccw"
+    THREAD_PASS = "thread_pass"
+    DRILL_CYCLE = "drill_cycle"
+    ROUGH_CYCLE = "rough_cycle"
+    POLAR_ON = "polar_on"
+    POLAR_OFF = "polar_off"
+    SPINDLE = "spindle"
+    COOLANT = "coolant"
+    TOOL_CHANGE = "tool_change"
+    COMMENT = "comment"
+    DWELL = "dwell"
+
+
+class SpindleMode(str, Enum):
+    CSS = "css"
+    RPM = "rpm"
+    LIVE = "live"
+    STOP = "stop"
+
+
+class CoolantMode(str, Enum):
+    FLOOD = "flood"
+    MIST = "mist"
+    OFF = "off"
+
+
+class CycleDrillData(BaseModel):
+    z_bottom: float
+    r_plane: float = 3.0
+    peck_q: float = 5.0
+    feed: float = 0.10
+    retract_mode: str = "chip_breaking"  # G83 peck vs G81 simple
+
+
+class CycleThreadData(BaseModel):
+    pitch: float
+    major_diameter: float
+    minor_diameter: float
+    z_start: float
+    z_end: float
+    depth: float
+    first_cut: float = 0.28
+    min_cut: float = 0.05
+    spring_passes: int = 2
+    thread_angle_deg: float = 60.0
+    use_g76: bool = False  # False => explicit G32 passes; True => canned G76
+
+
+class CycleRoughTurnData(BaseModel):
+    depth_of_cut: float = 1.5
+    retract: float = 0.6
+    allowance_x: float = 0.4
+    allowance_z: float = 0.15
+    feed: float = 0.22
+    profile_points: list[tuple[float, float]] = Field(default_factory=list, description="List of (radius_mm, z_mm)")
+
+
+class ToolpathBlock(BaseModel):
+    """Single atomic CLData command."""
+
+    motion: MotionType
+    x: Optional[float] = Field(default=None, description="X radial coordinate (mm) for lathe, or Cartesian X (mm) for mill/polar")
+    y: Optional[float] = None
+    z: Optional[float] = None
+    c: Optional[float] = Field(default=None, description="C rotary axis (deg) or virtual polar Y coordinate (mm) in G112/G12.1")
+    r: Optional[float] = Field(default=None, description="Arc radius (mm)")
+    i: Optional[float] = None
+    j: Optional[float] = None
+    k: Optional[float] = None
+    feed: Optional[float] = None
+    feed_mode: Optional[str] = None  # G99 / G98
+    spindle_mode: Optional[SpindleMode] = None
+    spindle_speed: Optional[float] = None
+    max_rpm: Optional[int] = None
+    spindle_dir: Optional[str] = None
+    coolant: Optional[CoolantMode] = None
+    tool_number: Optional[int] = None
+    tool_offset: Optional[int] = None
+    live_tool: bool = False
+    is_polar_coords: bool = False
+    comment: Optional[str] = None
+    drill_cycle: Optional[CycleDrillData] = None
+    thread_cycle: Optional[CycleThreadData] = None
+    rough_cycle: Optional[CycleRoughTurnData] = None
+
+
+class OperationToolpath(BaseModel):
+    """Computed CLData for one CAM operation."""
+
+    operation_id: str
+    operation_name: str
+    operation_kind: str
+    tool_id: str
+    tool_number: int
+    tool_offset: int
+    tool_comment: str = ""
+    live_tool: bool = False
+    is_polar: bool = False
+    blocks: list[ToolpathBlock] = Field(default_factory=list)
+    cutting_length_mm: float = 0.0
+    rapid_length_mm: float = 0.0
+    estimated_time_sec: float = 0.0
+    warnings: list[str] = Field(default_factory=list)
+
+    def recompute_metrics(self, rapid_mm_min: float = 24000.0) -> None:
+        cut_len = 0.0
+        rap_len = 0.0
+        t_sec = 3.0  # tool change overhead
+        cur_x, cur_y, cur_z = 0.0, 0.0, 50.0
+        cur_feed_mm_min = 200.0
+        cur_rpm = 1200.0
+        feed_mode = "G99"
+
+        for b in self.blocks:
+            if b.feed_mode:
+                feed_mode = b.feed_mode
+            if b.spindle_speed and b.spindle_mode in {SpindleMode.RPM, SpindleMode.LIVE}:
+                cur_rpm = max(b.spindle_speed, 100.0)
+            if b.feed:
+                if feed_mode == "G98" or b.live_tool or b.is_polar_coords:
+                    cur_feed_mm_min = max(b.feed, 10.0)
+                else:
+                    cur_feed_mm_min = max(b.feed * cur_rpm, 20.0)
+
+            nx = cur_x if b.x is None else b.x
+            ny = cur_y if b.y is None else b.y
+            if b.is_polar_coords and b.c is not None:
+                ny = b.c
+            nz = cur_z if b.z is None else b.z
+            dist = math.sqrt((nx - cur_x) ** 2 + (ny - cur_y) ** 2 + (nz - cur_z) ** 2)
+
+            if b.motion == MotionType.RAPID:
+                rap_len += dist
+                t_sec += (dist / max(rapid_mm_min, 1000.0)) * 60.0
+            elif b.motion in {MotionType.LINEAR, MotionType.ARC_CW, MotionType.ARC_CCW, MotionType.THREAD_PASS}:
+                cut_len += dist
+                t_sec += (dist / max(cur_feed_mm_min, 10.0)) * 60.0
+            elif b.motion == MotionType.DRILL_CYCLE and b.drill_cycle:
+                depth = abs(b.drill_cycle.r_plane - b.drill_cycle.z_bottom)
+                pecks = max(1, math.ceil(depth / max(b.drill_cycle.peck_q, 1.0)))
+                cut_len += depth * 1.15
+                rap_len += depth * pecks * 0.5
+                f_mm_min = max(b.drill_cycle.feed * cur_rpm, 30.0)
+                t_sec += (depth / f_mm_min) * 60.0 + pecks * 0.45
+
+            cur_x, cur_y, cur_z = nx, ny, nz
+
+        self.cutting_length_mm = round(cut_len, 2)
+        self.rapid_length_mm = round(rap_len, 2)
+        self.estimated_time_sec = round(t_sec, 2)
+
+
+class SetupToolpath(BaseModel):
+    setup_id: str
+    setup_name: str
+    program_number: int = 1001
+    operations: list[OperationToolpath] = Field(default_factory=list)
+
+    @property
+    def total_time_sec(self) -> float:
+        return round(sum(op.estimated_time_sec for op in self.operations), 2)
+
+    @property
+    def total_cutting_length_mm(self) -> float:
+        return round(sum(op.cutting_length_mm for op in self.operations), 2)

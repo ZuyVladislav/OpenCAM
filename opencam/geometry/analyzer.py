@@ -1,0 +1,493 @@
+"""Automatic Feature Recognition (AFR) on OpenCASCADE B-Rep shapes and Trimesh meshes."""
+
+from __future__ import annotations
+
+import math
+from typing import Any
+
+import numpy as np
+from pydantic import BaseModel, Field
+
+from .loader import LoadedPart
+
+try:
+    from OCP.Bnd import Bnd_Box
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.BRepBndLib import BRepBndLib
+    from OCP.BRepGProp import BRepGProp
+    from OCP.GeomAbs import (
+        GeomAbs_Cone,
+        GeomAbs_Cylinder,
+        GeomAbs_Plane,
+        GeomAbs_Torus,
+    )
+    from OCP.GProp import GProp_GProps
+    from OCP.TopAbs import TopAbs_FACE, TopAbs_REVERSED
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopoDS import TopoDS
+
+    HAS_OCP = True
+except Exception:  # pragma: no cover
+    HAS_OCP = False
+
+
+ISO_METRIC_THREADS: dict[float, float] = {
+    6.0: 1.0,
+    8.0: 1.25,
+    10.0: 1.5,
+    12.0: 1.75,
+    14.0: 2.0,
+    16.0: 2.0,
+    18.0: 1.5,
+    20.0: 2.5,
+    22.0: 1.5,
+    24.0: 2.0,
+    27.0: 1.5,
+    30.0: 2.0,
+    33.0: 2.0,
+    36.0: 2.0,
+    42.0: 2.0,
+    48.0: 2.0,
+}
+
+
+class ProfilePoint(BaseModel):
+    z: float
+    radius: float
+
+
+class DetectedCylinder(BaseModel):
+    diameter: float
+    z_start: float
+    z_end: float
+    is_internal: bool = False
+    axis_offset: float = 0.0
+
+    @property
+    def length(self) -> float:
+        return abs(self.z_end - self.z_start)
+
+
+class DetectedCone(BaseModel):
+    d1: float
+    d2: float
+    z1: float
+    z2: float
+    half_angle_deg: float
+    is_internal: bool = False
+
+
+class DetectedGroove(BaseModel):
+    z_start: float
+    z_end: float
+    width: float
+    bottom_diameter: float
+    shoulder_diameter: float
+
+
+class DetectedThread(BaseModel):
+    nominal_diameter: float
+    pitch: float
+    z_start: float
+    z_end: float
+    length: float
+    designation: str
+
+
+class DetectedHex(BaseModel):
+    sides: int = 6
+    across_flats: float
+    circumscribed_diameter: float
+    z_start: float
+    z_end: float
+    width: float
+
+
+class DetectedHole(BaseModel):
+    diameter: float
+    x: float
+    y: float
+    z_start: float
+    z_end: float
+    depth: float
+    is_axial: bool = True
+    is_through: bool = False
+
+
+class PartAnalysis(BaseModel):
+    """Structured Automatic Feature Recognition report for a 3D part."""
+
+    part_name: str
+    is_rotational: bool = True
+    spindle_axis: str = "Z"
+    total_length: float
+    max_outer_diameter: float
+    min_z: float
+    max_z: float
+    volume_mm3: float
+    estimated_mass_kg_steel: float
+    recommended_stock_kind: str = "cylinder"
+    recommended_stock_diameter: float = 40.0
+    recommended_stock_length: float = 80.0
+    cylinders: list[DetectedCylinder] = Field(default_factory=list)
+    cones: list[DetectedCone] = Field(default_factory=list)
+    grooves: list[DetectedGroove] = Field(default_factory=list)
+    threads: list[DetectedThread] = Field(default_factory=list)
+    hex_features: list[DetectedHex] = Field(default_factory=list)
+    holes: list[DetectedHole] = Field(default_factory=list)
+    outer_profile: list[ProfilePoint] = Field(default_factory=list)
+    inner_profile: list[ProfilePoint] = Field(default_factory=list)
+
+
+def _round_stock_diameter(max_d: float) -> float:
+    standard_bars = [10, 12, 14, 16, 18, 20, 22, 25, 28, 30, 32, 35, 36, 40, 42, 45, 50, 55, 60, 65, 70, 75, 80, 90, 100, 110, 120, 140, 160]
+    target = max_d + 2.0
+    for d in standard_bars:
+        if d >= target:
+            return float(d)
+    return float(math.ceil(target / 10.0) * 10.0)
+
+
+def _extract_mesh_turning_profile(
+    vertices: np.ndarray,
+    z_min: float,
+    z_max: float,
+    n_bins: int = 240,
+) -> tuple[list[ProfilePoint], float]:
+    """Compute the outer rotational envelope R(z) by slicing the mesh along Z."""
+    z_vals = vertices[:, 2]
+    r_vals = np.hypot(vertices[:, 0], vertices[:, 1])
+    max_r = float(np.max(r_vals)) if len(r_vals) else 0.0
+    edges = np.linspace(z_min, z_max, n_bins + 1)
+
+    raw_pts: list[tuple[float, float]] = []
+    for i in range(n_bins):
+        lo, hi = edges[i], edges[i + 1]
+        mask = (z_vals >= lo - 0.15) & (z_vals <= hi + 0.15)
+        if np.any(mask):
+            zc = 0.5 * (lo + hi)
+            rmax = float(np.max(r_vals[mask]))
+            raw_pts.append((round(zc, 3), round(rmax, 3)))
+
+    if not raw_pts:
+        return [], max_r * 2.0
+
+    # Compress collinear segments while keeping corners, steps, and grooves sharp
+    simplified: list[ProfilePoint] = [ProfilePoint(z=round(z_min, 3), radius=raw_pts[0][1])]
+    for zc, rc in raw_pts[1:-1]:
+        prev = simplified[-1]
+        if abs(rc - prev.radius) > 0.06:
+            simplified.append(ProfilePoint(z=zc, radius=rc))
+    simplified.append(ProfilePoint(z=round(z_max, 3), radius=raw_pts[-1][1]))
+    return simplified, round(max_r * 2.0, 3)
+
+
+def _analyze_brep_faces(
+    shape: Any,
+    z_min: float,
+    z_max: float,
+) -> tuple[
+    list[DetectedCylinder],
+    list[DetectedCone],
+    list[DetectedHex],
+    list[DetectedHole],
+]:
+    """Inspect OpenCASCADE B-Rep analytical surfaces directly for exact CAD dimensions."""
+    cylinders: list[DetectedCylinder] = []
+    cones: list[DetectedCone] = []
+    axial_planes: list[tuple[float, float, float, float, float]] = []  # (nx, ny, dist, z0, z1)
+
+    _as_face = getattr(TopoDS, "Face_s", None) or TopoDS.Face
+    explorer = TopExp_Explorer(shape, TopAbs_FACE)
+    while explorer.More():
+        face = _as_face(explorer.Current())
+        surf = BRepAdaptor_Surface(face, True)
+        stype = surf.GetType()
+
+        props = GProp_GProps()
+        BRepGProp.SurfaceProperties_s(face, props)
+        area = props.Mass()
+        if area < 0.2:
+            explorer.Next()
+            continue
+
+        u0, u1 = surf.FirstUParameter(), surf.LastUParameter()
+        v0, v1 = surf.FirstVParameter(), surf.LastVParameter()
+        is_rev = face.Orientation() == TopAbs_REVERSED
+
+        if stype == GeomAbs_Cylinder:
+            cyl = surf.Cylinder()
+            ax = cyl.Axis()
+            d = ax.Direction()
+            loc = ax.Location()
+            r = cyl.Radius()
+            if abs(d.Z()) > 0.98:
+                p_start = surf.Value(0.5 * (u0 + u1), v0)
+                p_end = surf.Value(0.5 * (u0 + u1), v1)
+                zs = min(p_start.Z(), p_end.Z())
+                ze = max(p_start.Z(), p_end.Z())
+                # Determine normal orientation relative to cylinder axis
+                p_mid = surf.Value(0.5 * (u0 + u1), 0.5 * (v0 + v1))
+                radial = np.array([p_mid.X() - loc.X(), p_mid.Y() - loc.Y()])
+                # Compute surface normal at midpoint via cross product of dP/du and dP/dv
+                p_u = surf.DN(0.5 * (u0 + u1), 0.5 * (v0 + v1), 1, 0)
+                p_v = surf.DN(0.5 * (u0 + u1), 0.5 * (v0 + v1), 0, 1)
+                n_vec = np.cross([p_u.X(), p_u.Y(), p_u.Z()], [p_v.X(), p_v.Y(), p_v.Z()])
+                if is_rev:
+                    n_vec = -n_vec
+                dot_r = float(n_vec[0] * radial[0] + n_vec[1] * radial[1])
+                is_internal = dot_r < 0.0
+                axis_off = float(math.hypot(loc.X(), loc.Y()))
+                cylinders.append(
+                    DetectedCylinder(
+                        diameter=round(2.0 * r, 3),
+                        z_start=round(zs, 3),
+                        z_end=round(ze, 3),
+                        is_internal=is_internal,
+                        axis_offset=round(axis_off, 3),
+                    )
+                )
+
+        elif stype == GeomAbs_Cone:
+            cone = surf.Cone()
+            ax = cone.Axis()
+            d = ax.Direction()
+            if abs(d.Z()) > 0.98:
+                p_start = surf.Value(0.5 * (u0 + u1), v0)
+                p_end = surf.Value(0.5 * (u0 + u1), v1)
+                r1 = math.hypot(p_start.X(), p_start.Y())
+                r2 = math.hypot(p_end.X(), p_end.Y())
+                p_u = surf.DN(0.5 * (u0 + u1), 0.5 * (v0 + v1), 1, 0)
+                p_v = surf.DN(0.5 * (u0 + u1), 0.5 * (v0 + v1), 0, 1)
+                n_vec = np.cross([p_u.X(), p_u.Y(), p_u.Z()], [p_v.X(), p_v.Y(), p_v.Z()])
+                if is_rev:
+                    n_vec = -n_vec
+                p_mid = surf.Value(0.5 * (u0 + u1), 0.5 * (v0 + v1))
+                is_internal = (n_vec[0] * p_mid.X() + n_vec[1] * p_mid.Y()) < 0.0
+                cones.append(
+                    DetectedCone(
+                        d1=round(2.0 * r1, 3),
+                        d2=round(2.0 * r2, 3),
+                        z1=round(p_start.Z(), 3),
+                        z2=round(p_end.Z(), 3),
+                        half_angle_deg=round(abs(math.degrees(cone.SemiAngle())), 2),
+                        is_internal=is_internal,
+                    )
+                )
+
+        elif stype == GeomAbs_Plane:
+            pln = surf.Plane()
+            n = pln.Axis().Direction()
+            # Vertical flat faces parallel to Z axis (potential hex wrench flats)
+            if abs(n.Z()) < 0.05:
+                loc = pln.Location()
+                dist = abs(n.X() * loc.X() + n.Y() * loc.Y())
+                fbox = Bnd_Box()
+                BRepBndLib.Add_s(face, fbox)
+                fz0 = float(fbox.CornerMin().Z())
+                fz1 = float(fbox.CornerMax().Z())
+                if dist > 3.0 and (fz1 - fz0) > 1.5:
+                    axial_planes.append((n.X(), n.Y(), dist, fz0, fz1))
+
+        elif stype == GeomAbs_Torus:
+            pass
+
+        explorer.Next()
+
+    # Merge split cylindrical halves (e.g. 2x180deg B-Rep faces of the same cylinder)
+    merged_cyls = _merge_cylinders(cylinders)
+
+    # Detect hexagonal flats: 6 unique normal directions at same distance from Z axis and same Z span
+    hex_features: list[DetectedHex] = []
+    if len(axial_planes) >= 6:
+        groups: dict[tuple[float, float, float], list[tuple[float, float, float, float, float]]] = {}
+        for pl in axial_planes:
+            key = (round(pl[2], 1), round(pl[3], 1), round(pl[4], 1))
+            groups.setdefault(key, []).append(pl)
+        for (dist_r, gz0, gz1), grp in groups.items():
+            # Deduplicate split B-Rep coplanar faces by normal angle (5-deg buckets)
+            unique_dirs = {
+                round(math.degrees(math.atan2(p[1], p[0])) / 5.0) * 5 % 360
+                for p in grp
+            }
+            if len(unique_dirs) == 6:
+                s_val = round(2.0 * dist_r, 3)
+                hex_features.append(
+                    DetectedHex(
+                        sides=6,
+                        across_flats=s_val,
+                        circumscribed_diameter=round(s_val * 2.0 / math.sqrt(3.0), 3),
+                        z_start=gz0,
+                        z_end=gz1,
+                        width=round(gz1 - gz0, 3),
+                    )
+                )
+
+    # Extract holes from internal cylinders
+    holes: list[DetectedHole] = []
+    total_len = max(z_max - z_min, 1e-3)
+    for c in merged_cyls:
+        if c.is_internal:
+            is_through = c.length >= total_len - 1.5
+            holes.append(
+                DetectedHole(
+                    diameter=c.diameter,
+                    x=c.axis_offset,
+                    y=0.0,
+                    z_start=c.z_start,
+                    z_end=c.z_end,
+                    depth=round(c.length, 3),
+                    is_axial=c.axis_offset < 0.25,
+                    is_through=is_through,
+                )
+            )
+
+    return merged_cyls, cones, hex_features, holes
+
+
+def _merge_cylinders(cyls: list[DetectedCylinder]) -> list[DetectedCylinder]:
+    merged: list[DetectedCylinder] = []
+    for c in cyls:
+        found = False
+        for m in merged:
+            if (
+                m.is_internal == c.is_internal
+                and abs(m.diameter - c.diameter) < 0.05
+                and abs(m.axis_offset - c.axis_offset) < 0.05
+                and not (c.z_end < m.z_start - 0.1 or c.z_start > m.z_end + 0.1)
+            ):
+                m.z_start = round(min(m.z_start, c.z_start), 3)
+                m.z_end = round(max(m.z_end, c.z_end), 3)
+                found = True
+                break
+        if not found:
+            merged.append(c.model_copy())
+    merged.sort(key=lambda item: (item.is_internal, item.z_start))
+    return merged
+
+
+def _detect_grooves_and_threads(
+    cylinders: list[DetectedCylinder],
+    hex_features: list[DetectedHex],
+    z_min: float,
+    z_max: float,
+) -> tuple[list[DetectedGroove], list[DetectedThread]]:
+    """Classify OD grooves and candidate ISO metric threads from detected external cylinders."""
+    ext_cyls = sorted([c for c in cylinders if not c.is_internal and c.axis_offset < 0.25], key=lambda c: c.z_start)
+    grooves: list[DetectedGroove] = []
+    threads: list[DetectedThread] = []
+
+    # Build a unified list of external diameter bands (cylinders + hex)
+    bands: list[tuple[float, float, float]] = [(c.z_start, c.z_end, c.diameter) for c in ext_cyls]
+    for h in hex_features:
+        bands.append((h.z_start, h.z_end, h.circumscribed_diameter))
+    bands.sort(key=lambda b: b[0])
+
+    for i in range(1, len(bands) - 1):
+        z0, z1, d_cur = bands[i]
+        d_prev = bands[i - 1][2]
+        d_next = bands[i + 1][2]
+        w = round(z1 - z0, 3)
+        if d_cur < d_prev - 0.8 and d_cur < d_next - 0.8 and 1.0 <= w <= 12.0:
+            grooves.append(
+                DetectedGroove(
+                    z_start=z0,
+                    z_end=z1,
+                    width=w,
+                    bottom_diameter=d_cur,
+                    shoulder_diameter=round(min(d_prev, d_next), 3),
+                )
+            )
+
+    # Identify ISO metric thread candidates (cylinder near part end matching ISO nominal D)
+    for c in ext_cyls:
+        near_end = abs(c.z_end - z_max) < 3.0 or abs(c.z_start - z_min) < 3.0
+        if not near_end or c.length < 5.0:
+            continue
+        for nom_d, pitch in ISO_METRIC_THREADS.items():
+            if abs(c.diameter - nom_d) <= 0.15:
+                # Prefer threads backed by a relief groove
+                has_groove = any(
+                    abs(g.z_end - c.z_start) < 1.5 or abs(g.z_start - c.z_end) < 1.5
+                    for g in grooves
+                )
+                if has_groove or nom_d >= 16.0:
+                    threads.append(
+                        DetectedThread(
+                            nominal_diameter=nom_d,
+                            pitch=pitch,
+                            z_start=c.z_start,
+                            z_end=c.z_end,
+                            length=round(c.length, 3),
+                            designation=f"M{int(nom_d)}x{pitch:g}",
+                        )
+                    )
+                break
+
+    return grooves, threads
+
+
+def analyze_part(loaded: LoadedPart) -> PartAnalysis:
+    """Run Automatic Feature Recognition (AFR) on a loaded STEP or STL part."""
+    mesh = loaded.mesh
+    verts = np.asarray(mesh.vertices, dtype=np.float64)
+    z_min = float(loaded.bbox_min[2])
+    z_max = float(loaded.bbox_max[2])
+    total_len = round(z_max - z_min, 3)
+
+    outer_profile, max_od = _extract_mesh_turning_profile(verts, z_min, z_max)
+
+    cylinders: list[DetectedCylinder] = []
+    cones: list[DetectedCone] = []
+    hex_features: list[DetectedHex] = []
+    holes: list[DetectedHole] = []
+
+    if loaded.shape is not None and HAS_OCP:
+        cylinders, cones, hex_features, holes = _analyze_brep_faces(loaded.shape, z_min, z_max)
+        if cylinders:
+            ext_max = max((c.diameter for c in cylinders if not c.is_internal), default=0.0)
+            hex_max = max((h.circumscribed_diameter for h in hex_features), default=0.0)
+            max_od = round(max(max_od, ext_max, hex_max), 3)
+
+    grooves, threads = _detect_grooves_and_threads(cylinders, hex_features, z_min, z_max)
+
+    # Decide if the part is primarily rotational (lathe/mill-turn) or prismatic (3-axis mill)
+    sx, sy, sz = loaded.size
+    xy_ratio = min(sx, sy) / max(sx, sy, 1e-6)
+    coaxial_ext = [c for c in cylinders if not c.is_internal and c.axis_offset < 0.25]
+    max_coaxial_d = max((c.diameter for c in coaxial_ext), default=0.0)
+    is_rotational = len(hex_features) >= 1 or (
+        len(coaxial_ext) >= 1 and max_coaxial_d >= 0.7 * min(sx, sy) and xy_ratio > 0.90
+    )
+
+    rec_stock_d = _round_stock_diameter(max_od)
+    rec_stock_len = round(total_len + 22.0, 1)  # +20 mm chuck grip + 2 mm facing allowance
+    mass_steel = round(loaded.volume_mm3 * 7.85e-6, 4)
+
+    inner_profile: list[ProfilePoint] = []
+    for h in sorted([x for x in holes if x.is_axial], key=lambda x: x.z_start):
+        inner_profile.append(ProfilePoint(z=h.z_start, radius=round(h.diameter / 2.0, 3)))
+        inner_profile.append(ProfilePoint(z=h.z_end, radius=round(h.diameter / 2.0, 3)))
+
+    return PartAnalysis(
+        part_name=loaded.path.stem,
+        is_rotational=is_rotational,
+        spindle_axis="Z",
+        total_length=total_len,
+        max_outer_diameter=max_od,
+        min_z=round(z_min, 3),
+        max_z=round(z_max, 3),
+        volume_mm3=loaded.volume_mm3,
+        estimated_mass_kg_steel=mass_steel,
+        recommended_stock_kind="cylinder" if is_rotational else "box",
+        recommended_stock_diameter=rec_stock_d,
+        recommended_stock_length=rec_stock_len,
+        cylinders=cylinders,
+        cones=cones,
+        grooves=grooves,
+        threads=threads,
+        hex_features=hex_features,
+        holes=holes,
+        outer_profile=outer_profile,
+        inner_profile=inner_profile,
+    )
