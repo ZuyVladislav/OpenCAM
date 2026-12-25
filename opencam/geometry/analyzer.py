@@ -94,6 +94,8 @@ class DetectedGroove(BaseModel):
     width: float
     bottom_diameter: float
     shoulder_diameter: float
+    wall_z_start: float | None = None
+    wall_z_end: float | None = None
 
 
 class DetectedThread(BaseModel):
@@ -453,13 +455,20 @@ def _detect_grooves_and_threads(
         d_next = bands[i + 1][2]
         w = round(z1 - z0, 3)
         if d_cur < d_prev - 0.8 and d_cur < d_next - 0.8 and 1.0 <= w <= 12.0:
+            # Capture full shoulder-to-shoulder span including chamfer/fillet runouts (clamped to <= 2.5mm each side)
+            gap_lo = bands[i - 1][1]
+            gap_hi = bands[i + 1][0]
+            wz0 = round(gap_lo, 3) if 0.0 < (z0 - gap_lo) <= 2.5 else z0
+            wz1 = round(gap_hi, 3) if 0.0 < (gap_hi - z1) <= 2.5 else z1
             grooves.append(
                 DetectedGroove(
                     z_start=z0,
                     z_end=z1,
-                    width=w,
+                    width=round(wz1 - wz0, 3),
                     bottom_diameter=d_cur,
                     shoulder_diameter=round(min(d_prev, d_next), 3),
+                    wall_z_start=wz0,
+                    wall_z_end=wz1,
                 )
             )
 

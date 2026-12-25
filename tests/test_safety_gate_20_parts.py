@@ -15,7 +15,7 @@ def test_tnrc_unbalanced_caught_by_verifier():
     assert not rep.tnrc_balanced
     assert any(i.code == "TNRC_UNBALANCED" for i in rep.issues)
 
-    good = "%\nO1001\nG00 X30. Z2.\nG01 G42 X27. Z-10. F0.15\nG01 G40 X32. Z2.\nG53 G00 X0. Z0.\nM30\n%\n"
+    good = "%\nO1001\nG00 X30. Z2.\nG01 G42 X27. Z-10. F0.15\nG01 G40 X32. Z2.\nG53 G00 X0.\nG53 G00 Z0.\nM30\n%\n"
     rep_ok = verify_gcode(good, dialect="haas")
     assert rep_ok.valid
     assert rep_ok.tnrc_balanced

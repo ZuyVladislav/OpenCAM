@@ -68,6 +68,8 @@ class SinumerikPostProcessor(PostProcessor):
                     first_tool = False
             if ctx.polar_active:
                 ctx.lines.append("TRAFOOF")
+                if not is_mill:
+                    ctx.lines.append("DIAMON")
                 ctx.lines.append("G18")
                 ctx.polar_active = False
             if ctx.rtcp_active:
@@ -91,7 +93,15 @@ class SinumerikPostProcessor(PostProcessor):
             ctx.lines.append("M5")
             ctx.spindle_on = False
 
-        ctx.lines.append("G53 G0 Z0." if cfg.retract_mode == "G53" else "SUPA G0 Z200.")
+        if is_mill:
+            ctx.lines.append("G53 G0 Z0." if cfg.retract_mode == "G53" else "SUPA G0 Z200.")
+        else:
+            if cfg.retract_mode == "G53":
+                ctx.lines.append("G53 G0 X0.")
+                ctx.lines.append("G53 G0 Z0.")
+            else:
+                ctx.lines.append("SUPA G0 X240.")
+                ctx.lines.append("SUPA G0 Z200.")
         for ftr in cfg.program_footer_lines:
             ctx.lines.append(ftr)
         ctx.lines.append("M30")
@@ -126,7 +136,12 @@ class SinumerikPostProcessor(PostProcessor):
             tnum = b.tool_number or 1
             toff = b.tool_offset or 1
             if not is_mill:
-                ctx.lines.append("SUPA G0 X240. Z180.")
+                if ctx.config.retract_mode == "G53":
+                    ctx.lines.append("G53 G0 X0.")
+                    ctx.lines.append("G53 G0 Z0.")
+                else:
+                    ctx.lines.append("SUPA G0 X240.")
+                    ctx.lines.append("SUPA G0 Z180.")
             ctx.lines.append(f'T="T{tnum:02d}" D{toff}')
             ctx.lines.append("M6")
             if b.comment:
@@ -236,6 +251,8 @@ class SinumerikPostProcessor(PostProcessor):
         if m == MotionType.POLAR_ON:
             if not ctx.polar_active:
                 ctx.lines.append("TRANSMIT")
+                if not is_mill:
+                    ctx.lines.append("DIAMOF")
                 ctx.lines.append("G17")
                 ctx.polar_active = True
                 ctx.reset_motion_modals()
@@ -244,6 +261,8 @@ class SinumerikPostProcessor(PostProcessor):
         if m == MotionType.POLAR_OFF:
             if ctx.polar_active:
                 ctx.lines.append("TRAFOOF")
+                if not is_mill:
+                    ctx.lines.append("DIAMON")
                 ctx.lines.append("G18")
                 ctx.polar_active = False
                 ctx.reset_motion_modals()
@@ -254,9 +273,17 @@ class SinumerikPostProcessor(PostProcessor):
             if b.coolant == CoolantMode.FLOOD and not ctx.coolant_on:
                 ctx.lines.append("M8")
                 ctx.coolant_on = True
+            if not is_mill:
+                ctx.lines.append("G17")
+            ctx.lines.append(f"F{fmt_num(dc.feed)}")
+            # Sinumerik CYCLE83(RTP, RFP, SDIS, DP, DPR, FDEP, FDPR, DAM, DTB, DTS, FRF, VARI)
+            # FDEP must be negative (below RFP=0) and DAM=0 when MDEP is omitted
+            fdep = -abs(dc.peck_q) if dc.z_bottom < 0.0 else abs(dc.peck_q)
             ctx.lines.append(
-                f"F{fmt_num(dc.feed)} CYCLE83({fmt_num(dc.r_plane)},0.,2.,{fmt_num(dc.z_bottom)},,{fmt_num(dc.peck_q)},,1,0,0,1,1)"
+                f"CYCLE83({fmt_num(dc.r_plane)},0.,2.,{fmt_num(dc.z_bottom)},,{fmt_num(fdep)},,0,0,0,1,1)"
             )
+            if not is_mill:
+                ctx.lines.append("G18")
             ctx.reset_motion_modals()
             return
 
@@ -280,20 +307,64 @@ class SinumerikPostProcessor(PostProcessor):
 
         if m == MotionType.ROUGH_CYCLE and b.rough_cycle:
             rc = b.rough_cycle
-            ctx.lines.append(f"; Rough contour ap={fmt_num(rc.depth_of_cut)} F={fmt_num(rc.feed)}")
-            for idx, (pr, pz) in enumerate(rc.profile_points):
-                g = "G0" if idx == 0 else "G1"
-                fword = f" F{fmt_num(rc.feed)}" if idx == 1 else ""
-                ctx.lines.append(f"{g} X{fmt_num(pr * diam_mult)} Z{fmt_num(pz)}{fword}")
+            pts = rc.profile_points
+            ctx.lines.append(f"; Rough turning passes ap={fmt_num(rc.depth_of_cut)} F={fmt_num(rc.feed)}")
+            if pts:
+                allow_r = rc.allowance_x / 2.0
+                allow_z = rc.allowance_z
+                offset_pts = [(round(pr + allow_r, 3), round(min(0.3, pz + allow_z), 3)) for pr, pz in pts]
+                z_start = round(ctx.modal_z if ctx.modal_z is not None else 1.0, 3)
+                z_min_lim = min(p[1] for p in offset_pts)
+                start_r = max(
+                    (ctx.modal_x / diam_mult) - 1.0 if ctx.modal_x is not None else 0.0,
+                    max(p[0] for p in offset_pts),
+                )
+                min_r = min(p[0] for p in offset_pts)
+                ap = max(rc.depth_of_cut, 0.2)
+                cur_r = start_r
+                first_pass = True
+                while cur_r > min_r + 0.05:
+                    next_r = max(min_r, round(cur_r - ap, 3))
+                    z_hit = z_min_lim
+                    for k in range(len(offset_pts) - 1):
+                        r0, z0 = offset_pts[k]
+                        r1, z1 = offset_pts[k + 1]
+                        if r0 >= next_r - 1e-6:
+                            z_hit = min(z_start, z0)
+                            break
+                        if r1 >= next_r - 1e-6:
+                            frac = 0.0 if abs(r1 - r0) < 1e-9 else (next_r - r0) / (r1 - r0)
+                            z_hit = min(z_start, z0 + frac * (z1 - z0))
+                            break
+                    if z_hit < z_start - 0.1:
+                        ctx.lines.append(f"G0 X{fmt_num(next_r * diam_mult)} Z{fmt_num(z_start)}")
+                        fword = f" F{fmt_num(rc.feed)}" if first_pass else ""
+                        ctx.lines.append(f"G1 Z{fmt_num(z_hit)}{fword}")
+                        ctx.lines.append(
+                            f"G1 X{fmt_num((cur_r + rc.retract * 0.5) * diam_mult)} Z{fmt_num(z_hit + rc.retract * 0.5)}"
+                        )
+                        ctx.lines.append(f"G0 Z{fmt_num(z_start)}")
+                        first_pass = False
+                    cur_r = next_r
+                p0 = offset_pts[0]
+                ctx.lines.append(f"G0 X{fmt_num(max(0.0, p0[0] - 0.5) * diam_mult)} Z{fmt_num(z_start)}")
+                for idx, (pr, pz) in enumerate(offset_pts):
+                    fword = f" F{fmt_num(rc.feed)}" if (first_pass and idx == 0) else ""
+                    ctx.lines.append(f"G1 X{fmt_num(pr * diam_mult)} Z{fmt_num(pz)}{fword}")
+                last_r, last_z = offset_pts[-1]
+                ctx.lines.append(f"G1 X{fmt_num((max(last_r, start_r) + 1.0) * diam_mult)} Z{fmt_num(last_z)}")
             ctx.reset_motion_modals()
             return
 
         if m == MotionType.THREAD_PASS and b.thread_cycle and b.thread_cycle.use_g76:
             tc = b.thread_cycle
+            nrc = max(4, int(round(tc.depth / max(tc.first_cut, 0.08))))
+            nid = max(1, int(tc.spring_passes))
+            app = round(min(2.0, max(1.0, abs(tc.z_start))), 2)
             ctx.lines.append(
-                f"CYCLE97({fmt_num(tc.pitch)},0,{fmt_num(tc.z_start)},{fmt_num(tc.z_end)},"
-                f"{fmt_num(tc.major_diameter)},{fmt_num(tc.major_diameter)},3,2,"
-                f"{fmt_num(tc.depth)},0.02,{int(tc.thread_angle_deg // 2)},0,6,1,3,1)"
+                f"CYCLE97({fmt_num(tc.pitch)},,{fmt_num(tc.z_start)},{fmt_num(tc.z_end)},"
+                f"{fmt_num(tc.major_diameter)},{fmt_num(tc.major_diameter)},{fmt_num(app)},2,"
+                f"{fmt_num(tc.depth)},0.02,{int(tc.thread_angle_deg // 2)},0,{nrc},{nid},3,1)"
             )
             ctx.reset_motion_modals()
             return

@@ -219,6 +219,8 @@ def generate_millturn_hex_toolpath(
 
     z_passes = _z_levels(z_top, z_bottom, z_step)
     rapid_feed = round(cond.feed_per_min * 10.0, 1)
+    # Safe Z-plunge radius strictly outside raw bar stock (never plunge straight into solid bar!)
+    safe_approach_r = round(max(stock_d / 2.0, final_apothem / math.cos(math.pi / sides)) + tool_r + 2.0, 3)
 
     first_cut = True
     for apoth in apothems:
@@ -230,13 +232,15 @@ def generate_millturn_hex_toolpath(
         verts.append(verts[0])
 
         p0 = verts[0]
+        entry_x = round(max(safe_approach_r, circum_r + 2.0), 3)
+        entry_y = 0.0
         if use_polar:
             # In G112/G12.1 polar mode: X is virtual Cartesian X, C is virtual Cartesian Y (mm)
             blocks.append(
                 ToolpathBlock(
                     motion=MotionType.LINEAR,
-                    x=p0[0],
-                    c=p0[1],
+                    x=entry_x,
+                    c=entry_y,
                     z=z_safe,
                     feed=rapid_feed,
                     live_tool=True,
@@ -246,10 +250,23 @@ def generate_millturn_hex_toolpath(
             )
             blocks.append(ToolpathBlock(motion=MotionType.LINEAR, z=z_approach, live_tool=True, is_polar_coords=True))
             for zl in z_passes:
+                # Plunge outside stock at plunge feed, then engage radially to p0
                 blocks.append(
                     ToolpathBlock(
                         motion=MotionType.LINEAR,
+                        x=entry_x,
+                        c=entry_y,
                         z=zl,
+                        feed=cond.plunge_feed_per_min,
+                        live_tool=True,
+                        is_polar_coords=True,
+                    )
+                )
+                blocks.append(
+                    ToolpathBlock(
+                        motion=MotionType.LINEAR,
+                        x=p0[0],
+                        c=p0[1],
                         feed=cond.feed_per_min,
                         live_tool=True,
                         is_polar_coords=True,
@@ -265,6 +282,15 @@ def generate_millturn_hex_toolpath(
                             is_polar_coords=True,
                         )
                     )
+                blocks.append(
+                    ToolpathBlock(
+                        motion=MotionType.LINEAR,
+                        x=entry_x,
+                        c=entry_y,
+                        live_tool=True,
+                        is_polar_coords=True,
+                    )
+                )
             blocks.append(
                 ToolpathBlock(
                     motion=MotionType.LINEAR,
@@ -275,27 +301,38 @@ def generate_millturn_hex_toolpath(
                 )
             )
         else:
-            blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=p0[0], y=p0[1], z=z_safe, live_tool=True))
+            blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=entry_x, y=entry_y, z=z_safe, live_tool=True))
             for zl in z_passes:
                 blocks.append(
                     ToolpathBlock(
                         motion=MotionType.LINEAR,
+                        x=entry_x,
+                        y=entry_y,
                         z=zl,
                         feed=cond.plunge_feed_per_min,
                         live_tool=True,
                         coolant=CoolantMode.FLOOD if first_cut else None,
                     )
                 )
-                for idx, (vx, vy) in enumerate(verts[1:]):
+                blocks.append(
+                    ToolpathBlock(
+                        motion=MotionType.LINEAR,
+                        x=p0[0],
+                        y=p0[1],
+                        feed=cond.feed_per_min,
+                        live_tool=True,
+                    )
+                )
+                for vx, vy in verts[1:]:
                     blocks.append(
                         ToolpathBlock(
                             motion=MotionType.LINEAR,
                             x=vx,
                             y=vy,
-                            feed=cond.feed_per_min if idx == 0 else None,
                             live_tool=True,
                         )
                     )
+                blocks.append(ToolpathBlock(motion=MotionType.LINEAR, x=entry_x, y=entry_y, live_tool=True))
             blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=z_safe, live_tool=True))
         first_cut = False
 

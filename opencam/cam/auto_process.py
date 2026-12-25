@@ -35,7 +35,7 @@ def _extract_setup_profile(
     pts: list[tuple[float, float]] = []
     for p in analysis.outer_profile:
         local_z = _to_local_z(p.z, origin_is_max_z, analysis.min_z, analysis.max_z)
-        if local_z >= z_limit_abs - 0.5:
+        if local_z >= z_limit_abs - 0.05:
             pts.append((round(p.radius, 3), local_z))
     pts.sort(key=lambda item: item[1], reverse=True)
     cleaned: list[list[float]] = []
@@ -86,9 +86,14 @@ def build_auto_project(
     tools = default_turnmill_tool_library()
     stock_d = analysis.recommended_stock_diameter
     stock_kind = StockKind.CYLINDER
+    cut_stock_r = round(stock_d / 2.0, 3)
     if hex_bar_stock and analysis.hex_features:
         stock_kind = StockKind.HEX_BAR
         stock_d = analysis.hex_features[0].across_flats
+        # Turning rapid/cutting envelopes must clear the circumscribed corner radius of the hex bar!
+        cut_stock_r = round(analysis.hex_features[0].circumscribed_diameter / 2.0, 3)
+
+    max_rpm = int(machine.spindle_max_rpm)
 
     L = analysis.total_length
     hex_f = analysis.hex_features[0] if analysis.hex_features else None
@@ -117,13 +122,14 @@ def build_auto_project(
 
     # ---- SETUP 1 ----
     u1_profile = _extract_setup_profile(analysis, origin_is_max_z=u1_at_max_z, z_limit_abs=z_u1_limit)
+    u1_bore_r = max((h.diameter / 2.0 for h in analysis.holes if h.is_axial), default=0.0)
     u1_ops: list[OperationSpec] = [
         OperationSpec(
             id="u1_op01_face",
             name="01 Facing Z0",
             kind=OperationKind.LATHE_FACE,
             tool_id="T03_OD_ROUGH",
-            params={"stock_radius": stock_d / 2.0, "z_start": 1.0, "z_target": 0.0, "step_z": 1.2},
+            params={"stock_radius": cut_stock_r, "z_start": 1.0, "z_target": 0.0, "step_z": 1.2, "max_rpm": max_rpm},
         ),
         OperationSpec(
             id="u1_op02_od_rough",
@@ -131,7 +137,7 @@ def build_auto_project(
             kind=OperationKind.LATHE_OD_ROUGH,
             tool_id="T03_OD_ROUGH",
             params={
-                "stock_radius": stock_d / 2.0,
+                "stock_radius": cut_stock_r,
                 "profile": u1_profile,
                 "depth_of_cut": 1.0,
                 "allowance_x": 0.3,
@@ -139,6 +145,7 @@ def build_auto_project(
                 "z_min_limit": z_u1_limit,
                 "use_g71": use_g71,
                 "no_plunge": True,
+                "max_rpm": max_rpm,
             },
         ),
         OperationSpec(
@@ -151,16 +158,25 @@ def build_auto_project(
                 "z_min_limit": z_u1_limit,
                 "use_tnrc": use_tnrc,
                 "no_plunge": True,
+                "face_start_radius": round(max(0.0, u1_bore_r), 3),
+                "max_rpm": max_rpm,
             },
         ),
     ]
 
     op_idx = 4
+    u1_groove_zones: list[tuple[float, float]] = []
     for g in analysis.grooves:
         ga = _to_local_z(g.z_start, u1_at_max_z, analysis.min_z, analysis.max_z)
         gb = _to_local_z(g.z_end, u1_at_max_z, analysis.min_z, analysis.max_z)
         g_hi, g_lo = max(ga, gb), min(ga, gb)
+        wz_s = g.wall_z_start if (g.wall_z_start is not None and 0.0 <= g.z_start - g.wall_z_start <= 2.5) else g.z_start
+        wz_e = g.wall_z_end if (g.wall_z_end is not None and 0.0 <= g.wall_z_end - g.z_end <= 2.5) else g.z_end
+        wza = _to_local_z(wz_s, u1_at_max_z, analysis.min_z, analysis.max_z)
+        wzb = _to_local_z(wz_e, u1_at_max_z, analysis.min_z, analysis.max_z)
+        w_hi, w_lo = max(wza, wzb), min(wza, wzb)
         if g_lo >= z_u1_limit - 1.5 and g_hi <= 0.5:
+            u1_groove_zones.append((w_hi, w_lo))
             u1_ops.append(
                 OperationSpec(
                     id=f"u1_op{op_idx:02d}_groove",
@@ -170,9 +186,12 @@ def build_auto_project(
                     params={
                         "z_start": g_hi,
                         "z_end": g_lo,
+                        "wall_z_hi": w_hi,
+                        "wall_z_lo": w_lo,
                         "outer_diameter": g.shoulder_diameter,
                         "bottom_diameter": g.bottom_diameter,
-                        "stock_radius": stock_d / 2.0,
+                        "stock_radius": cut_stock_r,
+                        "max_rpm": max_rpm,
                     },
                 )
             )
@@ -182,6 +201,11 @@ def build_auto_project(
         ta = _to_local_z(thread_f.z_start, u1_at_max_z, analysis.min_z, analysis.max_z)
         tb = _to_local_z(thread_f.z_end, u1_at_max_z, analysis.min_z, analysis.max_z)
         th_z_end = min(ta, tb)
+        # Extend thread runout 0.4mm into adjacent relief groove when present (matches shop practice)
+        for gw_hi, gw_lo in u1_groove_zones:
+            if abs(gw_hi - th_z_end) <= 1.6 and gw_lo < th_z_end - 0.5:
+                th_z_end = round(max(gw_lo + 0.5, th_z_end - 0.4), 3)
+                break
         u1_ops.append(
             OperationSpec(
                 id=f"u1_op{op_idx:02d}_thread",
@@ -262,13 +286,14 @@ def build_auto_project(
     need_setup2 = hex_f is not None or len(analysis.cylinders) >= 3
     if need_setup2:
         u2_profile = _extract_setup_profile(analysis, origin_is_max_z=u2_at_max_z, z_limit_abs=z_u2_limit)
+        u2_bore_r = min((h.diameter / 2.0 for h in analysis.holes if h.is_axial), default=0.0)
         u2_ops: list[OperationSpec] = [
             OperationSpec(
                 id="u2_op01_face",
                 name=f"01 Facing to Total Length L={L:g}",
                 kind=OperationKind.LATHE_FACE,
                 tool_id="T03_OD_ROUGH",
-                params={"stock_radius": stock_d / 2.0, "z_start": 1.0, "z_target": 0.0, "step_z": 1.2},
+                params={"stock_radius": cut_stock_r, "z_start": 1.0, "z_target": 0.0, "step_z": 1.2, "max_rpm": max_rpm},
             ),
             OperationSpec(
                 id="u2_op02_od_rough",
@@ -276,7 +301,7 @@ def build_auto_project(
                 kind=OperationKind.LATHE_OD_ROUGH,
                 tool_id="T03_OD_ROUGH",
                 params={
-                    "stock_radius": stock_d / 2.0,
+                    "stock_radius": cut_stock_r,
                     "profile": u2_profile,
                     "depth_of_cut": 1.0,
                     "allowance_x": 0.3,
@@ -284,6 +309,7 @@ def build_auto_project(
                     "z_min_limit": z_u2_limit,
                     "use_g71": use_g71,
                     "no_plunge": True,
+                    "max_rpm": max_rpm,
                 },
             ),
             OperationSpec(
@@ -296,6 +322,8 @@ def build_auto_project(
                     "z_min_limit": z_u2_limit,
                     "use_tnrc": use_tnrc,
                     "no_plunge": True,
+                    "face_start_radius": round(max(0.0, u2_bore_r), 3),
+                    "max_rpm": max_rpm,
                 },
             ),
         ]
@@ -304,6 +332,11 @@ def build_auto_project(
             ga = _to_local_z(g.z_start, u2_at_max_z, analysis.min_z, analysis.max_z)
             gb = _to_local_z(g.z_end, u2_at_max_z, analysis.min_z, analysis.max_z)
             g_hi, g_lo = max(ga, gb), min(ga, gb)
+            wz_s = g.wall_z_start if (g.wall_z_start is not None and 0.0 <= g.z_start - g.wall_z_start <= 2.5) else g.z_start
+            wz_e = g.wall_z_end if (g.wall_z_end is not None and 0.0 <= g.wall_z_end - g.z_end <= 2.5) else g.z_end
+            wza = _to_local_z(wz_s, u2_at_max_z, analysis.min_z, analysis.max_z)
+            wzb = _to_local_z(wz_e, u2_at_max_z, analysis.min_z, analysis.max_z)
+            w_hi, w_lo = max(wza, wzb), min(wza, wzb)
             if g_lo >= z_u2_limit - 1.0 and g_hi > z_hex_u2_top + 1.0:
                 u2_ops.append(
                     OperationSpec(
@@ -314,9 +347,12 @@ def build_auto_project(
                         params={
                             "z_start": g_hi,
                             "z_end": g_lo,
+                            "wall_z_hi": w_hi,
+                            "wall_z_lo": w_lo,
                             "outer_diameter": g.shoulder_diameter,
                             "bottom_diameter": g.bottom_diameter,
-                            "stock_radius": stock_d / 2.0,
+                            "stock_radius": cut_stock_r,
+                            "max_rpm": max_rpm,
                         },
                     )
                 )
@@ -332,7 +368,7 @@ def build_auto_project(
                     params={
                         "sides": hex_f.sides,
                         "across_flats": hex_f.across_flats,
-                        "stock_diameter": stock_d,
+                        "stock_diameter": round(cut_stock_r * 2.0, 3),
                         "z_top": z_hex_u2_top,
                         "z_bottom": z_hex_u2_bot,
                         "z_step": 3.0,
@@ -351,9 +387,9 @@ def build_auto_project(
                     tool_id="T06_ENGRAVE_03",
                     params={
                         "text": engraving_text,
-                        "char_height": 2.8,
+                        "char_height": 2.4,
                         "center_x": 0.0,
-                        "center_y": round((hex_f.across_flats / 2.0) * 0.72, 2) if hex_f else 10.0,
+                        "center_y": round((hex_f.across_flats / 2.0) * 0.68, 2) if hex_f else 10.0,
                         "z_surface": z_hex_u2_top,
                         "depth": 0.25,
                         "use_polar": machine.supports_polar_interpolation,

@@ -63,6 +63,12 @@ def verify_gcode(
     arcs_count = 0
     xs: list[float] = []
     zs: list[float] = []
+    is_sinumerik = dialect.lower() == "sinumerik"
+    is_lathe_dialect = (machine is None) or (machine.diameter_programming)
+    diamon_active = False
+    plane_g = 18 if is_lathe_dialect else 17
+    drill_cycle_open = False
+    in_transmit = False
 
     for idx, raw in enumerate(lines, start=1):
         if raw.startswith(";") or raw.startswith("%"):
@@ -75,8 +81,13 @@ def verify_gcode(
         if "NAN" in code.upper() or "INF" in code.upper():
             issues.append(GCodeIssue(severity="error", line=idx, code="NAN_VALUE", message="NaN/Inf detected in NC block"))
 
+        if "DIAMON" in code:
+            diamon_active = True
+        if "DIAMOF" in code:
+            diamon_active = False
         if "TRANSMIT" in code:
             polar_depth += 1
+            in_transmit = True
             cycles.add("TRANSMIT")
         if "TRAORI" in code:
             rtcp_active = True
@@ -86,6 +97,7 @@ def verify_gcode(
                 rtcp_active = False
             else:
                 polar_depth -= 1
+                in_transmit = False
         if "CYCLE800()" in raw:
             tilted_active = False
         elif "CYCLE800(" in raw:
@@ -110,6 +122,42 @@ def verify_gcode(
                 hsm_active = False
         if "CYCLE83" in code:
             cycles.add("CYCLE83")
+            if re.search(r"\bF[+-]?\d", code):
+                issues.append(
+                    GCodeIssue(
+                        severity="error",
+                        line=idx,
+                        code="CYCLE83_INLINE_FEED",
+                        message="Sinumerik CYCLE83 cannot have F word on the same line",
+                    )
+                )
+            if plane_g != 17:
+                issues.append(
+                    GCodeIssue(
+                        severity="error",
+                        line=idx,
+                        code="CYCLE83_WRONG_PLANE",
+                        message=f"Sinumerik CYCLE83 requires G17 plane (active G{plane_g})",
+                    )
+                )
+            c83_m = re.search(r"CYCLE83\(([^)]*)\)", raw)
+            if c83_m:
+                args = [a.strip() for a in c83_m.group(1).split(",")]
+                if len(args) >= 6 and args[3] and args[5]:
+                    try:
+                        dp_v = float(args[3])
+                        fdep_v = float(args[5])
+                        if dp_v < 0.0 and fdep_v > 0.0:
+                            issues.append(
+                                GCodeIssue(
+                                    severity="error",
+                                    line=idx,
+                                    code="CYCLE83_POSITIVE_FDEP",
+                                    message=f"Sinumerik CYCLE83 FDEP={fdep_v} must be negative when DP={dp_v}",
+                                )
+                            )
+                    except ValueError:
+                        pass
         if "CYCLE84" in code:
             cycles.add("CYCLE84")
         if "CYCLE97" in code:
@@ -129,10 +177,35 @@ def verify_gcode(
         is_supa = "SUPA" in code or "G28" in code or "G53" in code
         if is_supa:
             has_safe_retract = True
+            if "G53" in code and is_lathe_dialect and re.search(r"\bX[+-]?\d", code) and re.search(r"\bZ[+-]?\d", code):
+                issues.append(
+                    GCodeIssue(
+                        severity="error",
+                        line=idx,
+                        code="G53_DOGLEG_RETRACT",
+                        message="Simultaneous X and Z in lathe G53 retract (dogleg hazard); retract X and Z separately",
+                    )
+                )
+
+        if in_transmit and diamon_active and re.search(r"\bX[+-]?\d", code) and not is_supa:
+            issues.append(
+                GCodeIssue(
+                    severity="error",
+                    line=idx,
+                    code="TRANSMIT_WITHOUT_DIAMOF",
+                    message="Sinumerik TRANSMIT motion with DIAMON active halves radial X (emit DIAMOF after TRANSMIT)",
+                )
+            )
 
         for letter, val_str in _WORD_RE.findall(code):
             val = float(val_str)
             if letter == "G":
+                if abs(val - 17.0) < 1e-3:
+                    plane_g = 17
+                elif abs(val - 18.0) < 1e-3:
+                    plane_g = 18
+                elif abs(val - 19.0) < 1e-3:
+                    plane_g = 19
                 if abs(val - 2.0) < 1e-3 or abs(val - 3.0) < 1e-3:
                     arcs_count += 1
                 if abs(val - 41.0) < 1e-3 or abs(val - 42.0) < 1e-3:
@@ -159,7 +232,16 @@ def verify_gcode(
                     tilted_active = False
                 elif abs(val - 114.1) < 1e-3:
                     cycles.add("G114.1")
-                elif val in {32.0, 33.0, 70.0, 71.0, 74.0, 76.0, 81.0, 83.0, 84.0}:
+                elif abs(val - 80.0) < 1e-3:
+                    drill_cycle_open = False
+                elif val in {81.0, 83.0, 84.0, 74.0}:
+                    drill_cycle_open = True
+                    cycles.add(f"G{int(val)}")
+                elif val == 71.0:
+                    # On Sinumerik 840D, G71 means metric units (mm), NOT a rough turning cycle!
+                    if not is_sinumerik:
+                        cycles.add("G71")
+                elif val in {32.0, 33.0, 70.0, 76.0}:
                     cycles.add(f"G{int(val)}")
             elif letter == "M":
                 mi = int(round(val))
@@ -203,6 +285,8 @@ def verify_gcode(
         issues.append(GCodeIssue(severity="error", line=len(lines), code="HSM_SMOOTHING_UNBALANCED", message="HSM smoothing G05.1/G187/CYCLE832 not cancelled before M30"))
     if tnrc_active:
         issues.append(GCodeIssue(severity="error", line=len(lines), code="TNRC_UNBALANCED", message="Tool nose/cutter radius compensation G41/G42 not cancelled with G40 before M30"))
+    if drill_cycle_open and not is_sinumerik:
+        issues.append(GCodeIssue(severity="error", line=len(lines), code="DRILL_CYCLE_NO_G80", message="Canned drilling/tapping cycle G81/G83/G84 not cancelled with G80"))
     if coolant_on:
         issues.append(GCodeIssue(severity="warning", line=len(lines), code="COOLANT_LEFT_ON", message="Coolant M08 not closed with M09"))
     if dialect in {"haas", "fanuc"} and (not lines or lines[0] != "%" or lines[-1] != "%"):

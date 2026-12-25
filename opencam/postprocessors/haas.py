@@ -105,9 +105,11 @@ class HaasPostProcessor(PostProcessor):
                 ctx.lines.append("G90")
         else:
             if cfg.retract_mode == "G53":
-                ctx.lines.append("G53 G00 X0. Z0.")
+                ctx.lines.append("G53 G00 X0.")
+                ctx.lines.append("G53 G00 Z0.")
             else:
-                ctx.lines.append("G28 U0. W0.")
+                ctx.lines.append("G28 U0.")
+                ctx.lines.append("G28 W0.")
         for ftr in cfg.program_footer_lines:
             ctx.lines.append(ftr)
         ctx.lines.append("M30")
@@ -150,6 +152,14 @@ class HaasPostProcessor(PostProcessor):
                     ctx.lines.append(f"({sanitize_comment(b.comment)})")
                 ctx.lines.append(f"G90 {ctx.wcs_code}")
             else:
+                if ctx.config.retract_mode == "G53":
+                    ctx.lines.append("G53 G00 X0.")
+                    ctx.lines.append("G53 G00 Z0.")
+                else:
+                    ctx.lines.append("G28 U0.")
+                    ctx.lines.append("G28 W0.")
+                if not is_first_tool and ctx.config.emit_optional_stop_m01:
+                    ctx.lines.append("M01")
                 ctx.lines.append(f"T{tnum}{toff:02d}")
                 if b.feed_mode:
                     ctx.lines.append(b.feed_mode)
@@ -159,9 +169,6 @@ class HaasPostProcessor(PostProcessor):
                     ctx.c_axis_engaged = True
                 if b.comment:
                     ctx.lines.append(f"({sanitize_comment(b.comment)})")
-                ctx.lines.append("G53 G00 X0. Z0." if ctx.config.retract_mode == "G53" else "G28 U0. W0.")
-                if not is_first_tool and ctx.config.emit_optional_stop_m01:
-                    ctx.lines.append("M01")
             ctx.reset_motion_modals()
             return
 
@@ -285,8 +292,7 @@ class HaasPostProcessor(PostProcessor):
                 parts.append("M08")
                 ctx.coolant_on = True
             ctx.lines.append(" ".join(parts))
-            if is_mill:
-                ctx.lines.append("G80")
+            ctx.lines.append("G80")
             ctx.reset_motion_modals()
             return
 
@@ -318,9 +324,16 @@ class HaasPostProcessor(PostProcessor):
             ctx.lines.append(
                 f"G71 P100 Q200 U{fmt_num(rc.allowance_x)} W{fmt_num(rc.allowance_z)} F{fmt_num(rc.feed)}"
             )
-            for idx, (pr, pz) in enumerate(rc.profile_points):
-                prefix = "N100 G00 " if idx == 0 else ("N200 G01 " if idx == len(rc.profile_points) - 1 else "G01 ")
-                ctx.lines.append(f"{prefix}X{fmt_num(pr * diam_mult)} Z{fmt_num(pz)}")
+            pts = rc.profile_points
+            for idx, (pr, pz) in enumerate(pts):
+                if idx == 0:
+                    # Type I G71: N100 moves X only (no Z) to prevent Type II alarm 602/603
+                    ctx.lines.append(f"N100 G00 X{fmt_num(pr * diam_mult)}")
+                    ctx.lines.append(f"G01 Z{fmt_num(pz)}")
+                elif idx == len(pts) - 1:
+                    ctx.lines.append(f"N200 G01 X{fmt_num(pr * diam_mult)} Z{fmt_num(pz)}")
+                else:
+                    ctx.lines.append(f"G01 X{fmt_num(pr * diam_mult)} Z{fmt_num(pz)}")
             ctx.reset_motion_modals()
             return
 
@@ -361,8 +374,8 @@ class HaasPostProcessor(PostProcessor):
         elif b.comp_mode == "off":
             words.append("G40")
 
-        # Coordinate scaling: diameter mode for standard lathe X, or 2*X in HAAS G112 polar mode
-        x_scale = diam_mult if not is_mill else 1.0
+        # HAAS G112 polar mode uses radial (1x) X coordinates; standard lathe turning uses diameter (2x)
+        x_scale = 1.0 if (is_mill or ctx.polar_active) else diam_mult
         if b.x is not None:
             xv = round(b.x * x_scale, 3)
             if ctx.modal_x is None or abs(xv - ctx.modal_x) > 1e-4:
