@@ -3,13 +3,17 @@
 //! Provides both a pure Rust library API (for CLI/Tauri/WASM) and optional PyO3 Python bindings
 //! (`--features python`) for high-speed 3D Dexel material removal, collision detection, and G-code verification.
 
+pub mod bvh;
 pub mod dexel;
 pub mod gcode;
+pub mod voxel_ipw;
 #[cfg(any(target_arch = "wasm32", feature = "wasm"))]
 pub mod wasm;
 
+pub use bvh::{CapsuleHit, TriangleBvh};
 pub use dexel::{CollisionEvent, LatheDexelStock, MeshData, MillDexelStock};
 pub use gcode::{parse_and_verify_gcode, FastGCodeStats};
+pub use voxel_ipw::{compute_mesh_deviation_map, DeviationMapReport, ToolSweep5Axis, VoxelIpwStock};
 
 /// Serialize fast G-code verification stats to JSON (used by Tauri/WASM/Python callers).
 pub fn verify_gcode_json(gcode: &str, dialect: &str) -> String {
@@ -247,6 +251,153 @@ mod py_bindings {
         }
     }
 
+    #[pyclass(name = "VoxelIpwStock")]
+    pub struct PyVoxelIpwStock {
+        inner: VoxelIpwStock,
+    }
+
+    #[pymethods]
+    impl PyVoxelIpwStock {
+        #[staticmethod]
+        #[allow(clippy::too_many_arguments)]
+        #[pyo3(signature = (x_min, x_max, y_min, y_max, z_min, z_max, nx=64, ny=64, nz=48))]
+        fn new_box(
+            x_min: f64,
+            x_max: f64,
+            y_min: f64,
+            y_max: f64,
+            z_min: f64,
+            z_max: f64,
+            nx: usize,
+            ny: usize,
+            nz: usize,
+        ) -> Self {
+            Self {
+                inner: VoxelIpwStock::new_box(x_min, x_max, y_min, y_max, z_min, z_max, nx, ny, nz),
+            }
+        }
+
+        #[staticmethod]
+        #[pyo3(signature = (z_min, z_max, stock_radius, nx=56, ny=56, nz=72))]
+        fn new_cylinder(
+            z_min: f64,
+            z_max: f64,
+            stock_radius: f64,
+            nx: usize,
+            ny: usize,
+            nz: usize,
+        ) -> Self {
+            Self {
+                inner: VoxelIpwStock::new_cylinder(z_min, z_max, stock_radius, nx, ny, nz),
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        #[pyo3(signature = (p0, axis0, p1, axis1, tool_radius, flute_length=30.0, is_ball=false, is_rapid=false, op_id="", block_index=0))]
+        fn apply_5axis_sweep(
+            &mut self,
+            p0: (f64, f64, f64),
+            axis0: (f64, f64, f64),
+            p1: (f64, f64, f64),
+            axis1: (f64, f64, f64),
+            tool_radius: f64,
+            flute_length: f64,
+            is_ball: bool,
+            is_rapid: bool,
+            op_id: &str,
+            block_index: usize,
+        ) {
+            self.inner.apply_5axis_sweep(
+                ToolSweep5Axis {
+                    p0: [p0.0, p0.1, p0.2],
+                    axis0: [axis0.0, axis0.1, axis0.2],
+                    p1: [p1.0, p1.1, p1.2],
+                    axis1: [axis1.0, axis1.1, axis1.2],
+                    tool_radius,
+                    flute_length,
+                    is_ball,
+                    is_rapid,
+                },
+                op_id,
+                block_index,
+            );
+        }
+
+        fn flip_for_setup2(&mut self) {
+            self.inner.flip_for_setup2();
+        }
+
+        fn initial_volume_mm3(&self) -> f64 {
+            self.inner.initial_volume_mm3
+        }
+
+        fn removed_volume_mm3(&self) -> f64 {
+            self.inner.removed_volume_mm3
+        }
+
+        fn current_volume_mm3(&self) -> f64 {
+            self.inner.current_volume_mm3()
+        }
+
+        fn collisions_json(&self) -> String {
+            serde_json::to_string(&self.inner.collisions).unwrap_or_else(|_| "[]".into())
+        }
+
+        fn to_mesh(&self) -> (Vec<f32>, Vec<u32>) {
+            let m = self.inner.to_mesh_arrays();
+            (m.vertices, m.indices)
+        }
+
+        #[pyo3(signature = (part_vertices, tolerance_mm=0.05))]
+        fn compute_deviation_json(&self, part_vertices: Vec<f32>, tolerance_mm: f64) -> String {
+            let rep = self.inner.compute_deviation_map(&part_vertices, tolerance_mm);
+            serde_json::to_string(&rep).unwrap_or_else(|_| "{}".into())
+        }
+    }
+
+    #[pyclass(name = "TriangleBvh")]
+    pub struct PyTriangleBvh {
+        inner: TriangleBvh,
+    }
+
+    #[pymethods]
+    impl PyTriangleBvh {
+        #[new]
+        fn new(vertices: Vec<f32>, indices: Vec<u32>) -> Self {
+            Self {
+                inner: TriangleBvh::build(&vertices, &indices),
+            }
+        }
+
+        fn triangle_count(&self) -> usize {
+            self.inner.triangle_count()
+        }
+
+        fn check_capsule_json(&self, p0: (f64, f64, f64), p1: (f64, f64, f64), radius: f64) -> String {
+            let hit = self
+                .inner
+                .check_capsule_collision([p0.0, p0.1, p0.2], [p1.0, p1.1, p1.2], radius);
+            serde_json::to_string(&hit).unwrap_or_else(|_| "{}".into())
+        }
+
+        fn check_aabb(&self, bmin: (f64, f64, f64), bmax: (f64, f64, f64)) -> bool {
+            self.inner
+                .check_aabb_collision([bmin.0, bmin.1, bmin.2], [bmax.0, bmax.1, bmax.2])
+        }
+    }
+
+    #[pyfunction]
+    #[pyo3(signature = (stock_vertices, stock_indices, part_vertices, tolerance_mm=0.05))]
+    fn compute_mesh_deviation_json(
+        stock_vertices: Vec<f32>,
+        stock_indices: Vec<u32>,
+        part_vertices: Vec<f32>,
+        tolerance_mm: f64,
+    ) -> String {
+        let rep = compute_mesh_deviation_map(&stock_vertices, &stock_indices, &part_vertices, tolerance_mm);
+        serde_json::to_string(&rep).unwrap_or_else(|_| "{}".into())
+    }
+
     #[pyfunction]
     #[pyo3(signature = (gcode, dialect="haas"))]
     fn verify_gcode_fast(gcode: &str, dialect: &str) -> String {
@@ -258,7 +409,10 @@ mod py_bindings {
     fn opencam_sim(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_class::<PyLatheDexelStock>()?;
         m.add_class::<PyMillDexelStock>()?;
+        m.add_class::<PyVoxelIpwStock>()?;
+        m.add_class::<PyTriangleBvh>()?;
         m.add_function(wrap_pyfunction!(verify_gcode_fast, m)?)?;
+        m.add_function(wrap_pyfunction!(compute_mesh_deviation_json, m)?)?;
         Ok(())
     }
 }
@@ -316,5 +470,69 @@ mod tests {
         assert!(stats.polar_balanced);
         assert!(stats.coolant_balanced);
         assert_eq!(stats.tool_changes, 1);
+    }
+
+    #[test]
+    fn test_voxel_ipw_5axis_undercut_and_deviation_map() {
+        let mut ipw = VoxelIpwStock::new_box(-25.0, 25.0, -25.0, 25.0, 0.0, 30.0, 44, 44, 34);
+        assert!(ipw.initial_volume_mm3 > 70_000.0);
+
+        // True 90-degree horizontal side undercut slot into the +X wall at X=14, Z=12 (impossible in 2.5D Z-heightmap!)
+        ipw.apply_5axis_sweep(
+            ToolSweep5Axis {
+                p0: [14.0, -12.0, 12.0],
+                axis0: [1.0, 0.0, 0.0],
+                p1: [14.0, 12.0, 12.0],
+                axis1: [1.0, 0.0, 0.0],
+                tool_radius: 4.0,
+                flute_length: 20.0,
+                is_ball: true,
+                is_rapid: false,
+            },
+            "op_undercut",
+            1,
+        );
+        // Material above undercut (Z=24, X=20) must remain solid (<0), while undercut cavity (Z=12, X=18) is cut (>0)!
+        assert!(ipw.sample_sdf([20.0, 0.0, 24.0]) < -0.5, "Roof above undercut should stay solid");
+        assert!(ipw.sample_sdf([18.0, 0.0, 12.0]) > 0.5, "Undercut cavity should be carved out");
+        assert!(ipw.removed_volume_mm3 > 1_000.0);
+
+        let mesh = ipw.to_mesh_arrays();
+        assert!(mesh.vertices.len() > 3_000);
+        assert!(mesh.indices.len() > 3_000);
+
+        // Deviation map test: point at undercut cavity is gouged (>0 sdf), point on untouched face is in-tol, point deep inside is rest
+        let test_pts: Vec<f32> = vec![
+            18.0, 0.0, 12.0, // carved cavity -> gouge
+            0.0, 0.0, 30.0,  // untouched top surface -> in tolerance
+            0.0, 0.0, 15.0,  // deep inside stock -> rest stock
+        ];
+        let dev = ipw.compute_deviation_map(&test_pts, 0.25);
+        assert_eq!(dev.vertex_count, 3);
+        assert_eq!(dev.gouge_count, 1);
+        assert_eq!(dev.in_tolerance_count, 1);
+        assert_eq!(dev.rest_count, 1);
+        assert_eq!(dev.vertex_colors.len(), 9);
+    }
+
+    #[test]
+    fn test_bvh_capsule_and_aabb_collision() {
+        let ipw = VoxelIpwStock::new_box(-20.0, 20.0, -20.0, 20.0, 0.0, 25.0, 28, 28, 24);
+        let mesh = ipw.to_mesh_arrays();
+        let bvh = TriangleBvh::build(&mesh.vertices, &mesh.indices);
+        assert!(bvh.triangle_count() > 500);
+
+        // Capsule passing cleanly above Z=25 (at Z=40, R=5) -> no hit
+        let miss = bvh.check_capsule_collision([-30.0, 0.0, 40.0], [30.0, 0.0, 40.0], 5.0);
+        assert!(!miss.hit);
+
+        // Capsule grazing/penetrating the box top at Z=27 with R=5 -> hit!
+        let hit = bvh.check_capsule_collision([0.0, 0.0, 27.0], [0.0, 0.0, 50.0], 5.0);
+        assert!(hit.hit);
+        assert!(hit.penetration_mm > 1.5);
+
+        // AABB check
+        assert!(!bvh.check_aabb_collision([40.0, 40.0, 40.0], [60.0, 60.0, 60.0]));
+        assert!(bvh.check_aabb_collision([-5.0, -5.0, 20.0], [5.0, 5.0, 35.0]));
     }
 }
