@@ -162,6 +162,34 @@ class DetectedEngraving(BaseModel):
     polylines_3d: list[list[tuple[float, float, float]]] = Field(default_factory=list)
 
 
+class DetectedTiltedHole(BaseModel):
+    """Angled hole (15..75 deg to Z axis) on a rotational body for live B-axis turn-mill drilling."""
+
+    diameter: float
+    x: float
+    y: float
+    z: float
+    axis: tuple[float, float, float]
+    tilt_angle_deg: float
+    depth: float
+    c_angle_deg: float = 0.0
+
+
+class DetectedTiltedPlane(BaseModel):
+    """Angled flat or planar pocket (15..75 deg to Z axis) on a rotational body for live B-axis milling."""
+
+    origin: tuple[float, float, float]
+    normal: tuple[float, float, float]
+    tilt_angle_deg: float
+    c_angle_deg: float = 0.0
+    width: float
+    length: float
+    area: float
+    is_pocket: bool = False
+    depth: float = 1.5
+    contour_2d: list[tuple[float, float]] = Field(default_factory=list)
+
+
 class PartAnalysis(BaseModel):
     """Structured Automatic Feature Recognition report for a 3D part."""
 
@@ -184,6 +212,8 @@ class PartAnalysis(BaseModel):
     threads: list[DetectedThread] = Field(default_factory=list)
     hex_features: list[DetectedHex] = Field(default_factory=list)
     holes: list[DetectedHole] = Field(default_factory=list)
+    tilted_holes: list[DetectedTiltedHole] = Field(default_factory=list)
+    tilted_planes: list[DetectedTiltedPlane] = Field(default_factory=list)
     chamfers: list[DetectedChamfer] = Field(default_factory=list)
     engravings: list[DetectedEngraving] = Field(default_factory=list)
     outer_profile: list[ProfilePoint] = Field(default_factory=list)
@@ -1416,6 +1446,258 @@ def _detect_grooves_and_threads(
     return grooves, threads
 
 
+def _detect_tilted_baxis_features(
+    shape: Any,
+    max_outer_radius: float = 0.0,
+    min_tilt_deg: float = 15.0,
+    max_tilt_deg: float = 75.0,
+) -> tuple[list[DetectedTiltedHole], list[DetectedTiltedPlane]]:
+    """Detect angled holes and angled flat pockets/flats (15..75 deg to Z) directly on OpenCASCADE B-Rep faces."""
+    if not HAS_OCP or shape is None:
+        return [], []
+
+    _as_face = getattr(TopoDS, "Face_s", None) or TopoDS.Face
+    _as_wire = getattr(TopoDS, "Wire_s", None) or TopoDS.Wire
+
+    raw_holes: list[dict[str, Any]] = []
+    raw_planes: list[dict[str, Any]] = []
+
+    explorer = TopExp_Explorer(shape, TopAbs_FACE)
+    while explorer.More():
+        face = _as_face(explorer.Current())
+        surf = BRepAdaptor_Surface(face, True)
+        stype = surf.GetType()
+
+        props = GProp_GProps()
+        BRepGProp.SurfaceProperties_s(face, props)
+        area = float(props.Mass())
+        if area < 0.25:
+            explorer.Next()
+            continue
+
+        u0, u1 = float(surf.FirstUParameter()), float(surf.LastUParameter())
+        v0, v1 = float(surf.FirstVParameter()), float(surf.LastVParameter())
+        u_mid = 0.5 * (u0 + u1)
+        v_mid = 0.5 * (v0 + v1)
+        is_rev = face.Orientation() == TopAbs_REVERSED
+
+        if stype == GeomAbs_Cylinder:
+            cyl = surf.Cylinder()
+            ax = cyl.Axis()
+            d_dir = ax.Direction()
+            loc = ax.Location()
+            ax_vec = np.array([float(d_dir.X()), float(d_dir.Y()), float(d_dir.Z())], dtype=np.float64)
+            ax_norm = float(np.linalg.norm(ax_vec))
+            if ax_norm < 1e-9:
+                explorer.Next()
+                continue
+            ax_vec /= ax_norm
+            tilt_deg = math.degrees(math.acos(max(0.0, min(1.0, abs(float(ax_vec[2]))))))
+            if min_tilt_deg <= tilt_deg <= max_tilt_deg:
+                r = float(cyl.Radius())
+                if r >= 0.5:
+                    p_mid = surf.Value(u_mid, v_mid)
+                    p_u = surf.DN(u_mid, v_mid, 1, 0)
+                    p_v = surf.DN(u_mid, v_mid, 0, 1)
+                    n_vec = np.cross([p_u.X(), p_u.Y(), p_u.Z()], [p_v.X(), p_v.Y(), p_v.Z()])
+                    if is_rev:
+                        n_vec = -n_vec
+                    loc_v = np.array([float(loc.X()), float(loc.Y()), float(loc.Z())], dtype=np.float64)
+                    diff = np.array([p_mid.X(), p_mid.Y(), p_mid.Z()], dtype=np.float64) - loc_v
+                    radial = diff - float(np.dot(diff, ax_vec)) * ax_vec
+                    is_internal = float(np.dot(n_vec, radial)) < 0.0
+                    if is_internal:
+                        # Sample boundary wire vertices to capture exact axial span (angled entry ellipse!)
+                        s_vals: list[float] = []
+                        w_exp = TopExp_Explorer(face, TopAbs_WIRE)
+                        while w_exp.More():
+                            pts3 = _sample_wire_polyline_3d(_as_wire(w_exp.Current()), face, deflection=0.08)
+                            for px, py, pz in pts3:
+                                s_vals.append(float(np.dot(np.array([px, py, pz]) - loc_v, ax_vec)))
+                            w_exp.Next()
+                        if not s_vals:
+                            p_a = surf.Value(u_mid, v0)
+                            p_b = surf.Value(u_mid, v1)
+                            s_vals = [
+                                float(np.dot(np.array([p_a.X(), p_a.Y(), p_a.Z()]) - loc_v, ax_vec)),
+                                float(np.dot(np.array([p_b.X(), p_b.Y(), p_b.Z()]) - loc_v, ax_vec)),
+                            ]
+                        s_lo, s_hi = min(s_vals), max(s_vals)
+                        if s_hi - s_lo >= 0.8:
+                            raw_holes.append(
+                                {
+                                    "radius": r,
+                                    "loc": loc_v,
+                                    "axis": ax_vec,
+                                    "s_lo": s_lo,
+                                    "s_hi": s_hi,
+                                }
+                            )
+
+        elif stype == GeomAbs_Plane and area >= 4.0:
+            p_u = surf.DN(u_mid, v_mid, 1, 0)
+            p_v = surf.DN(u_mid, v_mid, 0, 1)
+            n_vec = np.cross([p_u.X(), p_u.Y(), p_u.Z()], [p_v.X(), p_v.Y(), p_v.Z()])
+            n_len = float(np.linalg.norm(n_vec))
+            if n_len < 1e-9:
+                pln = surf.Plane()
+                nd = pln.Axis().Direction()
+                n_vec = np.array([nd.X(), nd.Y(), nd.Z()], dtype=np.float64)
+                n_len = float(np.linalg.norm(n_vec)) or 1.0
+            n_vec = n_vec / n_len
+            if is_rev:
+                n_vec = -n_vec
+            tilt_deg = math.degrees(math.acos(max(0.0, min(1.0, abs(float(n_vec[2]))))))
+            if min_tilt_deg <= tilt_deg <= max_tilt_deg:
+                cm = props.CentreOfMass()
+                origin_v = np.array([float(cm.X()), float(cm.Y()), float(cm.Z())], dtype=np.float64)
+                # Build deterministic orthonormal basis (u_ax, v_ax, n_vec) matching tilted_plane_basis
+                ref = np.array([0.0, 0.0, 1.0]) if abs(float(n_vec[2])) < 0.9 else np.array([1.0, 0.0, 0.0])
+                u_ax = np.cross(ref, n_vec)
+                u_ax = u_ax / (float(np.linalg.norm(u_ax)) or 1.0)
+                v_ax = np.cross(n_vec, u_ax)
+
+                wire_count = 0
+                outer_pts_3d: list[tuple[float, float, float]] = []
+                w_exp = TopExp_Explorer(face, TopAbs_WIRE)
+                while w_exp.More():
+                    wire_count += 1
+                    pts3 = _sample_wire_polyline_3d(_as_wire(w_exp.Current()), face, deflection=0.05)
+                    if len(pts3) > len(outer_pts_3d):
+                        outer_pts_3d = pts3
+                    w_exp.Next()
+
+                if len(outer_pts_3d) >= 3:
+                    contour_2d: list[tuple[float, float]] = []
+                    us: list[float] = []
+                    vs: list[float] = []
+                    for px, py, pz in outer_pts_3d:
+                        rel = np.array([px, py, pz], dtype=np.float64) - origin_v
+                        lu = float(np.dot(rel, u_ax))
+                        lv = float(np.dot(rel, v_ax))
+                        us.append(lu)
+                        vs.append(lv)
+                        contour_2d.append((round(lu, 3), round(lv, 3)))
+                    width = round(max(us) - min(us), 3)
+                    length = round(max(vs) - min(vs), 3)
+                    if width >= 2.0 and length >= 2.0:
+                        r_n = math.hypot(float(n_vec[0]), float(n_vec[1]))
+                        dist_orig = float(origin_v[0] * n_vec[0] + origin_v[1] * n_vec[1])
+                        r_orig = math.hypot(float(origin_v[0]), float(origin_v[1]))
+                        if max_outer_radius > 0.0 and r_n > 0.05:
+                            est_depth = max(1.0, min(10.0, max_outer_radius * r_n - dist_orig))
+                        else:
+                            est_depth = 2.0
+                        is_pocket = wire_count > 1 or (max_outer_radius > 0.0 and (max_outer_radius - r_orig) >= 1.5)
+                        raw_planes.append(
+                            {
+                                "origin": origin_v,
+                                "normal": n_vec,
+                                "tilt_deg": round(tilt_deg, 2),
+                                "width": width,
+                                "length": length,
+                                "area": round(area, 2),
+                                "is_pocket": is_pocket,
+                                "depth": round(est_depth, 3),
+                                "contour_2d": contour_2d,
+                            }
+                        )
+
+        explorer.Next()
+
+    # Merge split B-Rep faces belonging to the same angled hole cylinder
+    merged_holes_raw: list[dict[str, Any]] = []
+    for h in raw_holes:
+        matched = False
+        for m in merged_holes_raw:
+            if abs(m["radius"] - h["radius"]) > 0.05:
+                continue
+            dot_ax = float(np.dot(m["axis"], h["axis"]))
+            if abs(dot_ax) < 0.995:
+                continue
+            delta = h["loc"] - m["loc"]
+            perp = delta - float(np.dot(delta, m["axis"])) * m["axis"]
+            if float(np.linalg.norm(perp)) > 0.15:
+                continue
+            # Project h's [s_lo, s_hi] onto m's axis
+            p_lo = h["loc"] + h["s_lo"] * h["axis"]
+            p_hi = h["loc"] + h["s_hi"] * h["axis"]
+            s_a = float(np.dot(p_lo - m["loc"], m["axis"]))
+            s_b = float(np.dot(p_hi - m["loc"], m["axis"]))
+            m["s_lo"] = min(m["s_lo"], s_a, s_b)
+            m["s_hi"] = max(m["s_hi"], s_a, s_b)
+            matched = True
+            break
+        if not matched:
+            merged_holes_raw.append(dict(h))
+
+    tilted_holes: list[DetectedTiltedHole] = []
+    for m in merged_holes_raw:
+        depth = round(m["s_hi"] - m["s_lo"], 3)
+        if depth < 1.0:
+            continue
+        pt_lo = m["loc"] + m["s_lo"] * m["axis"]
+        pt_hi = m["loc"] + m["s_hi"] * m["axis"]
+        r_lo = math.hypot(float(pt_lo[0]), float(pt_lo[1]))
+        r_hi = math.hypot(float(pt_hi[0]), float(pt_hi[1]))
+        # Choose entry point as the end nearer the outer cylindrical surface (larger radial distance)
+        if r_hi > r_lo + 0.05 or (abs(r_hi - r_lo) <= 0.05 and float(pt_hi[2]) >= float(pt_lo[2])):
+            entry_pt = pt_hi
+            axis_out = m["axis"]
+        else:
+            entry_pt = pt_lo
+            axis_out = -m["axis"]
+        tilt_deg = round(math.degrees(math.acos(max(0.0, min(1.0, abs(float(axis_out[2])))))), 2)
+        c_deg = round(math.degrees(math.atan2(float(axis_out[1]), float(axis_out[0]))) % 360.0, 3)
+        tilted_holes.append(
+            DetectedTiltedHole(
+                diameter=round(2.0 * m["radius"], 3),
+                x=round(float(entry_pt[0]), 3),
+                y=round(float(entry_pt[1]), 3),
+                z=round(float(entry_pt[2]), 3),
+                axis=(round(float(axis_out[0]), 6), round(float(axis_out[1]), 6), round(float(axis_out[2]), 6)),
+                tilt_angle_deg=tilt_deg,
+                depth=depth,
+                c_angle_deg=c_deg,
+            )
+        )
+
+    # Deduplicate coplanar split tilted planes
+    tilted_planes: list[DetectedTiltedPlane] = []
+    dedup_planes: list[dict[str, Any]] = []
+    for p in sorted(raw_planes, key=lambda x: x["area"], reverse=True):
+        is_dup = False
+        for d in dedup_planes:
+            if float(np.dot(d["normal"], p["normal"])) > 0.995:
+                plane_dist = abs(float(np.dot(p["origin"] - d["origin"], d["normal"])))
+                if plane_dist < 0.1 and float(np.linalg.norm(p["origin"] - d["origin"])) < 2.0:
+                    is_dup = True
+                    break
+        if not is_dup:
+            dedup_planes.append(p)
+            n = p["normal"]
+            o = p["origin"]
+            c_deg = round(math.degrees(math.atan2(float(n[1]), float(n[0]))) % 360.0, 3)
+            tilted_planes.append(
+                DetectedTiltedPlane(
+                    origin=(round(float(o[0]), 3), round(float(o[1]), 3), round(float(o[2]), 3)),
+                    normal=(round(float(n[0]), 6), round(float(n[1]), 6), round(float(n[2]), 6)),
+                    tilt_angle_deg=p["tilt_deg"],
+                    c_angle_deg=c_deg,
+                    width=p["width"],
+                    length=p["length"],
+                    area=p["area"],
+                    is_pocket=p["is_pocket"],
+                    depth=p["depth"],
+                    contour_2d=p["contour_2d"],
+                )
+            )
+
+    tilted_holes.sort(key=lambda h: (-h.z, h.c_angle_deg))
+    tilted_planes.sort(key=lambda p: (-p.origin[2], p.c_angle_deg))
+    return tilted_holes, tilted_planes
+
+
 def analyze_part(loaded: LoadedPart) -> PartAnalysis:
     """Run Automatic Feature Recognition (AFR) on a loaded STEP or STL part."""
     mesh = loaded.mesh
@@ -1430,6 +1712,8 @@ def analyze_part(loaded: LoadedPart) -> PartAnalysis:
     fillets: list[DetectedFillet] = []
     hex_features: list[DetectedHex] = []
     holes: list[DetectedHole] = []
+    tilted_holes: list[DetectedTiltedHole] = []
+    tilted_planes: list[DetectedTiltedPlane] = []
     chamfers: list[DetectedChamfer] = []
     engravings: list[DetectedEngraving] = []
 
@@ -1447,6 +1731,7 @@ def analyze_part(loaded: LoadedPart) -> PartAnalysis:
             ext_max = max((c.diameter for c in cylinders if not c.is_internal), default=0.0)
             hex_max = max((h.circumscribed_diameter for h in hex_features), default=0.0)
             max_od = round(max(max_od, ext_max, hex_max), 3)
+        tilted_holes, tilted_planes = _detect_tilted_baxis_features(loaded.shape, max_outer_radius=max_od / 2.0)
 
     grooves, threads = _detect_grooves_and_threads(cylinders, hex_features, z_min, z_max)
 
@@ -1488,6 +1773,8 @@ def analyze_part(loaded: LoadedPart) -> PartAnalysis:
         threads=threads,
         hex_features=hex_features,
         holes=holes,
+        tilted_holes=tilted_holes,
+        tilted_planes=tilted_planes,
         chamfers=chamfers,
         engravings=engravings,
         outer_profile=outer_profile,

@@ -138,14 +138,29 @@ function animate(ts) {
     const speed = Number(document.getElementById("simSpeed")?.value || 4);
     if (ts - state.lastTick > 35) {
       state.lastTick = ts;
-      let next = state.frameIdx + speed;
-      if (next >= state.simPayload.frames.length) {
-        next = 0;
-        state.playing = false;
-        const btn = document.getElementById("btnPlay");
-        if (btn) btn.textContent = "Play";
+      const gantt = state.ganttPayload || state.simPayload?.multichannel_gantt;
+      const hasDualTimeline = Boolean(gantt?.is_multichannel && gantt?.timeline_frames?.length);
+      if (hasDualTimeline) {
+        const totalT = Math.max(Number(gantt.parallel_cycle_time_sec || 0), 1e-6);
+        const dtSec = 0.04 * speed;
+        let nextT = Number(state.ganttTimeSec || 0) + dtSec;
+        if (nextT >= totalT) {
+          nextT = totalT;
+          state.playing = false;
+          const btn = document.getElementById("btnPlay");
+          if (btn) btn.textContent = "Play";
+        }
+        jumpToGanttTime(nextT, null, true);
+      } else {
+        let next = state.frameIdx + speed;
+        if (next >= state.simPayload.frames.length) {
+          next = 0;
+          state.playing = false;
+          const btn = document.getElementById("btnPlay");
+          if (btn) btn.textContent = "Play";
+        }
+        updatePlaybackFrame(next);
       }
-      updatePlaybackFrame(next);
     }
   }
   controls.update();
@@ -810,31 +825,100 @@ export function updateDualTurretAtTime(tSec) {
   return kf;
 }
 
-export function jumpToGanttTime(tSec, segMeta = null) {
+export function buildDualTurretFrameTimings(frames, gantt) {
+  if (!Array.isArray(frames) || !frames.length) return [];
+  const hasNativeTimes = frames.some((f) => f && f.t_sec != null);
+  if (hasNativeTimes) {
+    let lastT = 0;
+    return frames.map((f) => {
+      const tEnd = f.t_sec != null ? Number(f.t_sec) : lastT;
+      const tStart = f.t_start_sec != null ? Number(f.t_start_sec) : tEnd;
+      lastT = Math.max(lastT, tEnd);
+      return { tStart, tEnd, channel: Number(f.channel || 1), opId: f.op_id };
+    });
+  }
+
+  // Fallback mapping directly from Gantt motion segments (preserving WAITM barrier pauses)
+  const motionByKey = new Map();
+  for (const seg of gantt?.segments || []) {
+    if (seg.kind === "cut" || seg.kind === "rapid" || seg.kind === "subspindle") {
+      const key = `${Number(seg.channel || 1)}::${seg.op_id}`;
+      if (!motionByKey.has(key)) motionByKey.set(key, []);
+      motionByKey.get(key).push(seg);
+    }
+  }
+  const framesByKey = new Map();
+  for (let i = 0; i < frames.length; i++) {
+    const f = frames[i];
+    const key = `${Number(f.channel || 1)}::${f.op_id}`;
+    if (!framesByKey.has(key)) framesByKey.set(key, []);
+    framesByKey.get(key).push(i);
+  }
+  const out = new Array(frames.length);
+  for (const [key, idxs] of framesByKey.entries()) {
+    const segs = motionByKey.get(key);
+    if (!segs || !segs.length) continue;
+    const nf = idxs.length;
+    const ns = segs.length;
+    for (let k = 0; k < nf; k++) {
+      const si = nf === ns ? k : Math.min(ns - 1, Math.round((k / Math.max(nf - 1, 1)) * (ns - 1)));
+      const seg = segs[si];
+      out[idxs[k]] = {
+        tStart: Number(seg.t_start || 0),
+        tEnd: Number(seg.t_end || seg.t_start || 0),
+        channel: Number(seg.channel || 1),
+        opId: seg.op_id,
+      };
+    }
+  }
+  let lastT = 0;
+  for (let i = 0; i < frames.length; i++) {
+    if (!out[i]) {
+      out[i] = { tStart: lastT, tEnd: lastT, channel: Number(frames[i].channel || 1), opId: frames[i].op_id };
+    } else {
+      lastT = Math.max(lastT, out[i].tEnd);
+    }
+  }
+  return out;
+}
+
+function _findFrameIndexForTime(timings, tSec, opId = null) {
+  if (!timings.length) return 0;
+  let bestIdx = 0;
+  let bestScore = Infinity;
+  for (let i = 0; i < timings.length; i++) {
+    const tm = timings[i];
+    if (opId && tm.opId !== opId) continue;
+    if (tSec >= tm.tStart - 1e-4 && tSec <= tm.tEnd + 1e-4) {
+      return i;
+    }
+    const dist = tSec < tm.tStart ? tm.tStart - tSec + 0.001 : tSec - tm.tEnd;
+    if (dist < bestScore) {
+      bestScore = dist;
+      bestIdx = i;
+    }
+  }
+  return bestIdx;
+}
+
+export function jumpToGanttTime(tSec, segMeta = null, keepPlaying = false) {
   const gantt = state.ganttPayload || state.simPayload?.multichannel_gantt;
   if (!gantt || !gantt.is_multichannel) return null;
 
-  state.playing = false;
-  const playBtn = document.getElementById("btnPlay");
-  if (playBtn) playBtn.textContent = "Play";
+  if (!keepPlaying) {
+    state.playing = false;
+    const playBtn = document.getElementById("btnPlay");
+    if (playBtn) playBtn.textContent = "Play";
+  }
 
   const frames = state.simPayload?.frames || [];
   const totalT = Math.max(Number(gantt.parallel_cycle_time_sec || 0), 1e-6);
   const tClamped = Math.max(0, Math.min(totalT, Number(tSec || 0)));
+  const timings = buildDualTurretFrameTimings(frames, gantt);
+  state.ganttTimeSec = tClamped;
 
   if (frames.length) {
-    let targetIdx = Math.round((tClamped / totalT) * (frames.length - 1));
-    if (segMeta?.opId) {
-      const opIndices = [];
-      for (let i = 0; i < frames.length; i++) {
-        if (frames[i].op_id === segMeta.opId) opIndices.push(i);
-      }
-      if (opIndices.length) {
-        const segDur = Math.max(Number(segMeta.tEnd || 0) - Number(segMeta.tStart || 0), 1e-6);
-        const rel = Math.max(0, Math.min(1, (tClamped - Number(segMeta.tStart || 0)) / segDur));
-        targetIdx = opIndices[Math.min(opIndices.length - 1, Math.round(rel * (opIndices.length - 1)))];
-      }
-    }
+    const targetIdx = _findFrameIndexForTime(timings, tClamped, segMeta?.opId || null);
     _suppressGanttSync = true;
     try {
       updatePlaybackFrame(targetIdx);
@@ -870,12 +954,15 @@ export function updatePlaybackFrame(idx) {
   const f = frames[clamped];
   const gantt = state.ganttPayload || state.simPayload?.multichannel_gantt;
   const hasDualTimeline = Boolean(gantt?.is_multichannel && gantt?.timeline_frames?.length);
+  const dualTimings = hasDualTimeline ? buildDualTurretFrameTimings(frames, gantt) : null;
 
   let dualKf = null;
+  let activeDualTimeSec = 0;
   if (hasDualTimeline && !_suppressGanttSync) {
-    const totalT = Number(gantt.parallel_cycle_time_sec || 0);
-    const tSec = frames.length > 1 ? (clamped / (frames.length - 1)) * totalT : 0;
-    dualKf = updateDualTurretAtTime(tSec);
+    activeDualTimeSec = Number(dualTimings?.[clamped]?.tEnd ?? 0);
+    dualKf = updateDualTurretAtTime(activeDualTimeSec);
+  } else if (hasDualTimeline && _suppressGanttSync) {
+    activeDualTimeSec = Number(state.ganttTimeSec ?? dualTimings?.[clamped]?.tEnd ?? 0);
   } else if (!hasDualTimeline) {
     grpTool.position.set(f.x, f.y, f.z);
     if (state.simPayload.is_5axis && (f.ax != null || f.ay != null || f.az != null)) {
@@ -887,7 +974,9 @@ export function updatePlaybackFrame(idx) {
   }
 
   if (state.wasmSim && !state.simPayload.is_volumetric_ipw && document.getElementById("chkLiveCut")?.checked) {
-    const stepMesh = state.wasmSim.stepToFrame(frames, clamped);
+    const stepMesh = hasDualTimeline
+      ? state.wasmSim.stepToTime(frames, activeDualTimeSec, dualTimings)
+      : state.wasmSim.stepToFrame(frames, clamped);
     if (stepMesh) updateStockMesh(stepMesh.vertices, stepMesh.indices);
   }
 

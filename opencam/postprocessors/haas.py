@@ -294,7 +294,12 @@ class HaasPostProcessor(PostProcessor):
         if m == MotionType.DRILL_CYCLE and b.drill_cycle:
             dc = b.drill_cycle
             g_cyc = "G83" if dc.retract_mode == "chip_breaking" else "G81"
-            parts = [g_cyc, f"Z{fmt_num(dc.z_bottom)}", f"R{fmt_num(dc.r_plane)}", f"F{fmt_num(dc.feed)}"]
+            parts = [g_cyc]
+            if (is_mill or ctx.tilted_plane_active) and b.x is not None:
+                parts.append(f"X{fmt_num(b.x)}")
+            if (is_mill or ctx.tilted_plane_active) and b.y is not None:
+                parts.append(f"Y{fmt_num(b.y)}")
+            parts.extend([f"Z{fmt_num(dc.z_bottom)}", f"R{fmt_num(dc.r_plane)}", f"F{fmt_num(dc.feed)}"])
             if g_cyc == "G83":
                 parts.append(f"Q{fmt_num(dc.peck_q)}")
             if b.coolant == CoolantMode.FLOOD and not ctx.coolant_on:

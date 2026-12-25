@@ -133,6 +133,7 @@ class SetupSheetData(BaseModel):
     tools: list[SetupSheetToolRow] = Field(default_factory=list)
     setups: list[SetupSheetSetupData] = Field(default_factory=list)
     pmi: Optional[dict[str, Any]] = None
+    workholding_plan: Optional[dict[str, Any]] = None
 
 
 _VALID_LANGS = {"en", "ru"}
@@ -220,6 +221,18 @@ _I18N: dict[str, dict[str, str]] = {
         "pmi_threads": "Thread Callouts",
         "pmi_dims": "Dimensional Tolerances",
         "pmi_gdt": "Geometric Tolerances (GD&T)",
+        "wh_section": "Workholding & Part-Flip Plan",
+        "wh_strategy": "Strategy",
+        "wh_thread_excl": "Thread Clamping Excluded",
+        "wh_rationale": "Selection Rationale",
+        "wh_col_setup": "Setup",
+        "wh_col_datum": "Clamping Datum",
+        "wh_col_area": "Datum Area (mm^2)",
+        "wh_col_overhang": "Overhang / L:D",
+        "wh_col_chuck": "Chuck Z Limit",
+        "wh_col_notes": "Notes / Justification",
+        "yes_word": "Yes",
+        "no_word": "No",
         "sign_prepared": "Prepared by (CAM Engineer):",
         "sign_checked": "Checked by (Lead Technologist):",
         "sign_operator": "Machine Operator / Setter:",
@@ -313,6 +326,18 @@ _I18N: dict[str, dict[str, str]] = {
         "pmi_threads": "Резьбовые обозначения",
         "pmi_dims": "Допуски размеров",
         "pmi_gdt": "Геометрические допуски (GD&T)",
+        "wh_section": "Схема базирования, зажима и переустанова",
+        "wh_strategy": "Стратегия",
+        "wh_thread_excl": "Исключение зажима по резьбе",
+        "wh_rationale": "Обоснование выбора базы",
+        "wh_col_setup": "Установ",
+        "wh_col_datum": "База зажима",
+        "wh_col_area": "Площадь базы (мм^2)",
+        "wh_col_overhang": "Вылет / L:D",
+        "wh_col_chuck": "Ограничение патрона Z",
+        "wh_col_notes": "Примечание / обоснование",
+        "yes_word": "Да",
+        "no_word": "Нет",
         "sign_prepared": "Подготовил (инженер-технолог ЧПУ):",
         "sign_checked": "Проверил (ведущий технолог):",
         "sign_operator": "Оператор / наладчик:",
@@ -587,6 +612,9 @@ def build_setup_sheet_data(
     pmi_summary = project.metadata.get("pmi_summary") if isinstance(project.metadata, dict) else None
     if not (isinstance(pmi_summary, dict) and pmi_summary.get("has_pmi")):
         pmi_summary = None
+    wh_plan = project.metadata.get("workholding_plan") if isinstance(project.metadata, dict) else None
+    if not (isinstance(wh_plan, dict) and wh_plan.get("setups")):
+        wh_plan = None
 
     return SetupSheetData(
         lang=l_norm,
@@ -607,6 +635,7 @@ def build_setup_sheet_data(
         tools=tool_rows,
         setups=setup_rows,
         pmi=pmi_summary,
+        workholding_plan=wh_plan,
     )
 
 
@@ -706,6 +735,73 @@ def _render_pmi_section_html(pmi: Optional[dict[str, Any]], tr: Mapping[str, str
           <th>{_esc(tr['pmi_gdt'])}</th>
           <td colspan="3">{_esc('; '.join(gdt_fmt) if gdt_fmt else '-')}</td>
         </tr>
+      </tbody>
+    </table>
+    """
+
+
+def _render_workholding_section_html(wh: Optional[dict[str, Any]], tr: Mapping[str, str]) -> str:
+    if not wh or not isinstance(wh.get("setups"), dict):
+        return ""
+    mm_u = _esc(tr["mm_unit"])
+    strat = wh.get("strategy") or "-"
+    th_excl = tr["yes_word"] if wh.get("thread_clamping_excluded") else tr["no_word"]
+    excl_list = wh.get("excluded_thread_zones") or []
+    if excl_list:
+        th_excl = f"{th_excl} ({', '.join(str(x) for x in excl_list[:4])})"
+    rationale = wh.get("selection_rationale") or "-"
+
+    rows_html: list[str] = []
+    for sid, info in wh["setups"].items():
+        if not isinstance(info, dict):
+            continue
+        area = _fmt_num_safe(info.get("clamp_area_mm2", "-"))
+        overhang = _fmt_num_safe(info.get("overhang_mm", "-"))
+        ld = _fmt_num_safe(info.get("overhang_ld_ratio", "-"))
+        cz = _fmt_num_safe(info.get("chuck_z_limit_mm", "-"))
+        rows_html.append(
+            f"""
+            <tr>
+              <td class="mono">{_esc(sid)}</td>
+              <td>{_esc(info.get('clamp_feature', '-'))} ({_esc(info.get('clamp_side', '-'))})</td>
+              <td class="num">{area}</td>
+              <td class="num">{overhang} {mm_u} (L/D {ld})</td>
+              <td class="num">{cz} {mm_u}</td>
+              <td>{_esc(info.get('rationale', '-'))}</td>
+            </tr>"""
+        )
+    if not rows_html:
+        return ""
+
+    return f"""
+    <h2>{_esc(tr['wh_section'])}</h2>
+    <table class="meta-table">
+      <tbody>
+        <tr>
+          <th>{_esc(tr['wh_strategy'])}</th>
+          <td>{_esc(strat)}</td>
+          <th>{_esc(tr['wh_thread_excl'])}</th>
+          <td>{_esc(th_excl)}</td>
+        </tr>
+        <tr>
+          <th>{_esc(tr['wh_rationale'])}</th>
+          <td colspan="3">{_esc(rationale)}</td>
+        </tr>
+      </tbody>
+    </table>
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>{_esc(tr['wh_col_setup'])}</th>
+          <th>{_esc(tr['wh_col_datum'])}</th>
+          <th class="num">{_esc(tr['wh_col_area'])}</th>
+          <th class="num">{_esc(tr['wh_col_overhang'])}</th>
+          <th class="num">{_esc(tr['wh_col_chuck'])}</th>
+          <th>{_esc(tr['wh_col_notes'])}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {"".join(rows_html)}
       </tbody>
     </table>
     """
@@ -887,6 +983,7 @@ def generate_setup_sheet_html(
         )
 
     pmi_html = _render_pmi_section_html(data.pmi, tr)
+    wh_html = _render_workholding_section_html(data.workholding_plan, tr)
 
     return f"""<!DOCTYPE html>
 <html lang="{_esc(l_norm)}">
@@ -1092,6 +1189,7 @@ def generate_setup_sheet_html(
     </table>
 
     {pmi_html}
+    {wh_html}
 
     <h2>{_esc(tr['tooling_list'])}</h2>
     <table class="data-table">

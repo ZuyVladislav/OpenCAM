@@ -234,6 +234,8 @@ def verify_gcode(
     zs: list[float] = []
     is_sinumerik = dialect.lower() == "sinumerik"
     is_okuma = dialect.lower() == "okuma"
+    is_brother = dialect.lower() == "brother"
+    is_syntec = dialect.lower() == "syntec"
     is_lathe_dialect = (machine is None) or (machine.diameter_programming)
     diamon_active = False
     plane_g = 18 if is_lathe_dialect else 17
@@ -447,6 +449,20 @@ def verify_gcode(
                     cycles.add("G114.1")
                 elif abs(val - 80.0) < 1e-3:
                     drill_cycle_open = False
+                elif is_brother and abs(val - 100.0) < 1e-3:
+                    cycles.add("G100")
+                elif is_brother and val in {77.0, 78.0}:
+                    drill_cycle_open = True
+                    cycles.add(f"G{int(val)}")
+                    if not re.search(r"\bI[+-]?\d", code) or not re.search(r"\bZ[+-]?\d", code):
+                        issues.append(
+                            GCodeIssue(
+                                severity="error",
+                                line=idx,
+                                code="BROTHER_TAP_MISSING_PITCH",
+                                message=f"Brother G{int(val)} sync tapping requires Z depth and I pitch words",
+                            )
+                        )
                 elif val in {81.0, 83.0, 84.0, 74.0}:
                     drill_cycle_open = True
                     cycles.add(f"G{int(val)}")
@@ -506,8 +522,11 @@ def verify_gcode(
         issues.append(GCodeIssue(severity="error", line=len(lines), code="DRILL_CYCLE_NO_G80", message="Canned drilling/tapping cycle G81/G83/G84 not cancelled with G80"))
     if coolant_on:
         issues.append(GCodeIssue(severity="warning", line=len(lines), code="COOLANT_LEFT_ON", message="Coolant M08 not closed with M09"))
-    if dialect in {"haas", "fanuc", "mazak"} and (not lines or lines[0] != "%" or lines[-1] != "%"):
+    if dialect in {"haas", "fanuc", "mazak", "brother", "syntec"} and (not lines or lines[0] != "%" or lines[-1] != "%"):
         issues.append(GCodeIssue(severity="error", line=1, code="MISSING_PERCENT", message="Missing % tape delimiters"))
+    if is_syntec and is_lathe_dialect:
+        # Syntec turn-mill checks are already enforced by G53_DOGLEG_RETRACT, modal balance, and N-label uniqueness
+        pass
     if is_okuma:
         for ref_line, target_n in okuma_lap_refs:
             if target_n not in seen_n_labels:

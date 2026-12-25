@@ -154,20 +154,241 @@ def _extract_setup_profile(
     return cleaned
 
 
-def _detect_setup1_at_max_z(analysis: PartAnalysis) -> bool:
-    """Automatically determine whether Setup 1 (primary threaded/counterbored end) lies at max_z or min_z."""
+def _is_thread_cylinder(cyl: Any, threads: list[Any]) -> bool:
+    """Return True if an external cylinder overlaps any detected thread zone (excluded from hard chuck clamping)."""
+    for th in threads:
+        ov_lo = max(min(cyl.z_start, cyl.z_end), min(th.z_start, th.z_end))
+        ov_hi = min(max(cyl.z_start, cyl.z_end), max(th.z_start, th.z_end))
+        if ov_hi - ov_lo >= 1.0:
+            return True
+    return False
+
+
+def _best_clamping_base_on_side(
+    analysis: PartAnalysis,
+    clamp_at_min_z: bool,
+    stock_d: float,
+    hex_bar_stock: bool,
+    is_raw_bar: bool = True,
+) -> dict[str, Any]:
+    """Evaluate the strongest non-threaded cylindrical (or hex) clamping datum on a chosen end of a rotational part."""
     z_mid = 0.5 * (analysis.min_z + analysis.max_z)
+    L = max(analysis.total_length, 1.0)
+    candidates: list[dict[str, Any]] = []
+    excluded_threads: list[str] = []
+
+    for c in analysis.cylinders:
+        if c.is_internal or c.axis_offset >= 0.25 or c.length < 3.0:
+            continue
+        c_mid = 0.5 * (c.z_start + c.z_end)
+        on_side = (c_mid <= z_mid + 1.0) if clamp_at_min_z else (c_mid >= z_mid - 1.0)
+        if not on_side:
+            continue
+        if _is_thread_cylinder(c, analysis.threads):
+            excluded_threads.append(f"Thread D{c.diameter:g} Z[{c.z_start:g}..{c.z_end:g}]")
+            continue
+        grip_len = min(c.length, 32.0)
+        area = math.pi * c.diameter * grip_len
+        candidates.append(
+            {
+                "feature": f"cylinder D{c.diameter:g}",
+                "diameter_mm": round(c.diameter, 3),
+                "length_mm": round(c.length, 3),
+                "grip_length_mm": round(grip_len, 3),
+                "area_mm2": round(area, 2),
+                "z_start": c.z_start,
+                "z_end": c.z_end,
+                "soft_jaws": False,
+            }
+        )
+
+    for h in analysis.hex_features:
+        h_mid = 0.5 * (h.z_start + h.z_end)
+        on_side = (h_mid <= z_mid + 1.0) if clamp_at_min_z else (h_mid >= z_mid - 1.0)
+        if not on_side or h.width < 3.0:
+            continue
+        grip_len = min(h.width, 30.0)
+        area = math.pi * h.across_flats * grip_len
+        candidates.append(
+            {
+                "feature": f"hex S{h.across_flats:g}",
+                "diameter_mm": round(h.across_flats, 3),
+                "length_mm": round(h.width, 3),
+                "grip_length_mm": round(grip_len, 3),
+                "area_mm2": round(area, 2),
+                "z_start": h.z_start,
+                "z_end": h.z_end,
+                "soft_jaws": False,
+            }
+        )
+
+    if candidates:
+        best = max(candidates, key=lambda x: (x["area_mm2"], x["diameter_mm"]))
+        best["excluded_threads"] = excluded_threads
+        return best
+
+    # Fallback: in Setup 1 raw bar stock always provides a full cylindrical/hex clamping grip beyond part tail
+    if is_raw_bar:
+        grip_len = round(min(28.0, max(16.0, L * 0.32)), 2)
+        feat_lbl = f"raw hex bar S{stock_d:g}" if hex_bar_stock else f"raw bar D{stock_d:g}"
+        return {
+            "feature": feat_lbl,
+            "diameter_mm": round(stock_d, 3),
+            "length_mm": grip_len,
+            "grip_length_mm": grip_len,
+            "area_mm2": round(math.pi * stock_d * grip_len, 2),
+            "z_start": analysis.min_z if clamp_at_min_z else analysis.max_z - grip_len,
+            "z_end": analysis.min_z + grip_len if clamp_at_min_z else analysis.max_z,
+            "soft_jaws": False,
+            "excluded_threads": excluded_threads,
+        }
+
+    # Setup 2 fallback when only threaded diameter exists on the clamped side -> soft bored jaws / collet sleeve
+    th_d = analysis.threads[0].nominal_diameter if analysis.threads else analysis.max_outer_diameter
+    grip_len = round(min(22.0, max(10.0, L * 0.28)), 2)
+    return {
+        "feature": f"soft jaws / sleeve over D{th_d:g} (thread protected)",
+        "diameter_mm": round(th_d, 3),
+        "length_mm": grip_len,
+        "grip_length_mm": grip_len,
+        "area_mm2": round(math.pi * th_d * grip_len, 2),
+        "z_start": analysis.min_z if clamp_at_min_z else analysis.max_z - grip_len,
+        "z_end": analysis.min_z + grip_len if clamp_at_min_z else analysis.max_z,
+        "soft_jaws": True,
+        "excluded_threads": excluded_threads,
+    }
+
+
+def evaluate_workholding_plan(
+    analysis: PartAnalysis,
+    stock_d: float,
+    hex_bar_stock: bool,
+) -> tuple[bool, dict[str, Any]]:
+    """Optimize clamping side (maximizing non-threaded cylindrical datum area, excluding thread clamping)."""
+    z_mid = 0.5 * (analysis.min_z + analysis.max_z)
+    base_min_z = _best_clamping_base_on_side(analysis, clamp_at_min_z=True, stock_d=stock_d, hex_bar_stock=hex_bar_stock, is_raw_bar=True)
+    base_max_z = _best_clamping_base_on_side(analysis, clamp_at_min_z=False, stock_d=stock_d, hex_bar_stock=hex_bar_stock, is_raw_bar=True)
+
+    excluded_zones: list[str] = []
+    for th in analysis.threads:
+        excluded_zones.append(f"{th.designation} Z[{th.z_start:g}..{th.z_end:g}]")
+
     if analysis.threads:
         th = analysis.threads[0]
         th_mid = 0.5 * (th.z_start + th.z_end)
-        return th_mid >= z_mid
-    # Fallback: prefer the end with the larger counterbore
-    axial = [h for h in analysis.holes if h.is_axial and not h.is_through]
-    if axial:
-        big = max(axial, key=lambda h: h.diameter)
-        h_mid = 0.5 * (big.z_start + big.z_end)
-        return h_mid >= z_mid
-    return True
+        # Never clamp the threaded end in Setup 1 — clamp the opposite side and machine the thread first!
+        u1_at_max_z = th_mid >= z_mid
+        side_reason = (
+            f"Excluded thread {th.designation} from Setup 1 chuck jaws; clamping opposite "
+            f"{'min_z' if u1_at_max_z else 'max_z'} datum."
+        )
+    else:
+        area_min = float(base_min_z["area_mm2"])
+        area_max = float(base_max_z["area_mm2"])
+        if abs(area_min - area_max) > 15.0:
+            # Clamp the side with the larger cylindrical datum surface area in Setup 1
+            u1_at_max_z = area_min >= area_max
+            side_reason = (
+                f"Selected {'min_z' if u1_at_max_z else 'max_z'} clamping side for larger non-threaded "
+                f"datum area ({max(area_min, area_max):.0f} vs {min(area_min, area_max):.0f} mm^2)."
+            )
+        else:
+            axial = [h for h in analysis.holes if h.is_axial and not h.is_through]
+            if axial:
+                big = max(axial, key=lambda h: h.diameter)
+                u1_at_max_z = 0.5 * (big.z_start + big.z_end) >= z_mid
+            else:
+                u1_at_max_z = True
+            side_reason = "Balanced datum areas; oriented primary bore/feature toward Setup 1 front face."
+
+    chosen_u1_base = base_min_z if u1_at_max_z else base_max_z
+    chosen_u2_base = _best_clamping_base_on_side(
+        analysis,
+        clamp_at_min_z=not u1_at_max_z,
+        stock_d=stock_d,
+        hex_bar_stock=hex_bar_stock,
+        is_raw_bar=False,
+    )
+
+    plan_stub: dict[str, Any] = {
+        "setup1_origin": "max_z" if u1_at_max_z else "min_z",
+        "thread_clamping_excluded": bool(analysis.threads),
+        "excluded_thread_zones": excluded_zones,
+        "selection_rationale": side_reason,
+        "datum_area_min_z_mm2": round(float(base_min_z["area_mm2"]), 2),
+        "datum_area_max_z_mm2": round(float(base_max_z["area_mm2"]), 2),
+        "_u1_base": chosen_u1_base,
+        "_u2_base": chosen_u2_base,
+    }
+    return u1_at_max_z, plan_stub
+
+
+def _finalize_setup_workholding(
+    base_info: dict[str, Any],
+    z_mach_limit: float,
+    part_length: float,
+    clamp_side: str,
+    is_setup2: bool = False,
+) -> tuple[float, dict[str, Any]]:
+    """Compute safe overhang, L/D ratio, and chuck_z_limit for a setup from its clamping datum."""
+    min_jaw_clearance = 12.0
+    grip_len = float(base_info["grip_length_mm"])
+    clamp_d = max(float(base_info["diameter_mm"]), 1.0)
+    # Overhang must clear all machined features by >= 12 mm so tool/holder never strikes chuck jaws
+    min_safe_overhang = abs(z_mach_limit) + min_jaw_clearance
+    overhang = round(max(min_safe_overhang, part_length - grip_len), 3)
+    chuck_z_limit = round(-overhang, 3)
+    ld_ratio = round(overhang / clamp_d, 2)
+    tailstock_rec = ld_ratio > 3.5
+
+    rationale_parts = [
+        f"Clamp on {base_info['feature']} ({clamp_side} side, datum area {base_info['area_mm2']:.0f} mm^2, grip {grip_len:g} mm)."
+    ]
+    if base_info.get("soft_jaws"):
+        rationale_parts.append("Use bored soft jaws / collet sleeve to protect finished thread.")
+    if tailstock_rec:
+        rationale_parts.append(f"Overhang L/D={ld_ratio:.2f} > 3.5: tailstock live center recommended.")
+    elif is_setup2:
+        rationale_parts.append("Part flipped 180 deg onto Setup 1 finished datum.")
+
+    return chuck_z_limit, {
+        "clamp_side": clamp_side,
+        "clamp_feature": base_info["feature"],
+        "clamp_diameter_mm": round(clamp_d, 3),
+        "clamp_length_mm": round(grip_len, 3),
+        "clamp_area_mm2": round(float(base_info["area_mm2"]), 2),
+        "overhang_mm": overhang,
+        "overhang_ld_ratio": ld_ratio,
+        "chuck_z_limit_mm": chuck_z_limit,
+        "soft_jaws_recommended": bool(base_info.get("soft_jaws", False)),
+        "tailstock_recommended": tailstock_rec,
+        "rationale": " ".join(rationale_parts),
+    }
+
+
+def _detect_setup1_at_max_z(analysis: PartAnalysis) -> bool:
+    """Automatically determine whether Setup 1 (primary threaded/counterbored end) lies at max_z or min_z."""
+    u1_at_max_z, _ = evaluate_workholding_plan(
+        analysis,
+        stock_d=analysis.recommended_stock_diameter,
+        hex_bar_stock=False,
+    )
+    return u1_at_max_z
+
+
+def _map_global_point_and_normal(
+    pt: tuple[float, float, float],
+    normal: tuple[float, float, float],
+    origin_is_max_z: bool,
+    min_z: float,
+    max_z: float,
+) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+    """Transform a 3D point and unit normal from global part coordinates into setup-local lathe coordinates."""
+    gx, gy, gz = float(pt[0]), float(pt[1]), float(pt[2])
+    nx, ny, nz = float(normal[0]), float(normal[1]), float(normal[2])
+    if origin_is_max_z:
+        return (round(gx, 3), round(gy, 3), round(gz - max_z, 3)), (round(nx, 6), round(ny, 6), round(nz, 6))
+    return (round(-gx, 3), round(gy, 3), round(min_z - gz, 3)), (round(-nx, 6), round(ny, 6), round(-nz, 6))
 
 
 def build_auto_project(
@@ -209,8 +430,12 @@ def build_auto_project(
     hex_f = analysis.hex_features[0] if analysis.hex_features else None
     thread_f = analysis.threads[0] if analysis.threads else None
 
-    # Orientation-invariant determination of Setup 1 front face (max_z vs min_z)
-    u1_at_max_z = _detect_setup1_at_max_z(analysis)
+    # Orientation-invariant Workholding Optimizer (maximizes non-threaded cylindrical datum area)
+    u1_at_max_z, wh_stub = evaluate_workholding_plan(
+        analysis,
+        stock_d=stock_d,
+        hex_bar_stock=hex_bar_stock,
+    )
     u2_at_max_z = not u1_at_max_z
     hex_phase_global = float(hex_f.phase_angle_deg) if hex_f else 0.0
     # When setup.wcs.flipped is False (origin at min_z), viewport maps (x, y, z) -> (-x, y, -z), reflecting hex phase.
@@ -485,6 +710,77 @@ def build_auto_project(
             )
             op_idx += 1
 
+    # Autonomous B-Axis feature planning for B_HEAD_TURNMILL centers (Integrex, MULTUS, dual-turret)
+    supports_baxis = machine.five_axis_kinematics == "B_HEAD_TURNMILL"
+    u2_baxis_planes: list[Any] = []
+    u2_baxis_holes: list[Any] = []
+    if supports_baxis:
+        for p_idx, tp_feat in enumerate(analysis.tilted_planes, start=1):
+            loc_orig, loc_norm = _map_global_point_and_normal(
+                tp_feat.origin, tp_feat.normal, u1_at_max_z, analysis.min_z, analysis.max_z
+            )
+            if loc_orig[2] >= z_u1_limit - 1.0:
+                b_params: dict[str, Any] = {
+                    "feature_type": "flat",
+                    "plane_origin": list(loc_orig),
+                    "plane_normal": list(loc_norm),
+                    "width": round(max(4.0, tp_feat.width), 3),
+                    "length": round(max(4.0, tp_feat.length), 3),
+                    "depth": round(max(1.0, tp_feat.depth), 3),
+                    "z_step": round(min(1.5, max(0.5, tp_feat.depth)), 3),
+                    "clearance": 12.0,
+                }
+                if len(tp_feat.contour_2d) >= 3:
+                    b_params["contour"] = [list(pt) for pt in tp_feat.contour_2d]
+                u1_ops.append(
+                    OperationSpec(
+                        id=f"u1_op{op_idx:02d}_baxis_flat_{p_idx}",
+                        name=f"{op_idx:02d} B-Axis Tilted {'Pocket' if tp_feat.is_pocket else 'Flat'} ({tp_feat.tilt_angle_deg:g}deg)",
+                        kind=OperationKind.MILLTURN_BAXIS_FEATURE,
+                        tool_id="T05_ENDMILL_10",
+                        params=b_params,
+                    )
+                )
+                op_idx += 1
+            else:
+                u2_baxis_planes.append(tp_feat)
+
+        for h_idx, th_feat in enumerate(analysis.tilted_holes, start=1):
+            loc_orig, loc_norm = _map_global_point_and_normal(
+                (th_feat.x, th_feat.y, th_feat.z), th_feat.axis, u1_at_max_z, analysis.min_z, analysis.max_z
+            )
+            if loc_orig[2] >= z_u1_limit - 1.0:
+                drill_tid = "T01_DRILL_5" if th_feat.diameter <= 10.0 else "T02_DRILL_18"
+                u1_ops.append(
+                    OperationSpec(
+                        id=f"u1_op{op_idx:02d}_baxis_drill_{h_idx}",
+                        name=f"{op_idx:02d} B-Axis Angled Hole D{th_feat.diameter:g} ({th_feat.tilt_angle_deg:g}deg)",
+                        kind=OperationKind.MILLTURN_BAXIS_FEATURE,
+                        tool_id=drill_tid,
+                        params={
+                            "feature_type": "drill",
+                            "use_canned_cycle": True,
+                            "plane_origin": list(loc_orig),
+                            "plane_normal": list(loc_norm),
+                            "hole_depth": round(max(2.0, th_feat.depth), 3),
+                            "peck_q": round(min(4.0, max(1.5, th_feat.diameter * 0.7)), 2),
+                            "r_plane": 2.5,
+                            "clearance": 12.0,
+                        },
+                    )
+                )
+                op_idx += 1
+            else:
+                u2_baxis_holes.append(th_feat)
+
+    u1_chuck_z_limit, u1_wh_entry = _finalize_setup_workholding(
+        wh_stub["_u1_base"],
+        z_mach_limit=z_u1_limit,
+        part_length=L,
+        clamp_side="min_z" if u1_at_max_z else "max_z",
+        is_setup2=False,
+    )
+
     setup1 = SetupSpec(
         id="setup_1",
         name="Setup 1 (Threaded & Bore Side)",
@@ -494,7 +790,7 @@ def build_auto_project(
             origin_z=analysis.max_z if u1_at_max_z else analysis.min_z,
             part_z_length=L,
             flipped=u1_at_max_z,
-            chuck_z_limit=round(z_u1_limit - 12.0, 3),
+            chuck_z_limit=u1_chuck_z_limit,
         ),
         stock=StockSpec(
             kind=stock_kind,
@@ -507,9 +803,10 @@ def build_auto_project(
     )
 
     setups = [setup1]
+    workholding_setups: dict[str, Any] = {"setup_1": u1_wh_entry}
 
     # ---- SETUP 2 ----
-    need_setup2 = hex_f is not None or len(analysis.cylinders) >= 3
+    need_setup2 = hex_f is not None or len(analysis.cylinders) >= 3 or bool(u2_baxis_planes) or bool(u2_baxis_holes)
     if need_setup2:
         u2_profile = _extract_setup_profile(analysis, origin_is_max_z=u2_at_max_z, z_limit_abs=z_u2_limit)
         u2_bore_r = min((h.diameter / 2.0 for h in analysis.holes if h.is_axial), default=0.0)
@@ -672,6 +969,7 @@ def build_auto_project(
                     },
                 )
             )
+            idx2 += 1
         elif engraving_text and machine.supports_c_axis:
             u2_ops.append(
                 OperationSpec(
@@ -692,6 +990,69 @@ def build_auto_project(
                     },
                 )
             )
+            idx2 += 1
+
+        if supports_baxis:
+            for p_idx, tp_feat in enumerate(u2_baxis_planes, start=1):
+                loc_orig, loc_norm = _map_global_point_and_normal(
+                    tp_feat.origin, tp_feat.normal, u2_at_max_z, analysis.min_z, analysis.max_z
+                )
+                b_params2: dict[str, Any] = {
+                    "feature_type": "flat",
+                    "plane_origin": list(loc_orig),
+                    "plane_normal": list(loc_norm),
+                    "width": round(max(4.0, tp_feat.width), 3),
+                    "length": round(max(4.0, tp_feat.length), 3),
+                    "depth": round(max(1.0, tp_feat.depth), 3),
+                    "z_step": round(min(1.5, max(0.5, tp_feat.depth)), 3),
+                    "clearance": 12.0,
+                }
+                if len(tp_feat.contour_2d) >= 3:
+                    b_params2["contour"] = [list(pt) for pt in tp_feat.contour_2d]
+                u2_ops.append(
+                    OperationSpec(
+                        id=f"u2_op{idx2:02d}_baxis_flat_{p_idx}",
+                        name=f"{idx2:02d} B-Axis Tilted {'Pocket' if tp_feat.is_pocket else 'Flat'} ({tp_feat.tilt_angle_deg:g}deg)",
+                        kind=OperationKind.MILLTURN_BAXIS_FEATURE,
+                        tool_id="T05_ENDMILL_10",
+                        params=b_params2,
+                    )
+                )
+                idx2 += 1
+
+            for h_idx, th_feat in enumerate(u2_baxis_holes, start=1):
+                loc_orig, loc_norm = _map_global_point_and_normal(
+                    (th_feat.x, th_feat.y, th_feat.z), th_feat.axis, u2_at_max_z, analysis.min_z, analysis.max_z
+                )
+                drill_tid = "T01_DRILL_5" if th_feat.diameter <= 10.0 else "T02_DRILL_18"
+                u2_ops.append(
+                    OperationSpec(
+                        id=f"u2_op{idx2:02d}_baxis_drill_{h_idx}",
+                        name=f"{idx2:02d} B-Axis Angled Hole D{th_feat.diameter:g} ({th_feat.tilt_angle_deg:g}deg)",
+                        kind=OperationKind.MILLTURN_BAXIS_FEATURE,
+                        tool_id=drill_tid,
+                        params={
+                            "feature_type": "drill",
+                            "use_canned_cycle": True,
+                            "plane_origin": list(loc_orig),
+                            "plane_normal": list(loc_norm),
+                            "hole_depth": round(max(2.0, th_feat.depth), 3),
+                            "peck_q": round(min(4.0, max(1.5, th_feat.diameter * 0.7)), 2),
+                            "r_plane": 2.5,
+                            "clearance": 12.0,
+                        },
+                    )
+                )
+                idx2 += 1
+
+        u2_chuck_z_limit, u2_wh_entry = _finalize_setup_workholding(
+            wh_stub["_u2_base"],
+            z_mach_limit=z_u2_limit,
+            part_length=L,
+            clamp_side="max_z" if u1_at_max_z else "min_z",
+            is_setup2=True,
+        )
+        workholding_setups["setup_2"] = u2_wh_entry
 
         setup2 = SetupSpec(
             id="setup_2",
@@ -702,7 +1063,7 @@ def build_auto_project(
                 origin_z=analysis.max_z if u2_at_max_z else analysis.min_z,
                 part_z_length=L,
                 flipped=u2_at_max_z,
-                chuck_z_limit=round(z_u2_limit - 12.0, 3),
+                chuck_z_limit=u2_chuck_z_limit,
             ),
             stock=StockSpec(
                 kind=stock_kind,
@@ -715,6 +1076,17 @@ def build_auto_project(
         )
         setups.append(setup2)
 
+    workholding_plan = {
+        "strategy": "2-setup part flip" if len(setups) >= 2 else "1-setup chuck",
+        "setup1_origin": wh_stub["setup1_origin"],
+        "thread_clamping_excluded": wh_stub["thread_clamping_excluded"],
+        "excluded_thread_zones": wh_stub["excluded_thread_zones"],
+        "selection_rationale": wh_stub["selection_rationale"],
+        "datum_area_min_z_mm2": wh_stub["datum_area_min_z_mm2"],
+        "datum_area_max_z_mm2": wh_stub["datum_area_max_z_mm2"],
+        "setups": workholding_setups,
+    }
+
     proj_meta: dict[str, Any] = {
         "afr_summary": {
             "total_length": analysis.total_length,
@@ -723,10 +1095,13 @@ def build_auto_project(
             "threads": [t.designation for t in analysis.threads],
             "hex": [f"S{h.across_flats:g}" for h in analysis.hex_features],
             "holes": [f"D{h.diameter:g}" for h in analysis.holes],
+            "tilted_holes": len(analysis.tilted_holes),
+            "tilted_planes": len(analysis.tilted_planes),
             "internal_chamfers": sum(1 for c in analysis.chamfers if c.is_internal),
             "engravings": len(analysis.engravings),
             "pmi_detected": bool(pmi and pmi.has_pmi),
-        }
+        },
+        "workholding_plan": workholding_plan,
     }
     if pmi and pmi.has_pmi:
         proj_meta["pmi_summary"] = pmi.model_dump()

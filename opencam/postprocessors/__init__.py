@@ -8,6 +8,7 @@ from .base import (
     list_post_config_presets,
     list_postprocessors,
 )
+from .brother import BrotherPostProcessor
 from .declarative import (
     DeclarativePostDefinition,
     DeclarativePostProcessor,
@@ -21,9 +22,11 @@ from .heidenhain import HeidenhainPostProcessor
 from .mazak import MazakPostProcessor
 from .okuma import OkumaPostProcessor
 from .sinumerik import SinumerikPostProcessor
+from .syntec import SyntecPostProcessor
 from .verifier import GCodeIssue, GCodeVerificationReport, verify_gcode
 
 __all__ = [
+    "BrotherPostProcessor",
     "DeclarativePostDefinition",
     "DeclarativePostProcessor",
     "FanucPostProcessor",
@@ -38,6 +41,7 @@ __all__ = [
     "PostProcessor",
     "PostProcessorConfig",
     "SinumerikPostProcessor",
+    "SyntecPostProcessor",
     "dump_post_definition_yaml",
     "get_post_config_preset",
     "get_postprocessor",

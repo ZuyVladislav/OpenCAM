@@ -86,6 +86,9 @@ class SimulationFrame(BaseModel):
     az: float = 1.0
     feed: float = 0.0
     spindle_rpm: float = 0.0
+    channel: int = 1
+    t_start_sec: Optional[float] = None
+    t_sec: Optional[float] = None
     gcode_line: Optional[int] = None
 
 
@@ -411,6 +414,50 @@ def _attach_collision_frame_indices(
     return enriched
 
 
+def _bind_frames_to_gantt_times(
+    frames: list[SimulationFrame],
+    gantt_res: Any,
+) -> None:
+    """Attach exact cycle timestamps (t_start_sec, t_sec) from dual-turret Gantt schedule (including WAITM delays)."""
+    if not frames or gantt_res is None:
+        return
+    segs = getattr(gantt_res, "segments", None) or []
+    motion_by_key: dict[tuple[int, str], list[Any]] = {}
+    for seg in segs:
+        if getattr(seg, "kind", "") in {"cut", "rapid", "subspindle"}:
+            motion_by_key.setdefault((int(seg.channel), str(seg.op_id)), []).append(seg)
+
+    frames_by_key: dict[tuple[int, str], list[SimulationFrame]] = {}
+    for f in frames:
+        frames_by_key.setdefault((int(f.channel), str(f.op_id)), []).append(f)
+
+    for key, flist in frames_by_key.items():
+        slist = motion_by_key.get(key)
+        if not slist:
+            continue
+        n_f = len(flist)
+        n_s = len(slist)
+        if n_f == n_s:
+            for f, seg in zip(flist, slist):
+                f.t_start_sec = round(float(seg.t_start), 4)
+                f.t_sec = round(float(seg.t_end), 4)
+        else:
+            for idx, f in enumerate(flist):
+                pos = (idx / max(n_f - 1, 1)) * (n_s - 1) if n_f > 1 else 0.0
+                si = min(n_s - 1, int(round(pos)))
+                seg = slist[si]
+                f.t_start_sec = round(float(seg.t_start), 4)
+                f.t_sec = round(float(seg.t_end), 4)
+
+    last_t = 0.0
+    for f in frames:
+        if f.t_sec is None:
+            f.t_start_sec = round(last_t, 4)
+            f.t_sec = round(last_t, 4)
+        else:
+            last_t = f.t_sec
+
+
 def simulate_setup(
     setup: SetupSpec,
     setup_tp: SetupToolpath,
@@ -428,7 +475,10 @@ def simulate_setup(
     """Execute 3D Dexel or Volumetric SDF/Voxel IPW simulation & BVH collision detection for a CNC setup."""
     is_5axis = machine.kind == MachineKind.MILL_5AXIS
     is_mill = machine.kind in {MachineKind.MILL_3AXIS, MachineKind.MILL_5AXIS}
-    volumetric = (use_volumetric_ipw if use_volumetric_ipw is not None else is_5axis) and HAS_RUST_VOXEL
+    has_baxis_op = any(op.operation_kind == "millturn_baxis_feature" for op in setup_tp.operations)
+    volumetric = (
+        use_volumetric_ipw if use_volumetric_ipw is not None else (is_5axis or has_baxis_op)
+    ) and HAS_RUST_VOXEL
 
     if is_mill and volumetric:
         return _simulate_5axis_volumetric(
@@ -630,6 +680,61 @@ def _simulate_turnmill(
 
             if b.motion == MotionType.DRILL_CYCLE and b.drill_cycle:
                 dc = b.drill_cycle
+                if in_tilted:
+                    hx = loc_x if b.x is None else float(b.x)
+                    hy = loc_y if b.y is None else float(b.y)
+                    p_top = (
+                        tilt_origin[0] + hx * tilt_u[0] + hy * tilt_v[0] + dc.r_plane * tilt_n[0],
+                        tilt_origin[1] + hx * tilt_u[1] + hy * tilt_v[1] + dc.r_plane * tilt_n[1],
+                        tilt_origin[2] + hx * tilt_u[2] + hy * tilt_v[2] + dc.r_plane * tilt_n[2],
+                    )
+                    p_bot = (
+                        tilt_origin[0] + hx * tilt_u[0] + hy * tilt_v[0] + dc.z_bottom * tilt_n[0],
+                        tilt_origin[1] + hx * tilt_u[1] + hy * tilt_v[1] + dc.z_bottom * tilt_n[1],
+                        tilt_origin[2] + hx * tilt_u[2] + hy * tilt_v[2] + dc.z_bottom * tilt_n[2],
+                    )
+                    if is_voxel and hasattr(stock, "apply_5axis_sweep"):
+                        stock.apply_5axis_sweep(
+                            p_top,
+                            tilt_n,
+                            p_bot,
+                            tilt_n,
+                            max(tool.diameter / 2.0, 0.2),
+                            max(tool.flute_length, abs(dc.r_plane - dc.z_bottom) + 4.0),
+                            False,
+                            False,
+                            op_tp.operation_id,
+                            b_idx,
+                        )
+                    block_to_frame.setdefault((op_tp.operation_id, b_idx), len(frames))
+                    for m_lbl, pt in (("rapid", p_top), ("drill", p_bot), ("rapid", p_top)):
+                        frames.append(
+                            SimulationFrame(
+                                op_id=op_tp.operation_id,
+                                op_name=op_tp.operation_name,
+                                tool_number=op_tp.tool_number,
+                                live_tool=True,
+                                tool_radius=round(max(tool.diameter / 2.0, 0.2), 3),
+                                tip_angle_deg=tool.tip_angle_deg,
+                                motion=m_lbl,
+                                x=round(pt[0], 3),
+                                y=round(pt[1], 3),
+                                z=round(pt[2], 3),
+                                b=round(cur_b, 3),
+                                c=round(cur_c, 3),
+                                ax=round(tilt_n[0], 5),
+                                ay=round(tilt_n[1], 5),
+                                az=round(tilt_n[2], 5),
+                                feed=dc.feed,
+                                spindle_rpm=cur_rpm,
+                                channel=b.channel,
+                            )
+                        )
+                    loc_x, loc_y, loc_z = hx, hy, dc.r_plane
+                    prev_tilt_world = p_top
+                    cur_x, cur_y, cur_z = p_top
+                    continue
+
                 stock.apply_drill(dc.r_plane, dc.z_bottom, tool.diameter / 2.0, tool.tip_angle_deg)
                 block_to_frame.setdefault((op_tp.operation_id, b_idx), len(frames))
                 frames.append(
@@ -645,6 +750,7 @@ def _simulate_turnmill(
                         z=dc.z_bottom,
                         feed=dc.feed,
                         spindle_rpm=cur_rpm,
+                        channel=b.channel,
                     )
                 )
                 cur_x, cur_z = 0.0, dc.r_plane
@@ -671,6 +777,7 @@ def _simulate_turnmill(
                             z=pz1,
                             feed=rc.feed,
                             spindle_rpm=cur_rpm,
+                            channel=b.channel,
                         )
                     )
                 continue
@@ -701,6 +808,7 @@ def _simulate_turnmill(
                         z=tc.z_end,
                         feed=tc.pitch,
                         spindle_rpm=cur_rpm,
+                        channel=b.channel,
                     )
                 )
                 continue
@@ -755,6 +863,7 @@ def _simulate_turnmill(
                         az=round(tilt_n[2], 5),
                         feed=cur_feed,
                         spindle_rpm=cur_rpm,
+                        channel=b.channel,
                     )
                 )
                 loc_x, loc_y, loc_z = nlx, nly, nlz
@@ -798,6 +907,7 @@ def _simulate_turnmill(
                         c=nc,
                         feed=cur_feed,
                         spindle_rpm=cur_rpm,
+                        channel=b.channel,
                     )
                 )
             else:
@@ -830,6 +940,7 @@ def _simulate_turnmill(
                         c=nc,
                         feed=cur_feed,
                         spindle_rpm=cur_rpm,
+                        channel=b.channel,
                     )
                 )
 
@@ -856,6 +967,7 @@ def _simulate_turnmill(
     mc_gantt_payload: Optional[dict[str, Any]] = None
     if len(channels_used) >= 2 or machine.channels >= 2:
         gantt_res = simulate_dual_turret_gantt(setup_tp, machine=machine, setup=setup)
+        _bind_frames_to_gantt_times(frames, gantt_res)
         mc_gantt_payload = gantt_res.model_dump()
         for hit in gantt_res.interferences:
             raw_colls.append(
