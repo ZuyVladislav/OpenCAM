@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from typing import Any, Optional
 
 import numpy as np
@@ -234,34 +235,81 @@ class _FallbackLatheStock:
         return verts, idxs
 
 
-def bind_frames_to_gcode_lines(frames: list[SimulationFrame], gcode: str) -> None:
-    """Map each SimulationFrame 1-to-1 to its corresponding 1-based G-code line number for synchronous playback."""
+def bind_frames_to_gcode_lines(
+    frames: list[SimulationFrame],
+    gcode: str,
+    dialect: str = "haas",
+) -> list[Optional[int]]:
+    """Map each SimulationFrame per-operation to its 1-based G-code line number for accurate playback sync."""
     if not frames or not gcode:
-        return
-    motion_lines: list[int] = []
-    for idx, raw in enumerate(gcode.splitlines(), start=1):
+        return [f.gcode_line for f in frames]
+
+    is_sinumerik = dialect.lower() == "sinumerik"
+    lines = gcode.splitlines()
+
+    def _is_motion_line(raw: str) -> bool:
         s = raw.strip()
         if not s or s.startswith("%") or s.startswith(";") or (s.startswith("(") and s.endswith(")")):
-            continue
-        # Match motion/cycle lines carrying coordinates or canned cycles
-        if any(
-            tok in s
-            for tok in (
-                "G00", "G01", "G02", "G03", "G32", "G33", "G71", "G76", "G81", "G83", "G84",
-                "G0 ", "G1 ", "G2 ", "G3 ", "CYCLE83", "CYCLE84", "CYCLE97", " X", " Y", " Z", " C", " W",
-            )
-        ):
-            if "G28" in s or "G53" in s or "SUPA" in s or "G68.2" in s or "CYCLE800" in s:
-                continue
-            motion_lines.append(idx)
+            return False
+        # Strip inline N-numbers for matching
+        s_clean = re.sub(r"^N\d+\s+", "", s)
+        if not s_clean or s_clean.startswith(";") or (s_clean.startswith("(") and s_clean.endswith(")")):
+            return False
+        if any(skip in s_clean for skip in ("G28", "G53", "SUPA", "G68.2", "CYCLE800", "LIMS=", "G50 ")):
+            return False
+        # On Sinumerik, header 'G18 G71 G90 G95 DIAMON G54' is metric units, NOT a motion/cycle block
+        if is_sinumerik and "DIAMON" in s_clean:
+            return False
+        if is_sinumerik and "G17 G71 G90" in s_clean:
+            return False
+        tokens = (
+            "G00", "G01", "G02", "G03", "G32", "G33", "G76", "G81", "G83", "G84",
+            "G0 ", "G1 ", "G2 ", "G3 ", "CYCLE83", "CYCLE84", "CYCLE97", " X", " Y", " Z", " C", " W",
+        )
+        if not is_sinumerik:
+            tokens = tokens + ("G71",)
+        return any(tok in s_clean for tok in tokens)
 
+    # Group frames into contiguous operation runs preserving execution order
+    op_runs: list[tuple[str, list[int]]] = []
+    for i, f in enumerate(frames):
+        if not op_runs or op_runs[-1][0] != f.op_id:
+            op_runs.append((f.op_id, [i]))
+        else:
+            op_runs[-1][1].append(i)
+
+    # Split G-code into operation sections by top-level operation comment headers "(01 ...)" or "; 01 ..."
+    section_starts: list[int] = []
+    for idx, raw in enumerate(lines, start=1):
+        s = re.sub(r"^N\d+\s+", "", raw.strip())
+        if re.match(r"^\(\d{2}\s+[^)]+\)$", s) or re.match(r"^;\s*\d{2}\s+\S+", s):
+            section_starts.append(idx)
+
+    if len(section_starts) == len(op_runs):
+        # Exact per-operation section mapping!
+        for run_idx, (_, frame_indices) in enumerate(op_runs):
+            start_ln = section_starts[run_idx]
+            end_ln = section_starts[run_idx + 1] - 1 if (run_idx + 1) < len(section_starts) else len(lines)
+            sec_motion = [ln for ln in range(start_ln, end_ln + 1) if _is_motion_line(lines[ln - 1])]
+            if not sec_motion:
+                sec_motion = [start_ln]
+            m_len = len(sec_motion)
+            f_len = len(frame_indices)
+            for k, fi in enumerate(frame_indices):
+                mapped = sec_motion[min(m_len - 1, int(round(k * (m_len - 1) / max(f_len - 1, 1))))]
+                frames[fi].gcode_line = mapped
+        return [f.gcode_line for f in frames]
+
+    # Fallback: proportional mapping over all filtered motion lines
+    motion_lines = [idx for idx, raw in enumerate(lines, start=1) if _is_motion_line(raw)]
     if not motion_lines:
-        return
+        return [f.gcode_line for f in frames]
     m_len = len(motion_lines)
     f_len = len(frames)
     for i, f in enumerate(frames):
         mapped_idx = min(m_len - 1, int(round(i * (m_len - 1) / max(f_len - 1, 1))))
         f.gcode_line = motion_lines[mapped_idx]
+    return [f.gcode_line for f in frames]
 
 
 def _transform_part_verts_for_setup(

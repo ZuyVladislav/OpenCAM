@@ -25,6 +25,7 @@ from .generator import (
     generate_tilted_block_step,
 )
 from .loader import (
+    BRepEdgeInfo,
     BRepFaceInfo,
     LoadedPart,
     extract_brep_face_map,
@@ -34,6 +35,7 @@ from .loader import (
 )
 
 __all__ = [
+    "BRepEdgeInfo",
     "BRepFaceInfo",
     "BushingParams",
     "DetectedCone",

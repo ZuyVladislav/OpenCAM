@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Optional
 
 from opencam.geometry.analyzer import PartAnalysis
-from opencam.models.machines import MachineKind, get_machine_profile
+from opencam.models.machines import MachineKind, MachineProfile, get_machine_profile
 from opencam.models.project import (
     OperationKind,
     OperationSpec,
@@ -72,9 +72,10 @@ def build_auto_project(
     use_g76: bool = False,
     use_tnrc: bool = False,
     program_base: int = 2021,
+    machine_profile: Optional[MachineProfile] = None,
 ) -> ProjectSpec:
     """Automatically generate an orientation-invariant industrial CNC process plan from a PartAnalysis."""
-    machine = get_machine_profile(machine_key)
+    machine = machine_profile if machine_profile is not None else get_machine_profile(machine_key)
     post = postprocessor or machine.default_postprocessor
 
     if machine.kind == MachineKind.MILL_5AXIS:

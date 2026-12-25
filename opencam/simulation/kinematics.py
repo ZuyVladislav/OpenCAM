@@ -117,10 +117,14 @@ def build_machine_assembly(machine: MachineProfile, setup: SetupSpec) -> Machine
             fixture_boxes=boxes,
         )
 
-    # Turning / Mill-Turn / Multi-Channel assembly
-    z_chuck = round(min(setup.wcs.chuck_z_limit, -setup.wcs.part_z_length - 1.5), 2)
+    # Turning / Mill-Turn / Multi-Channel assembly: position chuck jaws at actual chuck_z_limit
+    z_chuck = round(setup.wcs.chuck_z_limit, 2)
     outer_r = max(54.0, setup.stock.diameter * 1.45)
-    stock_r = setup.stock.diameter / 2.0
+    stock_r = (
+        round((setup.stock.diameter / 2.0) / math.cos(math.pi / 6.0), 2)
+        if setup.stock.kind.value == "hex_bar"
+        else setup.stock.diameter / 2.0
+    )
     bore_r = max(stock_r + 2.0, 18.0)
     boxes = [
         # Main chuck body behind z_chuck (4 perimeter blocks leaving central spindle through-bore clear!)

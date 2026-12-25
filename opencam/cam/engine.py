@@ -7,7 +7,7 @@ from typing import Optional
 import trimesh
 
 from opencam.models.cldata import OperationToolpath, SetupToolpath
-from opencam.models.machines import get_machine_profile
+from opencam.models.machines import MachineProfile, get_machine_profile
 from opencam.models.project import OperationKind, OperationSpec, ProjectSpec, SetupSpec
 
 from .five_axis import (
@@ -49,6 +49,7 @@ def calculate_operation(
     project: ProjectSpec,
     mesh: Optional[trimesh.Trimesh] = None,
     same_tool_as_prev: bool = False,
+    machine_profile: Optional[MachineProfile] = None,
 ) -> OperationToolpath:
     """Compute CLData toolpath for a single CAM operation."""
     tool = project.get_tool(op.tool_id)
@@ -91,13 +92,13 @@ def calculate_operation(
     if k == OperationKind.MILL_3D_WATERLINE:
         return generate_3d_waterline_toolpath(op, setup, tool, mesh=mesh, same_tool_as_prev=same_tool_as_prev)
     if k == OperationKind.MILL_3PLUS2_INDEXED:
-        machine = get_machine_profile(project.machine_key)
+        machine = machine_profile if machine_profile is not None else get_machine_profile(project.machine_key)
         return generate_3plus2_indexed_toolpath(op, setup, tool, machine=machine, same_tool_as_prev=same_tool_as_prev)
     if k == OperationKind.MILL_5AXIS_SURFACE:
-        machine = get_machine_profile(project.machine_key)
+        machine = machine_profile if machine_profile is not None else get_machine_profile(project.machine_key)
         return generate_5axis_surface_toolpath(op, setup, tool, machine=machine, mesh=mesh, same_tool_as_prev=same_tool_as_prev)
     if k == OperationKind.MILL_5AXIS_SWARF:
-        machine = get_machine_profile(project.machine_key)
+        machine = machine_profile if machine_profile is not None else get_machine_profile(project.machine_key)
         return generate_5axis_swarf_toolpath(op, setup, tool, machine=machine, same_tool_as_prev=same_tool_as_prev)
     if k == OperationKind.LATHE_SUBSPINDLE_TRANSFER:
         return generate_subspindle_transfer_toolpath(op, setup, tool)
@@ -111,6 +112,7 @@ def calculate_setup(
     setup: SetupSpec,
     project: ProjectSpec,
     mesh: Optional[trimesh.Trimesh] = None,
+    machine_profile: Optional[MachineProfile] = None,
 ) -> SetupToolpath:
     """Compute CLData for all enabled operations in a setup."""
     ops_tp: list[OperationToolpath] = []
@@ -119,7 +121,9 @@ def calculate_setup(
         if not op.enabled:
             continue
         same_tool = prev_tool_id == op.tool_id
-        tp = calculate_operation(op, setup, project, mesh=mesh, same_tool_as_prev=same_tool)
+        tp = calculate_operation(
+            op, setup, project, mesh=mesh, same_tool_as_prev=same_tool, machine_profile=machine_profile
+        )
         ops_tp.append(tp)
         prev_tool_id = op.tool_id
     return SetupToolpath(
@@ -133,9 +137,10 @@ def calculate_setup(
 def calculate_project(
     project: ProjectSpec,
     mesh: Optional[trimesh.Trimesh] = None,
+    machine_profile: Optional[MachineProfile] = None,
 ) -> dict[str, SetupToolpath]:
     """Compute CLData for every setup in an OpenCAM project."""
     return {
-        setup.id: calculate_setup(setup, project, mesh=mesh)
+        setup.id: calculate_setup(setup, project, mesh=mesh, machine_profile=machine_profile)
         for setup in project.setups
     }

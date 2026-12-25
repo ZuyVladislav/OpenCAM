@@ -8,7 +8,7 @@ from typing import Optional
 
 from pydantic import BaseModel, Field
 
-from .materials import get_material
+from .materials import MaterialSpec, get_material
 
 
 class HolderSpec(BaseModel):
@@ -156,9 +156,10 @@ def compute_cutting_conditions(
     ap_mm: float = 2.0,
     ae_mm: Optional[float] = None,
     spindle_power_kw: float = 18.5,
+    material_spec: Optional[MaterialSpec] = None,
 ) -> CuttingConditions:
     """Compute realistic CNC cutting speeds, feeds, and Kienzle cutting force/power diagnostics."""
-    mat = get_material(material)
+    mat = material_spec if material_spec is not None else get_material(material)
     vc = vc_override if vc_override is not None else round(tool.default_vc * mat.vc_factor, 1)
 
     if tool.category in {

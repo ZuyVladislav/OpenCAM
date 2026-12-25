@@ -12,7 +12,7 @@ from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, ValidationError
 
 from opencam import __version__
 from opencam.mcp import OpenCAMMCPServer, create_mcp_router
@@ -58,11 +58,11 @@ class CuttingCalcRequest(BaseModel):
     tool: ToolSpec
     material: str = "steel_45"
     machine_key: str = "haas_sl30"
-    diameter_mm: Optional[float] = None
-    ap_mm: float = 2.0
-    ae_mm: Optional[float] = None
-    vc_override: Optional[float] = None
-    feed_override: Optional[float] = None
+    diameter_mm: Optional[float] = Field(default=None, gt=0.0)
+    ap_mm: float = Field(default=2.0, gt=0.0)
+    ae_mm: Optional[float] = Field(default=None, gt=0.0)
+    vc_override: Optional[float] = Field(default=None, gt=0.0)
+    feed_override: Optional[float] = Field(default=None, gt=0.0)
 
 
 class SetupUpdateRequest(BaseModel):
@@ -128,18 +128,25 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
     def api_upsert_material(mat: MaterialSpec) -> list[dict[str, Any]]:
         return svc.upsert_library_material(mat)
 
+    @app.delete("/api/materials/{material_key}")
+    def api_delete_material(material_key: str) -> list[dict[str, Any]]:
+        return svc.delete_library_material(material_key)
+
     @app.post("/api/cutting-calc")
     def api_cutting_calc(req: CuttingCalcRequest) -> dict[str, Any]:
-        return svc.calculate_cutting_regime(
-            tool=req.tool,
-            material=req.material,
-            machine_key=req.machine_key,
-            diameter_mm=req.diameter_mm,
-            ap_mm=req.ap_mm,
-            ae_mm=req.ae_mm,
-            vc_override=req.vc_override,
-            feed_override=req.feed_override,
-        )
+        try:
+            return svc.calculate_cutting_regime(
+                tool=req.tool,
+                material=req.material,
+                machine_key=req.machine_key,
+                diameter_mm=req.diameter_mm,
+                ap_mm=req.ap_mm,
+                ae_mm=req.ae_mm,
+                vc_override=req.vc_override,
+                feed_override=req.feed_override,
+            )
+        except (ValueError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @app.get("/api/libraries/tools")
     def api_lib_tools() -> list[dict[str, Any]]:
@@ -148,6 +155,10 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
     @app.post("/api/libraries/tools")
     def api_lib_upsert_tool(tool: ToolSpec) -> list[dict[str, Any]]:
         return svc.upsert_library_tool(tool)
+
+    @app.post("/api/libraries/tools/batch")
+    def api_lib_upsert_tools_batch(tools: list[ToolSpec]) -> list[dict[str, Any]]:
+        return svc.upsert_library_tools_batch(tools)
 
     @app.delete("/api/libraries/tools/{tool_id}")
     def api_lib_delete_tool(tool_id: str) -> list[dict[str, Any]]:
@@ -173,6 +184,10 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
     def api_lib_upsert_machine(machine: MachineProfile) -> list[dict[str, Any]]:
         return svc.upsert_library_machine(machine)
 
+    @app.delete("/api/libraries/machines/{machine_key}")
+    def api_lib_delete_machine(machine_key: str) -> list[dict[str, Any]]:
+        return svc.delete_library_machine(machine_key)
+
     @app.get("/api/postprocessors")
     def api_postprocessors() -> list[dict[str, str]]:
         return svc.list_postprocessors()
@@ -191,9 +206,13 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
             shutil.copyfileobj(file.file, fh)
         try:
             if suffix == ".stcp":
-                return {"kind": "stcp", "inspection": svc.inspect_stcp_file(dest).model_dump()}
+                rep = svc.inspect_stcp_file(dest)
+                if rep.container_signature == "unknown" and rep.zlib_streams_found == 0:
+                    raise ValueError("Invalid or corrupted .stcp container (unknown signature, 0 zlib streams)")
+                return {"kind": "stcp", "inspection": rep.model_dump()}
             return svc.import_part(dest).model_dump()
         except Exception as exc:
+            dest.unlink(missing_ok=True)
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @app.post("/api/parts/generate")
@@ -311,6 +330,8 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
             return svc.get_deviation_map(project_id, setup_id, tolerance_mm=tolerance_mm)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @app.get("/api/projects/{project_id}/simulation/{setup_id}/step/{frame_idx}")
     def api_simulation_step_mesh(project_id: str, setup_id: str, frame_idx: int) -> dict[str, Any]:
@@ -409,6 +430,8 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
             ).model_dump()
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @app.get("/api/projects/{project_id}/gcode/{setup_id}/download")
     def api_download_gcode(
@@ -446,17 +469,22 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @app.post("/api/batch")
     def api_batch(req: BatchRequest) -> dict[str, Any]:
-        batch_dir = svc.workspace_dir / f"batch_{uuid.uuid4().hex[:8]}"
-        rep = svc.batch_variants(
-            out_dir=batch_dir,
-            variants=req.variants,
-            count=req.count,
-            render_snapshots=req.render_snapshots,
-        )
-        return rep.model_dump()
+        try:
+            batch_dir = svc.workspace_dir / f"batch_{uuid.uuid4().hex[:8]}"
+            rep = svc.batch_variants(
+                out_dir=batch_dir,
+                variants=req.variants,
+                count=req.count,
+                render_snapshots=req.render_snapshots,
+            )
+            return rep.model_dump()
+        except (ValueError, TypeError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     if _FRONTEND_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(_FRONTEND_DIR)), name="static")
