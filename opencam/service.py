@@ -74,9 +74,11 @@ from opencam.postprocessors import (
 )
 from opencam.reports import SetupSheetData, build_setup_sheet_data, generate_setup_sheet_html
 from opencam.simulation import (
+    DualTurretGanttResult,
     SimulationResult,
     bind_frames_to_gcode_lines,
     render_simulation_snapshot,
+    simulate_dual_turret_gantt,
     simulate_setup,
 )
 
@@ -1282,11 +1284,41 @@ class OpenCAMService:
             setups=all_summaries,
         )
 
+    def get_multichannel_gantt(
+        self,
+        project_id: str,
+        setup_id: str,
+        ch2_azimuth_deg: float = 180.0,
+        min_clearance_mm: float = 1.5,
+    ) -> DualTurretGanttResult:
+        """Compute time-synchronized CH1/CH2 Gantt timeline & dynamic 3D turret interference analysis."""
+        if project_id not in self._projects:
+            raise KeyError(f"Unknown project_id '{project_id}'")
+        if min_clearance_mm < 0.0:
+            raise ValueError("min_clearance_mm must be >= 0")
+        sess = self._projects[project_id]
+        setup = next((s for s in sess.project.setups if s.id == setup_id), None)
+        if setup is None:
+            raise KeyError(f"Setup '{setup_id}' not found in project '{project_id}'")
+        if setup_id not in sess.toolpaths:
+            self.generate_toolpath(project_id)
+        stp = sess.toolpaths[setup_id]
+        machine = self._resolve_machine(sess.project.machine_key)
+        return simulate_dual_turret_gantt(
+            stp,
+            machine=machine,
+            setup=setup,
+            ch2_azimuth_deg=ch2_azimuth_deg,
+            min_clearance_mm=min_clearance_mm,
+        )
+
     def generate_setup_sheet(
         self,
         project_id: str,
         fmt: str = "html",
         setup_id: Optional[str] = None,
+        lang: str = "en",
+        paper: str = "a4_landscape",
     ) -> SetupSheetData | str:
         """Generate industrial printable setup sheet (HTML/PDF-ready or JSON data model)."""
         if project_id not in self._projects:
@@ -1337,6 +1369,8 @@ class OpenCAMService:
                 machine=machine,
                 materials=mat_map,
                 holders=holder_map,
+                lang=lang,
+                paper=paper,
             )
         return generate_setup_sheet_html(
             sess.project,
@@ -1347,4 +1381,6 @@ class OpenCAMService:
             machine=machine,
             materials=mat_map,
             holders=holder_map,
+            lang=lang,
+            paper=paper,
         )

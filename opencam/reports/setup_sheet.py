@@ -114,6 +114,8 @@ class SetupSheetSetupData(BaseModel):
 
 class SetupSheetData(BaseModel):
     schema_version: str = "1.0"
+    lang: str = "en"
+    paper: str = "a4_landscape"
     generated_at_utc: str
     opencam_version: str = __version__
     project_name: str
@@ -130,13 +132,209 @@ class SetupSheetData(BaseModel):
     total_cutting_length_mm: float
     tools: list[SetupSheetToolRow] = Field(default_factory=list)
     setups: list[SetupSheetSetupData] = Field(default_factory=list)
+    pmi: Optional[dict[str, Any]] = None
 
 
-def _format_time_mm_ss(seconds: float) -> str:
+_VALID_LANGS = {"en", "ru"}
+_VALID_PAPERS = {"a4_portrait", "a4_landscape"}
+
+_I18N: dict[str, dict[str, str]] = {
+    "en": {
+        "doc_title_prefix": "Setup Sheet",
+        "h1": "CNC Setup Sheet / Ведомость наладки",
+        "project_part": "Project / Part:",
+        "machine": "Machine:",
+        "controller_post": "Controller / Post:",
+        "spindle_limits": "Spindle Limits:",
+        "spindle_main": "Main",
+        "spindle_live": "Live",
+        "rpm_unit": "rpm",
+        "kw_unit": "kW",
+        "units": "Units:",
+        "total_cycle_time": "Total Cycle Time:",
+        "cut_length": "Cut length:",
+        "setups_overview": "Setups & Workpiece Overview",
+        "col_setup_prog": "Setup (Program)",
+        "col_wcs": "WCS",
+        "col_material": "Material (GOST / ISO)",
+        "col_stock": "Stock",
+        "col_chuck_limit": "Chuck Z Limit",
+        "col_mach_time": "Machining Time",
+        "tooling_list": "Tooling Setup List",
+        "col_tool": "Tool",
+        "col_offset": "Offset",
+        "col_stn": "Stn",
+        "col_desc": "Description",
+        "col_cat": "Category",
+        "col_d": "D (mm)",
+        "col_re": "Re (mm)",
+        "col_oal": "Stickout / OAL (mm)",
+        "col_holder": "Holder (HolderSpec)",
+        "col_max_rpm": "Max RPM",
+        "no_tools": "No tools defined",
+        "no_ops": "No operations",
+        "setup_prefix": "Setup:",
+        "program_word": "Program",
+        "wcs_origin": "WCS / Origin Z",
+        "length_word": "Length",
+        "flipped_word": "Flipped",
+        "primary_word": "Primary",
+        "na_milling": "N/A (milling fixture)",
+        "material_lbl": "Material",
+        "stock_lbl": "Stock",
+        "cutting_length_lbl": "Cutting Length",
+        "total_cycle_lbl": "Total Cycle Time",
+        "operation_sheet": "Operation Sheet",
+        "col_op": "Operation",
+        "col_regime": "Vc (m/min) / S (rpm) / F",
+        "col_kienzle": "Kienzle Pc / Pmax (kW)",
+        "col_cut_mm": "Cut (mm)",
+        "col_time_s": "Time (s)",
+        "col_blocks": "Blocks",
+        "safety_summary": "Safety Verification Summary",
+        "col_gc_ver": "G-Code Verifier",
+        "col_colls": "Collisions (Sim)",
+        "col_cycles": "Cycles Detected",
+        "col_tnrc": "G41/G42 (TNRC)",
+        "col_retracts": "Safe Retracts",
+        "col_polar_rtcp": "Polar / RTCP / HSM",
+        "col_prog_end": "Program End",
+        "col_lines_arcs": "Lines / Arcs",
+        "not_checked": "NOT CHECKED",
+        "not_run": "NOT RUN",
+        "pass": "PASS",
+        "fail": "FAIL",
+        "zero_colls_pass": "0 collisions (PASS)",
+        "colls_fail_suffix": "collision(s) (FAIL)",
+        "linear_basic": "Linear / basic",
+        "balanced": "Balanced",
+        "unbalanced": "UNBALANCED",
+        "present": "Present",
+        "missing": "Missing",
+        "notes_alerts": "Notes / Alerts:",
+        "pmi_section": "PMI / GD&T Requirements (STEP AP242)",
+        "pmi_schema": "STEP Schema",
+        "pmi_tight_tol": "Tightest Tolerance",
+        "pmi_finest_ra": "Target Surface Finish",
+        "pmi_datums": "Datum References",
+        "pmi_threads": "Thread Callouts",
+        "pmi_dims": "Dimensional Tolerances",
+        "pmi_gdt": "Geometric Tolerances (GD&T)",
+        "sign_prepared": "Prepared by (CAM Engineer):",
+        "sign_checked": "Checked by (Lead Technologist):",
+        "sign_operator": "Machine Operator / Setter:",
+        "sign_date": "Date / Revision:",
+        "print_hint": "Offline standalone document — use browser Print dialog to save as PDF.",
+        "print_btn": "Print / Save as PDF",
+        "sec_unit": "s",
+    },
+    "ru": {
+        "doc_title_prefix": "Ведомость наладки",
+        "h1": "Ведомость наладки ЧПУ",
+        "project_part": "Проект / Деталь:",
+        "machine": "Станок:",
+        "controller_post": "Стойка ЧПУ / Постпроцессор:",
+        "spindle_limits": "Пределы шпинделя:",
+        "spindle_main": "Главный",
+        "spindle_live": "Приводной",
+        "rpm_unit": "об/мин",
+        "kw_unit": "кВт",
+        "units": "Единицы:",
+        "total_cycle_time": "Суммарное время цикла:",
+        "cut_length": "Длина резания:",
+        "setups_overview": "Обзор установов и заготовки",
+        "col_setup_prog": "Установ (Программа)",
+        "col_wcs": "СК (WCS)",
+        "col_material": "Материал (ГОСТ / ISO)",
+        "col_stock": "Заготовка",
+        "col_chuck_limit": "Ограничение патрона Z",
+        "col_mach_time": "Машинное время",
+        "tooling_list": "Ведомость инструмента и оснастки",
+        "col_tool": "Инстр.",
+        "col_offset": "Корр.",
+        "col_stn": "Поз.",
+        "col_desc": "Наименование",
+        "col_cat": "Тип",
+        "col_d": "D (мм)",
+        "col_re": "Re (мм)",
+        "col_oal": "Вылет / L (мм)",
+        "col_holder": "Оправка (HolderSpec)",
+        "col_max_rpm": "Макс. об/мин",
+        "no_tools": "Инструмент не задан",
+        "no_ops": "Операции отсутствуют",
+        "setup_prefix": "Установ:",
+        "program_word": "Программа",
+        "wcs_origin": "СК / Ноль Z",
+        "length_word": "Длина",
+        "flipped_word": "Переустанов",
+        "primary_word": "Основной",
+        "na_milling": "Н/П (фрезерная оснастка)",
+        "material_lbl": "Материал",
+        "stock_lbl": "Заготовка",
+        "cutting_length_lbl": "Длина резания",
+        "total_cycle_lbl": "Время цикла",
+        "operation_sheet": "Операционная карта",
+        "col_op": "Операция",
+        "col_regime": "Vc (м/мин) / S (об/мин) / F",
+        "col_kienzle": "Мощность Кинцле Pc / Pmax (кВт)",
+        "col_cut_mm": "Рез (мм)",
+        "col_time_s": "Время (с)",
+        "col_blocks": "Кадры",
+        "safety_summary": "Контроль безопасности программы",
+        "col_gc_ver": "Верификатор УП",
+        "col_colls": "Столкновения (Сим.)",
+        "col_cycles": "Обнаруженные циклы",
+        "col_tnrc": "G41/G42 (Корр. радиуса)",
+        "col_retracts": "Безопасный отвод",
+        "col_polar_rtcp": "Polar / RTCP / HSM",
+        "col_prog_end": "Конец УП",
+        "col_lines_arcs": "Строки / Дуги",
+        "not_checked": "НЕ ПРОВЕРЕНО",
+        "not_run": "НЕ ЗАПУЩЕНО",
+        "pass": "НОРМА",
+        "fail": "ОШИБКА",
+        "zero_colls_pass": "0 столкновений (НОРМА)",
+        "colls_fail_suffix": "столкн. (ОШИБКА)",
+        "linear_basic": "Линейные / базовые",
+        "balanced": "Сбалансировано",
+        "unbalanced": "НЕ СБАЛАНСИРОВАНО",
+        "present": "Есть",
+        "missing": "Отсутствует",
+        "notes_alerts": "Предупреждения и замечания:",
+        "pmi_section": "Требования PMI / GD&T (STEP AP242)",
+        "pmi_schema": "Схема STEP",
+        "pmi_tight_tol": "Минимальный допуск",
+        "pmi_finest_ra": "Требуемая шероховатость",
+        "pmi_datums": "Базы (Datum)",
+        "pmi_threads": "Резьбовые обозначения",
+        "pmi_dims": "Допуски размеров",
+        "pmi_gdt": "Геометрические допуски (GD&T)",
+        "sign_prepared": "Подготовил (инженер-технолог ЧПУ):",
+        "sign_checked": "Проверил (ведущий технолог):",
+        "sign_operator": "Оператор / наладчик:",
+        "sign_date": "Дата / ревизия:",
+        "print_hint": "Автономный печатный бланк — используйте диалог печати браузера для сохранения в PDF.",
+        "print_btn": "Печать / Сохранить в PDF",
+        "sec_unit": "с",
+    },
+}
+
+
+def _validate_lang_paper(lang: str, paper: str) -> tuple[str, str]:
+    l_norm = (lang or "en").strip().lower()
+    if l_norm not in _VALID_LANGS:
+        raise ValueError(f"Unsupported setup sheet language '{lang}'. Choose: en, ru")
+    p_norm = (paper or "a4_landscape").strip().lower()
+    if p_norm not in _VALID_PAPERS:
+        raise ValueError(f"Unsupported setup sheet paper variant '{paper}'. Choose: a4_portrait, a4_landscape")
+    return l_norm, p_norm
+
+
+def _format_time_mm_ss(seconds: float, sec_unit: str = "s") -> str:
     sec = max(0.0, float(seconds))
     mins = int(sec // 60)
     rem = sec - mins * 60
-    return f"{mins:02d}:{rem:04.1f} ({sec:.1f} s)"
+    return f"{mins:02d}:{rem:04.1f} ({sec:.1f} {sec_unit})"
 
 
 def _format_stock_summary(setup: SetupSpec) -> str:
@@ -235,8 +433,11 @@ def build_setup_sheet_data(
     machine: Optional[MachineProfile] = None,
     materials: Optional[Mapping[str, MaterialSpec]] = None,
     holders: Optional[Mapping[str, HolderSpec]] = None,
+    lang: str = "en",
+    paper: str = "a4_landscape",
 ) -> SetupSheetData:
     """Build structured JSON-serializable setup sheet model from project state."""
+    l_norm, p_norm = _validate_lang_paper(lang, paper)
     mach = _resolve_machine_safe(project, machine)
     sims = simulations or {}
     reps = gcode_reports or {}
@@ -375,7 +576,13 @@ def build_setup_sheet_data(
         )
 
     part_filename = Path(project.part_file).name if project.part_file else "-"
+    pmi_summary = project.metadata.get("pmi_summary") if isinstance(project.metadata, dict) else None
+    if not (isinstance(pmi_summary, dict) and pmi_summary.get("has_pmi")):
+        pmi_summary = None
+
     return SetupSheetData(
+        lang=l_norm,
+        paper=p_norm,
         generated_at_utc=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
         project_name=project.name,
         part_filename=part_filename,
@@ -391,6 +598,7 @@ def build_setup_sheet_data(
         total_cutting_length_mm=round(total_cut_len, 2),
         tools=tool_rows,
         setups=setup_rows,
+        pmi=pmi_summary,
     )
 
 
@@ -404,6 +612,62 @@ def _esc(val: Any) -> str:
     return html.escape(str(val), quote=True)
 
 
+def _render_pmi_section_html(pmi: Optional[dict[str, Any]], tr: Mapping[str, str]) -> str:
+    if not pmi or not pmi.get("has_pmi"):
+        return ""
+    schema = pmi.get("schema_protocol") or "AP242"
+    tight = pmi.get("tightest_tolerance_mm")
+    ra = pmi.get("finest_ra_um")
+    datums = [str(d.get("label", "")) for d in (pmi.get("datums") or []) if d.get("label")]
+    threads = [
+        f"{t.get('designation', '')}{('-' + t['tolerance_class']) if t.get('tolerance_class') else ''}"
+        for t in (pmi.get("thread_callouts") or [])
+        if t.get("designation")
+    ]
+    dims_fmt: list[str] = []
+    for d in (pmi.get("dimensional_tolerances") or [])[:10]:
+        nom = d.get("nominal_mm")
+        pref = f"{nom:g} " if isinstance(nom, (int, float)) else ""
+        if d.get("fit_class"):
+            dims_fmt.append(f"{pref}{d['fit_class']}")
+        elif d.get("plus_mm") is not None and d.get("minus_mm") is not None:
+            dims_fmt.append(f"{pref}+{d['plus_mm']:g}/{d['minus_mm']:g} mm")
+    gdt_fmt: list[str] = []
+    for g in (pmi.get("geometric_tolerances") or [])[:10]:
+        refs = f" [{','.join(g.get('datum_refs') or [])}]" if g.get("datum_refs") else ""
+        gdt_fmt.append(f"{g.get('characteristic', '')} {g.get('value_mm', '')} mm{refs}")
+
+    return f"""
+    <h2>{_esc(tr['pmi_section'])}</h2>
+    <table class="meta-table">
+      <tbody>
+        <tr>
+          <th>{_esc(tr['pmi_schema'])}</th>
+          <td>{_esc(schema)}</td>
+          <th>{_esc(tr['pmi_tight_tol'])}</th>
+          <td>{f"{tight:g} mm" if tight is not None else "-"}</td>
+        </tr>
+        <tr>
+          <th>{_esc(tr['pmi_finest_ra'])}</th>
+          <td>{f"Ra {ra:g} um" if ra is not None else "-"}</td>
+          <th>{_esc(tr['pmi_datums'])}</th>
+          <td>{_esc(', '.join(datums) if datums else '-')}</td>
+        </tr>
+        <tr>
+          <th>{_esc(tr['pmi_threads'])}</th>
+          <td>{_esc(', '.join(threads) if threads else '-')}</td>
+          <th>{_esc(tr['pmi_dims'])}</th>
+          <td>{_esc('; '.join(dims_fmt) if dims_fmt else '-')}</td>
+        </tr>
+        <tr>
+          <th>{_esc(tr['pmi_gdt'])}</th>
+          <td colspan="3">{_esc('; '.join(gdt_fmt) if gdt_fmt else '-')}</td>
+        </tr>
+      </tbody>
+    </table>
+    """
+
+
 def generate_setup_sheet_html(
     project: ProjectSpec,
     toolpaths: Mapping[str, SetupToolpath],
@@ -414,8 +678,18 @@ def generate_setup_sheet_html(
     machine: Optional[MachineProfile] = None,
     materials: Optional[Mapping[str, MaterialSpec]] = None,
     holders: Optional[Mapping[str, HolderSpec]] = None,
+    lang: str = "en",
+    paper: str = "a4_landscape",
 ) -> str:
     """Render a strict classic B&W printable CNC Setup Sheet HTML document."""
+    l_norm, p_norm = _validate_lang_paper(lang, paper)
+    tr = _I18N[l_norm]
+    is_portrait = p_norm == "a4_portrait"
+    page_css_size = "A4 portrait" if is_portrait else "A4 landscape"
+    page_max_w = "794px" if is_portrait else "1120px"
+    base_font_px = "10px" if is_portrait else "11px"
+    cell_pad = "3px 4px" if is_portrait else "4px 5px"
+
     data = build_setup_sheet_data(
         project,
         toolpaths,
@@ -425,6 +699,8 @@ def generate_setup_sheet_html(
         machine=machine,
         materials=materials,
         holders=holders,
+        lang=l_norm,
+        paper=p_norm,
     )
 
     tool_rows_html = "\n".join(
@@ -442,7 +718,7 @@ def generate_setup_sheet_html(
           <td class="num">{t.max_rpm}</td>
         </tr>"""
         for t in data.tools
-    ) or '<tr><td colspan="10" class="center">No tools defined</td></tr>'
+    ) or f'<tr><td colspan="10" class="center">{_esc(tr["no_tools"])}</td></tr>'
 
     setups_overview_rows = "\n".join(
         f"""
@@ -452,7 +728,7 @@ def generate_setup_sheet_html(
           <td>{_esc(s.material_gost)} [ISO {_esc(s.material_iso_group)}]</td>
           <td>{_esc(s.stock_summary)}</td>
           <td class="num">{f"{s.chuck_z_limit:g} mm" if s.chuck_z_limit is not None else "-"}</td>
-          <td class="num">{_esc(_format_time_mm_ss(s.total_time_sec))}</td>
+          <td class="num">{_esc(_format_time_mm_ss(s.total_time_sec, tr["sec_unit"]))}</td>
         </tr>"""
         for s in data.setups
     )
@@ -472,61 +748,61 @@ def generate_setup_sheet_html(
               <td class="num">{op.block_count}</td>
             </tr>"""
             for op in s.operations
-        ) or '<tr><td colspan="8" class="center">No operations</td></tr>'
+        ) or f'<tr><td colspan="8" class="center">{_esc(tr["no_ops"])}</td></tr>'
 
         saf = s.safety
-        gc_status = "NOT CHECKED" if not saf.gcode_checked else ("PASS" if saf.gcode_valid else "FAIL")
+        gc_status = tr["not_checked"] if not saf.gcode_checked else (tr["pass"] if saf.gcode_valid else tr["fail"])
         col_status = (
-            "NOT RUN"
+            tr["not_run"]
             if not saf.simulation_checked
-            else ("0 collisions (PASS)" if saf.collision_free else f"{saf.collision_count} collision(s) (FAIL)")
+            else (tr["zero_colls_pass"] if saf.collision_free else f"{saf.collision_count} {tr['colls_fail_suffix']}")
         )
-        cycles_text = ", ".join(saf.cycles_detected) if saf.cycles_detected else "Linear / basic"
+        cycles_text = ", ".join(saf.cycles_detected) if saf.cycles_detected else tr["linear_basic"]
         issues_list = saf.collision_messages + saf.issues
         issues_html = ""
         if issues_list:
             items = "".join(f"<li>{_esc(msg)}</li>" for msg in issues_list[:15])
-            issues_html = f'<div class="issues"><strong>Notes / Alerts:</strong><ul>{items}</ul></div>'
+            issues_html = f'<div class="issues"><strong>{_esc(tr["notes_alerts"])}</strong><ul>{items}</ul></div>'
 
         setups_detail_html.append(
             f"""
             <section class="setup-block">
-              <h2>Setup: {_esc(s.setup_name)} &mdash; Program O{s.program_number} ({_esc(s.wcs_code)})</h2>
+              <h2>{_esc(tr['setup_prefix'])} {_esc(s.setup_name)} &mdash; {_esc(tr['program_word'])} O{s.program_number} ({_esc(s.wcs_code)})</h2>
               <table class="meta-table">
                 <tbody>
                   <tr>
-                    <th>WCS / Origin Z</th>
-                    <td>{_esc(s.wcs_code)} / Z0={s.wcs_origin_z:g} mm (Length {s.part_z_length:g} mm, {'Flipped' if s.flipped else 'Primary'})</td>
-                    <th>Chuck Z Limit</th>
-                    <td>{f"{s.chuck_z_limit:g} mm" if s.chuck_z_limit is not None else "N/A (milling fixture)"}</td>
+                    <th>{_esc(tr['wcs_origin'])}</th>
+                    <td>{_esc(s.wcs_code)} / Z0={s.wcs_origin_z:g} mm ({_esc(tr['length_word'])} {s.part_z_length:g} mm, {_esc(tr['flipped_word'] if s.flipped else tr['primary_word'])})</td>
+                    <th>{_esc(tr['col_chuck_limit'])}</th>
+                    <td>{f"{s.chuck_z_limit:g} mm" if s.chuck_z_limit is not None else _esc(tr['na_milling'])}</td>
                   </tr>
                   <tr>
-                    <th>Material</th>
+                    <th>{_esc(tr['material_lbl'])}</th>
                     <td>{_esc(s.material_gost)} ({_esc(s.material_name)}, ISO {_esc(s.material_iso_group)}, {s.material_hardness_hb} HB)</td>
-                    <th>Stock</th>
+                    <th>{_esc(tr['stock_lbl'])}</th>
                     <td>{_esc(s.stock_summary)}</td>
                   </tr>
                   <tr>
-                    <th>Cutting Length</th>
+                    <th>{_esc(tr['cutting_length_lbl'])}</th>
                     <td>{s.total_cutting_length_mm:.2f} mm</td>
-                    <th>Total Cycle Time</th>
-                    <td><strong>{_esc(_format_time_mm_ss(s.total_time_sec))}</strong></td>
+                    <th>{_esc(tr['total_cycle_lbl'])}</th>
+                    <td><strong>{_esc(_format_time_mm_ss(s.total_time_sec, tr['sec_unit']))}</strong></td>
                   </tr>
                 </tbody>
               </table>
 
-              <h3>Operation Sheet</h3>
+              <h3>{_esc(tr['operation_sheet'])}</h3>
               <table class="data-table">
                 <thead>
                   <tr>
                     <th class="num">#</th>
-                    <th>Operation</th>
-                    <th class="center">Tool</th>
-                    <th>Vc (m/min) / S (rpm) / F</th>
-                    <th class="num">Kienzle Pc / Pmax (kW)</th>
-                    <th class="num">Cut (mm)</th>
-                    <th class="num">Time (s)</th>
-                    <th class="num">Blocks</th>
+                    <th>{_esc(tr['col_op'])}</th>
+                    <th class="center">{_esc(tr['col_tool'])}</th>
+                    <th>{_esc(tr['col_regime'])}</th>
+                    <th class="num">{_esc(tr['col_kienzle'])}</th>
+                    <th class="num">{_esc(tr['col_cut_mm'])}</th>
+                    <th class="num">{_esc(tr['col_time_s'])}</th>
+                    <th class="num">{_esc(tr['col_blocks'])}</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -534,18 +810,18 @@ def generate_setup_sheet_html(
                 </tbody>
               </table>
 
-              <h3>Safety Verification Summary</h3>
+              <h3>{_esc(tr['safety_summary'])}</h3>
               <table class="data-table safety-table">
                 <thead>
                   <tr>
-                    <th>G-Code Verifier</th>
-                    <th>Collisions (Sim)</th>
-                    <th>Cycles Detected</th>
-                    <th>G41/G42 (TNRC)</th>
-                    <th>Safe Retracts</th>
-                    <th>Polar / RTCP / HSM</th>
-                    <th>Program End</th>
-                    <th class="num">Lines / Arcs</th>
+                    <th>{_esc(tr['col_gc_ver'])}</th>
+                    <th>{_esc(tr['col_colls'])}</th>
+                    <th>{_esc(tr['col_cycles'])}</th>
+                    <th>{_esc(tr['col_tnrc'])}</th>
+                    <th>{_esc(tr['col_retracts'])}</th>
+                    <th>{_esc(tr['col_polar_rtcp'])}</th>
+                    <th>{_esc(tr['col_prog_end'])}</th>
+                    <th class="num">{_esc(tr['col_lines_arcs'])}</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -553,10 +829,10 @@ def generate_setup_sheet_html(
                     <td class="center"><strong>{_esc(gc_status)}</strong></td>
                     <td class="center">{_esc(col_status)}</td>
                     <td>{_esc(cycles_text)}</td>
-                    <td class="center">{_bool_label(saf.tnrc_balanced, "Balanced", "UNBALANCED")}</td>
-                    <td class="center">{_bool_label(saf.has_safe_retract, "Present", "Missing")}</td>
+                    <td class="center">{_esc(_bool_label(saf.tnrc_balanced, tr['balanced'], tr['unbalanced']))}</td>
+                    <td class="center">{_esc(_bool_label(saf.has_safe_retract, tr['present'], tr['missing']))}</td>
                     <td class="center">{_bool_label(saf.polar_balanced, "OK", "ERR")} / {_bool_label(saf.rtcp_balanced, "OK", "ERR")} / {_bool_label(saf.hsm_balanced, "OK", "ERR")}</td>
-                    <td class="center">{_bool_label(saf.has_program_end, "M30/M02", "Missing")}</td>
+                    <td class="center">{_esc(_bool_label(saf.has_program_end, "M30/M02", tr['missing']))}</td>
                     <td class="num">{saf.gcode_line_count} / {saf.arcs_count}</td>
                   </tr>
                 </tbody>
@@ -566,12 +842,14 @@ def generate_setup_sheet_html(
             """
         )
 
+    pmi_html = _render_pmi_section_html(data.pmi, tr)
+
     return f"""<!DOCTYPE html>
-<html lang="en">
+<html lang="{_esc(l_norm)}">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Setup Sheet - {_esc(data.project_name)}</title>
+  <title>{_esc(tr['doc_title_prefix'])} - {_esc(data.project_name)}</title>
   <style>
     * {{ box-sizing: border-box; }}
     html, body {{
@@ -580,11 +858,11 @@ def generate_setup_sheet_html(
       background: #ffffff;
       color: #000000;
       font-family: "Times New Roman", "Arial", sans-serif;
-      font-size: 11px;
+      font-size: {base_font_px};
       line-height: 1.35;
     }}
     .page {{
-      max-width: 1120px;
+      max-width: {page_max_w};
       margin: 0 auto;
       padding: 16px 20px 28px;
     }}
@@ -643,7 +921,7 @@ def generate_setup_sheet_html(
     table.data-table th, table.data-table td,
     table.meta-table th, table.meta-table td {{
       border: 1px solid #000000;
-      padding: 4px 5px;
+      padding: {cell_pad};
       text-align: left;
       vertical-align: top;
       background: #ffffff;
@@ -654,8 +932,8 @@ def generate_setup_sheet_html(
     }}
     .num {{ text-align: right !important; white-space: nowrap; }}
     .center {{ text-align: center !important; }}
-    .mono {{ font-family: "Consolas", "Courier New", monospace; font-size: 10.5px; }}
-    .sub {{ font-size: 9.5px; margin-top: 1px; }}
+    .mono {{ font-family: "Consolas", "Courier New", monospace; font-size: {"9.5px" if is_portrait else "10.5px"}; }}
+    .sub {{ font-size: 9px; margin-top: 1px; }}
     .disabled-row td {{ text-decoration: line-through; }}
     .setup-block {{
       margin-top: 12px;
@@ -703,7 +981,7 @@ def generate_setup_sheet_html(
       cursor: pointer;
     }}
     @page {{
-      size: A4 landscape;
+      size: {page_css_size};
       margin: 10mm;
     }}
     @media print {{
@@ -725,43 +1003,43 @@ def generate_setup_sheet_html(
   <div class="page">
     <header class="doc-header">
       <div class="doc-header-top">
-        <h1>CNC Setup Sheet / Ведомость наладки</h1>
+        <h1>{_esc(tr['h1'])}</h1>
         <span class="mono">OpenCAM v{_esc(data.opencam_version)} | {_esc(data.generated_at_utc)}</span>
       </div>
       <table class="doc-meta-grid">
         <tbody>
           <tr>
-            <td class="lbl">Project / Part:</td>
+            <td class="lbl">{_esc(tr['project_part'])}</td>
             <td><strong>{_esc(data.project_name)}</strong> ({_esc(data.part_filename)})</td>
-            <td class="lbl">Machine:</td>
+            <td class="lbl">{_esc(tr['machine'])}</td>
             <td>{_esc(data.machine_name)} ({_esc(data.machine_manufacturer)})</td>
           </tr>
           <tr>
-            <td class="lbl">Controller / Post:</td>
+            <td class="lbl">{_esc(tr['controller_post'])}</td>
             <td>{_esc(data.controller_dialect)}</td>
-            <td class="lbl">Spindle Limits:</td>
-            <td>Main {data.spindle_max_rpm} rpm / Live {data.live_tool_max_rpm} rpm / {data.spindle_power_kw:g} kW</td>
+            <td class="lbl">{_esc(tr['spindle_limits'])}</td>
+            <td>{_esc(tr['spindle_main'])} {data.spindle_max_rpm} {_esc(tr['rpm_unit'])} / {_esc(tr['spindle_live'])} {data.live_tool_max_rpm} {_esc(tr['rpm_unit'])} / {data.spindle_power_kw:g} {_esc(tr['kw_unit'])}</td>
           </tr>
           <tr>
-            <td class="lbl">Units:</td>
+            <td class="lbl">{_esc(tr['units'])}</td>
             <td>{_esc(data.units)}</td>
-            <td class="lbl">Total Cycle Time:</td>
-            <td><strong>{_esc(_format_time_mm_ss(data.total_time_sec))}</strong> | Cut length: {data.total_cutting_length_mm:.2f} mm</td>
+            <td class="lbl">{_esc(tr['total_cycle_time'])}</td>
+            <td><strong>{_esc(_format_time_mm_ss(data.total_time_sec, tr['sec_unit']))}</strong> | {_esc(tr['cut_length'])} {data.total_cutting_length_mm:.2f} mm</td>
           </tr>
         </tbody>
       </table>
     </header>
 
-    <h2>Setups &amp; Workpiece Overview</h2>
+    <h2>{_esc(tr['setups_overview'])}</h2>
     <table class="data-table">
       <thead>
         <tr>
-          <th>Setup (Program)</th>
-          <th class="center">WCS</th>
-          <th>Material (GOST / ISO)</th>
-          <th>Stock</th>
-          <th class="num">Chuck Z Limit</th>
-          <th class="num">Machining Time</th>
+          <th>{_esc(tr['col_setup_prog'])}</th>
+          <th class="center">{_esc(tr['col_wcs'])}</th>
+          <th>{_esc(tr['col_material'])}</th>
+          <th>{_esc(tr['col_stock'])}</th>
+          <th class="num">{_esc(tr['col_chuck_limit'])}</th>
+          <th class="num">{_esc(tr['col_mach_time'])}</th>
         </tr>
       </thead>
       <tbody>
@@ -769,20 +1047,22 @@ def generate_setup_sheet_html(
       </tbody>
     </table>
 
-    <h2>Tooling Setup List</h2>
+    {pmi_html}
+
+    <h2>{_esc(tr['tooling_list'])}</h2>
     <table class="data-table">
       <thead>
         <tr>
-          <th class="num">Tool</th>
-          <th class="num">Offset</th>
-          <th class="num">Stn</th>
-          <th>Description</th>
-          <th>Category</th>
-          <th class="num">D (mm)</th>
-          <th class="num">Re (mm)</th>
-          <th class="num">Stickout / OAL (mm)</th>
-          <th>Holder (HolderSpec)</th>
-          <th class="num">Max RPM</th>
+          <th class="num">{_esc(tr['col_tool'])}</th>
+          <th class="num">{_esc(tr['col_offset'])}</th>
+          <th class="num">{_esc(tr['col_stn'])}</th>
+          <th>{_esc(tr['col_desc'])}</th>
+          <th>{_esc(tr['col_cat'])}</th>
+          <th class="num">{_esc(tr['col_d'])}</th>
+          <th class="num">{_esc(tr['col_re'])}</th>
+          <th class="num">{_esc(tr['col_oal'])}</th>
+          <th>{_esc(tr['col_holder'])}</th>
+          <th class="num">{_esc(tr['col_max_rpm'])}</th>
         </tr>
       </thead>
       <tbody>
@@ -794,13 +1074,13 @@ def generate_setup_sheet_html(
 
     <table class="sign-grid">
       <tbody>
-        <tr><td>Prepared by (CAM Engineer):</td><td>Checked by (Lead Technologist):</td><td>Machine Operator / Setter:</td><td>Date / Revision:</td></tr>
+        <tr><td>{_esc(tr['sign_prepared'])}</td><td>{_esc(tr['sign_checked'])}</td><td>{_esc(tr['sign_operator'])}</td><td>{_esc(tr['sign_date'])}</td></tr>
       </tbody>
     </table>
 
     <div class="print-bar no-print">
-      <span class="mono">Offline standalone document &mdash; use browser Print dialog to save as PDF.</span>
-      <button type="button" class="print-btn" onclick="window.print()">Print / Save as PDF</button>
+      <span class="mono">{_esc(tr['print_hint'])}</span>
+      <button type="button" class="print-btn" onclick="window.print()">{_esc(tr['print_btn'])}</button>
     </div>
   </div>
 </body>

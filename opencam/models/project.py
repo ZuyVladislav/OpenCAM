@@ -84,6 +84,10 @@ class SetupSpec(BaseModel):
     wcs: WorkpieceCoordinateSystem = Field(default_factory=WorkpieceCoordinateSystem)
     stock: StockSpec = Field(default_factory=StockSpec)
     operations: list[OperationSpec] = Field(default_factory=list)
+    fixture_boxes: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description="Optional custom 3D obstacle/fixture AABB boxes [{name, bmin, bmax}] for 5-axis collision avoidance & BVH simulation",
+    )
 
 
 class ProjectSpec(BaseModel):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
@@ -74,9 +75,71 @@ class BRepEdgeInfo(BaseModel):
     points: list[tuple[float, float, float]] = Field(default_factory=list)
 
 
+class PmiDimensionalTolerance(BaseModel):
+    """STEP AP242 dimensional tolerance / ISO limits-and-fits annotation."""
+
+    name: str = ""
+    nominal_mm: Optional[float] = None
+    plus_mm: Optional[float] = None
+    minus_mm: Optional[float] = None
+    fit_class: Optional[str] = None
+    kind: str = "linear"  # linear | diameter | angular | general
+    raw_text: str = ""
+
+
+class PmiGeometricTolerance(BaseModel):
+    """STEP AP242 GD&T geometric tolerance callout (flatness, position, runout, etc.)."""
+
+    characteristic: str
+    value_mm: float
+    datum_refs: list[str] = Field(default_factory=list)
+    raw_text: str = ""
+
+
+class PmiSurfaceFinish(BaseModel):
+    """STEP AP242 surface texture / roughness requirement (Ra or Rz in micrometers)."""
+
+    parameter: str = "Ra"  # Ra | Rz
+    value_um: float
+    raw_text: str = ""
+
+
+class PmiThreadCallout(BaseModel):
+    """STEP AP242 thread specification callout (e.g. M27x1.5-6h, M16x2-6g, G1/2)."""
+
+    designation: str
+    nominal_diameter: Optional[float] = None
+    pitch: Optional[float] = None
+    tolerance_class: Optional[str] = None
+    is_internal: bool = False
+    raw_text: str = ""
+
+
+class PmiDatum(BaseModel):
+    """STEP AP242 GD&T datum reference feature (A, B, C, ...)."""
+
+    label: str
+    description: str = ""
+
+
+class PartPmiData(BaseModel):
+    """Extracted STEP AP242 PMI / GD&T annotations (gracefully empty when absent)."""
+
+    has_pmi: bool = False
+    schema_protocol: str = ""
+    source: str = "none"  # xcaf+step_p21 | step_p21 | xcaf | none
+    dimensional_tolerances: list[PmiDimensionalTolerance] = Field(default_factory=list)
+    geometric_tolerances: list[PmiGeometricTolerance] = Field(default_factory=list)
+    surface_finishes: list[PmiSurfaceFinish] = Field(default_factory=list)
+    thread_callouts: list[PmiThreadCallout] = Field(default_factory=list)
+    datums: list[PmiDatum] = Field(default_factory=list)
+    tightest_tolerance_mm: Optional[float] = None
+    finest_ra_um: Optional[float] = None
+
+
 @dataclass
 class LoadedPart:
-    """Loaded 3D CAD part with optional B-Rep shape, triangulated mesh, and per-face/edge picking maps."""
+    """Loaded 3D CAD part with optional B-Rep shape, triangulated mesh, PMI, and per-face/edge picking maps."""
 
     path: Path
     format: str
@@ -91,6 +154,7 @@ class LoadedPart:
     triangle_face_ids: list[int] = field(default_factory=list)
     face_catalog: list[BRepFaceInfo] = field(default_factory=list)
     edge_catalog: list[BRepEdgeInfo] = field(default_factory=list)
+    pmi: PartPmiData = field(default_factory=PartPmiData)
 
     @property
     def size(self) -> tuple[float, float, float]:
@@ -404,6 +468,494 @@ def shape_to_trimesh(
     )
 
 
+_STEP_ENTITY_RE = re.compile(r"#(\d+)\s*=\s*([A-Z0-9_]+)\s*\((.*?)\)\s*;", re.DOTALL)
+_STEP_COMPLEX_RE = re.compile(r"#(\d+)\s*=\s*\((.*?)\)\s*;", re.DOTALL)
+_STEP_STR_RE = re.compile(r"'((?:[^']|'')*)'")
+_STEP_REF_RE = re.compile(r"#(\d+)")
+_STEP_NUM_RE = re.compile(r"[-+]?(?:\d+\.\d*|\.\d+|\d+)(?:[Ee][-+]?\d+)?")
+
+_GDT_ENTITY_MAP: dict[str, str] = {
+    "FLATNESS_TOLERANCE": "flatness",
+    "ROUNDNESS_TOLERANCE": "roundness",
+    "CYLINDRICITY_TOLERANCE": "cylindricity",
+    "CONCENTRICITY_TOLERANCE": "concentricity",
+    "COAXIALITY_TOLERANCE": "concentricity",
+    "POSITION_TOLERANCE": "position",
+    "PERPENDICULARITY_TOLERANCE": "perpendicularity",
+    "PARALLELISM_TOLERANCE": "parallelism",
+    "CIRCULAR_RUNOUT_TOLERANCE": "runout",
+    "RUNOUT_TOLERANCE": "runout",
+    "TOTAL_RUNOUT_TOLERANCE": "total_runout",
+    "SURFACE_PROFILE_TOLERANCE": "profile",
+    "LINE_PROFILE_TOLERANCE": "profile",
+    "SYMMETRY_TOLERANCE": "symmetry",
+    "ANGULARITY_TOLERANCE": "angularity",
+}
+
+_ROUGHNESS_RE = re.compile(
+    r"\b(Ra|Rz)\s*[=:]?\s*(\d+(?:[.,]\d+)?)\s*(?:um|µm|μm|mcm)?\b",
+    re.IGNORECASE,
+)
+_METRIC_THREAD_RE = re.compile(
+    r"\b(M|Tr)\s*(\d+(?:\.\d+)?)\s*(?:[xX×]\s*(\d+(?:\.\d+)?))?(?:\s*[-–]\s*([0-9][A-Za-z](?:[0-9][A-Za-z])?))?\b"
+)
+_PIPE_THREAD_RE = re.compile(r"\b(G|R|Rp|Rc|NPT)\s*(\d+/\d+|\d+(?:\.\d+)?)\b")
+_PLUS_MINUS_TEXT_RE = re.compile(
+    r"(?:([ØDøR])\s*(\d+(?:\.\d+)?)\s*)?(?:±|\+/-)\s*(\d+(?:\.\d+)?)"
+)
+_ASYM_TOL_TEXT_RE = re.compile(
+    r"(?:([ØDø])\s*)?(\d+(?:\.\d+)?)\s*\+(\d+(?:\.\d+)?)\s*/\s*-(\d+(?:\.\d+)?)"
+)
+_ISO_FIT_TEXT_RE = re.compile(
+    r"(?:[ØDø]\s*)?(\d+(?:\.\d+)?)\s+([A-Za-z]{1,2}\d{1,2})\b"
+)
+
+# Standard ISO 286 approximate IT grade width (mm) for 18..50 mm nominal band when numeric limits are omitted
+_ISO_IT_WIDTH_MM: dict[int, float] = {
+    5: 0.009,
+    6: 0.016,
+    7: 0.025,
+    8: 0.039,
+    9: 0.062,
+    10: 0.100,
+    11: 0.160,
+}
+
+
+def _step_unescape(s: str) -> str:
+    return s.replace("''", "'").strip()
+
+
+def _parse_step_strings(args: str) -> list[str]:
+    return [_step_unescape(m.group(1)) for m in _STEP_STR_RE.finditer(args)]
+
+
+def _parse_measure_value(entity_id: int, entities: dict[int, tuple[str, str]]) -> Optional[float]:
+    ent = entities.get(entity_id)
+    if ent is None:
+        return None
+    ename, args = ent
+    if "MEASURE" in ename or "VALUE" in ename:
+        # Look inside LENGTH_MEASURE(0.02) or plain first numeric arg
+        m_wrap = re.search(r"[A-Z0-9_]*MEASURE\s*\(\s*(" + _STEP_NUM_RE.pattern + r")\s*\)", args)
+        if m_wrap:
+            return float(m_wrap.group(1))
+        # Strip string literals & entity refs before searching plain numbers
+        cleaned = _STEP_STR_RE.sub("", args)
+        cleaned = _STEP_REF_RE.sub("", cleaned)
+        nums = _STEP_NUM_RE.findall(cleaned)
+        if nums:
+            return float(nums[0])
+    return None
+
+
+def _parse_xcaf_pmi(path: Path) -> tuple[list[PmiDimensionalTolerance], list[PmiGeometricTolerance], list[PmiDatum]]:
+    """Optional OpenCASCADE XCAF STEP AP242 GD&T reader (safely degrades when OCP/XCAF PMI absent)."""
+    dim_tols: list[PmiDimensionalTolerance] = []
+    geom_tols: list[PmiGeometricTolerance] = []
+    datums: list[PmiDatum] = []
+    if not HAS_OCP:
+        return dim_tols, geom_tols, datums
+    try:
+        from OCP.STEPCAFControl import STEPCAFControl_Reader
+        from OCP.TCollection import TCollection_ExtendedString
+        from OCP.TDF import TDF_LabelSequence
+        from OCP.TDocStd import TDocStd_Document
+        from OCP.XCAFDoc import XCAFDoc_DocumentTool
+
+        doc = TDocStd_Document(TCollection_ExtendedString("MDTV-XCAF"))
+        reader = STEPCAFControl_Reader()
+        if hasattr(reader, "SetGDTMode"):
+            reader.SetGDTMode(True)
+        if reader.ReadFile(str(path)) != IFSelect_RetDone:
+            return dim_tols, geom_tols, datums
+        if not reader.Transfer(doc):
+            return dim_tols, geom_tols, datums
+
+        dtool = XCAFDoc_DocumentTool.DimTolTool_s(doc.Main())
+        d_labels = TDF_LabelSequence()
+        dtool.GetDatumLabels(d_labels)
+        for idx in range(1, d_labels.Length() + 1):
+            lbl = d_labels.Value(idx)
+            try:
+                from OCP.XCAFDoc import XCAFDoc_Datum
+
+                attr = XCAFDoc_Datum()
+                if lbl.FindAttribute(XCAFDoc_Datum.GetID_s(), attr):
+                    ident = attr.GetObject().GetIdentification()
+                    if ident is not None:
+                        s_id = ident.ToCString().strip()
+                        if s_id:
+                            datums.append(PmiDatum(label=s_id, description="XCAF Datum"))
+            except Exception:
+                continue
+
+        g_labels = TDF_LabelSequence()
+        dtool.GetGeomToleranceLabels(g_labels)
+        for idx in range(1, g_labels.Length() + 1):
+            lbl = g_labels.Value(idx)
+            try:
+                from OCP.XCAFDoc import XCAFDoc_GeomTolerance
+
+                g_attr = XCAFDoc_GeomTolerance()
+                if lbl.FindAttribute(XCAFDoc_GeomTolerance.GetID_s(), g_attr):
+                    g_obj = g_attr.GetObject()
+                    val = float(g_obj.GetValue())
+                    if val > 0.0:
+                        gtype = str(g_obj.GetType()).lower()
+                        geom_tols.append(
+                            PmiGeometricTolerance(
+                                characteristic=gtype.replace("xcafdimtolobjects_geomtolerancetype_", ""),
+                                value_mm=round(val, 5),
+                                raw_text=f"XCAF {gtype} {val:g}",
+                            )
+                        )
+            except Exception:
+                continue
+    except Exception:
+        return dim_tols, geom_tols, datums
+    return dim_tols, geom_tols, datums
+
+
+def extract_step_pmi(path: str | Path) -> PartPmiData:
+    """Extract STEP AP242 PMI / GD&T annotations (tolerances, threads, Ra/Rz, datums) with safe fallback."""
+    p = Path(path)
+    if not p.exists():
+        return PartPmiData()
+
+    try:
+        raw_text = p.read_text(encoding="utf-8", errors="ignore")
+    except Exception:
+        return PartPmiData()
+
+    if "ISO-10303-21" not in raw_text[:512]:
+        return PartPmiData()
+
+    schema_m = re.search(r"FILE_SCHEMA\s*\(\s*\(\s*'([^']+)'", raw_text[:4096], re.IGNORECASE)
+    schema_raw = schema_m.group(1) if schema_m else ""
+    schema_up = schema_raw.upper()
+    if "AP242" in schema_up:
+        schema_proto = "AP242"
+    elif "AUTOMOTIVE_DESIGN" in schema_up or "AP214" in schema_up:
+        schema_proto = "AP214"
+    elif "CONFIG_CONTROL_DESIGN" in schema_up or "AP203" in schema_up:
+        schema_proto = "AP203"
+    else:
+        schema_proto = schema_raw
+
+    # Optional OpenCASCADE XCAF pass
+    xcaf_dims, xcaf_geoms, xcaf_datums = _parse_xcaf_pmi(p)
+
+    # Index Part 21 entities from DATA section
+    data_idx = raw_text.find("DATA;")
+    data_text = raw_text[data_idx:] if data_idx >= 0 else raw_text
+    entities: dict[int, tuple[str, str]] = {}
+    complex_entities: dict[int, str] = {}
+
+    for m in _STEP_ENTITY_RE.finditer(data_text):
+        entities[int(m.group(1))] = (m.group(2).upper(), m.group(3))
+    for m in _STEP_COMPLEX_RE.finditer(data_text):
+        eid = int(m.group(1))
+        if eid not in entities:
+            complex_entities[eid] = m.group(2)
+
+    datums: list[PmiDatum] = list(xcaf_datums)
+    dim_tols: list[PmiDimensionalTolerance] = list(xcaf_dims)
+    geom_tols: list[PmiGeometricTolerance] = list(xcaf_geoms)
+    finishes: list[PmiSurfaceFinish] = []
+    threads: list[PmiThreadCallout] = []
+
+    datum_by_id: dict[int, str] = {}
+
+    # 1. Datums (DATUM, DATUM_FEATURE)
+    for eid, (ename, args) in entities.items():
+        if ename in {"DATUM", "DATUM_FEATURE"}:
+            strs = [s for s in _parse_step_strings(args) if s]
+            # ISO 10303-242 DATUM('name', 'desc', #owner, .F., 'A') -> last short alpha token is label
+            label = ""
+            for s in reversed(strs):
+                if re.fullmatch(r"[A-Z]{1,2}\d?", s):
+                    label = s
+                    break
+            if label:
+                datum_by_id[eid] = label
+                desc = strs[0] if strs and strs[0] != label else ""
+                datums.append(PmiDatum(label=label, description=desc))
+
+    # Map DATUM_REFERENCE / DATUM_SYSTEM to datum labels
+    datum_ref_map: dict[int, list[str]] = {}
+    for eid, (ename, args) in entities.items():
+        if ename in {"DATUM_REFERENCE", "DATUM_REFERENCE_ELEMENT", "DATUM_SYSTEM", "DATUM_REFERENCE_COMPARTMENT"}:
+            refs = [int(r) for r in _STEP_REF_RE.findall(args)]
+            labels = [datum_by_id[r] for r in refs if r in datum_by_id]
+            if labels:
+                datum_ref_map[eid] = labels
+    for eid, (ename, args) in entities.items():
+        if ename in {"DATUM_SYSTEM", "DATUM_REFERENCE_COMPARTMENT"} and eid not in datum_ref_map:
+            refs = [int(r) for r in _STEP_REF_RE.findall(args)]
+            labels: list[str] = []
+            for r in refs:
+                labels.extend(datum_ref_map.get(r, []))
+            if labels:
+                datum_ref_map[eid] = labels
+
+    # 2. Dimensional tolerances (PLUS_MINUS_TOLERANCE, LIMITS_AND_FITS, TOLERANCE_VALUE)
+    for eid, (ename, args) in entities.items():
+        if ename == "PLUS_MINUS_TOLERANCE":
+            refs = [int(r) for r in _STEP_REF_RE.findall(args)]
+            plus_v: Optional[float] = None
+            minus_v: Optional[float] = None
+            nominal_v: Optional[float] = None
+            fit_cls: Optional[str] = None
+            name = ""
+            kind = "linear"
+            for r in refs:
+                if r not in entities:
+                    continue
+                rn, rargs = entities[r]
+                if rn == "TOLERANCE_VALUE":
+                    trefs = [int(x) for x in _STEP_REF_RE.findall(rargs)]
+                    vals = [_parse_measure_value(tr, entities) for tr in trefs]
+                    vals_f = [v for v in vals if v is not None]
+                    if len(vals_f) >= 2:
+                        minus_v = round(min(vals_f[0], vals_f[1]), 5)
+                        plus_v = round(max(vals_f[0], vals_f[1]), 5)
+                    elif len(vals_f) == 1:
+                        plus_v = round(abs(vals_f[0]), 5)
+                        minus_v = round(-abs(vals_f[0]), 5)
+                elif rn == "LIMITS_AND_FITS":
+                    lstrs = [s for s in _parse_step_strings(rargs) if s]
+                    # LIMITS_AND_FITS('hole','H','7',...) or ('H7',...)
+                    joined = "".join(s for s in lstrs if re.fullmatch(r"[A-Za-z]{1,2}|\d{1,2}", s))
+                    m_fit = re.search(r"([A-Za-z]{1,2}\d{1,2})", joined or " ".join(lstrs))
+                    if m_fit:
+                        fit_cls = m_fit.group(1)
+                elif rn in {"DIMENSIONAL_SIZE", "DIMENSIONAL_LOCATION", "DIMENSIONAL_CHARACTERISTIC_REPRESENTATION"}:
+                    dstrs = [s for s in _parse_step_strings(rargs) if s]
+                    if dstrs:
+                        name = dstrs[0]
+                        if "diam" in name.lower() or "ø" in name:
+                            kind = "diameter"
+                    for dr in _STEP_REF_RE.findall(rargs):
+                        mv = _parse_measure_value(int(dr), entities)
+                        if mv is not None and mv > 0.0:
+                            nominal_v = round(mv, 4)
+                            break
+            if plus_v is not None or minus_v is not None or fit_cls is not None:
+                dim_tols.append(
+                    PmiDimensionalTolerance(
+                        name=name,
+                        nominal_mm=nominal_v,
+                        plus_mm=plus_v,
+                        minus_mm=minus_v,
+                        fit_class=fit_cls,
+                        kind=kind,
+                        raw_text=f"{ename}({args.strip()})",
+                    )
+                )
+
+    # 3. Geometric tolerances (simple entities AND AP242 complex entities)
+    def _extract_gdt_from_text(ename_key: str, raw_args: str) -> None:
+        char = _GDT_ENTITY_MAP.get(ename_key)
+        if not char:
+            return
+        refs = [int(r) for r in _STEP_REF_RE.findall(raw_args)]
+        val_mm: Optional[float] = None
+        drefs: list[str] = []
+        for r in refs:
+            if val_mm is None:
+                mv = _parse_measure_value(r, entities)
+                if mv is not None and mv > 0.0:
+                    val_mm = mv
+            if r in datum_by_id:
+                drefs.append(datum_by_id[r])
+            elif r in datum_ref_map:
+                drefs.extend(datum_ref_map[r])
+        if val_mm is not None:
+            geom_tols.append(
+                PmiGeometricTolerance(
+                    characteristic=char,
+                    value_mm=round(val_mm, 5),
+                    datum_refs=list(dict.fromkeys(drefs)),
+                    raw_text=f"{ename_key}({val_mm:g})",
+                )
+            )
+
+    for eid, (ename, args) in entities.items():
+        if ename in _GDT_ENTITY_MAP:
+            _extract_gdt_from_text(ename, args)
+
+    for cid, body in complex_entities.items():
+        body_up = body.upper()
+        for gname in _GDT_ENTITY_MAP:
+            if gname in body_up:
+                _extract_gdt_from_text(gname, body)
+                break
+
+    # 4. Textual PMI annotations (roughness Ra/Rz, threads, callout tolerances)
+    pmi_text_entities = {
+        "SURFACE_TEXTURE",
+        "SURFACE_ROUGHNESS",
+        "DRAUGHTING_CALLOUT",
+        "ANNOTATION_TEXT_OCCURRENCE",
+        "TEXT_LITERAL",
+        "TEXT_LITERAL_WITH_EXTENT",
+        "DESCRIPTIVE_REPRESENTATION_ITEM",
+        "PROPERTY_DEFINITION",
+        "GENERAL_PROPERTY",
+        "THREAD",
+    }
+
+    for eid, (ename, args) in entities.items():
+        if ename not in pmi_text_entities:
+            continue
+        for text in _parse_step_strings(args):
+            if not text or len(text) < 2:
+                continue
+            # Roughness Ra / Rz
+            for rm in _ROUGHNESS_RE.finditer(text):
+                param = "Ra" if rm.group(1).lower() == "ra" else "Rz"
+                val = float(rm.group(2).replace(",", "."))
+                if 0.01 <= val <= 400.0:
+                    finishes.append(PmiSurfaceFinish(parameter=param, value_um=round(val, 3), raw_text=text))
+
+            # Metric / Trapezoidal threads
+            for tm in _METRIC_THREAD_RE.finditer(text):
+                prefix = tm.group(1)
+                nom_d = float(tm.group(2))
+                pitch = float(tm.group(3)) if tm.group(3) else None
+                tclass = tm.group(4)
+                if not (1.0 <= nom_d <= 300.0):
+                    continue
+                if pitch is not None and not (0.2 <= pitch <= 12.0):
+                    continue
+                # Require either explicit pitch or tolerance class to avoid false matches like "M3" labels
+                if pitch is None and tclass is None:
+                    continue
+                desig = f"{prefix}{nom_d:g}" + (f"x{pitch:g}" if pitch is not None else "")
+                is_int = bool(tclass and any(ch.isupper() for ch in tclass))
+                threads.append(
+                    PmiThreadCallout(
+                        designation=desig,
+                        nominal_diameter=nom_d,
+                        pitch=pitch,
+                        tolerance_class=tclass,
+                        is_internal=is_int,
+                        raw_text=text,
+                    )
+                )
+
+            # Pipe threads (G1/2, Rp3/4, NPT1/4)
+            for pm in _PIPE_THREAD_RE.finditer(text):
+                desig = f"{pm.group(1)}{pm.group(2)}"
+                threads.append(PmiThreadCallout(designation=desig, raw_text=text))
+
+            # Textual asymmetric tolerance: "25.0 +0.02/-0.01" or "Ø20 +0.021/-0.000"
+            for am in _ASYM_TOL_TEXT_RE.finditer(text):
+                sym, nom_s, hi_s, lo_s = am.group(1), am.group(2), am.group(3), am.group(4)
+                hi_v = float(hi_s)
+                lo_v = -float(lo_s)
+                if 0.0 <= hi_v <= 5.0 and -5.0 <= lo_v <= 0.0:
+                    dim_tols.append(
+                        PmiDimensionalTolerance(
+                            name=text,
+                            nominal_mm=float(nom_s),
+                            plus_mm=round(hi_v, 5),
+                            minus_mm=round(lo_v, 5),
+                            kind="diameter" if sym in {"Ø", "D", "ø"} else "linear",
+                            raw_text=text,
+                        )
+                    )
+
+            # Textual symmetric +/- tolerance: "Ø25 ±0.02" or "+/-0.05"
+            for sm in _PLUS_MINUS_TEXT_RE.finditer(text):
+                sym, nom_s, tol_s = sm.group(1), sm.group(2), sm.group(3)
+                tv = float(tol_s)
+                if 0.0005 <= tv <= 5.0:
+                    dim_tols.append(
+                        PmiDimensionalTolerance(
+                            name=text,
+                            nominal_mm=float(nom_s) if nom_s else None,
+                            plus_mm=round(tv, 5),
+                            minus_mm=round(-tv, 5),
+                            kind="diameter" if sym in {"Ø", "D", "ø"} else "linear",
+                            raw_text=text,
+                        )
+                    )
+
+            # Textual ISO fit callout: "Ø20 H7", "D30 g6"
+            for fm in _ISO_FIT_TEXT_RE.finditer(text):
+                nom_v = float(fm.group(1))
+                fit_s = fm.group(2)
+                m_it = re.search(r"(\d+)$", fit_s)
+                if not m_it:
+                    continue
+                grade = int(m_it.group(1))
+                if not (4 <= grade <= 12):
+                    continue
+                if fit_s[0].upper() not in {"A", "B", "C", "D", "E", "F", "G", "H", "J", "K", "M", "N", "P", "R", "S", "T", "U"}:
+                    continue
+                dim_tols.append(
+                    PmiDimensionalTolerance(
+                        name=text,
+                        nominal_mm=nom_v,
+                        fit_class=fit_s,
+                        kind="diameter",
+                        raw_text=text,
+                    )
+                )
+
+    # Deduplicate parsed items cleanly
+    uniq_datums = list({d.label: d for d in datums}.values())
+    uniq_finishes = list({(f.parameter, f.value_um): f for f in finishes}.values())
+    uniq_threads = list({(t.designation, t.tolerance_class): t for t in threads}.values())
+    uniq_geoms = list({(g.characteristic, g.value_mm, tuple(g.datum_refs)): g for g in geom_tols}.values())
+    uniq_dims = list(
+        {(d.nominal_mm, d.plus_mm, d.minus_mm, d.fit_class, d.kind): d for d in dim_tols}.values()
+    )
+
+    # Aggregate tightest tolerance width and finest surface finish Ra
+    tol_widths: list[float] = []
+    for d in uniq_dims:
+        if d.plus_mm is not None and d.minus_mm is not None:
+            w = abs(d.plus_mm - d.minus_mm)
+            if w > 0.0:
+                tol_widths.append(w)
+        elif d.fit_class:
+            m_it = re.search(r"(\d+)$", d.fit_class)
+            if m_it:
+                est = _ISO_IT_WIDTH_MM.get(int(m_it.group(1)))
+                if est is not None:
+                    tol_widths.append(est)
+    for g in uniq_geoms:
+        if g.value_mm > 0.0:
+            tol_widths.append(g.value_mm)
+
+    ra_vals: list[float] = []
+    for f in uniq_finishes:
+        if f.parameter == "Ra":
+            ra_vals.append(f.value_um)
+        elif f.parameter == "Rz":
+            ra_vals.append(round(f.value_um / 4.0, 3))
+
+    has_any = bool(uniq_dims or uniq_geoms or uniq_finishes or uniq_threads or uniq_datums)
+    has_xcaf = bool(xcaf_dims or xcaf_geoms or xcaf_datums)
+    source = "xcaf+step_p21" if (has_xcaf and has_any) else ("step_p21" if has_any else "none")
+
+    return PartPmiData(
+        has_pmi=has_any,
+        schema_protocol=schema_proto,
+        source=source,
+        dimensional_tolerances=uniq_dims,
+        geometric_tolerances=uniq_geoms,
+        surface_finishes=uniq_finishes,
+        thread_callouts=uniq_threads,
+        datums=uniq_datums,
+        tightest_tolerance_mm=round(min(tol_widths), 5) if tol_widths else None,
+        finest_ra_um=round(min(ra_vals), 3) if ra_vals else None,
+    )
+
+
 def load_step(path: str | Path, linear_deflection: float = 0.08) -> LoadedPart:
     """Load an ISO-10303 STEP AP203/AP214 file via OpenCASCADE."""
     if not HAS_OCP:
@@ -440,6 +992,7 @@ def load_step(path: str | Path, linear_deflection: float = 0.08) -> LoadedPart:
         process=True,
     )
     vol = abs(float(mesh.volume)) if mesh.is_volume else 0.0
+    pmi_data = extract_step_pmi(p)
 
     return LoadedPart(
         path=p,
@@ -454,12 +1007,15 @@ def load_step(path: str | Path, linear_deflection: float = 0.08) -> LoadedPart:
             "faces": int(len(mesh.faces)),
             "brep_faces": len(face_catalog),
             "brep_edges": len(edge_catalog),
+            "pmi_detected": pmi_data.has_pmi,
+            "step_schema": pmi_data.schema_protocol,
         },
         render_vertices=r_verts,
         render_indices=r_idxs,
         triangle_face_ids=tri_face_ids,
         face_catalog=face_catalog,
         edge_catalog=edge_catalog,
+        pmi=pmi_data,
     )
 
 

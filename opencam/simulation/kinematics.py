@@ -63,8 +63,30 @@ class MachineKinematicAssembly(BaseModel):
     fixture_boxes: list[BoxFixture] = Field(default_factory=list)
 
 
+def _extra_setup_fixture_boxes(setup: SetupSpec) -> list[BoxFixture]:
+    """Parse optional custom obstacle/fixture boxes declared on a SetupSpec."""
+    extras: list[BoxFixture] = []
+    for i, item in enumerate(getattr(setup, "fixture_boxes", None) or []):
+        if isinstance(item, BoxFixture):
+            extras.append(item)
+            continue
+        if isinstance(item, dict) and "bmin" in item and "bmax" in item:
+            bmin = tuple(float(v) for v in item["bmin"])
+            bmax = tuple(float(v) for v in item["bmax"])
+            if len(bmin) == 3 and len(bmax) == 3:
+                extras.append(
+                    BoxFixture(
+                        name=str(item.get("name", f"custom_fixture_{i}")),
+                        bmin=(min(bmin[0], bmax[0]), min(bmin[1], bmax[1]), min(bmin[2], bmax[2])),
+                        bmax=(max(bmin[0], bmax[0]), max(bmin[1], bmax[1]), max(bmin[2], bmax[2])),
+                    )
+                )
+    return extras
+
+
 def build_machine_assembly(machine: MachineProfile, setup: SetupSpec) -> MachineKinematicAssembly:
     """Construct a physically scaled 3D kinematic assembly and fixture collision obstacles for a setup."""
+    extra_boxes = _extra_setup_fixture_boxes(setup)
     if machine.kind in {MachineKind.MILL_3AXIS, MachineKind.MILL_5AXIS}:
         w = max(setup.stock.width, 60.0)
         d = max(setup.stock.depth, 60.0)
@@ -114,7 +136,7 @@ def build_machine_assembly(machine: MachineProfile, setup: SetupSpec) -> Machine
             holder_length_mm=48.0,
             spindle_head_radius_mm=44.0,
             spindle_head_height_mm=85.0,
-            fixture_boxes=boxes,
+            fixture_boxes=boxes + extra_boxes,
         )
 
     # Turning / Mill-Turn / Multi-Channel assembly: position chuck jaws at actual chuck_z_limit
@@ -189,7 +211,7 @@ def build_machine_assembly(machine: MachineProfile, setup: SetupSpec) -> Machine
         holder_length_mm=42.0,
         spindle_head_radius_mm=36.0,
         spindle_head_height_mm=70.0,
-        fixture_boxes=boxes,
+        fixture_boxes=boxes + extra_boxes,
     )
 
 
@@ -251,6 +273,145 @@ def forward_tool_axis(
         return (round(sb, 5), 0.0, round(cb, 5))
 
     return (0.0, 0.0, 1.0)
+
+
+def _build_collet_face_capsules(
+    tip: tuple[float, float, float],
+    ax: tuple[float, float, float],
+    h_face: float,
+    collet_r: float,
+    shank_z_shift: float = 0.0,
+) -> list[tuple[tuple[float, float, float], tuple[float, float, float], float]]:
+    """Build flat lower-face cross capsules for wide collet nuts so spherical rounding never misses rim hits."""
+    if collet_r <= 6.0:
+        return []
+    r_rim = min(2.5, collet_r * 0.25)
+    arm = max(0.5, collet_r - r_rim)
+    ref = (1.0, 0.0, 0.0) if abs(ax[0]) < 0.9 else (0.0, 1.0, 0.0)
+    u1x = ax[1] * ref[2] - ax[2] * ref[1]
+    u1y = ax[2] * ref[0] - ax[0] * ref[2]
+    u1z = ax[0] * ref[1] - ax[1] * ref[0]
+    u1l = math.sqrt(u1x * u1x + u1y * u1y + u1z * u1z) or 1.0
+    u1 = (u1x / u1l, u1y / u1l, u1z / u1l)
+    u2 = (
+        ax[1] * u1[2] - ax[2] * u1[1],
+        ax[2] * u1[0] - ax[0] * u1[2],
+        ax[0] * u1[1] - ax[1] * u1[0],
+    )
+    fc = (
+        tip[0] + ax[0] * (h_face + r_rim),
+        tip[1] + ax[1] * (h_face + r_rim),
+        tip[2] + ax[2] * (h_face + r_rim) + shank_z_shift,
+    )
+    out: list[tuple[tuple[float, float, float], tuple[float, float, float], float]] = []
+    for u in (u1, u2):
+        p0 = (fc[0] - u[0] * arm, fc[1] - u[1] * arm, fc[2] - u[2] * arm)
+        p1 = (fc[0] + u[0] * arm, fc[1] + u[1] * arm, fc[2] + u[2] * arm)
+        out.append((p0, p1, r_rim))
+    return out
+
+
+def evaluate_tool_assembly_clearance(
+    tip: tuple[float, float, float],
+    axis: tuple[float, float, float],
+    fix_bvh: Any = None,
+    part_bvh: Any = None,
+    *,
+    flute_length_mm: float = 26.0,
+    holder_length_mm: float = 48.0,
+    holder_radius_mm: float = 16.0,
+    collet_radius_mm: Optional[float] = None,
+    spindle_head_radius_mm: float = 44.0,
+    spindle_head_height_mm: float = 85.0,
+    safety_margin_mm: float = 0.0,
+    check_part_holder: bool = True,
+    check_spindle_head: bool = True,
+) -> tuple[bool, float, str]:
+    """Evaluate 3D BVH collision clearance of a milling tool holder & spindle head at (tip, axis).
+
+    Matches `check_kinematic_bvh_collisions` geometry 1-to-1 so collision-free vectors found by the
+    5-axis tilt optimizer are guaranteed to pass downstream simulation BVH verification.
+
+    Returns (has_collision, max_penetration_mm, collision_code).
+    """
+    alen = math.sqrt(axis[0] ** 2 + axis[1] ** 2 + axis[2] ** 2)
+    ax = (axis[0] / alen, axis[1] / alen, axis[2] / alen) if alen > 1e-9 else (0.0, 0.0, 1.0)
+    margin = max(0.0, float(safety_margin_mm))
+
+    h_rad_eff = float(holder_radius_mm) + margin
+    h_face = float(flute_length_mm) + 1.5
+    h_start = h_face + h_rad_eff
+    h_end = max(h_start + 1.0, float(flute_length_mm) + float(holder_length_mm) - float(holder_radius_mm))
+    h0 = (tip[0] + ax[0] * h_start, tip[1] + ax[1] * h_start, tip[2] + ax[2] * h_start)
+    h1 = (tip[0] + ax[0] * h_end, tip[1] + ax[1] * h_end, tip[2] + ax[2] * h_end)
+
+    collet_r = (float(collet_radius_mm) + margin) if collet_radius_mm is not None else 0.0
+    face_capsules = _build_collet_face_capsules(tip, ax, h_face, collet_r) if collet_r > 6.0 else []
+
+    max_pen = 0.0
+    hit_code = ""
+
+    # 1. Holder vs Fixture BVH
+    if fix_bvh is not None:
+        res = json.loads(fix_bvh.check_capsule_json(h0, h1, h_rad_eff))
+        pen = float(res.get("penetration_mm", 0.0)) if res.get("hit") else 0.0
+        if pen <= 0.35 and face_capsules:
+            for fp0, fp1, fr in face_capsules:
+                cand = json.loads(fix_bvh.check_capsule_json(fp0, fp1, fr))
+                c_pen = float(cand.get("penetration_mm", 0.0)) if cand.get("hit") else 0.0
+                if c_pen > pen:
+                    pen = c_pen
+        if pen > 0.35:
+            max_pen = max(max_pen, pen)
+            hit_code = hit_code or "HOLDER_FIXTURE_COLLISION"
+
+    # 2. Holder vs Part BVH
+    if check_part_holder and part_bvh is not None:
+        res_p = json.loads(part_bvh.check_capsule_json(h0, h1, h_rad_eff))
+        pen_p = float(res_p.get("penetration_mm", 0.0)) if res_p.get("hit") else 0.0
+        if pen_p > 0.45:
+            max_pen = max(max_pen, pen_p)
+            hit_code = hit_code or "HOLDER_PART_COLLISION"
+
+    # 3. Spindle Head vs Fixture & Part BVH
+    if check_spindle_head:
+        head_face = float(flute_length_mm) + float(holder_length_mm) + 4.0
+        head_r_eff = float(spindle_head_radius_mm) + margin
+        head_base = (
+            tip[0] + ax[0] * head_face,
+            tip[1] + ax[1] * head_face,
+            tip[2] + ax[2] * head_face,
+        )
+        head0 = (
+            head_base[0] + ax[0] * head_r_eff,
+            head_base[1] + ax[1] * head_r_eff,
+            head_base[2] + ax[2] * head_r_eff,
+        )
+        head1 = (
+            head0[0] + ax[0] * float(spindle_head_height_mm),
+            head0[1] + ax[1] * float(spindle_head_height_mm),
+            head0[2] + ax[2] * float(spindle_head_height_mm),
+        )
+        if fix_bvh is not None:
+            bmin = (head_base[0] - head_r_eff, head_base[1] - head_r_eff, head_base[2])
+            bmax = (
+                head_base[0] + head_r_eff,
+                head_base[1] + head_r_eff,
+                head_base[2] + float(spindle_head_height_mm),
+            )
+            if fix_bvh.check_aabb(bmin, bmax):
+                res_hf = json.loads(fix_bvh.check_capsule_json(head0, head1, head_r_eff))
+                pen_hf = max(1.0, float(res_hf.get("penetration_mm", 1.0)) if res_hf.get("hit") else 1.0)
+                max_pen = max(max_pen, pen_hf)
+                hit_code = hit_code or "SPINDLE_HEAD_FIXTURE_COLLISION"
+        if part_bvh is not None:
+            res_hp = json.loads(part_bvh.check_capsule_json(head0, head1, head_r_eff))
+            pen_hp = float(res_hp.get("penetration_mm", 0.0)) if res_hp.get("hit") else 0.0
+            if pen_hp > 0.5:
+                max_pen = max(max_pen, pen_hp)
+                hit_code = hit_code or "SPINDLE_HEAD_PART_COLLISION"
+
+    return (bool(hit_code), round(max_pen, 4), hit_code)
 
 
 def check_kinematic_bvh_collisions(

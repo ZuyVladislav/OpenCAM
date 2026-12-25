@@ -128,6 +128,16 @@ async function selectSetup(setupId) {
   const tpSummary = await apiJson(`/api/projects/${state.projectId}/calculate`, { method: "POST" });
   renderProjectTree(tpSummary);
   state.simPayload = await apiJson(`/api/projects/${state.projectId}/simulation/${setupId}`);
+  state.ganttPayload = state.simPayload?.multichannel_gantt || null;
+  if (!state.ganttPayload && state.project?.machine_key === "dual_turret_subspindle") {
+    try {
+      state.ganttPayload = await apiJson(
+        `/api/projects/${state.projectId}/multichannel/${encodeURIComponent(setupId)}/gantt`
+      );
+    } catch {
+      state.ganttPayload = null;
+    }
+  }
   renderSceneGeometry();
   renderSimReport();
   await refreshGCode();
@@ -283,7 +293,13 @@ document.getElementById("machineSelect").addEventListener("change", (e) => {
 
 document.getElementById("btnSetupSheet")?.addEventListener("click", () => {
   if (!state.projectId) return;
-  window.open(`/api/projects/${state.projectId}/setup-sheet?format=html`, "_blank", "noopener");
+  const lang = document.getElementById("sheetLangSelect")?.value || "en";
+  const paper = document.getElementById("sheetPaperSelect")?.value || "a4_landscape";
+  window.open(
+    `/api/projects/${state.projectId}/setup-sheet?format=html&lang=${encodeURIComponent(lang)}&paper=${encodeURIComponent(paper)}`,
+    "_blank",
+    "noopener"
+  );
 });
 
 document.getElementById("btnDownload").addEventListener("click", () => {

@@ -239,8 +239,43 @@ def build_auto_project(
         z_hex_u2_bot = round(-L * 0.65, 3)
 
     # ---- SETUP 1 ----
+    pmi = analysis.pmi
+    pmi_tight_tol = pmi.tightest_tolerance_mm if (pmi and pmi.has_pmi) else None
+    pmi_ra = pmi.finest_ra_um if (pmi and pmi.has_pmi) else None
+    pmi_fine_mode = bool(
+        (pmi_ra is not None and pmi_ra <= 1.6)
+        or (pmi_tight_tol is not None and pmi_tight_tol <= 0.05)
+    )
+    rough_allow_x = 0.2 if pmi_fine_mode else 0.3
+    rough_allow_z = 0.1 if pmi_fine_mode else 0.15
+    finish_feed_override: Optional[float] = None
+    if pmi_ra is not None and pmi_ra > 0.0:
+        # Bauer-Schmaltz kinematic roughness: Ra(um) ~= f^2 / (32 * Re) * 1000 => f <= sqrt(32 * Re * Ra / 1000)
+        finish_tool = next((t for t in tools if t.id == "T04_OD_FINISH"), None)
+        re_mm = finish_tool.nose_radius if finish_tool is not None else 0.4
+        f_max = math.sqrt((32.0 * max(re_mm, 0.2) * pmi_ra) / 1000.0)
+        default_f = finish_tool.default_feed if finish_tool is not None else 0.12
+        f_target = round(max(0.04, f_max * 0.92), 3)
+        if f_target < default_f:
+            finish_feed_override = f_target
+
     u1_profile = _extract_setup_profile(analysis, origin_is_max_z=u1_at_max_z, z_limit_abs=z_u1_limit)
     u1_bore_r = max((h.diameter / 2.0 for h in analysis.holes if h.is_axial), default=0.0)
+    od_finish_params: dict[str, Any] = {
+        "profile": u1_profile,
+        "z_min_limit": z_u1_limit,
+        "use_tnrc": use_tnrc,
+        "no_plunge": True,
+        "face_start_radius": round(max(0.0, u1_bore_r), 3),
+        "max_rpm": max_rpm,
+    }
+    if finish_feed_override is not None:
+        od_finish_params["feed_override"] = finish_feed_override
+    if pmi_ra is not None:
+        od_finish_params["pmi_target_ra_um"] = pmi_ra
+    if pmi_tight_tol is not None:
+        od_finish_params["pmi_tolerance_mm"] = pmi_tight_tol
+
     u1_ops: list[OperationSpec] = [
         OperationSpec(
             id="u1_op01_face",
@@ -249,38 +284,60 @@ def build_auto_project(
             tool_id="T03_OD_ROUGH",
             params={"stock_radius": cut_stock_r, "z_start": 1.0, "z_target": 0.0, "step_z": 1.2, "max_rpm": max_rpm},
         ),
-        OperationSpec(
-            id="u1_op02_od_rough",
-            name=f"02 OD Rough Turning D{int(thread_f.nominal_diameter) if thread_f else int(analysis.max_outer_diameter)}",
-            kind=OperationKind.LATHE_OD_ROUGH,
-            tool_id="T03_OD_ROUGH",
-            params={
-                "stock_radius": cut_stock_r,
-                "profile": u1_profile,
-                "depth_of_cut": 1.0,
-                "allowance_x": 0.3,
-                "allowance_z": 0.15,
-                "z_min_limit": z_u1_limit,
-                "use_g71": use_g71,
-                "no_plunge": True,
-                "max_rpm": max_rpm,
-            },
-        ),
+    ]
+    if machine.kind == MachineKind.MILL_TURN_MULTICHANNEL and stock_kind != StockKind.HEX_BAR:
+        prof_radii = [
+            float(pt["r"]) if isinstance(pt, dict) else float(pt[0])
+            for pt in u1_profile
+            if (float(pt["r"]) if isinstance(pt, dict) else float(pt[0])) >= 4.0
+        ]
+        min_prof_r = min(prof_radii) if prof_radii else (analysis.max_outer_diameter / 2.0 - 3.0)
+        target_pinch_r = round(max(6.0, min(cut_stock_r - 3.0, min_prof_r + rough_allow_x)), 3)
+        u1_ops.append(
+            OperationSpec(
+                id="u1_op02_pinch_rough",
+                name="02 Balanced 2-Turret Pinch Roughing (CH1/CH2)",
+                kind=OperationKind.MULTICHANNEL_PINCH_TURN,
+                tool_id="T03_OD_ROUGH",
+                params={
+                    "stock_radius": cut_stock_r,
+                    "target_radius": target_pinch_r,
+                    "z_start": 1.0,
+                    "z_end": round(max(z_u1_limit, -32.0), 3),
+                    "depth_of_cut": 1.5,
+                    "sync_code": 20,
+                },
+            )
+        )
+    else:
+        u1_ops.append(
+            OperationSpec(
+                id="u1_op02_od_rough",
+                name=f"02 OD Rough Turning D{int(thread_f.nominal_diameter) if thread_f else int(analysis.max_outer_diameter)}",
+                kind=OperationKind.LATHE_OD_ROUGH,
+                tool_id="T03_OD_ROUGH",
+                params={
+                    "stock_radius": cut_stock_r,
+                    "profile": u1_profile,
+                    "depth_of_cut": 1.0,
+                    "allowance_x": rough_allow_x,
+                    "allowance_z": rough_allow_z,
+                    "z_min_limit": z_u1_limit,
+                    "use_g71": use_g71,
+                    "no_plunge": True,
+                    "max_rpm": max_rpm,
+                },
+            )
+        )
+    u1_ops.append(
         OperationSpec(
             id="u1_op03_od_finish",
             name="03 OD Finish Turning & Chamfers",
             kind=OperationKind.LATHE_OD_FINISH,
             tool_id="T04_OD_FINISH",
-            params={
-                "profile": u1_profile,
-                "z_min_limit": z_u1_limit,
-                "use_tnrc": use_tnrc,
-                "no_plunge": True,
-                "face_start_radius": round(max(0.0, u1_bore_r), 3),
-                "max_rpm": max_rpm,
-            },
-        ),
-    ]
+            params=od_finish_params,
+        )
+    )
 
     op_idx = 4
     u1_groove_zones: list[tuple[float, float]] = []
@@ -324,20 +381,37 @@ def build_auto_project(
             if abs(gw_hi - th_z_end) <= 1.6 and gw_lo < th_z_end - 0.5:
                 th_z_end = round(max(gw_lo + 0.5, th_z_end - 0.4), 3)
                 break
+        pmi_th = None
+        if pmi and pmi.thread_callouts:
+            for tc in pmi.thread_callouts:
+                if (
+                    not tc.is_internal
+                    and tc.nominal_diameter is not None
+                    and abs(tc.nominal_diameter - thread_f.nominal_diameter) <= 0.6
+                ):
+                    pmi_th = tc
+                    break
+        eff_pitch = pmi_th.pitch if (pmi_th and pmi_th.pitch) else thread_f.pitch
+        eff_class = pmi_th.tolerance_class if (pmi_th and pmi_th.tolerance_class) else "6h"
+        eff_desig = f"M{int(round(thread_f.nominal_diameter))}x{eff_pitch:g}"
+        th_params: dict[str, Any] = {
+            "major_diameter": thread_f.nominal_diameter,
+            "pitch": eff_pitch,
+            "z_start": 1.5,
+            "z_end": th_z_end,
+            "use_g76": use_g76,
+            "rpm": 1000,
+        }
+        if pmi_th is not None:
+            th_params["spring_passes"] = 3
+            th_params["pmi_thread_class"] = eff_class
         u1_ops.append(
             OperationSpec(
                 id=f"u1_op{op_idx:02d}_thread",
-                name=f"{op_idx:02d} External Thread {thread_f.designation}-6h",
+                name=f"{op_idx:02d} External Thread {eff_desig}-{eff_class}",
                 kind=OperationKind.LATHE_OD_THREAD,
                 tool_id="T08_THREAD_60",
-                params={
-                    "major_diameter": thread_f.nominal_diameter,
-                    "pitch": thread_f.pitch,
-                    "z_start": 1.5,
-                    "z_end": th_z_end,
-                    "use_g76": use_g76,
-                    "rpm": 1000,
-                },
+                params=th_params,
             )
         )
         op_idx += 1
@@ -633,6 +707,22 @@ def build_auto_project(
         )
         setups.append(setup2)
 
+    proj_meta: dict[str, Any] = {
+        "afr_summary": {
+            "total_length": analysis.total_length,
+            "max_od": analysis.max_outer_diameter,
+            "setup1_origin": "max_z" if u1_at_max_z else "min_z",
+            "threads": [t.designation for t in analysis.threads],
+            "hex": [f"S{h.across_flats:g}" for h in analysis.hex_features],
+            "holes": [f"D{h.diameter:g}" for h in analysis.holes],
+            "internal_chamfers": sum(1 for c in analysis.chamfers if c.is_internal),
+            "engravings": len(analysis.engravings),
+            "pmi_detected": bool(pmi and pmi.has_pmi),
+        }
+    }
+    if pmi and pmi.has_pmi:
+        proj_meta["pmi_summary"] = pmi.model_dump()
+
     return ProjectSpec(
         name=f"OpenCAM — {analysis.part_name}",
         part_file=part_file,
@@ -640,18 +730,7 @@ def build_auto_project(
         postprocessor=post,
         tools=tools,
         setups=setups,
-        metadata={
-            "afr_summary": {
-                "total_length": analysis.total_length,
-                "max_od": analysis.max_outer_diameter,
-                "setup1_origin": "max_z" if u1_at_max_z else "min_z",
-                "threads": [t.designation for t in analysis.threads],
-                "hex": [f"S{h.across_flats:g}" for h in analysis.hex_features],
-                "holes": [f"D{h.diameter:g}" for h in analysis.holes],
-                "internal_chamfers": sum(1 for c in analysis.chamfers if c.is_internal),
-                "engravings": len(analysis.engravings),
-            }
-        },
+        metadata=proj_meta,
     )
 
 
@@ -668,6 +747,16 @@ def _build_3axis_mill_project(
     z_top = round(analysis.max_z, 3)
     h = round(max(10.0, analysis.total_length), 1)
     z_safe = round(z_top + 12.0, 3)
+    pmi = analysis.pmi
+    pmi_fine = bool(
+        pmi
+        and pmi.has_pmi
+        and (
+            (pmi.finest_ra_um is not None and pmi.finest_ra_um <= 1.6)
+            or (pmi.tightest_tolerance_mm is not None and pmi.tightest_tolerance_mm <= 0.05)
+        )
+    )
+    stepover_3d = 2.4 if pmi_fine else 4.0
     ops: list[OperationSpec] = [
         OperationSpec(
             id="m_op01_contour",
@@ -701,7 +790,7 @@ def _build_3axis_mill_project(
             name="03 3D Surface DropCutter (OpenCAMLib)",
             kind=OperationKind.MILL_3D_DROPCUTTER,
             tool_id="M03_BALL_6",
-            params={"stepover": 4.0, "sampling": 1.0, "z_safe": z_safe},
+            params={"stepover": stepover_3d, "sampling": 1.0, "z_safe": z_safe},
         ),
     ]
 
@@ -713,6 +802,9 @@ def _build_3axis_mill_project(
         stock=StockSpec(kind=StockKind.BOX, width=w + 4.0, depth=d + 4.0, height=h),
         operations=ops,
     )
+    meta_3x: dict[str, Any] = {}
+    if pmi and pmi.has_pmi:
+        meta_3x["pmi_summary"] = pmi.model_dump()
     return ProjectSpec(
         name=f"OpenCAM 3-Axis — {analysis.part_name}",
         part_file=part_file,
@@ -720,6 +812,7 @@ def _build_3axis_mill_project(
         postprocessor=postprocessor,
         tools=tools,
         setups=[setup],
+        metadata=meta_3x,
     )
 
 
@@ -792,6 +885,10 @@ def _build_5axis_mill_project(
         stock=StockSpec(kind=StockKind.BOX, width=w + 6.0, depth=d + 6.0, height=h),
         operations=ops,
     )
+    pmi = analysis.pmi
+    meta_5x: dict[str, Any] = {}
+    if pmi and pmi.has_pmi:
+        meta_5x["pmi_summary"] = pmi.model_dump()
     return ProjectSpec(
         name=f"OpenCAM 5-Axis — {analysis.part_name}",
         part_file=part_file,
@@ -799,4 +896,5 @@ def _build_5axis_mill_project(
         postprocessor=postprocessor,
         tools=tools,
         setups=[setup],
+        metadata=meta_5x,
     )

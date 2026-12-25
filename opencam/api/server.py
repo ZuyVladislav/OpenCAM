@@ -415,12 +415,35 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
         project_id: str,
         fmt: str = Query(default="html", alias="format"),
         setup_id: Optional[str] = None,
+        lang: str = Query(default="en"),
+        paper: str = Query(default="a4_landscape"),
     ) -> Any:
         try:
-            res = svc.generate_setup_sheet(project_id, fmt=fmt, setup_id=setup_id)
+            res = svc.generate_setup_sheet(
+                project_id, fmt=fmt, setup_id=setup_id, lang=lang, paper=paper
+            )
             if isinstance(res, str):
                 return HTMLResponse(content=res)
             return res.model_dump()
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.get("/api/projects/{project_id}/multichannel/{setup_id}/gantt")
+    def api_multichannel_gantt(
+        project_id: str,
+        setup_id: str,
+        ch2_azimuth_deg: float = Query(default=180.0),
+        min_clearance_mm: float = Query(default=1.5),
+    ) -> dict[str, Any]:
+        try:
+            return svc.get_multichannel_gantt(
+                project_id,
+                setup_id,
+                ch2_azimuth_deg=ch2_azimuth_deg,
+                min_clearance_mm=min_clearance_mm,
+            ).model_dump()
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:

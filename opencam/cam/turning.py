@@ -580,8 +580,14 @@ def generate_od_finish_toolpath(
         # Remove micro-segments shorter than 2*Re to prevent HAAS/Fanuc Alarm 367 (TNRC interference)
         raw_profile = _filter_tnrc_micro_segments(sanitized, max(0.85, tool.nose_radius * 2.1))
 
+    feed_ovr = params.get("feed_override")
     cond = op.cutting or compute_cutting_conditions(
-        tool, setup.stock.material, stock_r * 2.0, max_rpm=max_rpm, ap_mm=0.35
+        tool,
+        setup.stock.material,
+        stock_r * 2.0,
+        max_rpm=max_rpm,
+        feed_override=float(feed_ovr) if feed_ovr is not None else None,
+        ap_mm=0.35,
     )
     blocks = _turning_header_blocks(op, tool, cond, same_tool_as_prev=same_tool_as_prev)
 
