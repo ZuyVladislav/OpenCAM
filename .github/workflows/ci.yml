@@ -29,6 +29,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
+          targets: wasm32-unknown-unknown
 
       - name: Cache Cargo dependencies & target
         uses: Swatinem/rust-cache@v2
@@ -38,8 +39,13 @@ jobs:
       - name: Run Rust unit tests (opencam-sim)
         run: cargo test --manifest-path crates/opencam-sim/Cargo.toml -- --nocapture
 
-      - name: Run Clippy lints
-        run: cargo clippy --manifest-path crates/opencam-sim/Cargo.toml --all-targets -- -D warnings
+      - name: Run Clippy lints (native + WASM)
+        run: |
+          cargo clippy --manifest-path crates/opencam-sim/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --manifest-path crates/opencam-sim/Cargo.toml --target wasm32-unknown-unknown --features wasm -- -D warnings
+
+      - name: Build WebAssembly 3D Dexel module
+        run: cargo build --manifest-path crates/opencam-sim/Cargo.toml --target wasm32-unknown-unknown --release --features wasm
 
   lint-and-test:
     runs-on: ubuntu-latest

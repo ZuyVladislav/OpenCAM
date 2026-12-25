@@ -5,6 +5,8 @@
 
 pub mod dexel;
 pub mod gcode;
+#[cfg(any(target_arch = "wasm32", feature = "wasm"))]
+pub mod wasm;
 
 pub use dexel::{CollisionEvent, LatheDexelStock, MeshData, MillDexelStock};
 pub use gcode::{parse_and_verify_gcode, FastGCodeStats};

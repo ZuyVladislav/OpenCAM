@@ -157,6 +157,75 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+    @app.get("/api/projects/{project_id}/simulation/{setup_id}/step/{frame_idx}")
+    def api_simulation_step_mesh(project_id: str, setup_id: str, frame_idx: int) -> dict[str, Any]:
+        """Compute progressive material-removal 3D mesh at any exact animation frame (server-side Rust Dexel)."""
+        try:
+            sim = svc.get_simulation_payload(project_id, setup_id)
+            proj = svc.get_project(project_id)
+            setup = next((s for s in proj.setups if s.id == setup_id), None)
+            if setup is None:
+                raise HTTPException(status_code=404, detail=f"Setup '{setup_id}' not found")
+            from opencam.simulation.engine import HAS_RUST_SIM, _rust_sim
+
+            frames = sim.frames
+            if not frames or not HAS_RUST_SIM:
+                return {
+                    "frame_idx": 0,
+                    "vertices": sim.mesh_vertices,
+                    "indices": sim.mesh_indices,
+                    "removed_percent": sim.removal_percent,
+                }
+            clamped = max(0, min(len(frames) - 1, frame_idx))
+            if sim.is_mill_3axis:
+                w, d, h = setup.stock.width / 2.0, setup.stock.depth / 2.0, setup.stock.height
+                zb = setup.wcs.origin_z
+                stock = _rust_sim.MillDexelStock(-w, w, -d, d, zb, zb + h, 80, 64)
+                for i in range(clamped + 1):
+                    f = frames[i]
+                    prev = frames[i - 1] if (i > 0 and frames[i - 1].op_id == f.op_id) else f
+                    stock.apply_mill_segment(
+                        prev.x, prev.y, prev.z, f.x, f.y, f.z, f.tool_radius, f.is_ball, f.motion == "rapid", f.op_id, i
+                    )
+                verts, idxs = stock.to_mesh()
+                pct = round(100.0 * stock.removed_volume_mm3() / max(stock.initial_volume_mm3(), 1.0), 2)
+            else:
+                from opencam.models.project import StockKind
+
+                stock = _rust_sim.LatheDexelStock(
+                    -setup.wcs.part_z_length,
+                    setup.stock.face_allowance,
+                    setup.stock.diameter / 2.0,
+                    setup.stock.inner_diameter / 2.0,
+                    setup.stock.kind == StockKind.HEX_BAR,
+                    160,
+                    48,
+                )
+                for i in range(clamped + 1):
+                    f = frames[i]
+                    prev = frames[i - 1] if (i > 0 and frames[i - 1].op_id == f.op_id) else f
+                    if f.motion == "drill":
+                        stock.apply_drill(max(setup.stock.face_allowance, 2.0), f.z, f.tool_radius, f.tip_angle_deg)
+                    elif f.is_polar:
+                        stock.apply_polar_mill_segment(
+                            prev.x, prev.c, prev.z, f.x, f.c, f.z, f.tool_radius, f.motion == "rapid", setup.wcs.chuck_z_limit, f.op_id, i
+                        )
+                    else:
+                        stock.apply_turning_segment(
+                            prev.x, prev.z, f.x, f.z, f.nose_radius, f.motion == "rapid", f.is_internal, setup.wcs.chuck_z_limit, f.op_id, i
+                        )
+                verts, idxs = stock.to_mesh()
+                init_v = max(stock.initial_volume_mm3(), 1.0)
+                pct = round(100.0 * max(0.0, init_v - stock.current_volume_mm3()) / init_v, 2)
+            return {
+                "frame_idx": clamped,
+                "vertices": verts,
+                "indices": idxs,
+                "removed_percent": pct,
+            }
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
     @app.get("/api/projects/{project_id}/gcode")
     def api_postprocess(
         project_id: str,
