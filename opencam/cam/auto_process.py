@@ -370,6 +370,32 @@ def build_auto_project(
         )
         op_idx += 1
 
+    # Internal entry micro-chamfers accessible from Setup 1 front face (Z ~ 0)
+    for ch in analysis.chamfers:
+        if not ch.is_internal:
+            continue
+        ca = _to_local_z(ch.z_start, u1_at_max_z, analysis.min_z, analysis.max_z)
+        cb = _to_local_z(ch.z_end, u1_at_max_z, analysis.min_z, analysis.max_z)
+        c_hi, c_lo = max(ca, cb), min(ca, cb)
+        if abs(c_hi) <= 0.15 and c_lo < c_hi - 0.05:
+            u1_ops.append(
+                OperationSpec(
+                    id=f"u1_op{op_idx:02d}_id_chamfer_{int(round(ch.diameter_inner))}",
+                    name=f"{op_idx:02d} ID Chamfer D{ch.diameter_inner:g} {ch.width:g}x{ch.angle_deg:g}deg",
+                    kind=OperationKind.LATHE_ID_BORE,
+                    tool_id="T09_BORING_12",
+                    params={
+                        "chamfer_only": True,
+                        "outer_diameter": ch.diameter_outer,
+                        "inner_diameter": ch.diameter_inner,
+                        "z_start": c_hi,
+                        "z_end": c_lo,
+                        "max_rpm": max_rpm,
+                    },
+                )
+            )
+            op_idx += 1
+
     setup1 = SetupSpec(
         id="setup_1",
         name="Setup 1 (Threaded & Bore Side)",
@@ -488,7 +514,66 @@ def build_auto_project(
             )
             idx2 += 1
 
-        if engraving_text and machine.supports_c_axis:
+        # Internal entry micro-chamfers accessible from Setup 2 front face (Z ~ 0)
+        for ch in analysis.chamfers:
+            if not ch.is_internal:
+                continue
+            ca = _to_local_z(ch.z_start, u2_at_max_z, analysis.min_z, analysis.max_z)
+            cb = _to_local_z(ch.z_end, u2_at_max_z, analysis.min_z, analysis.max_z)
+            c_hi, c_lo = max(ca, cb), min(ca, cb)
+            if abs(c_hi) <= 0.15 and c_lo < c_hi - 0.05:
+                u2_ops.append(
+                    OperationSpec(
+                        id=f"u2_op{idx2:02d}_id_chamfer_{int(round(ch.diameter_inner))}",
+                        name=f"{idx2:02d} ID Chamfer D{ch.diameter_inner:g} {ch.width:g}x{ch.angle_deg:g}deg",
+                        kind=OperationKind.LATHE_ID_BORE,
+                        tool_id="T09_BORING_12",
+                        params={
+                            "chamfer_only": True,
+                            "outer_diameter": ch.diameter_outer,
+                            "inner_diameter": ch.diameter_inner,
+                            "z_start": c_hi,
+                            "z_end": c_lo,
+                            "max_rpm": max_rpm,
+                        },
+                    )
+                )
+                idx2 += 1
+
+        # Prefer real 3D engraving contours extracted from STEP faces over fallback text
+        step_engraving = None
+        for eng in analysis.engravings:
+            ez_local = _to_local_z(eng.z_surface, u2_at_max_z, analysis.min_z, analysis.max_z)
+            if eng.polylines and z_u2_limit - 1.0 <= ez_local <= 0.5:
+                step_engraving = (eng, ez_local)
+                break
+
+        if step_engraving is not None and machine.supports_c_axis:
+            eng, ez_local = step_engraving
+            x_sign = 1.0 if u2_at_max_z else -1.0
+            local_polylines = [
+                [(round(x_sign * float(px), 4), round(float(py), 4)) for px, py in stroke]
+                for stroke in eng.polylines
+            ]
+            u2_ops.append(
+                OperationSpec(
+                    id=f"u2_op{idx2:02d}_engrave",
+                    name=f"{idx2:02d} C-Axis 3D Face Engraving (STEP {eng.face_count} faces)",
+                    kind=OperationKind.MILLTURN_ENGRAVE_C_AXIS,
+                    tool_id="T06_ENGRAVE_03",
+                    params={
+                        "polylines": local_polylines,
+                        "center_x": round(x_sign * eng.center_x, 3),
+                        "center_y": eng.center_y,
+                        "z_surface": ez_local,
+                        "depth": eng.depth,
+                        "use_polar": machine.supports_polar_interpolation,
+                        "rpm": 4000,
+                        "feed": 140.0,
+                    },
+                )
+            )
+        elif engraving_text and machine.supports_c_axis:
             u2_ops.append(
                 OperationSpec(
                     id=f"u2_op{idx2:02d}_engrave",
@@ -545,6 +630,8 @@ def build_auto_project(
                 "threads": [t.designation for t in analysis.threads],
                 "hex": [f"S{h.across_flats:g}" for h in analysis.hex_features],
                 "holes": [f"D{h.diameter:g}" for h in analysis.holes],
+                "internal_chamfers": sum(1 for c in analysis.chamfers if c.is_internal),
+                "engravings": len(analysis.engravings),
             }
         },
     )
