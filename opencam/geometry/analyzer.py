@@ -149,34 +149,63 @@ def _round_stock_diameter(max_d: float) -> float:
 
 
 def _extract_mesh_turning_profile(
-    vertices: np.ndarray,
+    mesh: Any,
     z_min: float,
     z_max: float,
     n_bins: int = 240,
 ) -> tuple[list[ProfilePoint], float]:
-    """Compute the outer rotational envelope R(z) by slicing the mesh along Z."""
-    z_vals = vertices[:, 2]
-    r_vals = np.hypot(vertices[:, 0], vertices[:, 1])
-    max_r = float(np.max(r_vals)) if len(r_vals) else 0.0
-    edges = np.linspace(z_min, z_max, n_bins + 1)
+    """Compute the exact outer rotational envelope R(z) by intersecting all mesh edges with Z planes."""
+    verts = np.asarray(mesh.vertices, dtype=np.float64)
+    r_verts = np.hypot(verts[:, 0], verts[:, 1])
+    max_r = float(np.max(r_verts)) if len(r_verts) else 0.0
 
+    edges = np.asarray(mesh.edges_unique, dtype=np.int64)
+    if len(edges) == 0:
+        return [], round(max_r * 2.0, 3)
+
+    p0 = verts[edges[:, 0]]
+    p1 = verts[edges[:, 1]]
+    z0 = p0[:, 2]
+    z1 = p1[:, 2]
+    ez_min = np.minimum(z0, z1)
+    ez_max = np.maximum(z0, z1)
+    dz = z1 - z0
+
+    z_samples = np.linspace(z_min + 1e-3, z_max - 1e-3, n_bins)
     raw_pts: list[tuple[float, float]] = []
-    for i in range(n_bins):
-        lo, hi = edges[i], edges[i + 1]
-        mask = (z_vals >= lo - 0.15) & (z_vals <= hi + 0.15)
-        if np.any(mask):
-            zc = 0.5 * (lo + hi)
-            rmax = float(np.max(r_vals[mask]))
-            raw_pts.append((round(zc, 3), round(rmax, 3)))
+
+    for zq in z_samples:
+        mask = (ez_min <= zq) & (ez_max >= zq)
+        if not np.any(mask):
+            continue
+        p0_m = p0[mask]
+        p1_m = p1[mask]
+        dz_m = dz[mask]
+        safe_dz = np.where(np.abs(dz_m) > 1e-9, dz_m, 1.0)
+        t = np.where(np.abs(dz_m) > 1e-9, (zq - p0_m[:, 2]) / safe_dz, 0.5)
+        t = np.clip(t, 0.0, 1.0)
+        ix = p0_m[:, 0] + t * (p1_m[:, 0] - p0_m[:, 0])
+        iy = p0_m[:, 1] + t * (p1_m[:, 1] - p0_m[:, 1])
+        r_cross = np.hypot(ix, iy)
+        # Also include endpoints of horizontal edges lying on this Z plane
+        horiz = np.abs(dz_m) <= 1e-6
+        rmax = float(np.max(r_cross))
+        if np.any(horiz):
+            rh0 = np.hypot(p0_m[horiz, 0], p0_m[horiz, 1])
+            rh1 = np.hypot(p1_m[horiz, 0], p1_m[horiz, 1])
+            rmax = max(rmax, float(np.max(rh0)), float(np.max(rh1)))
+        raw_pts.append((round(float(zq), 3), round(rmax, 3)))
 
     if not raw_pts:
-        return [], max_r * 2.0
+        return [], round(max_r * 2.0, 3)
 
-    # Compress collinear segments while keeping corners, steps, and grooves sharp
+    # Preserve exact shoulders/steps by emitting corner pairs where R jumps significantly
     simplified: list[ProfilePoint] = [ProfilePoint(z=round(z_min, 3), radius=raw_pts[0][1])]
-    for zc, rc in raw_pts[1:-1]:
-        prev = simplified[-1]
-        if abs(rc - prev.radius) > 0.06:
+    for i in range(1, len(raw_pts) - 1):
+        zc, rc = raw_pts[i]
+        zp, rp = raw_pts[i - 1]
+        zn, rn = raw_pts[i + 1]
+        if abs(rc - rp) > 0.05 or abs(rn - rc) > 0.05:
             simplified.append(ProfilePoint(z=zc, radius=rc))
     simplified.append(ProfilePoint(z=round(z_max, 3), radius=raw_pts[-1][1]))
     return simplified, round(max_r * 2.0, 3)
@@ -430,12 +459,11 @@ def _detect_grooves_and_threads(
 def analyze_part(loaded: LoadedPart) -> PartAnalysis:
     """Run Automatic Feature Recognition (AFR) on a loaded STEP or STL part."""
     mesh = loaded.mesh
-    verts = np.asarray(mesh.vertices, dtype=np.float64)
     z_min = float(loaded.bbox_min[2])
     z_max = float(loaded.bbox_max[2])
     total_len = round(z_max - z_min, 3)
 
-    outer_profile, max_od = _extract_mesh_turning_profile(verts, z_min, z_max)
+    outer_profile, max_od = _extract_mesh_turning_profile(mesh, z_min, z_max)
 
     cylinders: list[DetectedCylinder] = []
     cones: list[DetectedCone] = []

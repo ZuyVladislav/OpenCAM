@@ -1,0 +1,211 @@
+"""FastAPI REST API & 3D Web CAM Studio host (shares OpenCAMService and mounts Streamable HTTP MCP)."""
+
+from __future__ import annotations
+
+import shutil
+import uuid
+from pathlib import Path
+from typing import Any, Optional
+
+from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from opencam import __version__
+from opencam.mcp import OpenCAMMCPServer, create_mcp_router
+from opencam.models import ProjectSpec
+from opencam.service import OpenCAMService
+
+_FRONTEND_DIR = Path(__file__).resolve().parent.parent.parent / "frontend"
+
+
+class GeneratePartRequest(BaseModel):
+    family: str = "fitting"
+    params: dict[str, Any] = {}
+
+
+class PlanProjectRequest(BaseModel):
+    part_id: str
+    machine_key: str = "haas_sl30"
+    postprocessor: Optional[str] = None
+    hex_bar_stock: bool = False
+    engraving_text: str = "OC-2026"
+    use_g71: bool = False
+    use_g76: bool = False
+    program_base: int = 2021
+
+
+class BatchRequest(BaseModel):
+    count: int = 5
+    render_snapshots: bool = False
+    variants: Optional[list[dict[str, Any]]] = None
+
+
+def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
+    svc = OpenCAMService(workspace_dir=workspace_dir)
+    mcp_srv = OpenCAMMCPServer(svc)
+
+    app = FastAPI(
+        title="OpenCAM Studio API",
+        version=__version__,
+        description="Open-Source Turning, Milling & Mill-Turn CNC CAM REST API + Streamable HTTP MCP",
+    )
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+    app.state.service = svc
+
+    # Mount Model Context Protocol Streamable HTTP transport at /mcp
+    app.include_router(create_mcp_router(mcp_srv))
+
+    @app.get("/api/health")
+    def health() -> dict[str, Any]:
+        from opencam.simulation.engine import HAS_RUST_SIM
+
+        return {
+            "status": "ok",
+            "version": __version__,
+            "rust_sim_enabled": HAS_RUST_SIM,
+            "machines": len(svc.list_machines()),
+            "postprocessors": len(svc.list_postprocessors()),
+        }
+
+    @app.get("/api/machines")
+    def api_machines() -> list[dict[str, Any]]:
+        return svc.list_machines()
+
+    @app.get("/api/postprocessors")
+    def api_postprocessors() -> list[dict[str, str]]:
+        return svc.list_postprocessors()
+
+    @app.post("/api/parts/upload")
+    async def api_upload_part(file: UploadFile = File(...)) -> dict[str, Any]:
+        suffix = Path(file.filename or "part.step").suffix.lower()
+        if suffix not in {".step", ".stp", ".stl", ".obj", ".ply", ".dxf", ".stcp"}:
+            raise HTTPException(status_code=400, detail=f"Unsupported CAD format '{suffix}'")
+        dest = svc.workspace_dir / f"upload_{uuid.uuid4().hex[:8]}_{Path(file.filename or 'part').name}"
+        with dest.open("wb") as fh:
+            shutil.copyfileobj(file.file, fh)
+        try:
+            if suffix == ".stcp":
+                return {"kind": "stcp", "inspection": svc.inspect_stcp_file(dest).model_dump()}
+            return svc.import_part(dest).model_dump()
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/parts/generate")
+    def api_generate_part(req: GeneratePartRequest) -> dict[str, Any]:
+        try:
+            return svc.generate_reference_part(family=req.family, params=req.params).model_dump()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/parts/{part_id}/mesh")
+    def api_part_mesh(part_id: str) -> dict[str, Any]:
+        try:
+            return svc.get_part_mesh_payload(part_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/projects/plan")
+    def api_plan_project(req: PlanProjectRequest) -> dict[str, Any]:
+        try:
+            return svc.plan_operations(
+                part_id=req.part_id,
+                machine_key=req.machine_key,
+                postprocessor=req.postprocessor,
+                hex_bar_stock=req.hex_bar_stock,
+                engraving_text=req.engraving_text,
+                use_g71=req.use_g71,
+                use_g76=req.use_g76,
+                program_base=req.program_base,
+            ).model_dump()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.put("/api/projects/{project_id}")
+    def api_update_project(project_id: str, project: ProjectSpec) -> dict[str, Any]:
+        try:
+            return svc.update_project(project_id, project).model_dump()
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/projects/{project_id}/calculate")
+    def api_calculate(project_id: str, setup_id: Optional[str] = None) -> dict[str, Any]:
+        try:
+            return svc.generate_toolpath(project_id, setup_id=setup_id).model_dump()
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/projects/{project_id}/simulate")
+    def api_simulate(project_id: str, setup_id: Optional[str] = None) -> dict[str, Any]:
+        try:
+            return svc.simulate(project_id, setup_id=setup_id, include_mesh=True).model_dump()
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/projects/{project_id}/simulation/{setup_id}")
+    def api_simulation_payload(project_id: str, setup_id: str) -> dict[str, Any]:
+        try:
+            return svc.get_simulation_payload(project_id, setup_id).model_dump()
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/projects/{project_id}/gcode")
+    def api_postprocess(
+        project_id: str,
+        setup_id: Optional[str] = None,
+        postprocessor: Optional[str] = None,
+    ) -> dict[str, Any]:
+        try:
+            return svc.postprocess(project_id, setup_id=setup_id, postprocessor=postprocessor).model_dump()
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/projects/{project_id}/gcode/{setup_id}/download")
+    def api_download_gcode(
+        project_id: str,
+        setup_id: str,
+        postprocessor: Optional[str] = None,
+    ) -> PlainTextResponse:
+        try:
+            res = svc.postprocess(project_id, setup_id=setup_id, postprocessor=postprocessor)
+            if not res.setups:
+                raise HTTPException(status_code=404, detail=f"Setup '{setup_id}' not found")
+            s = res.setups[0]
+            fname = f"{project_id}_{setup_id}{s.file_extension}"
+            return PlainTextResponse(
+                content=s.gcode,
+                headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/batch")
+    def api_batch(req: BatchRequest) -> dict[str, Any]:
+        batch_dir = svc.workspace_dir / f"batch_{uuid.uuid4().hex[:8]}"
+        rep = svc.batch_variants(
+            out_dir=batch_dir,
+            variants=req.variants,
+            count=req.count,
+            render_snapshots=req.render_snapshots,
+        )
+        return rep.model_dump()
+
+    if _FRONTEND_DIR.exists():
+        app.mount("/static", StaticFiles(directory=str(_FRONTEND_DIR)), name="static")
+
+        @app.get("/", include_in_schema=False)
+        def index() -> FileResponse:
+            return FileResponse(str(_FRONTEND_DIR / "index.html"))
+
+    return app
+
+
+app = create_app()

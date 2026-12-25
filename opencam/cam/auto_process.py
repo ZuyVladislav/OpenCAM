@@ -360,8 +360,11 @@ def _build_3axis_mill_project(
     program_base: int,
 ) -> ProjectSpec:
     tools = default_mill_tool_library()
-    w = round(max(40.0, analysis.max_outer_diameter), 1)
+    w = round(max(40.0, analysis.max_outer_diameter * 0.78), 1)
+    d = round(max(35.0, w * 0.8), 1)
+    z_top = round(analysis.max_z, 3)
     h = round(max(10.0, analysis.total_length), 1)
+    z_safe = round(z_top + 12.0, 3)
     ops: list[OperationSpec] = [
         OperationSpec(
             id="m_op01_contour",
@@ -369,11 +372,12 @@ def _build_3axis_mill_project(
             kind=OperationKind.MILL_2D_CONTOUR,
             tool_id="M02_ENDMILL_12",
             params={
-                "contour": [(-w / 2, -w / 2), (w / 2, -w / 2), (w / 2, w / 2), (-w / 2, w / 2)],
+                "contour": [(-w / 2, -d / 2), (w / 2, -d / 2), (w / 2, d / 2), (-w / 2, d / 2)],
                 "side": "outside",
-                "z_top": 0.0,
-                "z_bottom": -min(h, 10.0),
-                "z_step": 3.0,
+                "z_top": z_top,
+                "z_bottom": round(z_top - min(h * 0.5, 10.0), 3),
+                "z_step": 3.5,
+                "z_safe": z_safe,
             },
         ),
         OperationSpec(
@@ -382,10 +386,11 @@ def _build_3axis_mill_project(
             kind=OperationKind.MILL_2D_POCKET,
             tool_id="M02_ENDMILL_12",
             params={
-                "boundary": [(-w * 0.3, -w * 0.22), (w * 0.3, -w * 0.22), (w * 0.3, w * 0.22), (-w * 0.3, w * 0.22)],
-                "z_top": 0.0,
-                "z_bottom": -min(h * 0.4, 8.0),
+                "boundary": [(-w * 0.32, -d * 0.28), (w * 0.32, -d * 0.28), (w * 0.32, d * 0.28), (-w * 0.32, d * 0.28)],
+                "z_top": z_top,
+                "z_bottom": round(z_top - min(h * 0.4, 8.0), 3),
                 "z_step": 2.5,
+                "z_safe": z_safe,
             },
         ),
         OperationSpec(
@@ -393,7 +398,7 @@ def _build_3axis_mill_project(
             name="03 3D Surface DropCutter (OpenCAMLib)",
             kind=OperationKind.MILL_3D_DROPCUTTER,
             tool_id="M03_BALL_6",
-            params={"stepover": 4.0, "sampling": 1.0},
+            params={"stepover": 4.0, "sampling": 1.0, "z_safe": z_safe},
         ),
     ]
 
@@ -401,8 +406,8 @@ def _build_3axis_mill_project(
         id="setup_1",
         name="Setup 1 (3-Axis Vertical Mill)",
         program_number=program_base,
-        wcs=WorkpieceCoordinateSystem(code="G54", origin_z=analysis.max_z, part_z_length=h),
-        stock=StockSpec(kind=StockKind.BOX, width=w + 4.0, depth=w + 4.0, height=h + 2.0),
+        wcs=WorkpieceCoordinateSystem(code="G54", origin_z=analysis.min_z, part_z_length=h),
+        stock=StockSpec(kind=StockKind.BOX, width=w + 4.0, depth=d + 4.0, height=h),
         operations=ops,
     )
     return ProjectSpec(

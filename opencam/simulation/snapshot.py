@@ -50,31 +50,75 @@ def render_simulation_snapshot(
         ax1.plot(zs, -ri, color="#ff9f43", lw=1.1, ls="--")
         ax1.axhline(0.0, color="#526071", lw=0.8, ls="-.")
 
-        # Overlay cutting/rapid toolpaths
-        cut_z, cut_r, rap_z, rap_r = [], [], [], []
+        # Overlay cutting/rapid toolpaths cleanly (break polyline on rapids and operation switches)
+        rap_z, rap_r = [], []
+        seg_z, seg_r = [], []
+        prev_op = None
+        first_cut_label = True
+
+        def _flush_cut() -> None:
+            nonlocal first_cut_label
+            if len(seg_z) >= 2:
+                ax1.plot(
+                    seg_z,
+                    seg_r,
+                    color="#22d3ee",
+                    lw=0.85,
+                    alpha=0.85,
+                    label="Feed G01/G32" if first_cut_label else None,
+                )
+                first_cut_label = False
+            seg_z.clear()
+            seg_r.clear()
+
         for f in sim.frames:
             if f.is_polar:
+                _flush_cut()
                 continue
+            if f.op_id != prev_op:
+                _flush_cut()
+                prev_op = f.op_id
             if f.motion == "rapid":
+                _flush_cut()
                 rap_z.append(f.z)
                 rap_r.append(f.x)
+                # Anchor next feed segment from rapid arrival point
+                seg_z.append(f.z)
+                seg_r.append(f.x)
+            elif f.motion == "drill":
+                _flush_cut()
+                ax1.plot([0.0, f.z], [0.0, 0.0], color="#facc15", lw=1.2, alpha=0.8)
             else:
-                cut_z.append(f.z)
-                cut_r.append(f.x)
+                seg_z.append(f.z)
+                seg_r.append(f.x)
+        _flush_cut()
         if rap_z:
-            ax1.scatter(rap_z, rap_r, s=3, color="#f59e0b", alpha=0.45, label="Rapid G00")
-        if cut_z:
-            ax1.plot(cut_z, cut_r, color="#22d3ee", lw=0.8, alpha=0.85, label="Feed G01/G32")
+            ax1.scatter(rap_z, rap_r, s=4, color="#f59e0b", alpha=0.5, label="Rapid G00")
         ax1.set_xlabel("Z (mm)", color="#cbd5e1")
         ax1.set_ylabel("Radius X (mm)", color="#cbd5e1")
         ax1.set_title("2D Cross-Section & Turning Toolpaths", color="#e6edf3", fontsize=10)
         ax1.grid(True, color="#233040", lw=0.5)
         ax1.legend(loc="lower left", fontsize=7.5, facecolor="#11161d", edgecolor="#2c3847", labelcolor="#e6edf3")
     else:
-        xs = [f.x for f in sim.frames if f.motion != "rapid"]
-        ys = [f.y for f in sim.frames if f.motion != "rapid"]
-        if xs:
-            ax1.plot(xs, ys, color="#22d3ee", lw=0.8, label="Cutting Path")
+        seg_x, seg_y = [], []
+        prev_op = None
+        first_lbl = True
+        for f in sim.frames:
+            if f.motion == "rapid" or f.op_id != prev_op:
+                if len(seg_x) >= 2:
+                    ax1.plot(seg_x, seg_y, color="#22d3ee", lw=0.85, label="Cutting Path" if first_lbl else None)
+                    first_lbl = False
+                seg_x.clear()
+                seg_y.clear()
+                prev_op = f.op_id
+                if f.motion == "rapid":
+                    seg_x.append(f.x)
+                    seg_y.append(f.y)
+            else:
+                seg_x.append(f.x)
+                seg_y.append(f.y)
+        if len(seg_x) >= 2:
+            ax1.plot(seg_x, seg_y, color="#22d3ee", lw=0.85, label="Cutting Path" if first_lbl else None)
         ax1.set_xlabel("X (mm)", color="#cbd5e1")
         ax1.set_ylabel("Y (mm)", color="#cbd5e1")
         ax1.set_title("XY Milling Toolpath Plan", color="#e6edf3", fontsize=10)

@@ -549,7 +549,8 @@ def generate_2d_pocket_toolpath(
     for zl in z_passes:
         for ring in rings:
             p0 = ring[0]
-            blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=p0[0], y=p0[1], z=z_safe, live_tool=True))
+            blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=z_safe, live_tool=True))
+            blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=p0[0], y=p0[1], live_tool=True))
             blocks.append(
                 ToolpathBlock(
                     motion=MotionType.LINEAR,
@@ -570,7 +571,7 @@ def generate_2d_pocket_toolpath(
                     )
                 )
             first = False
-        blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=z_safe, live_tool=True))
+            blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=z_safe, live_tool=True))
 
     tp = OperationToolpath(
         operation_id=op.id,
