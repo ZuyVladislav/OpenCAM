@@ -68,7 +68,7 @@ fn main() {
     }
 
     if args.len() >= 2 && (args[1] == "--version" || args[1] == "-V") {
-        println!("OpenCAM Studio Desktop v0.7.0-beta.0 (Apache-2.0)");
+        println!("OpenCAM Studio Desktop v0.8.0-beta.0 (Apache-2.0)");
         return;
     }
 

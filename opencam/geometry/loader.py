@@ -101,7 +101,7 @@ def _suggest_ops_for_face(
         return ["lathe_od_finish", "lathe_od_thread", "lathe_od_groove"]
     if stype == "plane":
         if abs(normal[2]) > 0.9:
-            return ["lathe_face", "mill_2d_pocket", "mill_2d_contour"]
+            return ["lathe_face", "mill_hsm_adaptive", "mill_rest_machining", "mill_2d_pocket", "mill_2d_contour"]
         return ["mill_3plus2_indexed", "millturn_hex_c_axis", "millturn_engrave_c_axis"]
     if stype in {"cone", "torus"}:
         return ["lathe_od_finish", "mill_5axis_swarf"]

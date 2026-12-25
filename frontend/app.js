@@ -591,10 +591,19 @@ async function saveProjectEditsAndRecalc() {
   await selectSetup(state.activeSetupId);
 }
 
+function buildGCodeQueryParams() {
+  const post = document.getElementById("postSelect").value;
+  const arcFmt = document.getElementById("cfgArcFmt")?.value || "R";
+  const retract = document.getElementById("cfgRetract")?.value || "G28";
+  const lineNums = document.getElementById("cfgLineNums")?.checked ? "true" : "false";
+  const hsmSmooth = document.getElementById("cfgHsmSmooth")?.checked ? "true" : "false";
+  return `postprocessor=${post}&arc_format=${arcFmt}&retract_mode=${retract}&use_line_numbers=${lineNums}&hsm_smoothing_enabled=${hsmSmooth}`;
+}
+
 async function refreshGCode() {
   if (!state.projectId) return;
-  const post = document.getElementById("postSelect").value;
-  const res = await apiJson(`/api/projects/${state.projectId}/gcode?setup_id=${state.activeSetupId}&postprocessor=${post}`);
+  const qs = buildGCodeQueryParams();
+  const res = await apiJson(`/api/projects/${state.projectId}/gcode?setup_id=${state.activeSetupId}&${qs}`);
   const s = res.setups[0];
   if (!s) return;
   const v = s.verification;
@@ -602,6 +611,7 @@ async function refreshGCode() {
     <span class="${v.valid ? "ok-tag" : "err-tag"}">${v.valid ? "VERIFIED PASS" : "ERRORS"}</span>
     <span class="pill">${s.dialect.toUpperCase()}</span>
     <span class="pill">${v.line_count} lines</span>
+    ${v.arcs_count ? `<span class="pill">${v.arcs_count} arcs</span>` : ""}
     <span class="pill">${v.cycles_detected.join(", ") || "Linear"}</span>
   `;
   document.getElementById("gcodeView").textContent = s.gcode;
@@ -711,6 +721,8 @@ const OP_LABELS = {
   lathe_parting: "+ Parting",
   mill_2d_pocket: "+ 2.5D Pocket",
   mill_2d_contour: "+ 2.5D Contour",
+  mill_hsm_adaptive: "+ HSM Adaptive",
+  mill_rest_machining: "+ Rest Corner",
   millturn_hex_c_axis: "+ C-Axis Flat",
   millturn_engrave_c_axis: "+ Engrave",
   mill_3plus2_indexed: "+ 3+2 Indexed",
@@ -863,10 +875,13 @@ document.getElementById("machineSelect").addEventListener("change", (e) => {
 document.getElementById("btnGenerate").addEventListener("click", loadPresetPart);
 document.getElementById("btnRecalc").addEventListener("click", planAndCalculate);
 document.getElementById("postSelect").addEventListener("change", refreshGCode);
+document.getElementById("cfgArcFmt")?.addEventListener("change", refreshGCode);
+document.getElementById("cfgRetract")?.addEventListener("change", refreshGCode);
+document.getElementById("cfgLineNums")?.addEventListener("change", refreshGCode);
+document.getElementById("cfgHsmSmooth")?.addEventListener("change", refreshGCode);
 document.getElementById("btnDownload").addEventListener("click", () => {
   if (!state.projectId) return;
-  const post = document.getElementById("postSelect").value;
-  window.open(`/api/projects/${state.projectId}/gcode/${state.activeSetupId}/download?postprocessor=${post}`, "_blank");
+  window.open(`/api/projects/${state.projectId}/gcode/${state.activeSetupId}/download?${buildGCodeQueryParams()}`, "_blank");
 });
 
 document.getElementById("btnSaveProj").addEventListener("click", () => {

@@ -203,6 +203,14 @@ html, body {
   padding: 8px 10px; border-bottom: 1px solid var(--border); font-size: 11.5px;
   display: flex; flex-wrap: wrap; gap: 6px; background: var(--bg-2);
 }
+.post-cfg-bar {
+  padding: 6px 10px; border-bottom: 1px solid var(--border); background: var(--bg-1);
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 11px;
+}
+.post-cfg-bar select {
+  background: var(--bg-2); color: var(--text); border: 1px solid var(--border);
+  border-radius: 5px; padding: 3px 6px; font-size: 11px;
+}
 .gcode-view {
   flex: 1; margin: 0; padding: 10px 12px; overflow: auto;
   background: #0a0f14; color: #cbd5e1; font-size: 11.5px; line-height: 1.5;
