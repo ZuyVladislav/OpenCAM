@@ -8,6 +8,31 @@ from typing import Optional
 
 from pydantic import BaseModel, Field
 
+from .materials import get_material
+
+
+class HolderSpec(BaseModel):
+    """Tool holder / collet chuck definition (BT40, SK40, HSK-A63, VDI30, BMT55)."""
+
+    id: str
+    name: str
+    taper: str = "BT40"  # BT40 | SK40 | HSK-A63 | VDI30 | BMT55
+    gauge_length_mm: float = Field(default=65.0, gt=10.0)
+    body_diameter_mm: float = Field(default=42.0, gt=8.0)
+    collet_diameter_mm: float = Field(default=28.0, gt=4.0)
+    max_rpm: int = Field(default=12000, gt=500)
+
+
+def default_holder_library() -> list[HolderSpec]:
+    """Built-in industrial tool holder & turret block catalog."""
+    return [
+        HolderSpec(id="H_BT40_ER32", name="BT40 ER32 Collet Chuck L70", taper="BT40", gauge_length_mm=70.0, body_diameter_mm=50.0, collet_diameter_mm=32.0, max_rpm=12000),
+        HolderSpec(id="H_HSK63_SHRINK", name="HSK-A63 Shrink-Fit Slim L85", taper="HSK-A63", gauge_length_mm=85.0, body_diameter_mm=44.0, collet_diameter_mm=22.0, max_rpm=20000),
+        HolderSpec(id="H_VDI30_OD", name="VDI30 Radial Turning Holder 25x25", taper="VDI30", gauge_length_mm=52.0, body_diameter_mm=38.0, collet_diameter_mm=25.0, max_rpm=6000),
+        HolderSpec(id="H_BMT55_LIVE_AX", name="BMT55 Axial Live Tool ER25", taper="BMT55", gauge_length_mm=68.0, body_diameter_mm=46.0, collet_diameter_mm=26.0, max_rpm=6000),
+        HolderSpec(id="H_BMT55_LIVE_RAD", name="BMT55 Radial Live Tool ER25", taper="BMT55", gauge_length_mm=62.0, body_diameter_mm=48.0, collet_diameter_mm=26.0, max_rpm=6000),
+    ]
+
 
 class ToolCategory(str, Enum):
     TURNING_ROUGH = "turning_rough"
@@ -24,18 +49,28 @@ class ToolCategory(str, Enum):
 
 
 class CuttingConditions(BaseModel):
-    """Spindle speed, feedrate, and coolant parameters."""
+    """Spindle speed, feedrate, Kienzle cutting force/power diagnostics, and coolant parameters."""
 
     use_css: bool = True
+    material_key: str = "steel_45"
     surface_speed_m_min: float = Field(default=210.0, gt=0.0)
     rpm: int = Field(default=1200, gt=0)
     max_rpm: int = Field(default=3000, gt=0)
     feed_per_rev: float = Field(default=0.2, gt=0.0)
+    fz_mm_tooth: float = Field(default=0.0, ge=0.0)
     feed_per_min: float = Field(default=300.0, gt=0.0)
     feed_mode: str = Field(default="G99", description="G99 (mm/rev) or G98 (mm/min)")
     plunge_feed_per_min: float = Field(default=120.0, gt=0.0)
     coolant: str = Field(default="flood", description="flood | mist | off")
     spindle_dir: str = Field(default="CW", description="CW | CCW")
+    mrr_cm3_min: float = Field(default=0.0, ge=0.0, description="Material removal rate Q (cm^3/min)")
+    cutting_force_n: float = Field(default=0.0, ge=0.0, description="Tangential cutting force Fc (N)")
+    cutting_power_kw: float = Field(default=0.0, ge=0.0, description="Required spindle power Pc (kW)")
+    torque_nm: float = Field(default=0.0, ge=0.0, description="Spindle torque Mt (N*m)")
+    spindle_power_limit_kw: float = Field(default=18.5, gt=0.0)
+    power_utilization_pct: float = Field(default=0.0, ge=0.0)
+    spindle_overload: bool = False
+    warnings: list[str] = Field(default_factory=list)
 
 
 class ToolSpec(BaseModel):
@@ -59,6 +94,7 @@ class ToolSpec(BaseModel):
     flute_length: float = Field(default=30.0, gt=0.0)
     overall_length: float = Field(default=65.0, gt=0.0)
     holder_size: float = Field(default=25.0, gt=0.0)
+    holder_id: Optional[str] = Field(default=None, description="Optional linked HolderSpec ID")
     hand: str = Field(default="R", description="R | L | N")
     default_vc: float = Field(default=200.0, gt=0.0)
     default_feed: float = Field(default=0.18, gt=0.0)
@@ -73,6 +109,42 @@ class ToolSpec(BaseModel):
         return round((self.diameter / 2.0) / max(math.tan(half_rad), 1e-4), 4)
 
 
+def _kienzle_power_check(
+    kc1_1: float,
+    mc: float,
+    hm_mm: float,
+    mrr_cm3_min: float,
+    vc_m_min: float,
+    rpm: int,
+    spindle_power_kw: float,
+    efficiency: float = 0.82,
+) -> tuple[float, float, float, float, bool, list[str]]:
+    """Compute Kienzle cutting force Fc (N), spindle power Pc (kW), torque Mt (Nm), and overload flag."""
+    hm = max(hm_mm, 0.015)
+    kc = kc1_1 * (hm ** (-mc))
+    # Pc = (Q [cm^3/min] * kc [N/mm^2]) / (60000 * eta)
+    pc_kw = (max(mrr_cm3_min, 0.0) * kc) / (60000.0 * max(efficiency, 0.4))
+    fc_n = (pc_kw * efficiency * 60000.0) / max(vc_m_min, 1.0)
+    torque = (9549.3 * pc_kw) / max(float(rpm), 1.0)
+    util_pct = (100.0 * pc_kw) / max(spindle_power_kw, 0.5)
+    overload = pc_kw > spindle_power_kw
+    warns: list[str] = []
+    if overload:
+        warns.append(
+            f"SPINDLE OVERLOAD: required {pc_kw:.2f} kW exceeds machine limit {spindle_power_kw:.1f} kW ({util_pct:.0f}%)"
+        )
+    elif util_pct > 85.0:
+        warns.append(f"High spindle load: {pc_kw:.2f} kW ({util_pct:.0f}% of {spindle_power_kw:.1f} kW)")
+    return (
+        round(fc_n, 1),
+        round(pc_kw, 3),
+        round(torque, 2),
+        round(util_pct, 1),
+        overload,
+        warns,
+    )
+
+
 def compute_cutting_conditions(
     tool: ToolSpec,
     material: str = "steel_45",
@@ -81,18 +153,13 @@ def compute_cutting_conditions(
     vc_override: Optional[float] = None,
     feed_override: Optional[float] = None,
     rpm_override: Optional[int] = None,
+    ap_mm: float = 2.0,
+    ae_mm: Optional[float] = None,
+    spindle_power_kw: float = 18.5,
 ) -> CuttingConditions:
-    """Compute realistic CNC cutting speeds and feeds for common engineering materials."""
-    mat_factor = {
-        "steel_45": 1.0,
-        "steel_40x": 0.9,
-        "stainless_304": 0.65,
-        "aluminum_6061": 2.4,
-        "brass_ls59": 1.8,
-        "titanium_ti6al4v": 0.35,
-    }.get(material.lower(), 1.0)
-
-    vc = vc_override if vc_override is not None else round(tool.default_vc * mat_factor, 1)
+    """Compute realistic CNC cutting speeds, feeds, and Kienzle cutting force/power diagnostics."""
+    mat = get_material(material)
+    vc = vc_override if vc_override is not None else round(tool.default_vc * mat.vc_factor, 1)
 
     if tool.category in {
         ToolCategory.TURNING_ROUGH,
@@ -101,46 +168,97 @@ def compute_cutting_conditions(
         ToolCategory.PARTING,
         ToolCategory.BORING,
     }:
-        feed = feed_override if feed_override is not None else tool.default_feed
+        feed = feed_override if feed_override is not None else round(tool.default_feed * mat.feed_factor, 3)
         ref_d = max(diameter_mm or 30.0, 5.0)
         est_rpm = min(max_rpm, max(100, int(round((1000.0 * vc) / (math.pi * ref_d)))))
+        rpm = rpm_override or est_rpm
+        # Q = ap * f * Vc [cm^3/min]
+        ap_eff = tool.width if tool.category in {ToolCategory.GROOVING, ToolCategory.PARTING} else max(ap_mm, 0.2)
+        mrr = round(ap_eff * feed * vc, 2)
+        hm = feed * math.sin(math.radians(max(20.0, min(90.0, tool.lead_angle_deg))))
+        fc, pc, mt, util, ovl, warns = _kienzle_power_check(
+            mat.kc1_1_mpa, mat.mc_exponent, hm, mrr, vc, rpm, spindle_power_kw
+        )
         return CuttingConditions(
             use_css=True,
+            material_key=mat.key,
             surface_speed_m_min=vc,
-            rpm=rpm_override or est_rpm,
+            rpm=rpm,
             max_rpm=max_rpm,
             feed_per_rev=feed,
-            feed_per_min=round(est_rpm * feed, 1),
+            fz_mm_tooth=feed,
+            feed_per_min=round(rpm * feed, 1),
             feed_mode="G99",
-            plunge_feed_per_min=round(est_rpm * feed * 0.5, 1),
+            plunge_feed_per_min=round(rpm * feed * 0.5, 1),
+            coolant=mat.recommended_coolant,
+            mrr_cm3_min=mrr,
+            cutting_force_n=fc,
+            cutting_power_kw=pc,
+            torque_nm=mt,
+            spindle_power_limit_kw=spindle_power_kw,
+            power_utilization_pct=util,
+            spindle_overload=ovl,
+            warnings=warns,
         )
 
     if tool.category in {ToolCategory.THREADING, ToolCategory.TAP}:
         rpm = rpm_override or min(1000, max_rpm)
         pitch = feed_override if feed_override is not None else 1.5
+        mrr = round(0.18 * pitch * pitch * vc, 2)
+        fc, pc, mt, util, ovl, warns = _kienzle_power_check(
+            mat.kc1_1_mpa, mat.mc_exponent, 0.15, mrr, vc, rpm, spindle_power_kw
+        )
         return CuttingConditions(
             use_css=False,
+            material_key=mat.key,
             surface_speed_m_min=vc,
             rpm=rpm,
             max_rpm=max_rpm,
             feed_per_rev=pitch,
+            fz_mm_tooth=pitch,
             feed_per_min=round(rpm * pitch, 1),
             feed_mode="G99",
+            coolant=mat.recommended_coolant,
+            mrr_cm3_min=mrr,
+            cutting_force_n=fc,
+            cutting_power_kw=pc,
+            torque_nm=mt,
+            spindle_power_limit_kw=spindle_power_kw,
+            power_utilization_pct=util,
+            spindle_overload=ovl,
+            warnings=warns,
         )
 
     if tool.category == ToolCategory.DRILL:
         d = max(tool.diameter, 1.0)
         calc_rpm = min(max_rpm, max(200, int(round((1000.0 * vc) / (math.pi * d)))))
         rpm = rpm_override or calc_rpm
-        feed_rev = feed_override if feed_override is not None else tool.default_feed
+        feed_rev = feed_override if feed_override is not None else round(tool.default_feed * mat.feed_factor, 3)
+        feed_min = round(rpm * feed_rev, 1)
+        mrr = round((math.pi * d * d / 4.0) * feed_min / 1000.0, 2)
+        hm = (feed_rev / 2.0) * math.sin(math.radians(tool.tip_angle_deg / 2.0))
+        fc, pc, mt, util, ovl, warns = _kienzle_power_check(
+            mat.kc1_1_mpa, mat.mc_exponent, hm, mrr, vc, rpm, spindle_power_kw
+        )
         return CuttingConditions(
             use_css=False,
+            material_key=mat.key,
             surface_speed_m_min=vc,
             rpm=rpm,
             max_rpm=max_rpm,
             feed_per_rev=feed_rev,
-            feed_per_min=round(rpm * feed_rev, 1),
+            fz_mm_tooth=round(feed_rev / max(tool.flutes, 2), 4),
+            feed_per_min=feed_min,
             feed_mode="G99",
+            coolant=mat.recommended_coolant,
+            mrr_cm3_min=mrr,
+            cutting_force_n=fc,
+            cutting_power_kw=pc,
+            torque_nm=mt,
+            spindle_power_limit_kw=spindle_power_kw,
+            power_utilization_pct=util,
+            spindle_overload=ovl,
+            warnings=warns,
         )
 
     # Milling / Engraving (live tool or vertical mill)
@@ -149,18 +267,36 @@ def compute_cutting_conditions(
     rpm = rpm_override or calc_rpm
     if feed_override is not None:
         feed_min = feed_override
+        fz = round(feed_min / max(rpm * tool.flutes, 1), 4)
     else:
-        fz = tool.default_feed
+        fz = round(tool.default_feed * mat.feed_factor, 4)
         feed_min = round(rpm * fz * tool.flutes, 1)
+    ae = ae_mm if ae_mm is not None else round(d * 0.4, 2)
+    mrr = round((max(ap_mm, 0.1) * max(ae, 0.1) * feed_min) / 1000.0, 2)
+    hm = fz * math.sqrt(min(1.0, max(ae, 0.05) / d))
+    fc, pc, mt, util, ovl, warns = _kienzle_power_check(
+        mat.kc1_1_mpa, mat.mc_exponent, hm, mrr, vc, rpm, spindle_power_kw
+    )
     return CuttingConditions(
         use_css=False,
+        material_key=mat.key,
         surface_speed_m_min=vc,
         rpm=rpm,
         max_rpm=max_rpm,
         feed_per_rev=round(feed_min / max(rpm, 1), 4),
+        fz_mm_tooth=fz,
         feed_per_min=feed_min,
         feed_mode="G98",
         plunge_feed_per_min=max(40.0, round(feed_min * 0.45, 1)),
+        coolant=mat.recommended_coolant,
+        mrr_cm3_min=mrr,
+        cutting_force_n=fc,
+        cutting_power_kw=pc,
+        torque_nm=mt,
+        spindle_power_limit_kw=spindle_power_kw,
+        power_utilization_pct=util,
+        spindle_overload=ovl,
+        warnings=warns,
     )
 
 

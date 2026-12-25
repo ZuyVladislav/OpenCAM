@@ -35,13 +35,18 @@ from opencam.geometry import (
     load_part,
 )
 from opencam.models import (
+    HolderSpec,
     MachineKind,
+    MachineProfile,
+    MaterialSpec,
     OperationKind,
     OperationSpec,
     ProjectSpec,
     SetupToolpath,
+    ToolSpec,
+    UserLibraryStore,
+    compute_cutting_conditions,
     get_machine_profile,
-    list_machine_profiles,
 )
 from opencam.postprocessors import (
     GCodeVerificationReport,
@@ -150,11 +155,63 @@ class OpenCAMService:
     def __init__(self, workspace_dir: str | Path = "out/workspace") -> None:
         self.workspace_dir = Path(workspace_dir)
         self.workspace_dir.mkdir(parents=True, exist_ok=True)
+        self.libraries = UserLibraryStore(self.workspace_dir / "libraries")
         self._parts: dict[str, _PartSession] = {}
         self._projects: dict[str, _ProjectSession] = {}
 
     def list_machines(self) -> list[dict[str, Any]]:
-        return [m.model_dump() for m in list_machine_profiles()]
+        return [m.model_dump() for m in self.libraries.list_machines()]
+
+    def list_materials(self) -> list[dict[str, Any]]:
+        return [m.model_dump() for m in self.libraries.list_materials()]
+
+    def calculate_cutting_regime(
+        self,
+        tool: ToolSpec,
+        material: str = "steel_45",
+        machine_key: str = "haas_sl30",
+        diameter_mm: Optional[float] = None,
+        ap_mm: float = 2.0,
+        ae_mm: Optional[float] = None,
+        vc_override: Optional[float] = None,
+        feed_override: Optional[float] = None,
+    ) -> dict[str, Any]:
+        try:
+            mach = get_machine_profile(machine_key)
+            max_rpm = mach.live_tool_max_rpm if tool.live_tool else mach.spindle_max_rpm
+            power_kw = mach.spindle_power_kw
+        except KeyError:
+            max_rpm, power_kw = 6000, 18.5
+        cond = compute_cutting_conditions(
+            tool=tool,
+            material=material,
+            diameter_mm=diameter_mm,
+            max_rpm=max_rpm,
+            vc_override=vc_override,
+            feed_override=feed_override,
+            ap_mm=ap_mm,
+            ae_mm=ae_mm,
+            spindle_power_kw=power_kw,
+        )
+        return cond.model_dump()
+
+    def upsert_library_tool(self, tool: ToolSpec) -> list[dict[str, Any]]:
+        return [t.model_dump() for t in self.libraries.upsert_tool(tool)]
+
+    def delete_library_tool(self, tool_id: str) -> list[dict[str, Any]]:
+        return [t.model_dump() for t in self.libraries.delete_tool(tool_id)]
+
+    def upsert_library_holder(self, holder: HolderSpec) -> list[dict[str, Any]]:
+        return [h.model_dump() for h in self.libraries.upsert_holder(holder)]
+
+    def delete_library_holder(self, holder_id: str) -> list[dict[str, Any]]:
+        return [h.model_dump() for h in self.libraries.delete_holder(holder_id)]
+
+    def upsert_library_machine(self, machine: MachineProfile) -> list[dict[str, Any]]:
+        return [m.model_dump() for m in self.libraries.upsert_machine(machine)]
+
+    def upsert_library_material(self, mat: MaterialSpec) -> list[dict[str, Any]]:
+        return [m.model_dump() for m in self.libraries.upsert_material(mat)]
 
     def list_postprocessors(self) -> list[dict[str, str]]:
         return list_postprocessors()

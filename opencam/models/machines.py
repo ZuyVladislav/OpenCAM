@@ -58,6 +58,7 @@ class MachineProfile(BaseModel):
     kind: MachineKind
     default_postprocessor: str
     spindle_max_rpm: int = 3000
+    spindle_power_kw: float = 18.5
     live_tool_max_rpm: int = 4500
     diameter_programming: bool = True
     supports_c_axis: bool = True
