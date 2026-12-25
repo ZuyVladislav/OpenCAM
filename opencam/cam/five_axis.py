@@ -76,10 +76,12 @@ def solve_5axis_ik(
         c_deg = _unwrap_angle(raw_c, prev_c)
         return None, tilt_deg, c_deg
 
-    # B_HEAD_TURNMILL: B tilts milling head in XZ plane, C indexes workpiece spindle
-    b_deg = round(math.degrees(math.atan2(vx, vz)), 3)
-    c_deg = _unwrap_angle(math.degrees(math.atan2(vy, max(abs(vx), 1e-4))), prev_c) if abs(vy) > 1e-4 else round(prev_c, 3)
-    return None, b_deg, c_deg
+    # B_HEAD_TURNMILL: B tilts milling head in XZ plane, C indexes workpiece spindle around Z
+    if horiz < 1e-4:
+        return None, 0.0, round(prev_c, 3)
+    raw_c = math.degrees(math.atan2(vy, vx))
+    c_deg = _unwrap_angle(raw_c, prev_c)
+    return None, tilt_deg, c_deg
 
 
 class ToolAxisOptimizationConfig(BaseModel):
@@ -192,11 +194,18 @@ def solve_5axis_ik_within_limits(
             for c_val in _c_candidates(raw_c + 180.0, prev_c, c_cont):
                 candidates.append((None, -tilt_deg, c_val))
     else:
-        # B_HEAD_TURNMILL
-        a_def, b_def, c_def = solve_5axis_ik((vx, vy, vz), kin, prev_a, prev_b, prev_c)
-        candidates.append((a_def, b_def, c_def))
-        if b_def is not None and b_def < 0.0 and machine.axis_limits.b_max >= 180.0:
-            candidates.append((None, round(b_def + 360.0, 3), c_def))
+        # B_HEAD_TURNMILL: B tilts milling head, C rotates workpiece spindle around Z
+        if horiz < 1e-4:
+            candidates.append((None, 0.0, round(prev_c, 3)))
+        else:
+            raw_c = math.degrees(math.atan2(vy, vx))
+            for c_val in _c_candidates(raw_c, prev_c, c_cont):
+                candidates.append((None, tilt_deg, c_val))
+            for c_val in _c_candidates(raw_c + 180.0, prev_c, c_cont):
+                candidates.append((None, -tilt_deg, c_val))
+            if machine.axis_limits.b_max >= 180.0 and tilt_deg > 0.0:
+                for c_val in _c_candidates(raw_c + 180.0, prev_c, c_cont):
+                    candidates.append((None, round(360.0 - tilt_deg, 3), c_val))
 
     valid = [c for c in candidates if _is_rotary_within_limits(c[0], c[1], c[2], machine)]
     if valid:
@@ -400,6 +409,105 @@ def optimize_5axis_tool_axes(
             check_spindle_head=cfg.check_spindle_head,
         )
 
+    # Pre-pass: subdivide long 5-axis motion segments (>10 mm) whenever an intermediate point collides with BVH
+    if fix_bvh is not None or part_bvh is not None:
+        z_top_pre = setup.wcs.origin_z + max(setup.stock.height, setup.stock.length, 20.0)
+        px, py, pz = 0.0, 0.0, z_top_pre + 22.0
+        pa, pb, pc = 0.0, 0.0, 0.0
+        pax = (0.0, 0.0, 1.0)
+        have_prev_5ax = False
+        in_rtcp_pre = False
+        subdivided_blocks: list[ToolpathBlock] = []
+
+        for b in optimized.blocks:
+            if b.motion == MotionType.RTCP_ON:
+                in_rtcp_pre = True
+                have_prev_5ax = False
+                subdivided_blocks.append(b)
+                continue
+            if b.motion == MotionType.RTCP_OFF:
+                in_rtcp_pre = False
+                have_prev_5ax = False
+                subdivided_blocks.append(b)
+                continue
+            if b.motion == MotionType.TOOL_CHANGE:
+                pz = z_top_pre + 22.0
+                pax = (0.0, 0.0, 1.0)
+                have_prev_5ax = False
+                subdivided_blocks.append(b)
+                continue
+            if b.motion not in {MotionType.RAPID, MotionType.LINEAR, MotionType.ARC_CW, MotionType.ARC_CCW}:
+                subdivided_blocks.append(b)
+                continue
+
+            nx = px if b.x is None else float(b.x)
+            ny = py if b.y is None else float(b.y)
+            nz = pz if b.z is None else float(b.z)
+            na = pa if b.a is None else float(b.a)
+            nb = pb if b.b is None else float(b.b)
+            nc = pc if b.c is None else float(b.c)
+            has_5ax = (
+                b.tool_axis is not None
+                or b.a is not None
+                or b.b is not None
+                or (in_rtcp_pre and optimized.is_5axis)
+            )
+            if b.tool_axis is not None:
+                nax = _normalize_vec3(b.tool_axis)
+            elif has_5ax:
+                nax = _normalize_vec3(forward_tool_axis(na, nb, nc, machine.five_axis_kinematics))
+            else:
+                nax = pax
+
+            if has_5ax and have_prev_5ax and b.motion in {MotionType.LINEAR, MotionType.RAPID}:
+                seg_dist = math.sqrt((nx - px) ** 2 + (ny - py) ** 2 + (nz - pz) ** 2)
+                if seg_dist > 10.0:
+                    n_sub = min(20, max(2, int(math.ceil(seg_dist / 6.0))))
+                    mid_hit = False
+                    for sk in range(1, n_sub):
+                        t_s = sk / n_sub
+                        st = (px + t_s * (nx - px), py + t_s * (ny - py), pz + t_s * (nz - pz))
+                        sa_v = _normalize_vec3(
+                            (
+                                (1.0 - t_s) * pax[0] + t_s * nax[0],
+                                (1.0 - t_s) * pax[1] + t_s * nax[1],
+                                (1.0 - t_s) * pax[2] + t_s * nax[2],
+                            )
+                        )
+                        hit_s, _, _ = _eval_clearance(st, sa_v, margin=cfg.safety_margin_mm)
+                        if hit_s:
+                            mid_hit = True
+                            break
+                    if mid_hit:
+                        for sk in range(1, n_sub):
+                            t_s = sk / n_sub
+                            st = (px + t_s * (nx - px), py + t_s * (ny - py), pz + t_s * (nz - pz))
+                            sa_v = _normalize_vec3(
+                                (
+                                    (1.0 - t_s) * pax[0] + t_s * nax[0],
+                                    (1.0 - t_s) * pax[1] + t_s * nax[1],
+                                    (1.0 - t_s) * pax[2] + t_s * nax[2],
+                                )
+                            )
+                            mid_blk = b.model_copy(deep=True)
+                            mid_blk.x = round(st[0], 3)
+                            mid_blk.y = round(st[1], 3)
+                            mid_blk.z = round(st[2], 3)
+                            mid_blk.tool_axis = (round(sa_v[0], 6), round(sa_v[1], 6), round(sa_v[2], 6))
+                            if sk > 1:
+                                mid_blk.coolant = None
+                            subdivided_blocks.append(mid_blk)
+                        b = b.model_copy(deep=True)
+                        b.coolant = None
+
+            subdivided_blocks.append(b)
+            px, py, pz = nx, ny, nz
+            pa, pb, pc = na, nb, nc
+            pax = nax
+            have_prev_5ax = has_5ax
+
+        optimized.blocks = subdivided_blocks
+
     # Track modal position and collect 5-axis motion entries
     z_top = setup.wcs.origin_z + max(setup.stock.height, setup.stock.length, 20.0)
     cur_x, cur_y, cur_z = 0.0, 0.0, z_top + 22.0
@@ -451,6 +559,7 @@ def optimize_5axis_tool_axes(
                     "orig_axis": nax,
                     "axis": nax,
                     "adjusted": False,
+                    "safe_with_margin": False,
                 }
             )
 
@@ -475,6 +584,8 @@ def optimize_5axis_tool_axes(
 
         if not lim_bad and not coll_bad:
             ent["axis"] = orig_axis
+            hit_m, _, _ = _eval_clearance(tip, orig_axis, margin=cfg.safety_margin_mm)
+            ent["safe_with_margin"] = not hit_m
             if a_try is not None:
                 prev_a = a_try
             if b_try is not None:
@@ -490,6 +601,7 @@ def optimize_5axis_tool_axes(
         best_axis: Optional[tuple[float, float, float]] = None
         best_ik: Optional[tuple[Optional[float], Optional[float], float]] = None
         best_score = float("inf")
+        found_with_margin = False
 
         for margin in ([cfg.safety_margin_mm, 0.0] if cfg.safety_margin_mm > 0.0 else [0.0]):
             for cand in cands:
@@ -512,6 +624,7 @@ def optimize_5axis_tool_axes(
                     best_axis = cand
                     best_ik = (ac, bc, cc)
             if best_axis is not None:
+                found_with_margin = margin >= cfg.safety_margin_mm and cfg.safety_margin_mm > 0.0
                 break
 
         if best_axis is None:
@@ -533,6 +646,7 @@ def optimize_5axis_tool_axes(
 
         ent["axis"] = best_axis
         ent["adjusted"] = True
+        ent["safe_with_margin"] = found_with_margin
         report.blocks_adjusted += 1
         if coll_bad:
             report.collision_fixes += 1
@@ -551,54 +665,80 @@ def optimize_5axis_tool_axes(
     if cfg.smoothing_passes > 0 and len(entries) >= 3:
         for _ in range(cfg.smoothing_passes):
             proposed = [e["axis"] for e in entries]
-            for i in range(1, len(entries) - 1):
-                if not (entries[i - 1]["is_cut"] and entries[i]["is_cut"] and entries[i + 1]["is_cut"]):
-                    continue
-                v_prev = entries[i - 1]["axis"]
-                v_cur = entries[i]["axis"]
-                v_next = entries[i + 1]["axis"]
-                avg = _normalize_vec3(
-                    (
-                        0.25 * v_prev[0] + 0.5 * v_cur[0] + 0.25 * v_next[0],
-                        0.25 * v_prev[1] + 0.5 * v_cur[1] + 0.25 * v_next[1],
-                        0.25 * v_prev[2] + 0.5 * v_cur[2] + 0.25 * v_next[2],
+            s_prev_a, s_prev_b, s_prev_c = 0.0, 0.0, 0.0
+            for i in range(len(entries)):
+                if 0 < i < len(entries) - 1 and (
+                    entries[i - 1]["is_cut"] and entries[i]["is_cut"] and entries[i + 1]["is_cut"]
+                ):
+                    v_prev = entries[i - 1]["axis"]
+                    v_cur = entries[i]["axis"]
+                    v_next = entries[i + 1]["axis"]
+                    avg = _normalize_vec3(
+                        (
+                            0.25 * v_prev[0] + 0.5 * v_cur[0] + 0.25 * v_next[0],
+                            0.25 * v_prev[1] + 0.5 * v_cur[1] + 0.25 * v_next[1],
+                            0.25 * v_prev[2] + 0.5 * v_cur[2] + 0.25 * v_next[2],
+                        )
                     )
-                )
-                if _angle_between_deg(avg, entries[i]["orig_axis"]) > cfg.max_tilt_change_deg + 1e-3:
-                    continue
-                _, _, _, ok_lim = solve_5axis_ik_within_limits(avg, machine)
-                if cfg.enforce_axis_limits and not ok_lim:
-                    continue
-                hit, _, _ = _eval_clearance(entries[i]["tip"], avg, margin=0.0)
-                if not hit:
-                    if _angle_between_deg(avg, v_cur) > 0.05:
-                        report.smoothed_blocks += 1
-                    proposed[i] = avg
+                    if _angle_between_deg(avg, entries[i]["orig_axis"]) <= cfg.max_tilt_change_deg + 1e-3:
+                        sa, sb, sc, ok_lim = solve_5axis_ik_within_limits(avg, machine, s_prev_a, s_prev_b, s_prev_c)
+                        if (not cfg.enforce_axis_limits) or ok_lim:
+                            eff_m = cfg.safety_margin_mm if entries[i]["safe_with_margin"] else 0.0
+                            hit, _, _ = _eval_clearance(entries[i]["tip"], avg, margin=eff_m)
+                            if not hit:
+                                if _angle_between_deg(avg, v_cur) > 0.05:
+                                    report.smoothed_blocks += 1
+                                proposed[i] = avg
+                                if sa is not None:
+                                    s_prev_a = sa
+                                if sb is not None:
+                                    s_prev_b = sb
+                                s_prev_c = sc
+                                continue
+                sa, sb, sc, _ = solve_5axis_ik_within_limits(proposed[i], machine, s_prev_a, s_prev_b, s_prev_c)
+                if sa is not None:
+                    s_prev_a = sa
+                if sb is not None:
+                    s_prev_b = sb
+                s_prev_c = sc
             for i, vec in enumerate(proposed):
                 entries[i]["axis"] = vec
 
-    # Stage 4: Slew-rate clamping between adjacent cutting frames (when safe)
+    # Stage 4: Slew-rate clamping between adjacent cutting frames (when safe and within tilt bounds)
     if len(entries) >= 2 and cfg.max_step_deg > 0.0:
-        for i in range(1, len(entries)):
-            if not (entries[i - 1]["is_cut"] and entries[i]["is_cut"]):
-                continue
-            v_prev = entries[i - 1]["axis"]
-            v_cur = entries[i]["axis"]
-            ang = _angle_between_deg(v_prev, v_cur)
-            if ang > cfg.max_step_deg:
-                # Try moving partially toward v_prev so step <= max_step_deg while staying collision-free
-                frac = cfg.max_step_deg / max(ang, 1e-6)
-                cand = _normalize_vec3(
-                    (
-                        (1.0 - frac) * v_prev[0] + frac * v_cur[0],
-                        (1.0 - frac) * v_prev[1] + frac * v_cur[1],
-                        (1.0 - frac) * v_prev[2] + frac * v_cur[2],
+        s_prev_a, s_prev_b, s_prev_c = 0.0, 0.0, 0.0
+        for i in range(len(entries)):
+            if i > 0 and entries[i - 1]["is_cut"] and entries[i]["is_cut"]:
+                v_prev = entries[i - 1]["axis"]
+                v_cur = entries[i]["axis"]
+                ang = _angle_between_deg(v_prev, v_cur)
+                if ang > cfg.max_step_deg:
+                    frac = cfg.max_step_deg / max(ang, 1e-6)
+                    cand = _normalize_vec3(
+                        (
+                            (1.0 - frac) * v_prev[0] + frac * v_cur[0],
+                            (1.0 - frac) * v_prev[1] + frac * v_cur[1],
+                            (1.0 - frac) * v_prev[2] + frac * v_cur[2],
+                        )
                     )
-                )
-                _, _, _, ok_lim = solve_5axis_ik_within_limits(cand, machine)
-                hit, _, _ = _eval_clearance(entries[i]["tip"], cand, margin=0.0)
-                if (not cfg.enforce_axis_limits or ok_lim) and not hit:
-                    entries[i]["axis"] = cand
+                    if _angle_between_deg(cand, entries[i]["orig_axis"]) <= cfg.max_tilt_change_deg + 1e-3:
+                        sa, sb, sc, ok_lim = solve_5axis_ik_within_limits(cand, machine, s_prev_a, s_prev_b, s_prev_c)
+                        eff_m = cfg.safety_margin_mm if entries[i]["safe_with_margin"] else 0.0
+                        hit, _, _ = _eval_clearance(entries[i]["tip"], cand, margin=eff_m)
+                        if (not cfg.enforce_axis_limits or ok_lim) and not hit:
+                            entries[i]["axis"] = cand
+                            if sa is not None:
+                                s_prev_a = sa
+                            if sb is not None:
+                                s_prev_b = sb
+                            s_prev_c = sc
+                            continue
+            sa, sb, sc, _ = solve_5axis_ik_within_limits(entries[i]["axis"], machine, s_prev_a, s_prev_b, s_prev_c)
+            if sa is not None:
+                s_prev_a = sa
+            if sb is not None:
+                s_prev_b = sb
+            s_prev_c = sc
 
     # Final continuous IK solve, write-back, and post-verification metrics
     prev_a, prev_b, prev_c = 0.0, 0.0, 0.0

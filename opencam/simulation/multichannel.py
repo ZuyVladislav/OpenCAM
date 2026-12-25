@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import math
 from typing import Any, Optional
 
@@ -337,6 +338,162 @@ def _compile_channel_events(
                 cur_x, cur_z = 0.0, dc.r_plane
                 continue
 
+            if b.motion == MotionType.TAP_CYCLE and b.tap_cycle is not None:
+                tc = b.tap_cycle
+                depth = abs(tc.r_plane - tc.z_bottom)
+                tap_rpm = max(float(tc.rpm), 60.0)
+                f_tap = max(tc.pitch * tap_rpm, 20.0)
+                dur_in = max(0.1, (depth / f_tap) * 60.0)
+                dur_out = max(0.1, (depth / f_tap) * 60.0)
+                events.append(
+                    {
+                        "type": "activity",
+                        "kind": "cut",
+                        "op_id": op_tp.operation_id,
+                        "op_name": op_tp.operation_name,
+                        "label": f"{op_tp.operation_name} (Tap In)",
+                        "duration": dur_in,
+                        "x0": 0.0,
+                        "z0": tc.r_plane,
+                        "x1": 0.0,
+                        "z1": tc.z_bottom,
+                        "w0": None,
+                        "w1": None,
+                        "is_axial": True,
+                        "is_subspindle": False,
+                    }
+                )
+                events.append(
+                    {
+                        "type": "activity",
+                        "kind": "cut",
+                        "op_id": op_tp.operation_id,
+                        "op_name": op_tp.operation_name,
+                        "label": f"{op_tp.operation_name} (Tap Out)",
+                        "duration": dur_out,
+                        "x0": 0.0,
+                        "z0": tc.z_bottom,
+                        "x1": 0.0,
+                        "z1": tc.r_plane,
+                        "w0": None,
+                        "w1": None,
+                        "is_axial": True,
+                        "is_subspindle": False,
+                    }
+                )
+                cur_x, cur_z = 0.0, tc.r_plane
+                continue
+
+            if b.motion == MotionType.ROUGH_CYCLE and b.rough_cycle is not None:
+                rc = b.rough_cycle
+                pts = rc.profile_points
+                if len(pts) >= 2:
+                    f_rough = max(rc.feed * cur_rpm, 20.0)
+                    r_max = max(p[0] for p in pts)
+                    r_min = min(p[0] for p in pts)
+                    z_hi = max(p[1] for p in pts)
+                    z_lo = min(p[1] for p in pts)
+                    ap = max(rc.depth_of_cut, 0.2)
+                    r_start = max(r_max, cur_x if cur_x < home_x * 0.9 else r_max + ap)
+                    n_passes = max(1, min(40, int(math.ceil(max(r_start - r_min, ap) / ap))))
+                    for p_idx in range(n_passes):
+                        r_cut = max(r_min + rc.allowance_x, r_start - (p_idx + 1) * ap)
+                        dur_cut = max(0.05, (abs(z_hi - z_lo) / f_rough) * 60.0)
+                        events.append(
+                            {
+                                "type": "activity",
+                                "kind": "cut",
+                                "op_id": op_tp.operation_id,
+                                "op_name": op_tp.operation_name,
+                                "label": f"{op_tp.operation_name} (G71 P{p_idx + 1})",
+                                "duration": dur_cut,
+                                "x0": r_cut,
+                                "z0": z_hi,
+                                "x1": r_cut,
+                                "z1": z_lo,
+                                "w0": None,
+                                "w1": None,
+                                "is_axial": False,
+                                "is_subspindle": False,
+                            }
+                        )
+                        dur_ret = max(0.02, (math.hypot(rc.retract, z_hi - z_lo) / max(rapid_mm_min, 1000.0)) * 60.0)
+                        events.append(
+                            {
+                                "type": "activity",
+                                "kind": "rapid",
+                                "op_id": op_tp.operation_id,
+                                "op_name": op_tp.operation_name,
+                                "label": f"{op_tp.operation_name} (G71 Retract)",
+                                "duration": dur_ret,
+                                "x0": r_cut + rc.retract,
+                                "z0": z_lo,
+                                "x1": r_cut + rc.retract,
+                                "z1": z_hi,
+                                "w0": None,
+                                "w1": None,
+                                "is_axial": False,
+                                "is_subspindle": False,
+                            }
+                        )
+                    cur_x, cur_z = r_start, z_hi
+                continue
+
+            if b.motion == MotionType.THREAD_PASS and b.thread_cycle is not None and (
+                b.thread_cycle.use_g76 or (b.x is None and b.z is None)
+            ):
+                th = b.thread_cycle
+                f_th = max(th.pitch * cur_rpm, 30.0)
+                depth_total = max(th.depth, 0.5 * (th.major_diameter - th.minor_diameter), 0.1)
+                n_rough = max(2, min(20, int(math.ceil((depth_total / max(th.first_cut, 0.05)) ** 1.4))))
+                n_total = n_rough + max(0, int(th.spring_passes))
+                r_maj = th.major_diameter / 2.0
+                r_min = th.minor_diameter / 2.0
+                pass_len = abs(th.z_end - th.z_start)
+                dur_cut = max(0.05, (pass_len / f_th) * 60.0)
+                dur_ret = max(0.02, (pass_len / max(rapid_mm_min, 1000.0)) * 60.0)
+                for p_idx in range(n_total):
+                    frac = min(1.0, (p_idx + 1) / max(n_rough, 1))
+                    r_p = r_maj - frac * (r_maj - r_min)
+                    events.append(
+                        {
+                            "type": "activity",
+                            "kind": "cut",
+                            "op_id": op_tp.operation_id,
+                            "op_name": op_tp.operation_name,
+                            "label": f"{op_tp.operation_name} (G76 P{p_idx + 1})",
+                            "duration": dur_cut,
+                            "x0": r_p,
+                            "z0": th.z_start,
+                            "x1": r_p,
+                            "z1": th.z_end,
+                            "w0": None,
+                            "w1": None,
+                            "is_axial": False,
+                            "is_subspindle": False,
+                        }
+                    )
+                    events.append(
+                        {
+                            "type": "activity",
+                            "kind": "rapid",
+                            "op_id": op_tp.operation_id,
+                            "op_name": op_tp.operation_name,
+                            "label": f"{op_tp.operation_name} (G76 Retract)",
+                            "duration": dur_ret,
+                            "x0": r_maj + 1.5,
+                            "z0": th.z_end,
+                            "x1": r_maj + 1.5,
+                            "z1": th.z_start,
+                            "w0": None,
+                            "w1": None,
+                            "is_axial": False,
+                            "is_subspindle": False,
+                        }
+                    )
+                cur_x, cur_z = r_maj + 1.5, th.z_start
+                continue
+
             if b.motion not in {MotionType.RAPID, MotionType.LINEAR, MotionType.ARC_CW, MotionType.ARC_CCW, MotionType.THREAD_PASS}:
                 continue
 
@@ -405,27 +562,35 @@ def _sample_channel_state(
     home_x: float = 120.0,
     home_z: float = 120.0,
     home_w: float = 220.0,
+    starts: Optional[list[float]] = None,
 ) -> Optional[dict[str, Any]]:
-    """Interpolate a channel's instantaneous pose (x, z, w, active flag) at time t."""
-    for seg in segments:
-        if seg.t_start - 1e-9 <= t <= seg.t_end + 1e-9:
-            span = max(seg.t_end - seg.t_start, 1e-9)
-            frac = max(0.0, min(1.0, (t - seg.t_start) / span))
-            x = seg.x_start + frac * (seg.x_end - seg.x_start)
-            z = seg.z_start + frac * (seg.z_end - seg.z_start)
-            w = None
-            if seg.w_start is not None and seg.w_end is not None:
-                w = seg.w_start + frac * (seg.w_end - seg.w_start)
-            return {
-                "op_id": seg.op_id,
-                "kind": seg.kind,
-                "x": x,
-                "z": z,
-                "w": w if w is not None else home_w,
-                "is_axial": seg.is_axial,
-                "is_subspindle": seg.is_subspindle,
-                "parked": seg.kind == "tool_change",
-            }
+    """Interpolate a channel's instantaneous pose (x, z, w, active flag) at time t (O(log N) via bisect)."""
+    if segments:
+        if starts is not None:
+            pos = bisect.bisect_right(starts, t + 1e-9) - 1
+            search_indices = [i for i in (pos, pos - 1, pos + 1) if 0 <= i < len(segments)]
+        else:
+            search_indices = list(range(len(segments)))
+        for idx in search_indices:
+            seg = segments[idx]
+            if seg.t_start - 1e-9 <= t <= seg.t_end + 1e-9:
+                span = max(seg.t_end - seg.t_start, 1e-9)
+                frac = max(0.0, min(1.0, (t - seg.t_start) / span))
+                x = seg.x_start + frac * (seg.x_end - seg.x_start)
+                z = seg.z_start + frac * (seg.z_end - seg.z_start)
+                w = None
+                if seg.w_start is not None and seg.w_end is not None:
+                    w = seg.w_start + frac * (seg.w_end - seg.w_start)
+                return {
+                    "op_id": seg.op_id,
+                    "kind": seg.kind,
+                    "x": x,
+                    "z": z,
+                    "w": w if w is not None else home_w,
+                    "is_axial": seg.is_axial,
+                    "is_subspindle": seg.is_subspindle,
+                    "parked": seg.kind == "tool_change",
+                }
     return {
         "op_id": "parked",
         "kind": "idle",
@@ -791,9 +956,11 @@ def simulate_dual_turret_gantt(
         )
         active_hit = None
 
+    starts1 = [s.t_start for s in segs1]
+    starts2 = [s.t_start for s in segs2]
     for ts in sorted_times:
-        st1 = _sample_channel_state(segs1, ts, home_x=home_x, home_z=home_z)
-        st2 = _sample_channel_state(segs2, ts, home_x=home_x, home_z=home_z)
+        st1 = _sample_channel_state(segs1, ts, home_x=home_x, home_z=home_z, starts=starts1)
+        st2 = _sample_channel_state(segs2, ts, home_x=home_x, home_z=home_z, starts=starts2)
         if st1 is None or st2 is None or st1["parked"] or st2["parked"]:
             _flush_hit()
             continue

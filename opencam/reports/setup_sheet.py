@@ -227,6 +227,10 @@ _I18N: dict[str, dict[str, str]] = {
         "print_hint": "Offline standalone document — use browser Print dialog to save as PDF.",
         "print_btn": "Print / Save as PDF",
         "sec_unit": "s",
+        "mm_unit": "mm",
+        "um_unit": "um",
+        "feed_min_unit": "mm/min",
+        "feed_rev_unit": "mm/rev",
     },
     "ru": {
         "doc_title_prefix": "Ведомость наладки",
@@ -316,6 +320,10 @@ _I18N: dict[str, dict[str, str]] = {
         "print_hint": "Автономный печатный бланк — используйте диалог печати браузера для сохранения в PDF.",
         "print_btn": "Печать / Сохранить в PDF",
         "sec_unit": "с",
+        "mm_unit": "мм",
+        "um_unit": "мкм",
+        "feed_min_unit": "мм/мин",
+        "feed_rev_unit": "мм/об",
     },
 }
 
@@ -612,30 +620,65 @@ def _esc(val: Any) -> str:
     return html.escape(str(val), quote=True)
 
 
+def _fmt_num_safe(val: Any) -> str:
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return f"{val:g}"
+    return _esc(val)
+
+
+def _localize_stock_summary(summary: str, lang: str) -> str:
+    if lang != "ru":
+        return summary
+    return (
+        summary.replace("Cylinder ", "Цилиндр ")
+        .replace("Hex bar ", "Шестигранник ")
+        .replace("Box ", "Плита ")
+        .replace("face +", "торец +")
+        .replace(" mm", " мм")
+    )
+
+
 def _render_pmi_section_html(pmi: Optional[dict[str, Any]], tr: Mapping[str, str]) -> str:
     if not pmi or not pmi.get("has_pmi"):
         return ""
+    mm_u = _esc(tr["mm_unit"])
+    um_u = _esc(tr["um_unit"])
     schema = pmi.get("schema_protocol") or "AP242"
     tight = pmi.get("tightest_tolerance_mm")
     ra = pmi.get("finest_ra_um")
-    datums = [str(d.get("label", "")) for d in (pmi.get("datums") or []) if d.get("label")]
+    datums = [
+        str(d.get("label", ""))
+        for d in (pmi.get("datums") or [])
+        if isinstance(d, dict) and d.get("label")
+    ]
     threads = [
-        f"{t.get('designation', '')}{('-' + t['tolerance_class']) if t.get('tolerance_class') else ''}"
+        f"{t.get('designation', '')}{('-' + str(t['tolerance_class'])) if t.get('tolerance_class') else ''}"
         for t in (pmi.get("thread_callouts") or [])
-        if t.get("designation")
+        if isinstance(t, dict) and t.get("designation")
     ]
     dims_fmt: list[str] = []
     for d in (pmi.get("dimensional_tolerances") or [])[:10]:
+        if not isinstance(d, dict):
+            continue
         nom = d.get("nominal_mm")
-        pref = f"{nom:g} " if isinstance(nom, (int, float)) else ""
+        pref = f"{nom:g} " if isinstance(nom, (int, float)) and not isinstance(nom, bool) else ""
         if d.get("fit_class"):
             dims_fmt.append(f"{pref}{d['fit_class']}")
         elif d.get("plus_mm") is not None and d.get("minus_mm") is not None:
-            dims_fmt.append(f"{pref}+{d['plus_mm']:g}/{d['minus_mm']:g} mm")
+            p_s = f"{d['plus_mm']:g}" if isinstance(d["plus_mm"], (int, float)) and not isinstance(d["plus_mm"], bool) else str(d["plus_mm"])
+            m_s = f"{d['minus_mm']:g}" if isinstance(d["minus_mm"], (int, float)) and not isinstance(d["minus_mm"], bool) else str(d["minus_mm"])
+            dims_fmt.append(f"{pref}+{p_s}/{m_s} {tr['mm_unit']}")
     gdt_fmt: list[str] = []
     for g in (pmi.get("geometric_tolerances") or [])[:10]:
-        refs = f" [{','.join(g.get('datum_refs') or [])}]" if g.get("datum_refs") else ""
-        gdt_fmt.append(f"{g.get('characteristic', '')} {g.get('value_mm', '')} mm{refs}")
+        if not isinstance(g, dict):
+            continue
+        refs = f" [{','.join(str(x) for x in (g.get('datum_refs') or []))}]" if g.get("datum_refs") else ""
+        v_raw = g.get("value_mm", "")
+        v_s = f"{v_raw:g}" if isinstance(v_raw, (int, float)) and not isinstance(v_raw, bool) else str(v_raw)
+        gdt_fmt.append(f"{g.get('characteristic', '')} {v_s} {tr['mm_unit']}{refs}")
+
+    tight_html = f"{_fmt_num_safe(tight)} {mm_u}" if tight is not None else "-"
+    ra_html = f"Ra {_fmt_num_safe(ra)} {um_u}" if ra is not None else "-"
 
     return f"""
     <h2>{_esc(tr['pmi_section'])}</h2>
@@ -645,11 +688,11 @@ def _render_pmi_section_html(pmi: Optional[dict[str, Any]], tr: Mapping[str, str
           <th>{_esc(tr['pmi_schema'])}</th>
           <td>{_esc(schema)}</td>
           <th>{_esc(tr['pmi_tight_tol'])}</th>
-          <td>{f"{tight:g} mm" if tight is not None else "-"}</td>
+          <td>{tight_html}</td>
         </tr>
         <tr>
           <th>{_esc(tr['pmi_finest_ra'])}</th>
-          <td>{f"Ra {ra:g} um" if ra is not None else "-"}</td>
+          <td>{ra_html}</td>
           <th>{_esc(tr['pmi_datums'])}</th>
           <td>{_esc(', '.join(datums) if datums else '-')}</td>
         </tr>
@@ -720,14 +763,15 @@ def generate_setup_sheet_html(
         for t in data.tools
     ) or f'<tr><td colspan="10" class="center">{_esc(tr["no_tools"])}</td></tr>'
 
+    mm_u = _esc(tr["mm_unit"])
     setups_overview_rows = "\n".join(
         f"""
         <tr>
           <td><strong>{_esc(s.setup_name)}</strong> (O{s.program_number})</td>
           <td class="center">{_esc(s.wcs_code)}</td>
           <td>{_esc(s.material_gost)} [ISO {_esc(s.material_iso_group)}]</td>
-          <td>{_esc(s.stock_summary)}</td>
-          <td class="num">{f"{s.chuck_z_limit:g} mm" if s.chuck_z_limit is not None else "-"}</td>
+          <td>{_esc(_localize_stock_summary(s.stock_summary, l_norm))}</td>
+          <td class="num">{f"{s.chuck_z_limit:g} {mm_u}" if s.chuck_z_limit is not None else "-"}</td>
           <td class="num">{_esc(_format_time_mm_ss(s.total_time_sec, tr["sec_unit"]))}</td>
         </tr>"""
         for s in data.setups
@@ -741,7 +785,7 @@ def generate_setup_sheet_html(
               <td class="num">{op.index}</td>
               <td>{_esc(op.name)}<div class="sub">{_esc(op.kind)}{' [OFF]' if not op.enabled else ''}</div></td>
               <td class="center mono">{_esc(op.tool_code)}</td>
-              <td class="mono">{op.vc_m_min:g} / {op.spindle_rpm} / {op.feed_value:g} {op.feed_unit}</td>
+              <td class="mono">{op.vc_m_min:g} / {op.spindle_rpm} / {op.feed_value:g} {_esc(tr['feed_min_unit'] if op.feed_unit == 'mm/min' else tr['feed_rev_unit'])}</td>
               <td class="num mono">{op.cutting_power_kw:.2f} / {op.spindle_power_limit_kw:.1f} ({op.power_utilization_pct:.0f}%){' !' if op.spindle_overload else ''}</td>
               <td class="num">{op.cutting_length_mm:.1f}</td>
               <td class="num">{op.estimated_time_sec:.1f}</td>
@@ -772,19 +816,19 @@ def generate_setup_sheet_html(
                 <tbody>
                   <tr>
                     <th>{_esc(tr['wcs_origin'])}</th>
-                    <td>{_esc(s.wcs_code)} / Z0={s.wcs_origin_z:g} mm ({_esc(tr['length_word'])} {s.part_z_length:g} mm, {_esc(tr['flipped_word'] if s.flipped else tr['primary_word'])})</td>
+                    <td>{_esc(s.wcs_code)} / Z0={s.wcs_origin_z:g} {mm_u} ({_esc(tr['length_word'])} {s.part_z_length:g} {mm_u}, {_esc(tr['flipped_word'] if s.flipped else tr['primary_word'])})</td>
                     <th>{_esc(tr['col_chuck_limit'])}</th>
-                    <td>{f"{s.chuck_z_limit:g} mm" if s.chuck_z_limit is not None else _esc(tr['na_milling'])}</td>
+                    <td>{f"{s.chuck_z_limit:g} {mm_u}" if s.chuck_z_limit is not None else _esc(tr['na_milling'])}</td>
                   </tr>
                   <tr>
                     <th>{_esc(tr['material_lbl'])}</th>
                     <td>{_esc(s.material_gost)} ({_esc(s.material_name)}, ISO {_esc(s.material_iso_group)}, {s.material_hardness_hb} HB)</td>
                     <th>{_esc(tr['stock_lbl'])}</th>
-                    <td>{_esc(s.stock_summary)}</td>
+                    <td>{_esc(_localize_stock_summary(s.stock_summary, l_norm))}</td>
                   </tr>
                   <tr>
                     <th>{_esc(tr['cutting_length_lbl'])}</th>
-                    <td>{s.total_cutting_length_mm:.2f} mm</td>
+                    <td>{s.total_cutting_length_mm:.2f} {mm_u}</td>
                     <th>{_esc(tr['total_cycle_lbl'])}</th>
                     <td><strong>{_esc(_format_time_mm_ss(s.total_time_sec, tr['sec_unit']))}</strong></td>
                   </tr>
@@ -1024,7 +1068,7 @@ def generate_setup_sheet_html(
             <td class="lbl">{_esc(tr['units'])}</td>
             <td>{_esc(data.units)}</td>
             <td class="lbl">{_esc(tr['total_cycle_time'])}</td>
-            <td><strong>{_esc(_format_time_mm_ss(data.total_time_sec, tr['sec_unit']))}</strong> | {_esc(tr['cut_length'])} {data.total_cutting_length_mm:.2f} mm</td>
+            <td><strong>{_esc(_format_time_mm_ss(data.total_time_sec, tr['sec_unit']))}</strong> | {_esc(tr['cut_length'])} {data.total_cutting_length_mm:.2f} {mm_u}</td>
           </tr>
         </tbody>
       </table>

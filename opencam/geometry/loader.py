@@ -507,8 +507,12 @@ _ASYM_TOL_TEXT_RE = re.compile(
     r"(?:([ØDø])\s*)?(\d+(?:\.\d+)?)\s*\+(\d+(?:\.\d+)?)\s*/\s*-(\d+(?:\.\d+)?)"
 )
 _ISO_FIT_TEXT_RE = re.compile(
-    r"(?:[ØDø]\s*)?(\d+(?:\.\d+)?)\s+([A-Za-z]{1,2}\d{1,2})\b"
+    r"(?:([ØDø])\s*)?(\d+(?:\.\d+)?)\s*([A-Za-z]{1,2}\d{1,2})\b"
 )
+_ISO_FIT_PREFIXED_LETTERS = {
+    "A", "B", "C", "CD", "D", "E", "EF", "F", "FG", "G", "H", "J", "JS", "K", "M", "N", "P", "R", "S", "T", "U", "V", "X", "Y", "Z",
+}
+_ISO_FIT_BARE_LETTERS = {"D", "E", "F", "G", "H", "JS", "K", "N", "P", "R", "S"}
 
 # Standard ISO 286 approximate IT grade width (mm) for 18..50 mm nominal band when numeric limits are omitted
 _ISO_IT_WIDTH_MM: dict[int, float] = {
@@ -530,22 +534,117 @@ def _parse_step_strings(args: str) -> list[str]:
     return [_step_unescape(m.group(1)) for m in _STEP_STR_RE.finditer(args)]
 
 
-def _parse_measure_value(entity_id: int, entities: dict[int, tuple[str, str]]) -> Optional[float]:
+def _iter_step_statements(data_text: str) -> list[tuple[int, str]]:
+    """Lex ISO-10303-21 DATA entities safely respecting single-quoted strings ('...''...') and /* comments */."""
+    stmts: list[tuple[int, str]] = []
+    n = len(data_text)
+    i = 0
+    while i < n:
+        ch = data_text[i]
+        if ch == "/" and i + 1 < n and data_text[i + 1] == "*":
+            end_c = data_text.find("*/", i + 2)
+            i = n if end_c < 0 else end_c + 2
+            continue
+        if ch != "#":
+            i += 1
+            continue
+        j = i + 1
+        while j < n and data_text[j].isdigit():
+            j += 1
+        if j == i + 1:
+            i += 1
+            continue
+        eid = int(data_text[i + 1 : j])
+        k = j
+        while k < n and data_text[k].isspace():
+            k += 1
+        if k >= n or data_text[k] != "=":
+            i = j
+            continue
+        start = k + 1
+        cur = start
+        in_str = False
+        while cur < n:
+            c = data_text[cur]
+            if in_str:
+                if c == "'":
+                    if cur + 1 < n and data_text[cur + 1] == "'":
+                        cur += 2
+                        continue
+                    in_str = False
+                cur += 1
+            else:
+                if c == "'":
+                    in_str = True
+                    cur += 1
+                elif c == "/" and cur + 1 < n and data_text[cur + 1] == "*":
+                    end_c = data_text.find("*/", cur + 2)
+                    cur = n if end_c < 0 else end_c + 2
+                elif c == ";":
+                    stmts.append((eid, data_text[start:cur].strip()))
+                    cur += 1
+                    break
+                else:
+                    cur += 1
+        i = cur
+    return stmts
+
+
+def _detect_step_length_scales(
+    entities: dict[int, tuple[str, str]],
+    complex_entities: dict[int, str],
+) -> tuple[float, dict[int, float]]:
+    """Detect STEP length unit scale factor to mm (handles INCH=25.4, METRE=1000.0, MILLIMETRE=1.0)."""
+    unit_scales: dict[int, float] = {}
+    for eid, (ename, args) in entities.items():
+        up = f"{ename}({args})".upper()
+        if "CONVERSION_BASED_UNIT" in up and "'INCH'" in up:
+            unit_scales[eid] = 25.4
+        elif ename == "SI_UNIT" and ".METRE." in up:
+            unit_scales[eid] = 1.0 if ".MILLI." in up else 1000.0
+    for cid, body in complex_entities.items():
+        up = body.upper()
+        if "LENGTH_UNIT" in up:
+            if "'INCH'" in up or "INCH" in up and "CONVERSION_BASED_UNIT" in up:
+                unit_scales[cid] = 25.4
+            elif "SI_UNIT" in up and ".METRE." in up:
+                unit_scales[cid] = 1.0 if ".MILLI." in up else 1000.0
+    default_scale = 1.0
+    if 25.4 in unit_scales.values() and 1.0 not in unit_scales.values():
+        default_scale = 25.4
+    elif 1000.0 in unit_scales.values() and 1.0 not in unit_scales.values():
+        default_scale = 1000.0
+    return default_scale, unit_scales
+
+
+def _parse_measure_value(
+    entity_id: int,
+    entities: dict[int, tuple[str, str]],
+    default_scale: float = 1.0,
+    unit_scales: Optional[dict[int, float]] = None,
+) -> Optional[float]:
     ent = entities.get(entity_id)
     if ent is None:
         return None
     ename, args = ent
     if "MEASURE" in ename or "VALUE" in ename:
+        scale = default_scale
+        if unit_scales:
+            for r in _STEP_REF_RE.findall(args):
+                rid = int(r)
+                if rid in unit_scales:
+                    scale = unit_scales[rid]
+                    break
         # Look inside LENGTH_MEASURE(0.02) or plain first numeric arg
         m_wrap = re.search(r"[A-Z0-9_]*MEASURE\s*\(\s*(" + _STEP_NUM_RE.pattern + r")\s*\)", args)
         if m_wrap:
-            return float(m_wrap.group(1))
+            return float(m_wrap.group(1)) * scale
         # Strip string literals & entity refs before searching plain numbers
         cleaned = _STEP_STR_RE.sub("", args)
         cleaned = _STEP_REF_RE.sub("", cleaned)
         nums = _STEP_NUM_RE.findall(cleaned)
         if nums:
-            return float(nums[0])
+            return float(nums[0]) * scale
     return None
 
 
@@ -646,18 +745,24 @@ def extract_step_pmi(path: str | Path) -> PartPmiData:
     # Optional OpenCASCADE XCAF pass
     xcaf_dims, xcaf_geoms, xcaf_datums = _parse_xcaf_pmi(p)
 
-    # Index Part 21 entities from DATA section
+    # Index Part 21 entities from DATA section with string-safe lexer (handles ';' inside quotes & multiline)
     data_idx = raw_text.find("DATA;")
     data_text = raw_text[data_idx:] if data_idx >= 0 else raw_text
     entities: dict[int, tuple[str, str]] = {}
     complex_entities: dict[int, str] = {}
 
-    for m in _STEP_ENTITY_RE.finditer(data_text):
-        entities[int(m.group(1))] = (m.group(2).upper(), m.group(3))
-    for m in _STEP_COMPLEX_RE.finditer(data_text):
-        eid = int(m.group(1))
-        if eid not in entities:
-            complex_entities[eid] = m.group(2)
+    for eid, rhs in _iter_step_statements(data_text):
+        if rhs.startswith("(") and rhs.endswith(")"):
+            complex_entities[eid] = rhs[1:-1]
+        else:
+            p_open = rhs.find("(")
+            p_close = rhs.rfind(")")
+            if p_open > 0 and p_close > p_open:
+                ename = rhs[:p_open].strip().upper()
+                if re.fullmatch(r"[A-Z0-9_]+", ename):
+                    entities[eid] = (ename, rhs[p_open + 1 : p_close])
+
+    default_len_scale, unit_scales = _detect_step_length_scales(entities, complex_entities)
 
     datums: list[PmiDatum] = list(xcaf_datums)
     dim_tols: list[PmiDimensionalTolerance] = list(xcaf_dims)
@@ -715,7 +820,7 @@ def extract_step_pmi(path: str | Path) -> PartPmiData:
                 rn, rargs = entities[r]
                 if rn == "TOLERANCE_VALUE":
                     trefs = [int(x) for x in _STEP_REF_RE.findall(rargs)]
-                    vals = [_parse_measure_value(tr, entities) for tr in trefs]
+                    vals = [_parse_measure_value(tr, entities, default_len_scale, unit_scales) for tr in trefs]
                     vals_f = [v for v in vals if v is not None]
                     if len(vals_f) >= 2:
                         minus_v = round(min(vals_f[0], vals_f[1]), 5)
@@ -737,7 +842,7 @@ def extract_step_pmi(path: str | Path) -> PartPmiData:
                         if "diam" in name.lower() or "ø" in name:
                             kind = "diameter"
                     for dr in _STEP_REF_RE.findall(rargs):
-                        mv = _parse_measure_value(int(dr), entities)
+                        mv = _parse_measure_value(int(dr), entities, default_len_scale, unit_scales)
                         if mv is not None and mv > 0.0:
                             nominal_v = round(mv, 4)
                             break
@@ -764,7 +869,7 @@ def extract_step_pmi(path: str | Path) -> PartPmiData:
         drefs: list[str] = []
         for r in refs:
             if val_mm is None:
-                mv = _parse_measure_value(r, entities)
+                mv = _parse_measure_value(r, entities, default_len_scale, unit_scales)
                 if mv is not None and mv > 0.0:
                     val_mm = mv
             if r in datum_by_id:
@@ -883,18 +988,25 @@ def extract_step_pmi(path: str | Path) -> PartPmiData:
                         )
                     )
 
-            # Textual ISO fit callout: "Ø20 H7", "D30 g6"
+            # Textual ISO fit callout: "Ø20H7", "Ø20 H7", "D30 g6" (reject false hits like "Steel 45 M8", "Sheet 2026 A4")
             for fm in _ISO_FIT_TEXT_RE.finditer(text):
-                nom_v = float(fm.group(1))
-                fit_s = fm.group(2)
-                m_it = re.search(r"(\d+)$", fit_s)
-                if not m_it:
+                sym = fm.group(1)
+                nom_v = float(fm.group(2))
+                fit_s = fm.group(3)
+                m_parts = re.fullmatch(r"([A-Za-z]{1,2})(\d{1,2})", fit_s)
+                if not m_parts:
                     continue
-                grade = int(m_it.group(1))
-                if not (4 <= grade <= 12):
+                letters, grade_s = m_parts.group(1), m_parts.group(2)
+                grade = int(grade_s)
+                if not (4 <= grade <= 12) or not (1.0 <= nom_v <= 1000.0):
                     continue
-                if fit_s[0].upper() not in {"A", "B", "C", "D", "E", "F", "G", "H", "J", "K", "M", "N", "P", "R", "S", "T", "U"}:
-                    continue
+                if sym:
+                    if letters.upper() not in _ISO_FIT_PREFIXED_LETTERS:
+                        continue
+                else:
+                    # Without explicit Ø/D prefix, require strict ISO 286 fit letters and reasonable bore/shaft size
+                    if nom_v > 500.0 or letters.upper() not in _ISO_FIT_BARE_LETTERS:
+                        continue
                 dim_tols.append(
                     PmiDimensionalTolerance(
                         name=text,

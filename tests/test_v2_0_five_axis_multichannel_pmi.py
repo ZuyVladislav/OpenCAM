@@ -30,6 +30,9 @@ from opencam.geometry import (
     load_part,
 )
 from opencam.models.cldata import (
+    CycleRoughTurnData,
+    CycleTapData,
+    CycleThreadData,
     MotionType,
     OperationToolpath,
     SetupToolpath,
@@ -48,12 +51,19 @@ from opencam.models.project import (
 )
 from opencam.models.tools import default_mill_tool_library, default_turnmill_tool_library
 from opencam.postprocessors import get_postprocessor, verify_gcode
-from opencam.reports import SetupSheetData
+from opencam.reports import SetupSheetData, generate_setup_sheet_html
 from opencam.service import OpenCAMService
 from opencam.simulation import (
     DualTurretGanttResult,
+    forward_tool_axis,
     simulate_dual_turret_gantt,
     simulate_setup,
+)
+from opencam.simulation.kinematics import (
+    BoxFixture,
+    _rust_sim,
+    boxes_to_mesh,
+    evaluate_tool_assembly_clearance,
 )
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -704,3 +714,317 @@ def test_studio_ui_v2_0_offline_controls_and_gantt_wiring() -> None:
     assert "multichannelGanttCard" in panels_js
     assert "Dual-Turret Gantt" in panels_js
     assert ".gantt-track" in styles_css
+
+
+# ---------------------------------------------------------------------------
+# 5. Hardening Regression Tests (Oriented Spindle Head, B_HEAD_TURNMILL,
+#    In-Segment 5-Axis Subdivision, Canned-Cycle Gantt, Sub-Spindle Crash,
+#    STEP AP242 Lexer/INCH/FP Guards, Setup Sheet Malformed PMI XSS)
+# ---------------------------------------------------------------------------
+
+
+def test_5axis_oriented_spindle_head_and_b_head_turnmill_and_in_segment_subdivision() -> None:
+    """Verify oriented spindle head capsule (no AABB false positives/negatives), B_HEAD_TURNMILL IK/FK, and thin-clamp subdivision."""
+    # 1. Oriented spindle head capsule at 60 deg tilt toward +X
+    ax60 = (0.8660254, 0.0, 0.5)
+    tip = (0.0, 0.0, 20.0)
+    wall_in_tilted_path = [BoxFixture(name="side_wall", bmin=(125.0, -25.0, 80.0), bmax=(160.0, 25.0, 115.0))]
+    fv1, fi1 = boxes_to_mesh(wall_in_tilted_path)
+    hit1, pen1, code1 = evaluate_tool_assembly_clearance(
+        tip, ax60, fix_bvh=_rust_sim.TriangleBvh(fv1, fi1), check_spindle_head=True
+    )
+    assert hit1 and pen1 > 0.5 and code1 == "SPINDLE_HEAD_FIXTURE_COLLISION"
+
+    overhead_clear_box = [BoxFixture(name="overhead_box", bmin=(55.0, -20.0, 120.0), bmax=(80.0, 20.0, 140.0))]
+    fv2, fi2 = boxes_to_mesh(overhead_clear_box)
+    hit2, _, _ = evaluate_tool_assembly_clearance(
+        tip, ax60, fix_bvh=_rust_sim.TriangleBvh(fv2, fi2), check_spindle_head=True
+    )
+    assert not hit2, "Tilted spindle head should not trigger false positive against overhead box"
+
+    # 2. B_HEAD_TURNMILL asymmetric limits (Mazak Integrex i-200: b in [-30, 210]) + round-trip FK
+    mazak = get_machine_profile("mazak_integrex_i200")
+    target_vec = (-0.70710678, 0.0, 0.70710678)
+    a_v, b_v, c_v, ok = solve_5axis_ik_within_limits(target_vec, mazak, 0.0, 0.0, 0.0)
+    assert ok and a_v is None and b_v is not None
+    assert mazak.axis_limits.b_min <= b_v <= mazak.axis_limits.b_max
+    fk_vec = forward_tool_axis(0.0, b_v, c_v, "B_HEAD_TURNMILL")
+    assert fk_vec[0] == pytest.approx(target_vec[0], abs=1e-3)
+    assert fk_vec[1] == pytest.approx(target_vec[1], abs=1e-3)
+    assert fk_vec[2] == pytest.approx(target_vec[2], abs=1e-3)
+
+    # 3. Long 5-axis linear move past a narrow middle clamp: must subdivide & eliminate in-segment BVH collision
+    mach = get_machine_profile("dmu50_5axis")
+    tools = default_mill_tool_library()
+    bm = next(t for t in tools if t.id == "M03_BALL_6")
+    setup = SetupSpec(
+        id="setup_subdiv",
+        name="Thin Clamp Subdivision",
+        wcs=WorkpieceCoordinateSystem(code="G54", origin_z=0.0, part_z_length=30.0),
+        stock=StockSpec(kind=StockKind.BOX, width=100.0, depth=80.0, height=30.0),
+        fixture_boxes=[{"name": "mid_clamp", "bmin": [-5.0, -25.0, 50.0], "bmax": [5.0, 25.0, 90.0]}],
+    )
+    raw_tp = OperationToolpath(
+        operation_id="op_long",
+        operation_name="Long Pass Past Mid Clamp",
+        operation_kind="mill_5axis_surface",
+        tool_id=bm.id,
+        tool_number=bm.number,
+        tool_offset=bm.offset,
+        live_tool=True,
+        is_5axis=True,
+        blocks=[
+            ToolpathBlock(motion=MotionType.RTCP_ON, tool_offset=bm.offset),
+            ToolpathBlock(
+                motion=MotionType.LINEAR, x=-35.0, y=0.0, z=20.0, a=0.0, c=0.0, tool_axis=(0.0, 0.0, 1.0), feed=500.0, live_tool=True
+            ),
+            ToolpathBlock(
+                motion=MotionType.LINEAR, x=35.0, y=0.0, z=20.0, a=0.0, c=0.0, tool_axis=(0.0, 0.0, 1.0), feed=500.0, live_tool=True
+            ),
+            ToolpathBlock(motion=MotionType.RTCP_OFF),
+        ],
+    )
+    proj = ProjectSpec(name="Subdiv5X", machine_key="dmu50_5axis", tools=tools, setups=[setup])
+    sim_before = simulate_setup(
+        setup,
+        SetupToolpath(setup_id=setup.id, setup_name=setup.name, operations=[raw_tp]),
+        proj,
+        mach,
+        include_mesh=False,
+        use_volumetric_ipw=True,
+    )
+    assert any(c.code == "HOLDER_FIXTURE_COLLISION" for c in sim_before.collisions)
+
+    opt_tp, rep = optimize_5axis_tool_axes(
+        raw_tp,
+        setup,
+        bm,
+        mach,
+        config=ToolAxisOptimizationConfig(max_tilt_change_deg=65.0, safety_margin_mm=1.0, smoothing_passes=3),
+    )
+    assert rep.blocks_checked > 2
+    assert rep.collision_fixes > 0
+    assert rep.remaining_collisions == 0
+
+    sim_after = simulate_setup(
+        setup,
+        SetupToolpath(setup_id=setup.id, setup_name=setup.name, operations=[opt_tp]),
+        proj,
+        mach,
+        include_mesh=False,
+        use_volumetric_ipw=True,
+    )
+    assert sim_after.collision_free, f"Subdivided 5-axis path still collided: {sim_after.collisions}"
+
+
+def test_multichannel_gantt_canned_cycles_and_subspindle_waitm_guard() -> None:
+    """Verify G71/G76/G84 timing in dual-turret Gantt and sub-spindle W-axis crash detection before vs after WAITM."""
+    mach = get_machine_profile("dual_turret_subspindle")
+    tools = default_turnmill_tool_library()
+    t0 = tools[0]
+    setup = SetupSpec(
+        id="setup_cycles",
+        name="Canned Cycles Dual Channel",
+        stock=StockSpec(kind=StockKind.CYLINDER, diameter=40.0, length=70.0),
+        wcs=WorkpieceCoordinateSystem(code="G54", part_z_length=60.0, chuck_z_limit=-58.0),
+    )
+
+    # 1. Canned cycles (G71 ROUGH_CYCLE, G76 THREAD_PASS, G84 TAP_CYCLE) must produce timed segments & speedup
+    stp_cycles = SetupToolpath(
+        setup_id=setup.id,
+        setup_name=setup.name,
+        program_number=7201,
+        operations=[
+            OperationToolpath(
+                operation_id="op_ch1_cycles",
+                operation_name="CH1 G71 + G76",
+                operation_kind="lathe_od_rough",
+                tool_id=t0.id,
+                tool_number=t0.number,
+                tool_offset=t0.offset,
+                channel=1,
+                blocks=[
+                    ToolpathBlock(motion=MotionType.SPINDLE, spindle_mode=SpindleMode.RPM, spindle_speed=1200.0, channel=1),
+                    ToolpathBlock(
+                        motion=MotionType.ROUGH_CYCLE,
+                        channel=1,
+                        rough_cycle=CycleRoughTurnData(
+                            depth_of_cut=1.5,
+                            retract=1.0,
+                            allowance_x=0.3,
+                            allowance_z=0.1,
+                            feed=0.25,
+                            profile_points=[(20.0, 0.0), (15.0, -30.0)],
+                        ),
+                    ),
+                    ToolpathBlock(
+                        motion=MotionType.THREAD_PASS,
+                        channel=1,
+                        thread_cycle=CycleThreadData(
+                            major_diameter=20.0,
+                            minor_diameter=18.0,
+                            pitch=1.5,
+                            z_start=2.0,
+                            z_end=-25.0,
+                            depth=1.0,
+                            spring_passes=2,
+                            use_g76=True,
+                        ),
+                    ),
+                ],
+            ),
+            OperationToolpath(
+                operation_id="op_ch2_tap",
+                operation_name="CH2 Rigid Tap",
+                operation_kind="lathe_tap",
+                tool_id=t0.id,
+                tool_number=t0.number,
+                tool_offset=t0.offset,
+                channel=2,
+                blocks=[
+                    ToolpathBlock(
+                        motion=MotionType.TAP_CYCLE,
+                        channel=2,
+                        tap_cycle=CycleTapData(z_bottom=-20.0, r_plane=5.0, pitch=1.5, rpm=400),
+                    ),
+                ],
+            ),
+        ],
+    )
+    g_cyc = simulate_dual_turret_gantt(stp_cycles, machine=mach, setup=setup)
+    assert g_cyc.is_multichannel
+    assert g_cyc.ch1_active_sec > 5.0
+    assert g_cyc.ch2_active_sec > 2.0
+    assert g_cyc.speedup_ratio > 1.05
+    assert len(g_cyc.segments) >= 12
+
+    # 2. Unsynchronized sub-spindle W-axis advance crashes into active CH1 tool -> WAITM barrier eliminates it
+    def _make_subspindle_setup(with_waitm: bool) -> SetupToolpath:
+        ch1_blocks = [
+            ToolpathBlock(motion=MotionType.SPINDLE, spindle_mode=SpindleMode.RPM, spindle_speed=1200.0, channel=1),
+            ToolpathBlock(motion=MotionType.RAPID, x=18.0, z=2.0, channel=1),
+            ToolpathBlock(motion=MotionType.LINEAR, x=18.0, z=-15.0, feed=0.2, feed_mode="G99", channel=1),
+            ToolpathBlock(motion=MotionType.RAPID, x=120.0, z=120.0, channel=1),
+        ]
+        ch2_blocks: list[ToolpathBlock] = []
+        if with_waitm:
+            ch1_blocks.append(ToolpathBlock(motion=MotionType.CHANNEL_SYNC, sync_code=88, channel=1))
+            ch2_blocks.append(ToolpathBlock(motion=MotionType.CHANNEL_SYNC, sync_code=88, channel=2))
+        ch2_blocks.extend(
+            [
+                ToolpathBlock(motion=MotionType.SUBSPINDLE_SYNC, subspindle_action="sync_on", spindle_speed=800.0, channel=2),
+                ToolpathBlock(motion=MotionType.RAPID, w=60.0, channel=2),
+                ToolpathBlock(motion=MotionType.LINEAR, w=5.0, feed=600.0, feed_mode="G98", channel=2),
+                ToolpathBlock(motion=MotionType.RAPID, w=220.0, channel=2),
+            ]
+        )
+        return SetupToolpath(
+            setup_id="setup_sub_guard",
+            setup_name="Subspindle Guard",
+            program_number=7202,
+            operations=[
+                OperationToolpath(
+                    operation_id="op_ch1_turn",
+                    operation_name="CH1 Turn",
+                    operation_kind="lathe_od_rough",
+                    tool_id=t0.id,
+                    tool_number=t0.number,
+                    tool_offset=t0.offset,
+                    channel=1,
+                    blocks=ch1_blocks,
+                ),
+                OperationToolpath(
+                    operation_id="op_ch2_sub",
+                    operation_name="CH2 Subspindle Transfer",
+                    operation_kind="lathe_subspindle_transfer",
+                    tool_id=t0.id,
+                    tool_number=t0.number,
+                    tool_offset=t0.offset,
+                    channel=2,
+                    blocks=ch2_blocks,
+                ),
+            ],
+        )
+
+    g_unsafe = simulate_dual_turret_gantt(_make_subspindle_setup(with_waitm=False), machine=mach, setup=setup)
+    assert not g_unsafe.interference_free
+    assert any(h.code == "TURRET_TO_TURRET_COLLISION" for h in g_unsafe.interferences)
+
+    g_safe = simulate_dual_turret_gantt(_make_subspindle_setup(with_waitm=True), machine=mach, setup=setup)
+    assert g_safe.interference_free, f"Expected 0 interferences after WAITM sync: {g_safe.interferences}"
+
+
+def test_step_pmi_hardening_and_setup_sheet_malformed_pmi_xss(tmp_path: Path) -> None:
+    """Verify STEP lexer handles semicolons in quotes, rejects ISO fit false positives, converts INCH->mm, and Setup Sheet escapes malformed PMI."""
+    step_edge = tmp_path / "edge_pmi.step"
+    step_edge.write_text(
+        """ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));
+ENDSEC;
+DATA;
+#1=PROPERTY_DEFINITION('Material','Steel 45 M8',#10);
+#2=DESCRIPTIVE_REPRESENTATION_ITEM('Doc','Sheet 2026 A4');
+#3=TEXT_LITERAL('Bore','Ø20H7');
+#4=TEXT_LITERAL('Note','Finish (A); Ra 0.8');
+#5=DATUM('Datum A','Primary ''quoted'' axis',#1,.F.,'A');
+ENDSEC;
+END-ISO-10303-21;""",
+        encoding="utf-8",
+    )
+    pmi = extract_step_pmi(step_edge)
+    assert [(d.nominal_mm, d.fit_class) for d in pmi.dimensional_tolerances] == [(20.0, "H7")]
+    assert [(f.parameter, f.value_um) for f in pmi.surface_finishes] == [("Ra", 0.8)]
+    assert [d.label for d in pmi.datums] == ["A"]
+
+    step_inch = tmp_path / "inch_pmi.step"
+    step_inch.write_text(
+        """ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));
+ENDSEC;
+DATA;
+#10=(CONVERSION_BASED_UNIT('INCH',#11) LENGTH_UNIT() NAMED_UNIT(#12));
+#20=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.001),#10);
+#21=FLATNESS_TOLERANCE('Flat',#20,#30);
+ENDSEC;
+END-ISO-10303-21;""",
+        encoding="utf-8",
+    )
+    pmi_in = extract_step_pmi(step_inch)
+    assert len(pmi_in.geometric_tolerances) == 1
+    assert pmi_in.geometric_tolerances[0].value_mm == pytest.approx(0.0254, abs=1e-5)
+
+    # Setup 2 in auto-planner also inherits PMI allowances & finish feed override
+    raw_step = generate_fitting_step(tmp_path / "fit_s2.step", FittingParams())
+    pmi_step = _inject_ap242_pmi_into_step(raw_step, tmp_path / "fit_s2_pmi.step")
+    proj_pmi = build_auto_project(analyze_part(load_part(pmi_step)), part_file=str(pmi_step), machine_key="haas_sl30")
+    u2_rough = next(o for o in proj_pmi.setups[1].operations if o.kind == OperationKind.LATHE_OD_ROUGH)
+    u2_finish = next(o for o in proj_pmi.setups[1].operations if o.kind == OperationKind.LATHE_OD_FINISH)
+    assert u2_rough.params["allowance_x"] == pytest.approx(0.2, abs=1e-3)
+    assert u2_finish.params.get("pmi_target_ra_um") == pytest.approx(0.8, abs=1e-3)
+    assert u2_finish.params.get("feed_override") is not None
+
+    # Setup Sheet safely handles malformed/XSS string values inside metadata.pmi_summary without 500 crash
+    proj_bad = ProjectSpec(
+        name="BadPMI",
+        machine_key="haas_sl30",
+        tools=default_turnmill_tool_library(),
+        setups=[SetupSpec(id="s1", name="S1", stock=StockSpec(kind=StockKind.CYLINDER, diameter=40.0, length=50.0))],
+        metadata={
+            "pmi_summary": {
+                "has_pmi": True,
+                "schema_protocol": '<img src=x onerror="alert(1)">',
+                "tightest_tolerance_mm": "<script>alert(1)</script>",
+                "finest_ra_um": "<b>0.8</b>",
+                "datums": [{"label": "A<script>"}],
+            }
+        },
+    )
+    html_ru = generate_setup_sheet_html(proj_bad, {}, lang="ru", paper="a4_portrait")
+    assert "<script>alert(1)</script>" not in html_ru
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html_ru
+    assert 'onerror="alert(1)"' not in html_ru
+    assert "Цилиндр" in html_ru
+    assert "мм" in html_ru
+
