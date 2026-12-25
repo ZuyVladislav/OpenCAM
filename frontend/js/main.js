@@ -129,7 +129,8 @@ async function selectSetup(setupId) {
   renderProjectTree(tpSummary);
   state.simPayload = await apiJson(`/api/projects/${state.projectId}/simulation/${setupId}`);
   state.ganttPayload = state.simPayload?.multichannel_gantt || null;
-  if (!state.ganttPayload && state.project?.machine_key === "dual_turret_subspindle") {
+  const activeMach = (state.machines || []).find((m) => m.key === state.project?.machine_key);
+  if (!state.ganttPayload && (activeMach?.channels >= 2 || state.project?.machine_key === "dual_turret_subspindle")) {
     try {
       state.ganttPayload = await apiJson(
         `/api/projects/${state.projectId}/multichannel/${encodeURIComponent(setupId)}/gantt`

@@ -765,7 +765,7 @@ def _simulate_turnmill(
                     "severity": hit.severity,
                     "code": hit.code,
                     "operation_id": hit.operation_id,
-                    "block_index": 0,
+                    "block_index": -1,
                     "x": hit.x,
                     "y": hit.y,
                     "z": hit.z,

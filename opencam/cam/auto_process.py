@@ -513,6 +513,21 @@ def build_auto_project(
     if need_setup2:
         u2_profile = _extract_setup_profile(analysis, origin_is_max_z=u2_at_max_z, z_limit_abs=z_u2_limit)
         u2_bore_r = min((h.diameter / 2.0 for h in analysis.holes if h.is_axial), default=0.0)
+        u2_od_finish_params: dict[str, Any] = {
+            "profile": u2_profile,
+            "z_min_limit": z_u2_limit,
+            "use_tnrc": use_tnrc,
+            "no_plunge": True,
+            "face_start_radius": round(max(0.0, u2_bore_r), 3),
+            "max_rpm": max_rpm,
+        }
+        if finish_feed_override is not None:
+            u2_od_finish_params["feed_override"] = finish_feed_override
+        if pmi_ra is not None:
+            u2_od_finish_params["pmi_target_ra_um"] = pmi_ra
+        if pmi_tight_tol is not None:
+            u2_od_finish_params["pmi_tolerance_mm"] = pmi_tight_tol
+
         u2_ops: list[OperationSpec] = [
             OperationSpec(
                 id="u2_op01_face",
@@ -530,8 +545,8 @@ def build_auto_project(
                     "stock_radius": cut_stock_r,
                     "profile": u2_profile,
                     "depth_of_cut": 1.0,
-                    "allowance_x": 0.3,
-                    "allowance_z": 0.15,
+                    "allowance_x": rough_allow_x,
+                    "allowance_z": rough_allow_z,
                     "z_min_limit": z_u2_limit,
                     "use_g71": use_g71,
                     "no_plunge": True,
@@ -543,14 +558,7 @@ def build_auto_project(
                 name="03 OD Finish Turning Tail",
                 kind=OperationKind.LATHE_OD_FINISH,
                 tool_id="T04_OD_FINISH",
-                params={
-                    "profile": u2_profile,
-                    "z_min_limit": z_u2_limit,
-                    "use_tnrc": use_tnrc,
-                    "no_plunge": True,
-                    "face_start_radius": round(max(0.0, u2_bore_r), 3),
-                    "max_rpm": max_rpm,
-                },
+                params=u2_od_finish_params,
             ),
         ]
         idx2 = 4
@@ -830,6 +838,15 @@ def _build_5axis_mill_project(
     z_top = round(analysis.max_z, 3)
     z_safe = round(z_top + 25.0, 3)
 
+    pmi = analysis.pmi
+    pmi_fine = bool(
+        pmi
+        and pmi.has_pmi
+        and (
+            (pmi.finest_ra_um is not None and pmi.finest_ra_um <= 1.6)
+            or (pmi.tightest_tolerance_mm is not None and pmi.tightest_tolerance_mm <= 0.05)
+        )
+    )
     ops = [
         OperationSpec(
             id="m5_op01_3plus2",
@@ -854,8 +871,8 @@ def _build_5axis_mill_project(
             params={
                 "lead_deg": 10.0,
                 "tilt_deg": 3.0,
-                "u_steps": 14,
-                "v_steps": 8,
+                "u_steps": 20 if pmi_fine else 14,
+                "v_steps": 12 if pmi_fine else 8,
                 "dome_radius": round(min(w, d) * 0.35, 2),
                 "dome_height": round(min(12.0, h * 0.35), 2),
                 "z_base": round(z_top - min(12.0, h * 0.35), 2),
@@ -868,7 +885,7 @@ def _build_5axis_mill_project(
             kind=OperationKind.MILL_5AXIS_SWARF,
             tool_id="M02_ENDMILL_12",
             params={
-                "steps": 24,
+                "steps": 36 if pmi_fine else 24,
                 "bottom_radius": round(min(w, d) * 0.34, 2),
                 "top_radius": round(min(w, d) * 0.25, 2),
                 "z_bottom": round(analysis.min_z + 4.0, 2),
@@ -885,7 +902,6 @@ def _build_5axis_mill_project(
         stock=StockSpec(kind=StockKind.BOX, width=w + 6.0, depth=d + 6.0, height=h),
         operations=ops,
     )
-    pmi = analysis.pmi
     meta_5x: dict[str, Any] = {}
     if pmi and pmi.has_pmi:
         meta_5x["pmi_summary"] = pmi.model_dump()

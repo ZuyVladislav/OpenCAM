@@ -270,7 +270,7 @@ def forward_tool_axis(
 
     if kinematics == "B_HEAD_TURNMILL":
         sb, cb = math.sin(br), math.cos(br)
-        return (round(sb, 5), 0.0, round(cb, 5))
+        return (round(sb * math.cos(cr), 5), round(sb * math.sin(cr), 5), round(cb, 5))
 
     return (0.0, 0.0, 1.0)
 
@@ -393,15 +393,9 @@ def evaluate_tool_assembly_clearance(
             head0[2] + ax[2] * float(spindle_head_height_mm),
         )
         if fix_bvh is not None:
-            bmin = (head_base[0] - head_r_eff, head_base[1] - head_r_eff, head_base[2])
-            bmax = (
-                head_base[0] + head_r_eff,
-                head_base[1] + head_r_eff,
-                head_base[2] + float(spindle_head_height_mm),
-            )
-            if fix_bvh.check_aabb(bmin, bmax):
-                res_hf = json.loads(fix_bvh.check_capsule_json(head0, head1, head_r_eff))
-                pen_hf = max(1.0, float(res_hf.get("penetration_mm", 1.0)) if res_hf.get("hit") else 1.0)
+            res_hf = json.loads(fix_bvh.check_capsule_json(head0, head1, head_r_eff))
+            pen_hf = float(res_hf.get("penetration_mm", 0.0)) if res_hf.get("hit") else 0.0
+            if pen_hf > 0.5:
                 max_pen = max(max_pen, pen_hf)
                 hit_code = hit_code or "SPINDLE_HEAD_FIXTURE_COLLISION"
         if part_bvh is not None:
@@ -487,171 +481,184 @@ def check_kinematic_bvh_collisions(
             h_rad_eff = h_rad
             shank_z_shift = max(0.0, h_rad_eff - 1.0)
 
-        # Offset capsule start along +ax by h_rad_eff so the leading face sits at flute_eff + pad
-        # instead of bulging backward toward the cutting edge by an extra radius.
-        h_face = flute_eff + (1.5 if is_mill else 2.5)
-        h_start = h_face + h_rad_eff
-        h_end = max(h_start + 1.0, flute_eff + h_len - h_rad_eff)
-        h0 = (
-            tip[0] + ax[0] * h_start,
-            tip[1] + ax[1] * h_start,
-            tip[2] + ax[2] * h_start + shank_z_shift,
-        )
-        h1 = (
-            tip[0] + ax[0] * h_end,
-            tip[1] + ax[1] * h_end,
-            tip[2] + ax[2] * h_end + shank_z_shift,
-        )
-
-        # 1. Holder vs Fixture BVH collision (vise jaws / chuck body / 3 protruding jaws)
-        # Build flat lower-face cross capsules for wide collet nuts so spherical capsule rounding
-        # never misses lateral jaw/fixture hits near h_face.
-        face_capsules: list[tuple[tuple[float, float, float], tuple[float, float, float], float]] = []
-        if is_mill and h_spec is not None:
-            collet_r = 0.5 * float(h_spec.get("collet_diameter_mm", h_rad_eff * 2.0))
-            if collet_r > 6.0:
-                r_rim = min(2.5, collet_r * 0.25)
-                arm = max(0.5, collet_r - r_rim)
-                ref = (1.0, 0.0, 0.0) if abs(ax[0]) < 0.9 else (0.0, 1.0, 0.0)
-                # u1 = normalize(cross(ax, ref)), u2 = cross(ax, u1)
-                u1x = ax[1] * ref[2] - ax[2] * ref[1]
-                u1y = ax[2] * ref[0] - ax[0] * ref[2]
-                u1z = ax[0] * ref[1] - ax[1] * ref[0]
-                u1l = math.sqrt(u1x * u1x + u1y * u1y + u1z * u1z) or 1.0
-                u1 = (u1x / u1l, u1y / u1l, u1z / u1l)
-                u2 = (
-                    ax[1] * u1[2] - ax[2] * u1[1],
-                    ax[2] * u1[0] - ax[0] * u1[2],
-                    ax[0] * u1[1] - ax[1] * u1[0],
+        # Build pose list to check: current frame + interpolated mid-segment poses for long milling moves
+        poses_to_check: list[tuple[tuple[float, float, float], tuple[float, float, float]]] = [(tip, ax)]
+        if is_mill and idx > 0:
+            prev_f = frames[idx - 1]
+            if prev_f.op_id == f.op_id:
+                p_tip = (float(prev_f.x), float(prev_f.y), float(prev_f.z))
+                seg_dist = math.sqrt(
+                    (tip[0] - p_tip[0]) ** 2 + (tip[1] - p_tip[1]) ** 2 + (tip[2] - p_tip[2]) ** 2
                 )
-                fc = (
-                    tip[0] + ax[0] * (h_face + r_rim),
-                    tip[1] + ax[1] * (h_face + r_rim),
-                    tip[2] + ax[2] * (h_face + r_rim) + shank_z_shift,
-                )
-                for u in (u1, u2):
-                    p0 = (fc[0] - u[0] * arm, fc[1] - u[1] * arm, fc[2] - u[2] * arm)
-                    p1 = (fc[0] + u[0] * arm, fc[1] + u[1] * arm, fc[2] + u[2] * arm)
-                    face_capsules.append((p0, p1, r_rim))
+                if seg_dist > 10.0:
+                    p_ax = (
+                        float(getattr(prev_f, "ax", 0.0)),
+                        float(getattr(prev_f, "ay", 0.0)),
+                        float(getattr(prev_f, "az", 1.0)),
+                    )
+                    p_alen = math.sqrt(p_ax[0] ** 2 + p_ax[1] ** 2 + p_ax[2] ** 2)
+                    p_ax = (p_ax[0] / p_alen, p_ax[1] / p_alen, p_ax[2] / p_alen) if p_alen > 1e-6 else (0.0, 0.0, 1.0)
+                    n_sub = min(16, max(2, int(math.ceil(seg_dist / 6.0))))
+                    for sub_k in range(1, n_sub):
+                        t_sub = sub_k / n_sub
+                        s_tip = (
+                            p_tip[0] + t_sub * (tip[0] - p_tip[0]),
+                            p_tip[1] + t_sub * (tip[1] - p_tip[1]),
+                            p_tip[2] + t_sub * (tip[2] - p_tip[2]),
+                        )
+                        s_ax_raw = (
+                            (1.0 - t_sub) * p_ax[0] + t_sub * ax[0],
+                            (1.0 - t_sub) * p_ax[1] + t_sub * ax[1],
+                            (1.0 - t_sub) * p_ax[2] + t_sub * ax[2],
+                        )
+                        s_alen = math.sqrt(s_ax_raw[0] ** 2 + s_ax_raw[1] ** 2 + s_ax_raw[2] ** 2)
+                        s_ax = (
+                            (s_ax_raw[0] / s_alen, s_ax_raw[1] / s_alen, s_ax_raw[2] / s_alen)
+                            if s_alen > 1e-6
+                            else ax
+                        )
+                        poses_to_check.append((s_tip, s_ax))
 
-        if fix_bvh is not None and (f.op_id, "HOLDER_FIXTURE_COLLISION") not in seen_op_codes:
-            res = json.loads(fix_bvh.check_capsule_json(h0, h1, h_rad_eff))
-            if not (res.get("hit") and res.get("penetration_mm", 0.0) > 0.35):
-                for fp0, fp1, fr in face_capsules:
-                    cand = json.loads(fix_bvh.check_capsule_json(fp0, fp1, fr))
-                    if cand.get("hit") and cand.get("penetration_mm", 0.0) > 0.35:
-                        res = cand
-                        break
-            if res.get("hit") and res.get("penetration_mm", 0.0) > 0.35:
-                cp = res["contact_point"]
-                seen_op_codes.add((f.op_id, "HOLDER_FIXTURE_COLLISION"))
-                collisions.append(
-                    {
-                        "severity": "error",
-                        "code": "HOLDER_FIXTURE_COLLISION",
-                        "operation_id": f.op_id,
-                        "block_index": idx,
-                        "frame_index": idx,
-                        "frame_end_index": idx,
-                        "x": round(cp[0], 2),
-                        "y": round(cp[1], 2),
-                        "z": round(cp[2], 2),
-                        "message": (
-                            f"Tool holder collided with machine fixture (penetration {res['penetration_mm']:.2f} mm) "
-                            f"at ({cp[0]:.1f}, {cp[1]:.1f}, {cp[2]:.1f})"
-                        ),
-                    }
-                )
+        for cur_tip, cur_ax in poses_to_check:
+            # Offset capsule start along +cur_ax by h_rad_eff so the leading face sits at flute_eff + pad
+            # instead of bulging backward toward the cutting edge by an extra radius.
+            h_face = flute_eff + (1.5 if is_mill else 2.5)
+            h_start = h_face + h_rad_eff
+            h_end = max(h_start + 1.0, flute_eff + h_len - h_rad_eff)
+            h0 = (
+                cur_tip[0] + cur_ax[0] * h_start,
+                cur_tip[1] + cur_ax[1] * h_start,
+                cur_tip[2] + cur_ax[2] * h_start + shank_z_shift,
+            )
+            h1 = (
+                cur_tip[0] + cur_ax[0] * h_end,
+                cur_tip[1] + cur_ax[1] * h_end,
+                cur_tip[2] + cur_ax[2] * h_end + shank_z_shift,
+            )
 
-        # 2. Holder vs Target CAD Part BVH collision (milling AND turn-mill)
-        if part_bvh is not None and (f.op_id, "HOLDER_PART_COLLISION") not in seen_op_codes:
-            res_p = json.loads(part_bvh.check_capsule_json(h0, h1, h_rad_eff))
-            if res_p.get("hit") and res_p.get("penetration_mm", 0.0) > 0.45:
-                cp = res_p["contact_point"]
-                seen_op_codes.add((f.op_id, "HOLDER_PART_COLLISION"))
-                collisions.append(
-                    {
-                        "severity": "error",
-                        "code": "HOLDER_PART_COLLISION",
-                        "operation_id": f.op_id,
-                        "block_index": idx,
-                        "frame_index": idx,
-                        "frame_end_index": idx,
-                        "x": round(cp[0], 2),
-                        "y": round(cp[1], 2),
-                        "z": round(cp[2], 2),
-                        "message": (
-                            f"Tool holder interfered with workpiece geometry (penetration {res_p['penetration_mm']:.2f} mm) "
-                            f"at ({cp[0]:.1f}, {cp[1]:.1f}, {cp[2]:.1f})"
-                        ),
-                    }
-                )
+            # 1. Holder vs Fixture BVH collision (vise jaws / chuck body / 3 protruding jaws)
+            face_capsules: list[tuple[tuple[float, float, float], tuple[float, float, float], float]] = []
+            if is_mill and h_spec is not None:
+                collet_r = 0.5 * float(h_spec.get("collet_diameter_mm", h_rad_eff * 2.0))
+                if collet_r > 6.0:
+                    face_capsules = _build_collet_face_capsules(cur_tip, cur_ax, h_face, collet_r, shank_z_shift)
 
-        # 3. Spindle Head / Turret Body checks against Fixture and Part BVH
-        head_face = flute_eff + h_len + 4.0
-        head_r_eff = head_r if is_mill else min(head_r, 18.0)
-        head_z_shift = 0.0 if (is_mill or is_axial_turnmill) else max(0.0, head_r_eff - 2.0)
-        head_base = (
-            tip[0] + ax[0] * head_face,
-            tip[1] + ax[1] * head_face,
-            tip[2] + ax[2] * head_face + head_z_shift,
-        )
-        head0 = (
-            head_base[0] + ax[0] * head_r_eff,
-            head_base[1] + ax[1] * head_r_eff,
-            head_base[2] + ax[2] * head_r_eff,
-        )
-        head1 = (
-            head0[0] + ax[0] * head_h,
-            head0[1] + ax[1] * head_h,
-            head0[2] + ax[2] * head_h,
-        )
-        if fix_bvh is not None and (f.op_id, "SPINDLE_HEAD_FIXTURE_COLLISION") not in seen_op_codes:
-            if is_mill:
-                bmin = (head_base[0] - head_r_eff, head_base[1] - head_r_eff, head_base[2])
-                bmax = (head_base[0] + head_r_eff, head_base[1] + head_r_eff, head_base[2] + head_h)
-                hit_head = fix_bvh.check_aabb(bmin, bmax)
-            else:
+            if fix_bvh is not None and (f.op_id, "HOLDER_FIXTURE_COLLISION") not in seen_op_codes:
+                res = json.loads(fix_bvh.check_capsule_json(h0, h1, h_rad_eff))
+                if not (res.get("hit") and res.get("penetration_mm", 0.0) > 0.35):
+                    for fp0, fp1, fr in face_capsules:
+                        cand = json.loads(fix_bvh.check_capsule_json(fp0, fp1, fr))
+                        if cand.get("hit") and cand.get("penetration_mm", 0.0) > 0.35:
+                            res = cand
+                            break
+                if res.get("hit") and res.get("penetration_mm", 0.0) > 0.35:
+                    cp = res["contact_point"]
+                    seen_op_codes.add((f.op_id, "HOLDER_FIXTURE_COLLISION"))
+                    collisions.append(
+                        {
+                            "severity": "error",
+                            "code": "HOLDER_FIXTURE_COLLISION",
+                            "operation_id": f.op_id,
+                            "block_index": idx,
+                            "frame_index": idx,
+                            "frame_end_index": idx,
+                            "x": round(cp[0], 2),
+                            "y": round(cp[1], 2),
+                            "z": round(cp[2], 2),
+                            "message": (
+                                f"Tool holder collided with machine fixture (penetration {res['penetration_mm']:.2f} mm) "
+                                f"at ({cp[0]:.1f}, {cp[1]:.1f}, {cp[2]:.1f})"
+                            ),
+                        }
+                    )
+
+            # 2. Holder vs Target CAD Part BVH collision (milling AND turn-mill)
+            if part_bvh is not None and (f.op_id, "HOLDER_PART_COLLISION") not in seen_op_codes:
+                res_p = json.loads(part_bvh.check_capsule_json(h0, h1, h_rad_eff))
+                if res_p.get("hit") and res_p.get("penetration_mm", 0.0) > 0.45:
+                    cp = res_p["contact_point"]
+                    seen_op_codes.add((f.op_id, "HOLDER_PART_COLLISION"))
+                    collisions.append(
+                        {
+                            "severity": "error",
+                            "code": "HOLDER_PART_COLLISION",
+                            "operation_id": f.op_id,
+                            "block_index": idx,
+                            "frame_index": idx,
+                            "frame_end_index": idx,
+                            "x": round(cp[0], 2),
+                            "y": round(cp[1], 2),
+                            "z": round(cp[2], 2),
+                            "message": (
+                                f"Tool holder interfered with workpiece geometry (penetration {res_p['penetration_mm']:.2f} mm) "
+                                f"at ({cp[0]:.1f}, {cp[1]:.1f}, {cp[2]:.1f})"
+                            ),
+                        }
+                    )
+
+            # 3. Spindle Head / Turret Body checks against Fixture and Part BVH (oriented capsule along cur_ax)
+            head_face = flute_eff + h_len + 4.0
+            head_r_eff = head_r if is_mill else min(head_r, 18.0)
+            head_z_shift = 0.0 if (is_mill or is_axial_turnmill) else max(0.0, head_r_eff - 2.0)
+            head_base = (
+                cur_tip[0] + cur_ax[0] * head_face,
+                cur_tip[1] + cur_ax[1] * head_face,
+                cur_tip[2] + cur_ax[2] * head_face + head_z_shift,
+            )
+            head0 = (
+                head_base[0] + cur_ax[0] * head_r_eff,
+                head_base[1] + cur_ax[1] * head_r_eff,
+                head_base[2] + cur_ax[2] * head_r_eff,
+            )
+            head1 = (
+                head0[0] + cur_ax[0] * head_h,
+                head0[1] + cur_ax[1] * head_h,
+                head0[2] + cur_ax[2] * head_h,
+            )
+            if fix_bvh is not None and (f.op_id, "SPINDLE_HEAD_FIXTURE_COLLISION") not in seen_op_codes:
                 res_hf = json.loads(fix_bvh.check_capsule_json(head0, head1, head_r_eff))
-                hit_head = bool(res_hf.get("hit") and res_hf.get("penetration_mm", 0.0) > 0.5)
-            if hit_head:
-                seen_op_codes.add((f.op_id, "SPINDLE_HEAD_FIXTURE_COLLISION"))
-                collisions.append(
-                    {
-                        "severity": "error",
-                        "code": "SPINDLE_HEAD_FIXTURE_COLLISION",
-                        "operation_id": f.op_id,
-                        "block_index": idx,
-                        "frame_index": idx,
-                        "frame_end_index": idx,
-                        "x": round(head_base[0], 2),
-                        "y": round(head_base[1], 2),
-                        "z": round(head_base[2], 2),
-                        "message": f"Spindle head/turret envelope intersected fixture at Z={head_base[2]:.1f}",
-                    }
-                )
-        if part_bvh is not None and (f.op_id, "SPINDLE_HEAD_PART_COLLISION") not in seen_op_codes:
-            res_hp = json.loads(part_bvh.check_capsule_json(head0, head1, head_r_eff))
-            if res_hp.get("hit") and res_hp.get("penetration_mm", 0.0) > 0.5:
-                cp = res_hp["contact_point"]
-                seen_op_codes.add((f.op_id, "SPINDLE_HEAD_PART_COLLISION"))
-                collisions.append(
-                    {
-                        "severity": "error",
-                        "code": "SPINDLE_HEAD_PART_COLLISION",
-                        "operation_id": f.op_id,
-                        "block_index": idx,
-                        "frame_index": idx,
-                        "frame_end_index": idx,
-                        "x": round(cp[0], 2),
-                        "y": round(cp[1], 2),
-                        "z": round(cp[2], 2),
-                        "message": (
-                            f"Spindle head/turret collided with workpiece (penetration {res_hp['penetration_mm']:.2f} mm) "
-                            f"at ({cp[0]:.1f}, {cp[1]:.1f}, {cp[2]:.1f})"
-                        ),
-                    }
-                )
+                if res_hf.get("hit") and res_hf.get("penetration_mm", 0.0) > 0.5:
+                    cp = res_hf["contact_point"]
+                    seen_op_codes.add((f.op_id, "SPINDLE_HEAD_FIXTURE_COLLISION"))
+                    collisions.append(
+                        {
+                            "severity": "error",
+                            "code": "SPINDLE_HEAD_FIXTURE_COLLISION",
+                            "operation_id": f.op_id,
+                            "block_index": idx,
+                            "frame_index": idx,
+                            "frame_end_index": idx,
+                            "x": round(cp[0], 2),
+                            "y": round(cp[1], 2),
+                            "z": round(cp[2], 2),
+                            "message": (
+                                f"Spindle head/turret envelope intersected fixture "
+                                f"(penetration {res_hf['penetration_mm']:.2f} mm) at ({cp[0]:.1f}, {cp[1]:.1f}, {cp[2]:.1f})"
+                            ),
+                        }
+                    )
+            if part_bvh is not None and (f.op_id, "SPINDLE_HEAD_PART_COLLISION") not in seen_op_codes:
+                res_hp = json.loads(part_bvh.check_capsule_json(head0, head1, head_r_eff))
+                if res_hp.get("hit") and res_hp.get("penetration_mm", 0.0) > 0.5:
+                    cp = res_hp["contact_point"]
+                    seen_op_codes.add((f.op_id, "SPINDLE_HEAD_PART_COLLISION"))
+                    collisions.append(
+                        {
+                            "severity": "error",
+                            "code": "SPINDLE_HEAD_PART_COLLISION",
+                            "operation_id": f.op_id,
+                            "block_index": idx,
+                            "frame_index": idx,
+                            "frame_end_index": idx,
+                            "x": round(cp[0], 2),
+                            "y": round(cp[1], 2),
+                            "z": round(cp[2], 2),
+                            "message": (
+                                f"Spindle head/turret collided with workpiece (penetration {res_hp['penetration_mm']:.2f} mm) "
+                                f"at ({cp[0]:.1f}, {cp[1]:.1f}, {cp[2]:.1f})"
+                            ),
+                        }
+                    )
 
     return collisions
 
