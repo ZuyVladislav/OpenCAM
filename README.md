@@ -5,13 +5,191 @@
 [![CI](https://github.com/ZuyVladislav/OpenCAM/actions/workflows/ci.yml/badge.svg)](https://github.com/ZuyVladislav/OpenCAM/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](pyproject.toml)
+[![Rust](https://img.shields.io/badge/Rust-opencam--sim-DEA584.svg)](crates/opencam-sim/Cargo.toml)
+[![MCP](https://img.shields.io/badge/MCP-stdio%20%26%20HTTP-10b981.svg)](opencam/mcp/server.py)
 
-OpenCAM is a modular open-source CAM system built on proven open-source computational geometry engines:
-- **Open CASCADE Technology (`OCP`)** — STEP AP203/AP214 B-Rep import/export & Automatic Feature Recognition (AFR)
-- **OpenCAMLib (`ocl`)** — 3D surface milling (`PathDropCutter`, `Waterline`)
-- **Clipper2 (`pyclipr`)** — 2D polygon offsetting & pocket clearing
-- **Trimesh & ezdxf** — STL/OBJ/PLY and DXF 2D contour I/O
-- **Three.js + FastAPI** — Interactive 3D Web CAM Studio with material removal simulation & collision detection
-- **Clean-Room Postprocessors** — HAAS SL-30/VF, Fanuc 0i-TF/MF, Siemens Sinumerik 840D sl
+**OpenCAM** is a modular, production-oriented open-source CAM system for **CNC turning, 2.5D/3D milling, and C-axis mill-turn machining**. It combines battle-tested open-source C++ CAD/CAM kernels (**OpenCASCADE**, **OpenCAMLib**, **Clipper2**) with a native **Rust 3D Dexel simulation & collision engine (`opencam-sim`)**, an interactive **Three.js 3D Web/Tauri Studio**, a **25-variant parametric batch pipeline**, clean-room **HAAS / Fanuc / Sinumerik** postprocessors, and a built-in **Model Context Protocol (MCP)** server.
 
-See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) and [NOTICE](NOTICE) for full open-source attribution.
+---
+
+## Architecture
+
+```mermaid
+flowchart TD
+    CAD["CAD / Mesh / 2D Input<br/>STEP (OpenCASCADE OCP) · STL/OBJ (Trimesh) · DXF (ezdxf) · .stcp Inspector"] --> AFR
+    AFR["Automatic Feature Recognition (AFR)<br/>Cylinders · Cones · Grooves · ISO Threads · Hex Flats · Holes"] --> CAM
+    CAM["CAM Toolpath Engine (CLData IR)<br/>Turning · Threading · Drilling · C-Axis Polar · Clipper2 2.5D · OpenCAMLib 3D"] --> SIM
+    CAM --> POST["Clean-Room Postprocessors<br/>HAAS SL-30/VF · Fanuc 0i-TF/MF · Sinumerik 840D sl"]
+    SIM["Rust Native Engine (crates/opencam-sim, PyO3)<br/>Polar-Radial & Z-Dexel 3D Material Removal · Collision Detector · Fast G-Code Verifier"] --> SVC
+    POST --> SVC
+    SVC["Unified OpenCAMService Layer<br/>Stable JSON Contracts (.ocam.json)"] --> CLI["CLI & 25-Variant Batch Pipeline<br/>opencam demo | process | batch"]
+    SVC --> WEB["FastAPI + Three.js 3D Studio<br/>Interactive WebGL & Tauri Desktop"]
+    SVC --> MCP["Built-in MCP Server (opencam-mcp)<br/>stdio & Streamable HTTP (/mcp)"]
+```
+
+---
+
+## Visual Simulation Previews
+
+Generated directly by OpenCAM's Rust `opencam-sim` 3D Dexel engine and headless engineering snapshot renderer:
+
+### Mill-Turn Reference Fitting (M27×1.5, Hex S32, D5 Through-Bore, D18 + 70° Cone, C-Axis Engraving)
+
+| Setup 1: Facing, OD Rough/Finish, Groove, M27×1.5 Thread, Peck Drilling | Setup 2: Tail Turning, Groove, C-Axis Polar Hex S32 & Face Engraving |
+|---|---|
+| ![Fitting Setup 1 Simulation](docs/images/sim_fitting_setup1.png) | ![Fitting Setup 2 Simulation](docs/images/sim_fitting_setup2.png) |
+
+### 3-Axis Milling Benchmark (Clipper2 2.5D Contour/Pocket + OpenCAMLib 3D DropCutter + Rust Z-Dexel)
+
+![3-Axis Pocket Plate Simulation](docs/images/sim_3axis_pocket_plate.png)
+
+---
+
+## Core Capabilities
+
+### 1. CAD Geometry & Automatic Feature Recognition (AFR)
+- **STEP AP203 / AP214** B-Rep import/export and triangulation via **Open CASCADE Technology (`cadquery-ocp`)**.
+- **STL / OBJ / PLY** mesh loading via **Trimesh** and **DXF** 2D contour/engraving stitching via **ezdxf**.
+- **B-Rep AFR**: detects rotational axes, outer/inner turning profiles, shoulders, chamfers/cones, relief grooves, ISO metric thread candidates (`M6`–`M48`), hexagonal wrench flats (with split-face normal deduplication), and axial/bolt-circle holes.
+- **Built-in Parametric STEP Benchmark Generators**: `fitting` (M27×1.5 S32 hydraulic fitting), `shaft` (multi-step shaft), `flange` (6-bolt flange), `pocket_plate` (2.5D/3D milling plate with pocket, island, and 4 corner holes).
+
+### 2. Multi-Process CAM Engine
+| Domain | Operations & Cycles | Underlying OSS Engine |
+|---|---|---|
+| **Turning** | Facing, OD Roughing (explicit step-down & canned `G71`), OD Finishing (`G01`/`G02`/`G03`), ID Boring, Multi-plunge OD Grooving, Constant-chip-area Threading (`G32` & `G76`), Deep Peck Drilling (`G83`/`CYCLE83`) | OpenCASCADE B-Rep + Shapely + Clean-Room Turning Core |
+| **Mill-Turn (C-Axis)** | Polar interpolation (`G112`/`G113`, `G12.1`/`G13.1`, `TRANSMIT`/`TRAFOOF`) hex/polygon milling from round bar, single-stroke Latin/Cyrillic face engraving | Clipper2 (`pyclipr`) + Built-in Stroke Font |
+| **2.5D & 3D Milling** | Outside/Inside 2.5D Contours, Concentric Pocket Clearing, 3D Surface Raster Finishing (`PathDropCutter`), 3D Z-Level `Waterline` | Clipper2 (`pyclipr`) + **OpenCAMLib (`ocl`)** |
+| **Auto-CAM Planner** | One-click conversion of AFR results into multi-setup `.ocam.json` projects with automatic tool & cutting speed/feed selection | OpenCAM Auto-Process Engine |
+
+### 3. Native Rust 3D Simulation & Collision Detection (`crates/opencam-sim`)
+- **`LatheDexelStock`**: Polar-radial 3D Dexel grid (`n_z × n_theta`) tracking outer geometry (including round/hex bar stock, turned steps, grooves, C-axis milled hex flats) and inner bore geometry (including drill point cones). Exports watertight triangle meshes for Three.js.
+- **`MillDexelStock`**: 3-axis Z-Dexel heightmap simulation for flat and ballnose cutters.
+- **Real-Time Collision Detection**: Detects `RAPID_IN_STOCK` (`G00` crashes inside uncut material) and `CHUCK_COLLISION` (tool penetration past jaw safety limits).
+- **Fast Rust G-Code Verifier**: Streaming parser checking syntax, tape delimiters, `M30`, modal polar balance (`G112`/`G113`, `G12.1`/`G13.1`, `TRANSMIT`/`TRAFOOF`), coolant balance (`M08`/`M09`), and axis limits.
+
+### 4. Clean-Room CNC Postprocessors
+- **`haas`**: HAAS SL-30 / ST / VF (`.nc` — `G96/G97`, `G50`, `G32/G76`, `G71`, `G83`, `M154/M155`, `M133/M135`, `G112/G113`).
+- **`fanuc`**: Fanuc 0i-TF / 0i-MF / 21i-TB (`.nc` — 2-block `G71`, 2-block `G76`, micron `G83 Q`, `G12.1/G13.1`, `M28/M29`, `M13/M15`).
+- **`sinumerik`**: Siemens Sinumerik 840D sl (`.mpf` — `DIAMON`, `LIMS=`, `G33`/`CYCLE97`, `CYCLE83`, `SETMS(2)`, `TRANSMIT`/`TRAFOOF`).
+
+### 5. Open Project Format & Interoperability
+- Open, versioned **`.ocam.json`** project schema validated with Pydantic v2.
+- Clean-room read-only **`.stcp` inspector & migrator** (`opencam/compat/stcp_inspector.py`) to inspect container metadata and migrate operations to `.ocam.json`.
+
+---
+
+## Quick Start
+
+### Installation (Python 3.10–3.12 + Rust Native Simulation Engine)
+
+```bash
+git clone https://github.com/ZuyVladislav/OpenCAM.git
+cd OpenCAM
+
+python -m venv .venv
+# Windows: .venv\Scripts\activate
+# Linux/macOS: source .venv/bin/activate
+
+pip install --upgrade pip maturin
+pip install -e ".[full,dev]"
+
+# Build & install the native Rust PyO3 simulation extension (recommended for 50x faster 3D Dexel)
+maturin build --release --features python --manifest-path crates/opencam-sim/Cargo.toml --out dist-wheels
+pip install --force-reinstall dist-wheels/*.whl
+```
+
+> **Note:** OpenCAM runs even without compiling Rust (falling back gracefully to NumPy), while building `crates/opencam-sim` enables full polar-radial C-axis 3D Dexel simulation and sub-millisecond verification.
+
+---
+
+## Usage
+
+### 1. CLI (`opencam`)
+
+```bash
+# Run full reference Mill-Turn M27x1.5 S32 demo (STEP -> AFR -> 2 Setups -> Rust Sim -> G-code -> PNG)
+opencam demo --machine haas_sl30 --post haas --out out/demo
+
+# Inspect any STEP/STL/DXF part (AFR JSON) or .stcp container metadata
+opencam inspect path/to/part.step
+
+# Auto-CAM process an arbitrary STEP/STL model for Fanuc, HAAS, or Sinumerik
+opencam process path/to/part.step --machine fanuc_0itf_turnmill --post fanuc --g71 --g76 --out out/fanuc
+
+# Batch-generate 25 parametric variants with verified G-code, collision checks, PNGs & Markdown report
+opencam batch --count 25 --out out/batch25
+
+# Launch the interactive Three.js 3D Web CAM Studio (+ REST API + Streamable HTTP MCP)
+opencam serve --host 127.0.0.1 --port 8760
+```
+
+### 2. Interactive 3D Web Studio & Tauri Desktop
+
+Start the backend (`opencam serve --port 8760`) and open **`http://127.0.0.1:8760`** in any modern browser:
+- Interactive **Three.js WebGL** viewport with CAD overlay, Rust-computed machined stock mesh, 3-jaw chuck, color-coded toolpaths, animated tool, and live CNC DRO readout.
+- Live postprocessor switching (`HAAS` / `Fanuc` / `Sinumerik`) with instant syntax verification and `.nc`/`.mpf` download.
+- A ready-to-bundle **Tauri 2** desktop configuration is included in [`desktop/src-tauri/tauri.conf.json`](desktop/src-tauri/tauri.conf.json) for packaging OpenCAM Studio as a lightweight native desktop executable.
+
+### 3. Model Context Protocol (MCP) Server (`opencam-mcp`)
+
+OpenCAM ships with a built-in **Model Context Protocol (MCP)** server (`JSON-RPC 2.0`, protocol version `2025-03-26`) exposing the unified `OpenCAMService` layer over both **stdio** and **Streamable HTTP**.
+
+#### Start via `stdio`
+```bash
+opencam-mcp --transport stdio
+```
+
+Example MCP client configuration (`mcp.json`):
+```json
+{
+  "mcpServers": {
+    "opencam": {
+      "command": "opencam-mcp",
+      "args": ["--transport", "stdio"]
+    }
+  }
+}
+```
+
+#### Start via Streamable HTTP
+```bash
+# Standalone MCP HTTP server:
+opencam-mcp --transport http --host 127.0.0.1 --port 8761
+# Endpoint: POST http://127.0.0.1:8761/mcp  |  Health: GET http://127.0.0.1:8761/mcp/health
+
+# Also mounted automatically inside OpenCAM Studio (`opencam serve --port 8760`) at:
+# POST http://127.0.0.1:8760/mcp
+```
+
+#### Available MCP Tools
+| Tool | Description |
+|---|---|
+| `cam_import_step` | Import STEP/STL/DXF geometry and return full B-Rep AFR analysis + `part_id` |
+| `cam_generate_reference_part` | Generate a parametric benchmark STEP (`fitting`, `shaft`, `flange`, `pocket_plate`) |
+| `cam_plan_operations` | Create a multi-setup `.ocam.json` process plan from `part_id` |
+| `cam_generate_toolpath` | Compute CLData toolpaths (turning, grooving, threading, drilling, C-axis, 2.5D/3D) |
+| `cam_simulate` | Run Rust 3D Dexel material removal, collision checks, and optional PNG snapshots |
+| `cam_postprocess` | Output verified G-code (`.nc`/`.mpf`) for `haas`, `fanuc`, or `sinumerik` |
+| `cam_batch_variants` | Execute parametric batch CAM generation with JSON & Markdown reports |
+| `cam_list_machines` / `cam_list_postprocessors` | Query available CNC machine kinematic profiles and postprocessors |
+| `cam_inspect_stcp` | Read-only container metadata inspection for `.stcp` projects |
+
+---
+
+## Development & Testing
+
+```bash
+# Python linter & full test suite
+ruff check opencam tests
+pytest -v
+
+# Rust crate unit tests & Clippy lints
+cargo test --manifest-path crates/opencam-sim/Cargo.toml
+cargo clippy --manifest-path crates/opencam-sim/Cargo.toml --all-targets -- -D warnings
+```
+
+---
+
+## License & Open-Source Attribution
+
+OpenCAM is licensed under the **Apache License 2.0** — see [LICENSE](LICENSE), [NOTICE](NOTICE), and [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) for full details and third-party open-source attributions (Open CASCADE Technology, OpenCAMLib, Clipper2/pyclipr, Trimesh, Shapely, ezdxf, FastAPI, Three.js).

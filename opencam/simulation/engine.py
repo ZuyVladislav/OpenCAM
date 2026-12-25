@@ -452,16 +452,18 @@ def _simulate_mill_3axis(
     w = setup.stock.width / 2.0
     d = setup.stock.depth / 2.0
     h = setup.stock.height
+    z_bot = setup.wcs.origin_z
+    z_top = z_bot + h
 
     if HAS_RUST_SIM:
-        stock: Any = _rust_sim.MillDexelStock(-w, w, -d, d, -h, 0.0, 110, 90)
+        stock: Any = _rust_sim.MillDexelStock(-w, w, -d, d, z_bot, z_top, 110, 90)
         engine_name = "Rust opencam-sim (Mill Z-Dexel 3D)"
     else:
         stock = None
         engine_name = "Python Kinematic Playback"
 
     frames: list[SimulationFrame] = []
-    cur_x, cur_y, cur_z = 0.0, 0.0, 20.0
+    cur_x, cur_y, cur_z = 0.0, 0.0, z_top + 15.0
     cur_feed, cur_rpm = 0.0, 0.0
 
     for op_tp in setup_tp.operations:
