@@ -61,6 +61,26 @@ fn cutter_sdf(pt: Vec3, tip: Vec3, axis: Vec3, radius: f64, flute_len: f64, is_b
     }
 }
 
+/// Exact 2D signed distance to a regular hexagon centered at the origin with given apothem
+/// (half of across-flats width S). Orientation matches `LatheDexelStock`: corners at `k * 60°`,
+/// flats perpendicular to `30° + k * 60°` (i.e. flats at `y = ±apothem`).
+/// Negative inside hexagon, positive outside.
+#[inline]
+fn hex_sdf_2d(x: f64, y: f64, apothem: f64) -> f64 {
+    const KX: f64 = -0.866_025_403_784_438_6; // -sqrt(3)/2
+    const KY: f64 = 0.5;
+    const KZ: f64 = 0.577_350_269_189_625_7; // tan(30 deg)
+    let mut px = x.abs();
+    let mut py = y.abs();
+    let dot = 2.0 * (KX * px + KY * py).min(0.0);
+    px -= dot * KX;
+    py -= dot * KY;
+    px -= px.clamp(-KZ * apothem, KZ * apothem);
+    py -= apothem;
+    let sign = if py < 0.0 { -1.0 } else { 1.0 };
+    (px * px + py * py).sqrt() * sign
+}
+
 /// Volumetric 3D Signed-Distance-Field Voxel In-Process Workpiece (IPW) supporting true 5-axis undercuts.
 #[derive(Debug, Clone)]
 pub struct VoxelIpwStock {
@@ -70,6 +90,8 @@ pub struct VoxelIpwStock {
     pub y_max: f64,
     pub z_min: f64,
     pub z_max: f64,
+    stock_z_min: f64,
+    stock_z_max: f64,
     pub nx: usize,
     pub ny: usize,
     pub nz: usize,
@@ -148,6 +170,8 @@ impl VoxelIpwStock {
             y_max: gy1,
             z_min: gz0,
             z_max: gz1,
+            stock_z_min: z_min,
+            stock_z_max: z_max,
             nx,
             ny,
             nz,
@@ -170,16 +194,45 @@ impl VoxelIpwStock {
         ny: usize,
         nz: usize,
     ) -> Self {
+        Self::new_rotational_bar(z_min, z_max, stock_radius, false, nx, ny, nz)
+    }
+
+    /// Create a hexagonal bar IPW along Z in [z_min..z_max] with inscribed radius `apothem` (= across_flats / 2).
+    pub fn new_hex_bar(
+        z_min: f64,
+        z_max: f64,
+        apothem: f64,
+        nx: usize,
+        ny: usize,
+        nz: usize,
+    ) -> Self {
+        Self::new_rotational_bar(z_min, z_max, apothem, true, nx, ny, nz)
+    }
+
+    fn new_rotational_bar(
+        z_min: f64,
+        z_max: f64,
+        stock_radius: f64,
+        is_hex_bar: bool,
+        nx: usize,
+        ny: usize,
+        nz: usize,
+    ) -> Self {
         let nx = nx.clamp(12, 160);
         let ny = ny.clamp(12, 160);
         let nz = nz.clamp(12, 160);
 
-        let pad_r = stock_radius * 0.12 + 1.5;
+        let outer_extent = if is_hex_bar {
+            stock_radius / (std::f64::consts::FRAC_PI_6.cos())
+        } else {
+            stock_radius
+        };
+        let pad_r = outer_extent * 0.12 + 1.5;
         let pad_z = (z_max - z_min) * 0.08 + 1.5;
-        let gx0 = -stock_radius - pad_r;
-        let gx1 = stock_radius + pad_r;
-        let gy0 = -stock_radius - pad_r;
-        let gy1 = stock_radius + pad_r;
+        let gx0 = -outer_extent - pad_r;
+        let gx1 = outer_extent + pad_r;
+        let gy0 = -outer_extent - pad_r;
+        let gy1 = outer_extent + pad_r;
         let gz0 = z_min - pad_z;
         let gz1 = z_max + pad_z;
 
@@ -199,7 +252,11 @@ impl VoxelIpwStock {
                 let row = (iz * ny + iy) * nx;
                 for ix in 0..nx {
                     let x = gx0 + ix as f64 * dx;
-                    let dr = (x * x + y * y).sqrt() - stock_radius;
+                    let dr = if is_hex_bar {
+                        hex_sdf_2d(x, y, stock_radius)
+                    } else {
+                        (x * x + y * y).sqrt() - stock_radius
+                    };
                     let out = dr.max(0.0).hypot(dz_v.max(0.0));
                     let ins = dr.max(dz_v).min(0.0);
                     sdf[row + ix] = (out + ins) as f32;
@@ -207,7 +264,12 @@ impl VoxelIpwStock {
             }
         }
 
-        let init_vol = std::f64::consts::PI * stock_radius * stock_radius * (z_max - z_min).max(0.0);
+        let len_z = (z_max - z_min).max(0.0);
+        let init_vol = if is_hex_bar {
+            2.0 * 3.0_f64.sqrt() * stock_radius * stock_radius * len_z
+        } else {
+            std::f64::consts::PI * stock_radius * stock_radius * len_z
+        };
         Self {
             x_min: gx0,
             x_max: gx1,
@@ -215,6 +277,8 @@ impl VoxelIpwStock {
             y_max: gy1,
             z_min: gz0,
             z_max: gz1,
+            stock_z_min: z_min,
+            stock_z_max: z_max,
             nx,
             ny,
             nz,
@@ -367,7 +431,343 @@ impl VoxelIpwStock {
         }
     }
 
+    /// Subtract a rotationally symmetric turning (OD, facing, grooving, threading) or ID boring
+    /// linear segment in (r, z) directly from the 3D SDF without gouging behind `z < z_tip`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_turning_segment(
+        &mut self,
+        r0: f64,
+        z0: f64,
+        r1: f64,
+        z1: f64,
+        nose_radius: f64,
+        is_rapid: bool,
+        is_internal: bool,
+        chuck_z_limit: f64,
+        op_id: &str,
+        block_index: usize,
+    ) {
+        let dist = (r1 - r0).hypot(z1 - z0);
+        let steps = ((dist / 0.15).ceil() as usize).clamp(1, 2000);
+        let mut rapid_flagged = false;
+        let mut chuck_flagged = false;
+
+        if is_rapid {
+            for s in 0..=steps {
+                let t = s as f64 / steps as f64;
+                let r = (r0 + t * (r1 - r0)).max(0.0);
+                let z = z0 + t * (z1 - z0);
+                if z < chuck_z_limit - 0.1 && !chuck_flagged {
+                    self.collisions.push(CollisionEvent {
+                        severity: "error".into(),
+                        code: "CHUCK_COLLISION".into(),
+                        operation_id: op_id.into(),
+                        block_index,
+                        x: r * 2.0,
+                        y: 0.0,
+                        z,
+                        message: format!("Tool Z={z:.2} penetrated chuck limit {chuck_z_limit:.2}"),
+                    });
+                    chuck_flagged = true;
+                }
+                if !rapid_flagged && self.sample_sdf([r, 0.0, z]) < -0.5 {
+                    self.collisions.push(CollisionEvent {
+                        severity: "error".into(),
+                        code: "RAPID_IN_STOCK".into(),
+                        operation_id: op_id.into(),
+                        block_index,
+                        x: r * 2.0,
+                        y: 0.0,
+                        z,
+                        message: format!(
+                            "Rapid G00 move inside volumetric IPW at X(diam)={:.2}, Z={:.2}",
+                            r * 2.0,
+                            z
+                        ),
+                    });
+                    rapid_flagged = true;
+                }
+            }
+            return;
+        }
+
+        if z0.min(z1) < chuck_z_limit - 0.1 {
+            self.collisions.push(CollisionEvent {
+                severity: "error".into(),
+                code: "CHUCK_COLLISION".into(),
+                operation_id: op_id.into(),
+                block_index,
+                x: r1.max(0.0) * 2.0,
+                y: 0.0,
+                z: z0.min(z1),
+                message: format!("Tool Z={:.2} penetrated chuck limit {chuck_z_limit:.2}", z0.min(z1)),
+            });
+        }
+
+        let voxel_vol = self.dx * self.dy * self.dz;
+        let is_facing_cut = !is_internal && (z1 - z0).abs() < 0.05 && (r1 - r0).abs() > 0.05;
+
+        if is_facing_cut {
+            // Facing clears material in front of the plane z >= z_cut for r >= min(r0, r1).
+            let z_cut = 0.5 * (z0 + z1);
+            let r_lo = r0.min(r1).max(0.0);
+            let iz0 = (((z_cut - self.z_min) / self.dz).floor() as isize).clamp(0, self.nz as isize - 1) as usize;
+            for iz in iz0..self.nz {
+                let z = self.z_min + iz as f64 * self.dz;
+                let dz_front = z - z_cut;
+                if dz_front < -self.dz {
+                    continue;
+                }
+                for iy in 0..self.ny {
+                    let y = self.y_min + iy as f64 * self.dy;
+                    let row = (iz * self.ny + iy) * self.nx;
+                    for ix in 0..self.nx {
+                        let x = self.x_min + ix as f64 * self.dx;
+                        let r = x.hypot(y);
+                        let cut_val = if r_lo <= 1e-4 {
+                            dz_front as f32
+                        } else {
+                            dz_front.min(r - r_lo) as f32
+                        };
+                        let prev = self.sdf[row + ix];
+                        if cut_val > prev {
+                            if prev < 0.0 && cut_val >= 0.0 {
+                                self.removed_volume_mm3 += voxel_vol;
+                            }
+                            self.sdf[row + ix] = cut_val;
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        let z_seg_lo = z0.min(z1);
+        let z_seg_hi = z0.max(z1);
+        let re = nose_radius.max(0.0);
+
+        if !is_internal {
+            // Precompute minimum allowed outer radius r_eff(z) along the segment envelope.
+            // Tip (r_t, z_t) never cuts behind z < z_seg_lo; nose-radius arc applies on [z_t, z_t + re].
+            let z_hi_eff = (z_seg_hi + re).min(self.z_max);
+            let iz0 = (((z_seg_lo - self.z_min) / self.dz).floor() as isize).clamp(0, self.nz as isize - 1) as usize;
+            let iz1 = (((z_hi_eff - self.z_min) / self.dz).ceil() as isize).clamp(0, self.nz as isize - 1) as usize;
+            let mut r_limit = vec![f64::INFINITY; iz1.saturating_sub(iz0) + 1];
+
+            for s in 0..=steps {
+                let t = s as f64 / steps as f64;
+                let r_t = (r0 + t * (r1 - r0)).max(0.0);
+                let z_t = z0 + t * (z1 - z0);
+                let j0 = (((z_t - self.z_min) / self.dz).ceil() as isize).clamp(iz0 as isize, iz1 as isize) as usize;
+                let j1 = (((z_t + re - self.z_min) / self.dz).floor() as isize).clamp(iz0 as isize, iz1 as isize) as usize;
+                // Ensure the tip slice itself always records r_t if inside [iz0, iz1]
+                let j_tip = (((z_t - self.z_min) / self.dz).round() as isize).clamp(iz0 as isize, iz1 as isize) as usize;
+                let z_tip_slice = self.z_min + j_tip as f64 * self.dz;
+                if z_tip_slice >= z_seg_lo - 1e-6 && r_t < r_limit[j_tip - iz0] {
+                    r_limit[j_tip - iz0] = r_t;
+                }
+                for jz in j0..=j1 {
+                    let z_s = self.z_min + jz as f64 * self.dz;
+                    if z_s < z_t - 1e-6 {
+                        continue;
+                    }
+                    let r_eff = if re <= 1e-4 {
+                        r_t
+                    } else {
+                        let dz_c = (z_t + re) - z_s;
+                        let under = (re * re - dz_c * dz_c).max(0.0);
+                        (r_t + re - under.sqrt()).max(r_t)
+                    };
+                    if r_eff < r_limit[jz - iz0] {
+                        r_limit[jz - iz0] = r_eff;
+                    }
+                }
+            }
+
+            for iz in iz0..=iz1 {
+                let r_lim = r_limit[iz - iz0];
+                if !r_lim.is_finite() {
+                    continue;
+                }
+                let z = self.z_min + iz as f64 * self.dz;
+                if z < z_seg_lo - 1e-6 {
+                    continue;
+                }
+                let dz_lo = z - z_seg_lo;
+                let dz_hi = z_hi_eff - z;
+                let z_bound = dz_lo.min(dz_hi);
+                for iy in 0..self.ny {
+                    let y = self.y_min + iy as f64 * self.dy;
+                    let row = (iz * self.ny + iy) * self.nx;
+                    for ix in 0..self.nx {
+                        let x = self.x_min + ix as f64 * self.dx;
+                        let r = x.hypot(y);
+                        let cut_val = (r - r_lim).min(z_bound) as f32;
+                        let prev = self.sdf[row + ix];
+                        if cut_val > prev {
+                            if prev < 0.0 && cut_val >= 0.0 {
+                                self.removed_volume_mm3 += voxel_vol;
+                            }
+                            self.sdf[row + ix] = cut_val;
+                        }
+                    }
+                }
+            }
+        } else {
+            // Internal boring: removes solid stock with r <= r_cut(z) within [z_seg_lo, z_seg_hi].
+            let iz0 = (((z_seg_lo - self.z_min) / self.dz).floor() as isize).clamp(0, self.nz as isize - 1) as usize;
+            let iz1 = (((z_seg_hi - self.z_min) / self.dz).ceil() as isize).clamp(0, self.nz as isize - 1) as usize;
+            let mut r_bore = vec![0.0_f64; iz1.saturating_sub(iz0) + 1];
+
+            for s in 0..=steps {
+                let t = s as f64 / steps as f64;
+                let r_t = (r0 + t * (r1 - r0)).max(0.0);
+                let z_t = z0 + t * (z1 - z0);
+                let jz = (((z_t - self.z_min) / self.dz).round() as isize).clamp(iz0 as isize, iz1 as isize) as usize;
+                if r_t > r_bore[jz - iz0] {
+                    r_bore[jz - iz0] = r_t;
+                }
+            }
+
+            for iz in iz0..=iz1 {
+                let r_cut = r_bore[iz - iz0];
+                if r_cut <= 1e-6 {
+                    continue;
+                }
+                let z = self.z_min + iz as f64 * self.dz;
+                let z_bound = (z - z_seg_lo).min(z_seg_hi - z);
+                for iy in 0..self.ny {
+                    let y = self.y_min + iy as f64 * self.dy;
+                    let row = (iz * self.ny + iy) * self.nx;
+                    for ix in 0..self.nx {
+                        let x = self.x_min + ix as f64 * self.dx;
+                        let r = x.hypot(y);
+                        if r > r_cut + self.dx * 2.0 {
+                            continue;
+                        }
+                        let cut_val = (r_cut - r).min(z_bound) as f32;
+                        let prev = self.sdf[row + ix];
+                        if cut_val > prev {
+                            if prev < 0.0 && cut_val >= 0.0 {
+                                self.removed_volume_mm3 += voxel_vol;
+                            }
+                            self.sdf[row + ix] = cut_val;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Subtract an axial twist drill hole with conical point angle `tip_angle_deg` from `z_start` to `z_bottom`.
+    pub fn apply_drill(
+        &mut self,
+        z_start: f64,
+        z_bottom: f64,
+        drill_radius: f64,
+        tip_angle_deg: f64,
+    ) {
+        if drill_radius <= 1e-6 {
+            return;
+        }
+        let z_hi = z_start.max(z_bottom);
+        let z_lo = z_start.min(z_bottom);
+        let half_rad = (tip_angle_deg.clamp(20.0, 178.0) * 0.5).to_radians();
+        let sin_h = half_rad.sin().max(0.05);
+        let cos_h = half_rad.cos();
+        let tip_h = drill_radius / (sin_h / cos_h.max(1e-6)).max(0.05);
+
+        let pad = drill_radius + self.dx.max(self.dy) * 1.5;
+        let ix0 = (((-pad - self.x_min) / self.dx).floor() as isize).clamp(0, self.nx as isize - 1) as usize;
+        let ix1 = (((pad - self.x_min) / self.dx).ceil() as isize).clamp(0, self.nx as isize - 1) as usize;
+        let iy0 = (((-pad - self.y_min) / self.dy).floor() as isize).clamp(0, self.ny as isize - 1) as usize;
+        let iy1 = (((pad - self.y_min) / self.dy).ceil() as isize).clamp(0, self.ny as isize - 1) as usize;
+        let iz0 = (((z_lo - self.dz - self.z_min) / self.dz).floor() as isize).clamp(0, self.nz as isize - 1) as usize;
+        let iz1 = (((z_hi + self.dz - self.z_min) / self.dz).ceil() as isize).clamp(0, self.nz as isize - 1) as usize;
+        let voxel_vol = self.dx * self.dy * self.dz;
+
+        for iz in iz0..=iz1 {
+            let z = self.z_min + iz as f64 * self.dz;
+            let dz_lo = z - z_lo;
+            let dz_hi = z_hi - z;
+            if dz_lo < -self.dz || dz_hi < -self.dz {
+                continue;
+            }
+            for iy in iy0..=iy1 {
+                let y = self.y_min + iy as f64 * self.dy;
+                let row = (iz * self.ny + iy) * self.nx;
+                for ix in ix0..=ix1 {
+                    let x = self.x_min + ix as f64 * self.dx;
+                    let r = x.hypot(y);
+                    // Exact signed distance to drill cavity (positive inside removed hole, negative in stock)
+                    let cut_val = if dz_lo < 0.0 {
+                        -r.hypot(-dz_lo)
+                    } else if dz_lo < tip_h {
+                        (dz_lo * sin_h - r * cos_h).min(dz_hi)
+                    } else {
+                        (drill_radius - r).min(dz_hi)
+                    } as f32;
+                    let prev = self.sdf[row + ix];
+                    if cut_val > prev {
+                        if prev < 0.0 && cut_val >= 0.0 {
+                            self.removed_volume_mm3 += voxel_vol;
+                        }
+                        self.sdf[row + ix] = cut_val;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Apply a C-axis polar/live-tooling milling or face-engraving segment in Cartesian `(x, y, z)`.
+    /// The cutter axis points along `+Z`, clearing material axially above `z` within `tool_radius`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_polar_mill_segment(
+        &mut self,
+        x0: f64,
+        y0: f64,
+        z0: f64,
+        x1: f64,
+        y1: f64,
+        z1: f64,
+        tool_radius: f64,
+        is_rapid: bool,
+        chuck_z_limit: f64,
+        op_id: &str,
+        block_index: usize,
+    ) {
+        if z0.min(z1) < chuck_z_limit - 0.1 {
+            self.collisions.push(CollisionEvent {
+                severity: "error".into(),
+                code: "CHUCK_COLLISION".into(),
+                operation_id: op_id.into(),
+                block_index,
+                x: x1,
+                y: y1,
+                z: z0.min(z1),
+                message: format!("Live mill Z={:.2} exceeded chuck limit {chuck_z_limit:.2}", z0.min(z1)),
+            });
+            return;
+        }
+        let flute_len = (self.z_max - z0.min(z1)).max(tool_radius * 2.0 + 4.0);
+        self.apply_5axis_sweep(
+            ToolSweep5Axis {
+                p0: [x0, y0, z0],
+                axis0: [0.0, 0.0, 1.0],
+                p1: [x1, y1, z1],
+                axis1: [0.0, 0.0, 1.0],
+                tool_radius: tool_radius.max(0.1),
+                flute_length: flute_len,
+                is_ball: false,
+                is_rapid,
+            },
+            op_id,
+            block_index,
+        );
+    }
+
     /// Flip the volumetric IPW 180 degrees around the Y-axis for Setup 2 IPW carry-over.
+    /// Mirrors in-place across the grid center (legacy mode).
     pub fn flip_for_setup2(&mut self) {
         let mut flipped = vec![1.0_f32; self.sdf.len()];
         for iz in 0..self.nz {
@@ -380,6 +780,41 @@ impl VoxelIpwStock {
             }
         }
         self.sdf = flipped;
+        self.collisions.clear();
+    }
+
+    /// Flip the volumetric IPW 180 degrees around the Y-axis aligned to `part_z_length`:
+    /// maps Setup 1 `(x, y, z)` to Setup 2 `(−x, y, −part_z_length − z)`, preserving all machined
+    /// OD features, grooves, threads, hex flats, and bores/through-holes.
+    pub fn flip_for_setup2_with_length(&mut self, part_z_length: f64) {
+        let src = self.clone();
+        let mut flipped = vec![1.0_f32; self.sdf.len()];
+        for iz in 0..self.nz {
+            let z_new = self.z_min + iz as f64 * self.dz;
+            let z_old = -part_z_length - z_new;
+            // In Setup 2 face allowance zone (0 < z_new <= stock_z_max), extrapolate Setup 1's back end
+            // (preserving raw OD stock and any drilled through-bore); keep air padding outside stock.
+            let sample_z = if z_new > 0.0 && z_new <= self.stock_z_max {
+                z_old.max(src.stock_z_min + 0.5 * src.dz)
+            } else {
+                z_old
+            };
+            for iy in 0..self.ny {
+                let y_new = self.y_min + iy as f64 * self.dy;
+                let row = (iz * self.ny + iy) * self.nx;
+                for ix in 0..self.nx {
+                    let x_new = self.x_min + ix as f64 * self.dx;
+                    let mut val = src.sample_sdf([-x_new, y_new, sample_z]);
+                    if z_new > self.stock_z_max {
+                        // Outside Setup 2 front face allowance -> positive distance (air)
+                        val = val.max(z_new - self.stock_z_max);
+                    }
+                    flipped[row + ix] = val as f32;
+                }
+            }
+        }
+        self.sdf = flipped;
+        self.collisions.clear();
     }
 
     pub fn current_volume_mm3(&self) -> f64 {

@@ -168,6 +168,16 @@ mod py_bindings {
             self.inner.radial_profile()
         }
 
+        fn flip_for_setup2(&mut self, part_z_length: f64) {
+            self.inner.flip_for_setup2(part_z_length);
+        }
+
+        fn clone_stock(&self) -> Self {
+            Self {
+                inner: self.inner.clone(),
+            }
+        }
+
         fn collisions_json(&self) -> String {
             serde_json::to_string(&self.inner.collisions).unwrap_or_else(|_| "[]".into())
         }
@@ -278,7 +288,7 @@ mod py_bindings {
         }
 
         #[staticmethod]
-        #[pyo3(signature = (z_min, z_max, stock_radius, nx=56, ny=56, nz=72))]
+        #[pyo3(signature = (z_min, z_max, stock_radius, nx=56, ny=56, nz=72, is_hex_bar=false))]
         fn new_cylinder(
             z_min: f64,
             z_max: f64,
@@ -286,10 +296,95 @@ mod py_bindings {
             nx: usize,
             ny: usize,
             nz: usize,
+            is_hex_bar: bool,
         ) -> Self {
             Self {
-                inner: VoxelIpwStock::new_cylinder(z_min, z_max, stock_radius, nx, ny, nz),
+                inner: if is_hex_bar {
+                    VoxelIpwStock::new_hex_bar(z_min, z_max, stock_radius, nx, ny, nz)
+                } else {
+                    VoxelIpwStock::new_cylinder(z_min, z_max, stock_radius, nx, ny, nz)
+                },
             }
+        }
+
+        #[staticmethod]
+        #[pyo3(signature = (z_min, z_max, apothem, nx=56, ny=56, nz=72))]
+        fn new_hex_bar(
+            z_min: f64,
+            z_max: f64,
+            apothem: f64,
+            nx: usize,
+            ny: usize,
+            nz: usize,
+        ) -> Self {
+            Self {
+                inner: VoxelIpwStock::new_hex_bar(z_min, z_max, apothem, nx, ny, nz),
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        #[pyo3(signature = (r0, z0, r1, z1, nose_radius=0.4, is_rapid=false, is_internal=false, chuck_z_limit=-55.0, op_id="", block_index=0))]
+        fn apply_turning_segment(
+            &mut self,
+            r0: f64,
+            z0: f64,
+            r1: f64,
+            z1: f64,
+            nose_radius: f64,
+            is_rapid: bool,
+            is_internal: bool,
+            chuck_z_limit: f64,
+            op_id: &str,
+            block_index: usize,
+        ) {
+            self.inner.apply_turning_segment(
+                r0,
+                z0,
+                r1,
+                z1,
+                nose_radius,
+                is_rapid,
+                is_internal,
+                chuck_z_limit,
+                op_id,
+                block_index,
+            );
+        }
+
+        #[pyo3(signature = (z_start, z_bottom, drill_radius, tip_angle_deg=118.0))]
+        fn apply_drill(&mut self, z_start: f64, z_bottom: f64, drill_radius: f64, tip_angle_deg: f64) {
+            self.inner.apply_drill(z_start, z_bottom, drill_radius, tip_angle_deg);
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        #[pyo3(signature = (x0, y0, z0, x1, y1, z1, tool_radius, is_rapid=false, chuck_z_limit=-55.0, op_id="", block_index=0))]
+        fn apply_polar_mill_segment(
+            &mut self,
+            x0: f64,
+            y0: f64,
+            z0: f64,
+            x1: f64,
+            y1: f64,
+            z1: f64,
+            tool_radius: f64,
+            is_rapid: bool,
+            chuck_z_limit: f64,
+            op_id: &str,
+            block_index: usize,
+        ) {
+            self.inner.apply_polar_mill_segment(
+                x0,
+                y0,
+                z0,
+                x1,
+                y1,
+                z1,
+                tool_radius,
+                is_rapid,
+                chuck_z_limit,
+                op_id,
+                block_index,
+            );
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -323,8 +418,18 @@ mod py_bindings {
             );
         }
 
-        fn flip_for_setup2(&mut self) {
-            self.inner.flip_for_setup2();
+        #[pyo3(signature = (part_z_length=None))]
+        fn flip_for_setup2(&mut self, part_z_length: Option<f64>) {
+            match part_z_length {
+                Some(len) => self.inner.flip_for_setup2_with_length(len),
+                None => self.inner.flip_for_setup2(),
+            }
+        }
+
+        fn clone_stock(&self) -> Self {
+            Self {
+                inner: self.inner.clone(),
+            }
         }
 
         fn initial_volume_mm3(&self) -> f64 {
@@ -534,5 +639,88 @@ mod tests {
         // AABB check
         assert!(!bvh.check_aabb_collision([40.0, 40.0, 40.0], [60.0, 60.0, 60.0]));
         assert!(bvh.check_aabb_collision([-5.0, -5.0, 20.0], [5.0, 5.0, 35.0]));
+    }
+
+    #[test]
+    fn test_lathe_dexel_flip_for_setup2_preserves_cuts_and_bore() {
+        let mut stock = LatheDexelStock::new(-60.0, 1.0, 20.0, 0.0, false, 244, 72);
+        // Setup 1: face to Z=0, turn OD R=13.5 on [0..-19], drill D5 through & D18 blind to -19
+        stock.apply_turning_segment(22.0, 0.0, 0.0, 0.0, 0.4, false, false, -55.0, "face", 0);
+        stock.apply_turning_segment(13.5, 0.0, 13.5, -19.0, 0.4, false, false, -55.0, "od", 1);
+        stock.apply_drill(1.0, -63.0, 2.5, 118.0);
+        stock.apply_drill(1.0, -19.0, 9.0, 118.0);
+
+        // Facing must NOT wipe Z=0 to radius 0
+        let prof_u1 = stock.radial_profile();
+        let at_z0 = prof_u1
+            .iter()
+            .min_by(|a, b| a.0.abs().partial_cmp(&b.0.abs()).unwrap())
+            .unwrap();
+        assert!(at_z0.1 > 12.0, "Z=0 outer radius collapsed: {at_z0:?}");
+
+        // Mesh must contain no zero-area degenerate inner bore triangles
+        let mesh = stock.to_mesh_arrays();
+        assert!(mesh.indices.len() > 10_000);
+
+        // Flip for Setup 2 (part_z_length = 60.0): Setup 1 Z=0 -> Z=-60, Z=-60 -> Z=0
+        stock.flip_for_setup2(60.0);
+        let prof_u2 = stock.radial_profile();
+        let near_u2_back = prof_u2
+            .iter()
+            .find(|(z, _, _)| (*z - (-55.0)).abs() < 0.5)
+            .unwrap();
+        let near_u2_front = prof_u2
+            .iter()
+            .find(|(z, _, _)| (*z - (-5.0)).abs() < 0.5)
+            .unwrap();
+        assert!(near_u2_back.1 < 14.0 && near_u2_back.1 > 13.0, "OD R=13.5 not carried to Z=-55: {near_u2_back:?}");
+        assert!(near_u2_back.2 > 8.5, "D18 counterbore not carried to Z=-55: {near_u2_back:?}");
+        assert!(near_u2_front.1 > 19.5, "Unmachined tail end should remain R=20: {near_u2_front:?}");
+        assert!((near_u2_front.2 - 2.5).abs() < 0.15, "D5 through-hole not carried to Z=-5: {near_u2_front:?}");
+    }
+
+    #[test]
+    fn test_voxel_ipw_turning_drilling_polar_hex_and_flip() {
+        // 1. Hex bar SDF matches apothem=16.0 (flats at y=±16, corners at x=±18.475)
+        let hex_ipw = VoxelIpwStock::new_hex_bar(-60.0, 1.0, 16.0, 48, 48, 56);
+        assert!(hex_ipw.sample_sdf([0.0, 15.0, -35.0]) < 0.0);
+        assert!(hex_ipw.sample_sdf([0.0, 17.5, -35.0]) > 0.0);
+        assert!(hex_ipw.sample_sdf([17.5, 0.0, -35.0]) < 0.0);
+
+        // 2. Cylindrical turning, facing, ID boring, axial drilling, C-axis flat & Setup 2 flip
+        let mut ipw = VoxelIpwStock::new_cylinder(-60.0, 1.0, 20.0, 52, 52, 68);
+        // Facing at Z=0 must not gouge Z=-2
+        ipw.apply_turning_segment(22.0, 0.0, 0.0, 0.0, 0.8, false, false, -55.0, "face", 0);
+        assert!(ipw.sample_sdf([15.0, 0.0, -2.0]) < -0.5);
+        assert!(ipw.sample_sdf([15.0, 0.0, 0.8]) > 0.2);
+
+        // External OD turn R=13.5 from Z=0 to Z=-19 must NOT gouge behind Z=-19
+        ipw.apply_turning_segment(13.5, 0.0, 13.5, -19.0, 0.4, false, false, -55.0, "od", 1);
+        assert!(ipw.sample_sdf([16.0, 0.0, -10.0]) > 0.5, "OD cut region should be air");
+        assert!(ipw.sample_sdf([11.0, 0.0, -10.0]) < -0.5, "Core below R=13.5 must remain solid");
+        assert!(ipw.sample_sdf([16.0, 0.0, -23.0]) < -0.5, "Behind Z=-19 must remain solid");
+
+        // Internal boring R=9.0 from Z=0 to Z=-14
+        ipw.apply_turning_segment(9.0, 0.0, 9.0, -14.0, 0.2, false, true, -55.0, "bore", 2);
+        assert!(ipw.sample_sdf([6.0, 0.0, -8.0]) > 0.5, "Bored cavity should be air");
+        assert!(ipw.sample_sdf([11.5, 0.0, -8.0]) < -0.5, "Wall between R=9 and R=13.5 must remain solid");
+
+        // Axial through-drilling D5 (R=2.5) down to -63
+        ipw.apply_drill(1.0, -63.0, 2.5, 118.0);
+        assert!(ipw.sample_sdf([0.0, 0.0, -45.0]) > 0.5, "Through-hole center must be air");
+        assert!(ipw.sample_sdf([8.0, 0.0, -45.0]) < -0.5, "Surrounding material must stay solid");
+
+        // C-axis polar mill flat on +X side at Z=-32..-41 (cuts x > 16)
+        ipw.apply_polar_mill_segment(21.0, -20.0, -41.0, 21.0, 20.0, -41.0, 5.0, false, -55.0, "hex", 4);
+        assert!(ipw.sample_sdf([18.0, 0.0, -35.0]) > 0.5, "Hex flat should remove X=18");
+        assert!(ipw.sample_sdf([13.0, 0.0, -35.0]) < -0.5, "Inside flat should remain solid");
+        assert!(ipw.collisions.is_empty(), "Expected 0 collisions: {:?}", ipw.collisions);
+
+        // Flip for Setup 2 (part_z_length = 60.0)
+        ipw.flip_for_setup2_with_length(60.0);
+        assert!(ipw.sample_sdf([16.0, 0.0, -50.0]) > 0.5, "Flipped OD cut should now be at Z=-50");
+        assert!(ipw.sample_sdf([0.0, 0.0, -10.0]) > 0.5, "Flipped through-bore should be at Z=-10");
+        assert!(ipw.sample_sdf([6.0, 0.0, -52.0]) > 0.5, "Flipped ID bore should be at Z=-52");
+        assert!(ipw.sample_sdf([11.5, 0.0, -52.0]) < -0.5, "Flipped wall between R=9 and R=13.5 stays solid");
     }
 }

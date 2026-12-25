@@ -123,6 +123,11 @@ impl LatheDexelStock {
         op_id: &str,
         block_index: usize,
     ) {
+        // Skip purely axial retract off the centerline after facing (e.g. X<=0 retreating toward +Z)
+        // so the machined front face ring at z0 is never collapsed to zero radius.
+        if !is_rapid && !is_internal && r0 <= 1e-4 && r1 <= 1e-4 && z1 > z0 + 1e-4 {
+            return;
+        }
         let dist = ((r1 - r0).powi(2) + (z1 - z0).powi(2)).sqrt();
         let steps = ((dist / 0.15).ceil() as usize).clamp(1, 4000);
         let dz = self.dz();
@@ -184,11 +189,33 @@ impl LatheDexelStock {
                 // Never gouge behind the tip into z_slice < z; apply circular nose-radius arc only on z_slice >= z.
                 if !is_internal {
                     let re = nose_radius.max(0.0);
+                    let is_facing_cut = (z1 - z0).abs() < 0.05 && (r1 - r0).abs() > 0.05;
+                    if is_facing_cut {
+                        // Facing sweeps radially at z_cut and clears all front allowance z_slice > z_cut
+                        // without wiping the machined face slice itself (z_slice <= z_cut).
+                        let z_cut_lo = z + 1e-3;
+                        for jzu in iz..self.n_z {
+                            let z_slice = self.z_min + (jzu as f64) * dz;
+                            if z_slice < z_cut_lo {
+                                continue;
+                            }
+                            let b = jzu * self.n_theta;
+                            for it in 0..self.n_theta {
+                                let old_r = self.outer_r[b + it];
+                                if r < old_r {
+                                    let new_r = r.max(self.inner_r[jzu]);
+                                    self.removed_volume_mm3 +=
+                                        0.5 * (old_r * old_r - new_r * new_r) * dtheta * dz;
+                                    self.outer_r[b + it] = new_r;
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     let z_cut_lo = z - 0.5 * dz;
                     let z_cut_hi = z + re.max(0.5 * dz);
                     let span_hi = ((z_cut_hi - z) / dz).ceil() as isize;
                     let iz_i = iz as isize;
-                    let is_facing_cut = (z1 - z0).abs() < 0.05 && (r1 - r0).abs() > 0.05;
                     for d_iz in 0..=span_hi {
                         let jz = iz_i + d_iz;
                         if jz < 0 || jz >= self.n_z as isize {
@@ -199,7 +226,7 @@ impl LatheDexelStock {
                         if z_slice < z_cut_lo || z_slice > z_cut_hi {
                             continue;
                         }
-                        let r_eff = if re <= 1e-4 || is_facing_cut || d_iz == 0 {
+                        let r_eff = if re <= 1e-4 || d_iz == 0 {
                             r
                         } else {
                             // Arc center at (r + re, z + re): lower tangent curve along [z, z + re]
@@ -350,6 +377,51 @@ impl LatheDexelStock {
                 }
             }
         }
+    }
+
+    /// Flip the polar Dexel workpiece 180 degrees around the Y-axis for Setup 2 IPW carry-over.
+    /// Maps Setup 1 coordinates `(x, y, z)` to Setup 2 `(−x, y, −part_z_length − z)`, preserving
+    /// already machined OD shoulders, grooves, threads, hex flats, and axial bores/through-holes.
+    pub fn flip_for_setup2(&mut self, part_z_length: f64) {
+        let nz = self.n_z;
+        let nt = self.n_theta;
+        let dz = self.dz();
+        let old_outer = self.outer_r.clone();
+        let old_inner = self.inner_r.clone();
+        let mut new_outer = vec![0.0_f64; nz * nt];
+        let mut new_inner = vec![0.0_f64; nz];
+
+        for iz in 0..nz {
+            let z_new = self.z_min + (iz as f64) * dz;
+            let z_old = (-part_z_length - z_new).clamp(self.z_min, self.z_max);
+            let fz = ((z_old - self.z_min) / dz).clamp(0.0, (nz - 1) as f64);
+            let iz0 = fz.floor() as usize;
+            let iz1 = (iz0 + 1).min(nz - 1);
+            let tz = fz - iz0 as f64;
+
+            new_inner[iz] = old_inner[iz0] * (1.0 - tz) + old_inner[iz1] * tz;
+
+            for it in 0..nt {
+                let theta_new = 2.0 * PI * (it as f64) / (nt as f64);
+                let theta_old = (PI - theta_new).rem_euclid(2.0 * PI);
+                let ft = theta_old * (nt as f64) / (2.0 * PI);
+                let it0 = (ft.floor() as usize) % nt;
+                let it1 = (it0 + 1) % nt;
+                let tt = ft - ft.floor();
+
+                let r00 = old_outer[iz0 * nt + it0];
+                let r01 = old_outer[iz0 * nt + it1];
+                let r10 = old_outer[iz1 * nt + it0];
+                let r11 = old_outer[iz1 * nt + it1];
+                let r0 = r00 * (1.0 - tt) + r01 * tt;
+                let r1 = r10 * (1.0 - tt) + r11 * tt;
+                new_outer[iz * nt + it] = r0 * (1.0 - tz) + r1 * tz;
+            }
+        }
+
+        self.outer_r = new_outer;
+        self.inner_r = new_inner;
+        self.collisions.clear();
     }
 
     /// Check 3D tool-holder clearance against unmachined stock shoulders and chuck jaws.
@@ -505,19 +577,29 @@ impl LatheDexelStock {
             }
         }
 
-        // Inner quads (inward facing normals)
+        // Inner quads (inward facing normals), skipping collapsed zero-radius tubes
         for iz in 0..(nz - 1) {
+            if self.inner_r[iz] <= 1e-6 && self.inner_r[iz + 1] <= 1e-6 {
+                continue;
+            }
             for it in 0..nt {
                 let it_next = (it + 1) % nt;
                 let a = inner_base_v + (iz * nt + it) as u32;
                 let b = inner_base_v + (iz * nt + it_next) as u32;
                 let c = inner_base_v + ((iz + 1) * nt + it_next) as u32;
                 let d = inner_base_v + ((iz + 1) * nt + it) as u32;
-                indices.extend_from_slice(&[a, c, b, a, d, c]);
+                if self.inner_r[iz] > 1e-6 {
+                    indices.extend_from_slice(&[a, c, b]);
+                }
+                if self.inner_r[iz + 1] > 1e-6 {
+                    indices.extend_from_slice(&[a, d, c]);
+                }
             }
         }
 
         // 3. End caps at iz = 0 (back face) and iz = nz - 1 (front face)
+        let back_open = self.inner_r[0] > 1e-6;
+        let front_open = self.inner_r[nz - 1] > 1e-6;
         for it in 0..nt {
             let it_next = (it + 1) % nt;
             // Back cap (iz = 0)
@@ -525,7 +607,11 @@ impl LatheDexelStock {
             let o1 = it_next as u32;
             let i0 = inner_base_v + it as u32;
             let i1 = inner_base_v + it_next as u32;
-            indices.extend_from_slice(&[o0, i0, i1, o0, i1, o1]);
+            if back_open {
+                indices.extend_from_slice(&[o0, i0, i1, o0, i1, o1]);
+            } else {
+                indices.extend_from_slice(&[o0, i1, o1]);
+            }
 
             // Front cap (iz = nz - 1)
             let last = ((nz - 1) * nt) as u32;
@@ -533,7 +619,11 @@ impl LatheDexelStock {
             let fo1 = last + it_next as u32;
             let fi0 = inner_base_v + last + it as u32;
             let fi1 = inner_base_v + last + it_next as u32;
-            indices.extend_from_slice(&[fo0, fo1, fi1, fo0, fi1, fi0]);
+            if front_open {
+                indices.extend_from_slice(&[fo0, fo1, fi1, fo0, fi1, fi0]);
+            } else {
+                indices.extend_from_slice(&[fo0, fo1, fi1]);
+            }
         }
 
         MeshData { vertices, indices }

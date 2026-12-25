@@ -787,11 +787,25 @@ class OpenCAMService:
 
         summaries: list[SimulateSetupSummary] = []
         all_free = True
+        prev_ipw: Optional[Any] = None
+        prev_flipped: Optional[bool] = None
 
         for setup in sess.project.setups:
             if setup_id and setup.id != setup_id:
+                if setup.id in sess.simulations:
+                    prev_ipw = sess.simulations[setup.id].carried_ipw
+                    prev_flipped = setup.wcs.flipped
                 continue
             stp = sess.toolpaths[setup.id]
+            use_prev = (
+                prev_ipw
+                if (
+                    prev_ipw is not None
+                    and machine.kind not in {MachineKind.MILL_3AXIS, MachineKind.MILL_5AXIS}
+                    and prev_flipped != setup.wcs.flipped
+                )
+                else None
+            )
             sim = simulate_setup(
                 setup,
                 stp,
@@ -799,8 +813,11 @@ class OpenCAMService:
                 machine,
                 include_mesh=include_mesh,
                 part_mesh=part_mesh_tuple,
+                initial_ipw=use_prev,
             )
             sess.simulations[setup.id] = sim
+            prev_ipw = sim.carried_ipw
+            prev_flipped = setup.wcs.flipped
             if not sim.collision_free:
                 all_free = False
 
@@ -835,7 +852,8 @@ class OpenCAMService:
     def get_simulation_payload(self, project_id: str, setup_id: str) -> SimulationResult:
         sess = self._projects[project_id]
         if setup_id not in sess.simulations:
-            self.simulate(project_id, setup_id=setup_id, include_mesh=True)
+            # Simulate all setups in order so Setup 2 receives real IPW carry-over from Setup 1.
+            self.simulate(project_id, include_mesh=True)
         sim = sess.simulations[setup_id]
         # Bind each simulation frame to its 1-based G-code line for synchronous G-code <-> 3D playback
         post_key = sess.project.postprocessor
@@ -860,15 +878,24 @@ class OpenCAMService:
         sess = self._projects[project_id]
         if not sess.toolpaths:
             self.generate_toolpath(project_id)
-        setup = next((s for s in sess.project.setups if s.id == setup_id), None)
-        if setup is None:
+        setup_idx = next((i for i, s in enumerate(sess.project.setups) if s.id == setup_id), -1)
+        if setup_idx < 0:
             raise KeyError(f"Setup '{setup_id}' not found")
+        setup = sess.project.setups[setup_idx]
         machine = self._resolve_machine(sess.project.machine_key)
         part_mesh_tuple: Optional[tuple[list[float], list[int]]] = None
         if sess.part_id and sess.part_id in self._parts:
             mp = self.get_part_mesh_payload(sess.part_id)
             if mp["vertices"] and mp["indices"]:
                 part_mesh_tuple = (mp["vertices"], mp["indices"])
+        initial_ipw: Optional[Any] = None
+        if setup_idx > 0 and machine.kind not in {MachineKind.MILL_3AXIS, MachineKind.MILL_5AXIS}:
+            prev_setup = sess.project.setups[setup_idx - 1]
+            if prev_setup.id not in sess.simulations:
+                self.simulate(project_id, include_mesh=True)
+            prev_sim = sess.simulations.get(prev_setup.id)
+            if prev_sim is not None and prev_setup.wcs.flipped != setup.wcs.flipped:
+                initial_ipw = prev_sim.carried_ipw
         sim = simulate_setup(
             setup,
             sess.toolpaths[setup.id],
@@ -877,6 +904,7 @@ class OpenCAMService:
             include_mesh=True,
             part_mesh=part_mesh_tuple,
             deviation_tolerance_mm=tolerance_mm,
+            initial_ipw=initial_ipw,
         )
         sess.simulations[setup.id] = sim
         return {
