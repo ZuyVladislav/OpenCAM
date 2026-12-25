@@ -1023,12 +1023,14 @@ def generate_curved_engraving_toolpath(
             if setup.stock.kind.value == "box"
             else setup.stock.diameter / 2.0
         )
-        safe_env_r = max(max_surf_r, stock_corner_r) + max(clearance, 6.0)
-        z_top_safe = max(z_start, z_end, setup.wcs.origin_z + setup.stock.height) + 12.0
+        tool_r_pad = max(tool.diameter / 2.0, 1.0)
+        safe_env_r = max(max_surf_r, stock_corner_r) + max(clearance, 6.0) + tool_r_pad
+        z_top_safe = max(z_start, z_end, setup.wcs.origin_z + max(setup.stock.height, setup.stock.length)) + 12.0
 
         prev_a, prev_b, prev_c = 0.0, 0.0, 0.0
         prev_theta: Optional[float] = None
         prev_z_safe: Optional[float] = None
+        prev_r_safe: Optional[float] = None
         first_stroke = True
 
         for stroke in projected:
@@ -1041,10 +1043,12 @@ def generate_curved_engraving_toolpath(
                 prev_b = b0
             prev_c = c0
 
-            rad_clear = max(clearance, safe_env_r - p0["r_surf"])
+            horiz_n0 = max(math.hypot(p0["nx"], p0["ny"]), 0.25)
+            rad_clear = max(clearance, (safe_env_r - p0["r_surf"]) / horiz_n0)
             sx0 = round(p0["x_surf"] + rad_clear * p0["nx"], 3)
             sy0 = round(p0["y_surf"] + rad_clear * p0["ny"], 3)
             sz0 = round(p0["z_surf"] + rad_clear * p0["nz"], 3)
+            r_start_safe = max(safe_env_r, math.hypot(sx0, sy0))
 
             if first_stroke:
                 blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=sx0, y=sy0, z=round(z_top_safe, 3), live_tool=True))
@@ -1067,11 +1071,13 @@ def generate_curved_engraving_toolpath(
                 d_theta = t_end - t_start
                 n_arc = max(1, int(math.ceil(abs(d_theta) / 15.0)))
                 z_from = prev_z_safe if prev_z_safe is not None else sz0
+                r_from = prev_r_safe if prev_r_safe is not None else r_start_safe
                 for step_i in range(1, n_arc + 1):
                     frac = step_i / n_arc
                     th_deg = t_start + frac * d_theta
                     th_rad = math.radians(th_deg)
                     z_mid = z_from + frac * (sz0 - z_from)
+                    r_mid = max(safe_env_r, r_from + frac * (r_start_safe - r_from))
                     horiz_n = math.hypot(p0["nx"], p0["ny"])
                     ax_mid = (
                         round(math.cos(th_rad) * horiz_n, 6),
@@ -1084,12 +1090,18 @@ def generate_curved_engraving_toolpath(
                     if bm is not None:
                         prev_b = bm
                     prev_c = cm
+                    if step_i == n_arc:
+                        mx, my, mz = sx0, sy0, sz0
+                    else:
+                        mx = round(r_mid * math.cos(th_rad), 3)
+                        my = round(r_mid * math.sin(th_rad), 3)
+                        mz = round(z_mid, 3)
                     blocks.append(
                         ToolpathBlock(
                             motion=MotionType.RAPID,
-                            x=round(safe_env_r * math.cos(th_rad), 3),
-                            y=round(safe_env_r * math.sin(th_rad), 3),
-                            z=round(z_mid, 3),
+                            x=mx,
+                            y=my,
+                            z=mz,
                             a=am,
                             b=bm,
                             c=cm,
@@ -1139,7 +1151,8 @@ def generate_curved_engraving_toolpath(
 
             plast = stroke[-1]
             ax_l = (plast["nx"], plast["ny"], plast["nz"])
-            rad_clear_l = max(clearance, safe_env_r - plast["r_surf"])
+            horiz_nl = max(math.hypot(plast["nx"], plast["ny"]), 0.25)
+            rad_clear_l = max(clearance, (safe_env_r - plast["r_surf"]) / horiz_nl)
             rx_l = round(plast["x_surf"] + rad_clear_l * plast["nx"], 3)
             ry_l = round(plast["y_surf"] + rad_clear_l * plast["ny"], 3)
             rz_l = round(plast["z_surf"] + rad_clear_l * plast["nz"], 3)
@@ -1159,6 +1172,7 @@ def generate_curved_engraving_toolpath(
             )
             prev_theta = plast["theta_deg"]
             prev_z_safe = rz_l
+            prev_r_safe = max(safe_env_r, math.hypot(rx_l, ry_l))
             first_stroke = False
 
         blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=round(z_top_safe, 3), live_tool=True))
@@ -1183,6 +1197,8 @@ def generate_curved_engraving_toolpath(
     r_safe = round(max_surf_r + max(clearance, 3.0), 3)
     prev_c = start_angle_deg
     first_stroke = True
+    if projected:
+        blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=r_safe, live_tool=True))
     for stroke in projected:
         p0 = stroke[0]
         c0 = _unwrap_angle(p0["theta_deg"], prev_c)
@@ -1257,18 +1273,31 @@ def compute_constant_scallop_stepover(
     cos_slope: float = 1.0,
     min_stepover_mm: Optional[float] = None,
     max_stepover_mm: Optional[float] = None,
+    tool_kind: str = "ballmill",
 ) -> float:
     """Compute XY stepover preserving a uniform 3D scallop height h on a tilted surface.
 
-    Geodesic surface distance between adjacent passes for effective ball radius R and scallop h:
-        s_geo = 2 * sqrt(2 * R * h - h^2)  (approx 2 * sqrt(2 * R * h))
-    Projected horizontal XY stepover on a surface inclined at angle alpha (cos(alpha) = |n_z|):
-        step_xy = s_geo * cos(alpha)
+    For ball-nose / bull-nose cutters with effective corner radius R:
+        s_geo = 2 * sqrt(2 * R * h - h^2),  step_xy = s_geo * cos(alpha)
+    For flat endmills (zero corner radius) on a sloped surface (tan(alpha) = sin/cos):
+        step_xy = h / tan(alpha) on sloped zones, bounded by tool flat diameter on horizontal zones.
     """
     r = max(float(tool_radius_mm), 0.25)
     h = max(min(float(scallop_height_mm), r * 0.5), 1e-4)
-    s_geo = 2.0 * math.sqrt(max(0.0, 2.0 * r * h - h * h))
     c_ang = max(0.15, min(1.0, float(cos_slope)))
+    kind = tool_kind.strip().lower()
+    if kind == "endmill":
+        sin_ang = math.sqrt(max(0.0, 1.0 - c_ang * c_ang))
+        lo = float(min_stepover_mm) if min_stepover_mm is not None else max(0.1, 0.04 * r)
+        hi = float(max_stepover_mm) if max_stepover_mm is not None else min(r * 1.4, max(r, lo))
+        if sin_ang < 0.05:
+            step_xy = hi
+        else:
+            tan_ang = sin_ang / c_ang
+            step_xy = h / max(tan_ang, 1e-4)
+        return round(max(lo, min(hi, step_xy)), 4)
+
+    s_geo = 2.0 * math.sqrt(max(0.0, 2.0 * r * h - h * h))
     step_xy = s_geo * c_ang
     lo = float(min_stepover_mm) if min_stepover_mm is not None else max(0.2, 0.08 * r)
     hi = float(max_stepover_mm) if max_stepover_mm is not None else min(r * 1.5, max(s_geo, lo))
@@ -1359,6 +1388,43 @@ def _signed_area_2d(poly: list[tuple[float, float]]) -> float:
         x1, y1 = poly[(i + 1) % n]
         area += x0 * y1 - x1 * y0
     return 0.5 * area
+
+
+def _point_in_polygon_2d(px: float, py: float, poly: list[tuple[float, float]]) -> bool:
+    """Ray-casting point-in-polygon test in 2D."""
+    inside = False
+    n = len(poly)
+    if n < 3:
+        return False
+    x0, y0 = poly[-1]
+    for i in range(n):
+        x1, y1 = poly[i]
+        if ((y1 > py) != (y0 > py)) and (px < (x0 - x1) * (py - y1) / (y0 - y1 + 1e-12) + x1):
+            inside = not inside
+        x0, y0 = x1, y1
+    return inside
+
+
+def _split_chain_outside_keepouts(
+    chain: list[tuple[float, float, float]],
+    keepouts: list[list[tuple[float, float]]],
+) -> list[list[tuple[float, float, float]]]:
+    """Split a 3D pass chain into sub-chains lying strictly outside all keepout (island) polygons."""
+    if not keepouts or len(chain) < 2:
+        return [chain] if len(chain) >= 2 else []
+    sub_chains: list[list[tuple[float, float, float]]] = []
+    cur: list[tuple[float, float, float]] = []
+    for pt in chain:
+        in_hole = any(_point_in_polygon_2d(pt[0], pt[1], kp) for kp in keepouts)
+        if in_hole:
+            if len(cur) >= 2:
+                sub_chains.append(cur)
+            cur = []
+        else:
+            cur.append(pt)
+    if len(cur) >= 2:
+        sub_chains.append(cur)
+    return sub_chains
 
 
 def _variable_inward_offset_polygon(
@@ -1461,11 +1527,15 @@ def generate_3d_constant_scallop_toolpath(
     bmin, bmax = mesh.bounds
     xmin, ymin = float(bmin[0]), float(bmin[1])
     xmax, ymax = float(bmax[0]), float(bmax[1])
-    eff_r = (
-        float(tool.nose_radius)
-        if (tool.category.value != "ballmill" and tool.nose_radius > 0.25)
-        else (float(tool.diameter) / 2.0)
-    )
+    if tool.category.value == "ballmill":
+        tool_kind = "ballmill"
+        eff_r = float(tool.diameter) / 2.0
+    elif tool.nose_radius > 0.05:
+        tool_kind = "bullmill"
+        eff_r = float(tool.nose_radius)
+    else:
+        tool_kind = "endmill"
+        eff_r = float(tool.diameter) / 2.0
 
     evaluator = _SurfaceDropEvaluator(mesh, tool)
     cond = op.cutting or compute_cutting_conditions(tool, setup.stock.material, tool.diameter)
@@ -1474,6 +1544,19 @@ def generate_3d_constant_scallop_toolpath(
 
     pass_chains_3d: list[list[tuple[float, float, float]]] = []
     stepovers_used: list[float] = []
+
+    raw_holes = params.get("holes") or []
+    keepout_polys: list[list[tuple[float, float]]] = []
+    if raw_holes:
+        hole_pad = max(float(tool.diameter) * 0.5, 0.2)
+        for hp in raw_holes:
+            if len(hp) >= 3:
+                pts_h = [(float(p[0]), float(p[1])) for p in hp]
+                expanded = _clipper_offset_polygon(pts_h, hole_pad)
+                if expanded:
+                    keepout_polys.extend(expanded)
+                else:
+                    keepout_polys.append(pts_h)
 
     if pattern == "adaptive_raster":
         cx, cy = 0.5 * (xmin + xmax), 0.5 * (ymin + ymax)
@@ -1498,7 +1581,7 @@ def generate_3d_constant_scallop_toolpath(
             xy = np.column_stack([xs, ys])
             zs, cos_s = evaluator.drop_z_and_cos_slope(xy, eps=max(0.2, sampling * 0.35))
             chain = [(round(float(xs[i]), 3), round(float(ys[i]), 3), round(float(zs[i]), 3)) for i in range(len(xs))]
-            pass_chains_3d.append(chain)
+            pass_chains_3d.extend(_split_chain_outside_keepouts(chain, keepout_polys))
 
             cos_eff = float(np.percentile(cos_s, 15))
             dv = compute_constant_scallop_stepover(
@@ -1507,7 +1590,25 @@ def generate_3d_constant_scallop_toolpath(
                 cos_slope=cos_eff,
                 min_stepover_mm=float(min_step) if min_step is not None else None,
                 max_stepover_mm=float(max_step) if max_step is not None else None,
+                tool_kind=tool_kind,
             )
+            # Midpoint lookahead prevents overshooting abrupt flat-to-steep transitions
+            v_mid = min(v_max, v_cur + 0.5 * dv)
+            if v_mid > v_cur + 0.05:
+                xs_m = cx + u_grid * ca - v_mid * sa
+                ys_m = cy + u_grid * sa + v_mid * ca
+                _, cos_m = evaluator.drop_z_and_cos_slope(
+                    np.column_stack([xs_m, ys_m]), eps=max(0.2, sampling * 0.35)
+                )
+                dv_mid = compute_constant_scallop_stepover(
+                    eff_r,
+                    scallop_h,
+                    cos_slope=float(np.percentile(cos_m, 15)),
+                    min_stepover_mm=float(min_step) if min_step is not None else None,
+                    max_stepover_mm=float(max_step) if max_step is not None else None,
+                    tool_kind=tool_kind,
+                )
+                dv = min(dv, dv_mid)
             stepovers_used.append(dv)
             if v_cur >= v_max - 1e-4:
                 break
@@ -1519,6 +1620,10 @@ def generate_3d_constant_scallop_toolpath(
             seed_loop = [(float(p[0]), float(p[1])) for p in raw_bnd]
         else:
             margin = float(params.get("boundary_margin", 0.0))
+            if xmin + margin >= xmax - margin - 0.1 or ymin + margin >= ymax - margin - 0.1:
+                raise ValueError(
+                    f"boundary_margin={margin} exceeds mesh XY extent ({xmax - xmin:.2f} x {ymax - ymin:.2f} mm)."
+                )
             seed_loop = [
                 (xmin + margin, ymin + margin),
                 (xmax - margin, ymin + margin),
@@ -1541,7 +1646,7 @@ def generate_3d_constant_scallop_toolpath(
                     (round(float(xy[i, 0]), 3), round(float(xy[i, 1]), 3), round(float(zs[i]), 3))
                     for i in range(len(xy))
                 ]
-                pass_chains_3d.append(chain)
+                pass_chains_3d.extend(_split_chain_outside_keepouts(chain, keepout_polys))
 
                 local_steps = np.array(
                     [
@@ -1551,6 +1656,7 @@ def generate_3d_constant_scallop_toolpath(
                             cos_slope=float(cs),
                             min_stepover_mm=float(min_step) if min_step is not None else None,
                             max_stepover_mm=float(max_step) if max_step is not None else None,
+                            tool_kind=tool_kind,
                         )
                         for cs in cos_s
                     ],
@@ -1562,14 +1668,14 @@ def generate_3d_constant_scallop_toolpath(
                 next_loops.extend(inward)
             current_loops = next_loops
 
-    base_geo = compute_constant_scallop_stepover(eff_r, scallop_h, cos_slope=1.0)
+    base_geo = compute_constant_scallop_stepover(eff_r, scallop_h, cos_slope=1.0, tool_kind=tool_kind)
     min_used = round(min(stepovers_used), 3) if stepovers_used else base_geo
     max_used = round(max(stepovers_used), 3) if stepovers_used else base_geo
     blocks.append(
         ToolpathBlock(
             motion=MotionType.COMMENT,
             comment=(
-                f"Constant-Scallop h={scallop_h:.3f}mm R={eff_r:.2f}mm "
+                f"Constant-Scallop h={scallop_h:.3f}mm R={eff_r:.2f}mm ({tool_kind}) "
                 f"passes={len(pass_chains_3d)} stepXY={min_used:.3f}..{max_used:.3f}mm"
             ),
         )
@@ -1583,20 +1689,28 @@ def generate_3d_constant_scallop_toolpath(
         if len(chain) < 2:
             continue
         p0 = chain[0]
-        can_surface_link = (
-            prev_end is not None
-            and math.hypot(p0[0] - prev_end[0], p0[1] - prev_end[1]) <= link_limit
-        )
+        link_dist = math.hypot(p0[0] - prev_end[0], p0[1] - prev_end[1]) if prev_end is not None else float("inf")
+        link_crosses_hole = False
+        if prev_end is not None and keepout_polys and link_dist <= link_limit:
+            for frac in (0.25, 0.5, 0.75):
+                mx = prev_end[0] + frac * (p0[0] - prev_end[0])
+                my = prev_end[1] + frac * (p0[1] - prev_end[1])
+                if any(_point_in_polygon_2d(mx, my, kp) for kp in keepout_polys):
+                    link_crosses_hole = True
+                    break
+        can_surface_link = prev_end is not None and link_dist <= link_limit and not link_crosses_hole
         if can_surface_link and prev_end is not None:
-            link_xy = np.linspace([prev_end[0], prev_end[1]], [p0[0], p0[1]], 4)[1:]
+            n_link = max(4, int(math.ceil(link_dist / max(sampling * 0.5, 0.25))) + 1)
+            link_xy = np.linspace([prev_end[0], prev_end[1]], [p0[0], p0[1]], n_link)[1:]
             link_z = evaluator.drop_z(link_xy)
-            for lx, ly, lz in zip(link_xy[:, 0], link_xy[:, 1], link_z):
+            for l_idx, (lx, ly, lz) in enumerate(zip(link_xy[:, 0], link_xy[:, 1], link_z)):
                 blocks.append(
                     ToolpathBlock(
                         motion=MotionType.LINEAR,
                         x=round(float(lx), 3),
                         y=round(float(ly), 3),
                         z=round(float(lz), 3),
+                        feed=cond.feed_per_min if l_idx == 0 else None,
                         live_tool=True,
                     )
                 )

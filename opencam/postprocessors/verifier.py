@@ -240,6 +240,8 @@ def verify_gcode(
     modal_motion_g: Optional[int] = None
     drill_cycle_open = False
     in_transmit = False
+    seen_n_labels: set[int] = set()
+    okuma_lap_refs: list[tuple[int, int]] = []
 
     for idx, raw in enumerate(lines, start=1):
         if raw.startswith(";") or raw.startswith("%"):
@@ -251,6 +253,25 @@ def verify_gcode(
 
         if "NAN" in code.upper() or "INF" in code.upper():
             issues.append(GCodeIssue(severity="error", line=idx, code="NAN_VALUE", message="NaN/Inf detected in NC block"))
+
+        m_n_lbl = re.match(r"^N(\d+)\b", code)
+        if m_n_lbl:
+            n_val = int(m_n_lbl.group(1))
+            if n_val in seen_n_labels:
+                issues.append(
+                    GCodeIssue(
+                        severity="error",
+                        line=idx,
+                        code="DUPLICATE_N_LABEL",
+                        message=f"Duplicate sequence label N{n_val} (conflicts with cycle/jump target)",
+                    )
+                )
+            seen_n_labels.add(n_val)
+
+        if is_okuma:
+            m_g85 = re.search(r"\bG85\b.*\bN(\d+)\b", code)
+            if m_g85:
+                okuma_lap_refs.append((idx, int(m_g85.group(1))))
 
         if "DIAMON" in code:
             diamon_active = True
@@ -487,6 +508,17 @@ def verify_gcode(
         issues.append(GCodeIssue(severity="warning", line=len(lines), code="COOLANT_LEFT_ON", message="Coolant M08 not closed with M09"))
     if dialect in {"haas", "fanuc", "mazak"} and (not lines or lines[0] != "%" or lines[-1] != "%"):
         issues.append(GCodeIssue(severity="error", line=1, code="MISSING_PERCENT", message="Missing % tape delimiters"))
+    if is_okuma:
+        for ref_line, target_n in okuma_lap_refs:
+            if target_n not in seen_n_labels:
+                issues.append(
+                    GCodeIssue(
+                        severity="error",
+                        line=ref_line,
+                        code="OKUMA_LAP_MISSING_LABEL",
+                        message=f"Okuma LAP G85 references undefined contour label N{target_n}",
+                    )
+                )
 
     has_errors = any(i.severity == "error" for i in issues)
     return GCodeVerificationReport(

@@ -858,3 +858,307 @@ def test_v1_2_edge_cases_empty_invalid_multiple_lap_and_slope_adaptivity() -> No
     assert tp_del.cutting_length_mm > 2.0
     assert any(b.c is not None for b in tp_del.blocks)
 
+
+# ---------------------------------------------------------------------------
+# 5. Hardening Regression Suite (v1.2 Review Fixes)
+# ---------------------------------------------------------------------------
+
+
+def test_line_numbers_never_collide_with_okuma_lap_or_fanuc_g71_labels() -> None:
+    from opencam.models.cldata import CycleRoughTurnData
+
+    blocks = [
+        ToolpathBlock(motion=MotionType.TOOL_CHANGE, tool_number=1, tool_offset=1, feed_mode="G99"),
+        ToolpathBlock(motion=MotionType.SPINDLE, spindle_mode=SpindleMode.CSS, spindle_speed=200, max_rpm=2500),
+    ]
+    for i in range(14):
+        blocks.append(ToolpathBlock(motion=MotionType.LINEAR, x=22.0 - i * 0.2, z=-float(i), feed=0.2))
+    blocks.append(
+        ToolpathBlock(
+            motion=MotionType.ROUGH_CYCLE,
+            rough_cycle=CycleRoughTurnData(
+                depth_of_cut=1.5,
+                retract=0.5,
+                allowance_x=0.3,
+                allowance_z=0.1,
+                feed=0.25,
+                profile_points=[(15.0, 0.0), (15.0, -20.0), (22.0, -20.0), (22.0, -40.0)],
+            ),
+        )
+    )
+    stp = SetupToolpath(
+        setup_id="s_n_uniq",
+        setup_name="Unique N Labels",
+        program_number=3601,
+        operations=[
+            OperationToolpath(
+                operation_id="op1",
+                operation_name="Rough",
+                operation_kind="lathe_od_rough",
+                tool_id="T01",
+                tool_number=1,
+                tool_offset=1,
+                blocks=blocks,
+            )
+        ],
+    )
+    cfg = PostProcessorConfig(use_line_numbers=True, line_number_start=10, line_number_step=10, retract_mode="G53")
+
+    for dialect, mkey in (("okuma", "okuma_multus_u3000"), ("fanuc", "fanuc_0itf_turnmill")):
+        mach = get_machine_profile(mkey)
+        nc = get_postprocessor(dialect).post_process(stp, mach, config=cfg)
+        n100_lines = [ln for ln in nc.splitlines() if ln.strip().startswith("N100 ")]
+        assert len(n100_lines) == 1, f"{dialect} emitted duplicate N100 lines: {n100_lines}"
+        rep = verify_gcode(nc, dialect=dialect, machine=mach)
+        assert rep.valid, f"{dialect} verification failed: {rep.issues}"
+
+    # Verifier must explicitly reject duplicate N labels and missing Okuma LAP target labels
+    m_ok = get_machine_profile("okuma_multus_u3000")
+    rep_dup = verify_gcode("O1001\nN100 G00 X20.\nN100 G01 Z-5. F0.2\nG53 G00 X0.\nG53 G00 Z0.\nM02\n", dialect="okuma", machine=m_ok)
+    assert not rep_dup.valid and any(i.code == "DUPLICATE_N_LABEL" for i in rep_dup.issues)
+
+    rep_missing = verify_gcode("O1001\nG85 N500 D1.5 U0.2 W0.1 F0.2\nG53 G00 X0.\nG53 G00 Z0.\nM02\n", dialect="okuma", machine=m_ok)
+    assert not rep_missing.valid and any(i.code == "OKUMA_LAP_MISSING_LABEL" for i in rep_missing.issues)
+
+
+def test_okuma_5axis_tool_change_safe_retract_and_g71_diametral_params() -> None:
+    from opencam.models.cldata import CycleThreadData
+
+    okuma = get_postprocessor("okuma")
+    m_5ax = get_machine_profile("okuma_mu5000v_5axis")
+    stp5 = SetupToolpath(
+        setup_id="s_ok_tc",
+        setup_name="Okuma Mill Tool Change Safety",
+        program_number=3602,
+        operations=[
+            OperationToolpath(
+                operation_id="o1",
+                operation_name="Op1",
+                operation_kind="mill_3d_constant_scallop",
+                tool_id="M01",
+                tool_number=1,
+                tool_offset=1,
+                blocks=[
+                    ToolpathBlock(motion=MotionType.TOOL_CHANGE, tool_number=1, tool_offset=1),
+                    ToolpathBlock(motion=MotionType.SPINDLE, spindle_mode=SpindleMode.RPM, spindle_speed=8000),
+                    ToolpathBlock(motion=MotionType.LINEAR, x=10.0, y=10.0, z=-5.0, feed=500.0),
+                ],
+            ),
+            OperationToolpath(
+                operation_id="o2",
+                operation_name="Op2",
+                operation_kind="mill_3d_constant_scallop",
+                tool_id="M02",
+                tool_number=2,
+                tool_offset=2,
+                blocks=[
+                    ToolpathBlock(motion=MotionType.TOOL_CHANGE, tool_number=2, tool_offset=2),
+                    ToolpathBlock(motion=MotionType.SPINDLE, spindle_mode=SpindleMode.RPM, spindle_speed=10000),
+                    ToolpathBlock(motion=MotionType.LINEAR, x=0.0, y=0.0, z=-2.0, feed=400.0),
+                ],
+            ),
+        ],
+    )
+    nc5 = okuma.post_process(stp5, m_5ax)
+    assert "M05\nG49\nG53 G00 Z0.\nM01\nT02 M06" in nc5
+    rep5 = verify_gcode(nc5, dialect="okuma", machine=m_5ax)
+    assert rep5.valid, f"Okuma 5-axis tool change issues: {rep5.issues}"
+
+    # Verify Okuma G71 uses diametral D, U, H parameters (2x radial CycleThreadData values)
+    m_lathe = get_machine_profile("okuma_multus_u3000")
+    stp_th = SetupToolpath(
+        setup_id="s_ok_th",
+        setup_name="Okuma G71 Thread",
+        program_number=3603,
+        operations=[
+            OperationToolpath(
+                operation_id="oth",
+                operation_name="Thread",
+                operation_kind="lathe_od_thread",
+                tool_id="T04",
+                tool_number=4,
+                tool_offset=4,
+                blocks=[
+                    ToolpathBlock(motion=MotionType.TOOL_CHANGE, tool_number=4, tool_offset=4, feed_mode="G99"),
+                    ToolpathBlock(motion=MotionType.SPINDLE, spindle_mode=SpindleMode.RPM, spindle_speed=900),
+                    ToolpathBlock(
+                        motion=MotionType.THREAD_PASS,
+                        thread_cycle=CycleThreadData(
+                            pitch=1.5,
+                            major_diameter=20.0,
+                            minor_diameter=18.16,
+                            z_start=0.0,
+                            z_end=-20.0,
+                            depth=0.92,
+                            first_cut=0.3,
+                            min_cut=0.05,
+                            use_g76=True,
+                        ),
+                    ),
+                ],
+            )
+        ],
+    )
+    nc_th = okuma.post_process(stp_th, m_lathe)
+    g71_line = next(ln for ln in nc_th.splitlines() if ln.startswith("G71 "))
+    assert "D0.6 " in g71_line and "U0.1 " in g71_line and "H1.84 " in g71_line
+    assert verify_gcode(nc_th, dialect="okuma", machine=m_lathe).valid
+
+
+def test_steep_cone_5axis_engraving_cylinder_voxel_zero_collisions() -> None:
+    m_5ax = get_machine_profile("okuma_mu5000v_5axis")
+    setup_c = SetupSpec(
+        id="sc_steep",
+        name="Steep 45deg Cone",
+        program_number=3604,
+        wcs=WorkpieceCoordinateSystem(code="G54", origin_z=0.0, part_z_length=30.0),
+        stock=StockSpec(kind=StockKind.CYLINDER, diameter=56.0, length=30.0, height=30.0),
+        operations=[],
+    )
+    tool_e = ToolSpec(
+        id="te",
+        name="Engraver",
+        category=ToolCategory.ENGRAVER,
+        number=5,
+        offset=5,
+        diameter=1.0,
+        nose_radius=0.2,
+    )
+    op_c = OperationSpec(
+        id="oc",
+        name="SteepConeEngrave",
+        kind=OperationKind.MILL_CURVED_ENGRAVE,
+        tool_id="te",
+        params={
+            "text": "OK",
+            "surface_type": "cone",
+            "radius_start": 28.0,
+            "radius_end": 8.0,
+            "z_start": 5.0,
+            "z_end": 25.0,
+            "depth": 0.3,
+            "clearance": 4.0,
+            "mode": "5axis_normal",
+        },
+    )
+    proj_c = ProjectSpec(name="Cone5x", machine_key="okuma_mu5000v_5axis", postprocessor="okuma", tools=[tool_e], setups=[setup_c])
+    tp_c = calculate_operation(op_c, setup_c, proj_c, machine_profile=m_5ax)
+    # Every rapid move with XY must remain outside the outer cone + stock clearance radius
+    for b in tp_c.blocks:
+        if b.motion == MotionType.RAPID and b.x is not None and b.y is not None:
+            assert math.hypot(b.x, b.y) >= 34.0, f"Unsafe rapid radius on steep cone: ({b.x}, {b.y}, {b.z})"
+
+    stp_c = SetupToolpath(setup_id="sc_steep", setup_name="SteepCone", program_number=3604, operations=[tp_c])
+    sim_c = simulate_setup(setup_c, stp_c, proj_c, m_5ax, include_mesh=False)
+    assert sim_c.collision_free, f"Steep cone 5-axis collisions: {sim_c.collisions}"
+
+
+def test_brep_cone_face_picking_uses_analytical_radii(tmp_path: Path) -> None:
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeCone
+    from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt
+    from OCP.STEPControl import STEPControl_AsIs, STEPControl_Writer
+
+    from opencam.service import OpenCAMService
+
+    stp_path = tmp_path / "analytical_cone.step"
+    cone_shape = BRepPrimAPI_MakeCone(gp_Ax2(gp_Pnt(0, 0, 0), gp_Dir(0, 0, 1)), 22.0, 12.0, 25.0).Shape()
+    writer = STEPControl_Writer()
+    writer.Transfer(cone_shape, STEPControl_AsIs)
+    writer.Write(str(stp_path))
+
+    loaded = load_part(stp_path)
+    cone_faces = [f for f in loaded.face_catalog if f.surface_type == "cone"]
+    assert len(cone_faces) == 1
+    cf = cone_faces[0]
+    assert cf.radius_start is not None and abs(cf.radius_start - 22.0) < 0.02
+    assert cf.radius_end is not None and abs(cf.radius_end - 12.0) < 0.02
+
+    svc = OpenCAMService(workspace_dir=tmp_path / "ws_cone_pick")
+    imp = svc.import_part(str(stp_path))
+    # 5-axis mill keeps global Z orientation (z=0 -> r=22, z=25 -> r=12)
+    plan_mill = svc.plan_operations(imp.part_id, machine_key="okuma_mu5000v_5axis", postprocessor="okuma")
+    added_mill = svc.add_operation_from_face(
+        plan_mill.project_id, plan_mill.project.setups[0].id, cf.face_id, "mill_curved_engrave"
+    )
+    p_mill = added_mill["added_operation"]["params"]
+    assert abs(p_mill["radius_start"] - 22.0) < 0.02
+    assert abs(p_mill["radius_end"] - 12.0) < 0.02
+
+    # Turn-mill maps global Z into local Z=[-25..0] and swaps cone radii accordingly when Z is inverted
+    plan_tm = svc.plan_operations(imp.part_id, machine_key="okuma_multus_u3000", postprocessor="okuma")
+    added_tm = svc.add_operation_from_face(
+        plan_tm.project_id, plan_tm.project.setups[0].id, cf.face_id, "mill_curved_engrave"
+    )
+    p_tm = added_tm["added_operation"]["params"]
+    assert sorted([round(p_tm["radius_start"], 2), round(p_tm["radius_end"], 2)]) == [12.0, 22.0]
+
+
+def test_constant_scallop_hardening_margin_endmill_holes_and_lookahead() -> None:
+    # Build hemisphere on flat skirt to exercise flat-to-steep transition & island avoidance
+    gx, gy = np.meshgrid(np.linspace(-25.0, 25.0, 41), np.linspace(-25.0, 25.0, 41))
+    rr = np.sqrt(gx**2 + gy**2)
+    gz = np.where(rr < 15.0, np.sqrt(np.maximum(0.0, 15.0**2 - rr**2)), 0.0)
+    verts = np.column_stack([gx.ravel(), gy.ravel(), gz.ravel()])
+    faces = []
+    for i in range(40):
+        for j in range(40):
+            idx = i * 41 + j
+            faces.append([idx, idx + 1, idx + 42])
+            faces.append([idx, idx + 42, idx + 41])
+    hemi = trimesh.Trimesh(vertices=verts, faces=faces)
+
+    setup = SetupSpec(
+        id="sh_hard",
+        name="Scallop Hardening",
+        program_number=3605,
+        wcs=WorkpieceCoordinateSystem(code="G54", origin_z=0.0, part_z_length=18.0),
+        stock=StockSpec(kind=StockKind.BOX, width=54.0, depth=54.0, height=18.0),
+        operations=[],
+    )
+    tool_ball = ToolSpec(id="tb", name="Ball6", category=ToolCategory.BALLMILL, number=1, offset=1, diameter=6.0, nose_radius=3.0)
+    tool_flat = ToolSpec(id="tf", name="Flat6", category=ToolCategory.ENDMILL, number=2, offset=2, diameter=6.0, nose_radius=0.0)
+    proj = ProjectSpec(name="ScallopH", machine_key="haas_vf2_mill", postprocessor="haas", tools=[tool_ball, tool_flat], setups=[setup])
+
+    # 1. Excessive boundary_margin must raise ValueError instead of inverting the boundary
+    with pytest.raises(ValueError, match="boundary_margin"):
+        calculate_operation(
+            OperationSpec(
+                id="op_bad_m",
+                name="Bad Margin",
+                kind=OperationKind.MILL_3D_CONSTANT_SCALLOP,
+                tool_id="tb",
+                params={"scallop_height_mm": 0.1, "boundary_margin": 30.0},
+            ),
+            setup,
+            proj,
+            mesh=hemi,
+        )
+
+    # 2. Flat endmill uses slope-tangent scallop law (far tighter stepover on 45deg slopes than ballmill)
+    s_ball = compute_constant_scallop_stepover(3.0, 0.05, cos_slope=0.707, tool_kind="ballmill")
+    s_flat = compute_constant_scallop_stepover(3.0, 0.05, cos_slope=0.707, tool_kind="endmill")
+    assert s_flat < s_ball * 0.3
+
+    # 3. Island (holes) avoidance keeps tool centers outside island + tool radius for both patterns
+    island = [(-6.0, -6.0), (6.0, -6.0), (6.0, 6.0), (-6.0, 6.0)]
+    m_mill = get_machine_profile("haas_vf2_mill")
+    for pat in ("geodesic_offset", "adaptive_raster"):
+        op_isl = OperationSpec(
+            id=f"op_isl_{pat}",
+            name=f"Island {pat}",
+            kind=OperationKind.MILL_3D_CONSTANT_SCALLOP,
+            tool_id="tb",
+            params={"scallop_height_mm": 0.2, "pattern": pat, "sampling": 1.2, "holes": [island]},
+        )
+        tp_isl = calculate_operation(op_isl, setup, proj, mesh=hemi)
+        min_dist = min(
+            math.hypot(max(0.0, abs(b.x) - 6.0), max(0.0, abs(b.y) - 6.0))
+            for b in tp_isl.blocks
+            if b.motion == MotionType.LINEAR and b.x is not None and b.y is not None
+        )
+        assert min_dist >= 2.85, f"Tool entered island in {pat}: min_dist={min_dist:.3f}"
+        stp_isl = SetupToolpath(setup_id=setup.id, setup_name=setup.name, program_number=3605, operations=[tp_isl])
+        sim_isl = simulate_setup(setup, stp_isl, proj, m_mill, include_mesh=False)
+        assert sim_isl.collision_free, f"Island {pat} collisions: {sim_isl.collisions}"
+
+

@@ -186,13 +186,26 @@ class OkumaPostProcessor(PostProcessor):
                 if ctx.tnrc_active:
                     ctx.lines.append("G40")
                     ctx.tnrc_active = False
+                if ctx.polar_active:
+                    ctx.lines.append("G136")
+                    ctx.lines.append("G18")
+                    ctx.polar_active = False
+                if ctx.rtcp_active:
+                    ctx.lines.append("G49")
+                    ctx.rtcp_active = False
+                if ctx.tilted_plane_active:
+                    ctx.lines.append("G69")
+                    ctx.tilted_plane_active = False
+                if ctx.smoothing_active:
+                    ctx.lines.append("G130")
+                    ctx.smoothing_active = False
                 if ctx.coolant_on:
                     ctx.lines.append("M09")
                     ctx.coolant_on = False
                 if ctx.live_spindle_on:
                     ctx.lines.append("M12")
                     ctx.live_spindle_on = False
-                if b.live_tool and ctx.spindle_on:
+                if (is_mill or b.live_tool) and ctx.spindle_on:
                     ctx.lines.append("M05")
                     ctx.spindle_on = False
                 if not b.live_tool and ctx.c_axis_engaged:
@@ -202,6 +215,16 @@ class OkumaPostProcessor(PostProcessor):
             tnum = b.tool_number or 1
             toff = b.tool_offset or tnum
             if is_mill:
+                if not is_first_tool:
+                    if not ctx.lines or ctx.lines[-1] != "G49":
+                        ctx.lines.append("G49")
+                    if ctx.config.retract_mode == "G53":
+                        ctx.lines.append("G53 G00 Z0.")
+                    else:
+                        ctx.lines.append("G91 G28 Z0.")
+                        ctx.lines.append("G90")
+                    if ctx.config.emit_optional_stop_m01:
+                        ctx.lines.append("M01")
                 wcs_mill = _WCS_TO_OKUMA_MILL.get(ctx.wcs_code.upper(), ctx.wcs_code)
                 ctx.lines.append(f"T{tnum:02d} M06")
                 if b.comment:
@@ -392,13 +415,15 @@ class OkumaPostProcessor(PostProcessor):
             return
 
         if m == MotionType.THREAD_PASS and b.thread_cycle and b.thread_cycle.use_g76:
-            # Okuma OSP-P300L compound threading cycle: G71
+            # Okuma OSP-P300L compound threading cycle: G71 (H, D, U are diametral)
             tc = b.thread_cycle
             h_diam = round(tc.depth * 2.0, 3)
+            d_diam = round(tc.first_cut * 2.0, 3)
+            u_diam = round(tc.min_cut * 2.0, 3)
             ctx.lines.append(
                 f"G71 X{fmt_num(tc.minor_diameter)} Z{fmt_num(tc.z_end)} "
-                f"B{int(round(tc.thread_angle_deg))} D{fmt_num(tc.first_cut)} "
-                f"U{fmt_num(tc.min_cut)} H{fmt_num(h_diam)} F{fmt_num(tc.pitch)} M32 M73"
+                f"B{int(round(tc.thread_angle_deg))} D{fmt_num(d_diam)} "
+                f"U{fmt_num(u_diam)} H{fmt_num(h_diam)} F{fmt_num(tc.pitch)} M32 M73"
             )
             ctx.reset_motion_modals()
             return

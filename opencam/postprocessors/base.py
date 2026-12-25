@@ -196,9 +196,18 @@ def list_post_config_presets() -> dict[str, dict[str, object]]:
 
 
 def apply_line_numbers(lines: list[str], cfg: PostProcessorConfig) -> list[str]:
-    """Prefix executable NC blocks with N-numbers while preserving %, O-program headers, comments & existing N-labels."""
+    """Prefix executable NC blocks with unique N-numbers while preserving %, O-headers, comments & existing N-labels."""
     if not cfg.use_line_numbers:
         return lines
+    reserved: set[int] = set()
+    for ln in lines:
+        s = ln.strip()
+        if s.startswith("N") and len(s) > 1 and s[1].isdigit():
+            j = 1
+            while j < len(s) and s[j].isdigit():
+                j += 1
+            reserved.add(int(s[1:j]))
+
     out: list[str] = []
     n = cfg.line_number_start
     for ln in lines:
@@ -213,6 +222,9 @@ def apply_line_numbers(lines: list[str], cfg: PostProcessorConfig) -> list[str]:
         ):
             out.append(ln)
         else:
+            while n in reserved:
+                n += cfg.line_number_step
+            reserved.add(n)
             out.append(f"N{n} {ln}")
             n += cfg.line_number_step
     return out

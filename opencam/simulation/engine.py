@@ -982,6 +982,18 @@ def _simulate_5axis_volumetric(
         ipw = initial_ipw.clone_stock()
         ipw.flip_for_setup2()
         carried_over = True
+    elif setup.stock.kind == StockKind.CYLINDER:
+        stock_r = max(1.0, setup.stock.diameter / 2.0)
+        z_hi = z_bot + max(setup.stock.length, setup.stock.height)
+        ipw = _rust_sim.VoxelIpwStock.new_cylinder(z_bot, z_hi, stock_r, 56, 56, 40)
+        z_top = z_hi
+    elif setup.stock.kind == StockKind.HEX_BAR:
+        stock_r = max(1.0, setup.stock.diameter / 2.0)
+        z_hi = z_bot + max(setup.stock.length, setup.stock.height)
+        ipw = _rust_sim.VoxelIpwStock.new_hex_bar(
+            z_bot, z_hi, stock_r, 56, 56, 40, setup.stock.hex_phase_deg
+        )
+        z_top = z_hi
     else:
         ipw = _rust_sim.VoxelIpwStock.new_box(-w, w, -d, d, z_bot, z_top, 56, 56, 40)
     assembly = build_machine_assembly(machine, setup)
