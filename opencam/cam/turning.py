@@ -685,8 +685,49 @@ def generate_id_bore_toolpath(
     tool: ToolSpec,
     same_tool_as_prev: bool = False,
 ) -> OperationToolpath:
-    """Internal boring rough + finish operation (cylindrical and tapered ID bores)."""
+    """Internal boring rough + finish operation (cylindrical, tapered bores, and micro-chamfers)."""
     params = op.params
+    if params.get("chamfer_only", False):
+        r_out = float(params.get("outer_diameter", 18.4)) / 2.0
+        r_in = float(params.get("inner_diameter", 18.0)) / 2.0
+        z_front = float(params.get("z_start", 0.0))
+        z_end = float(params.get("z_end", -0.2))
+        max_rpm = int(params.get("max_rpm", 3000))
+        r_clear = round(max(0.4, r_in - 0.5), 3)
+        cond = op.cutting or compute_cutting_conditions(
+            tool, setup.stock.material, max(r_out * 2.0, 5.0), max_rpm=max_rpm, ap_mm=max(0.2, abs(r_out - r_in))
+        )
+        blocks = _turning_header_blocks(op, tool, cond, same_tool_as_prev=same_tool_as_prev)
+        # Keep all G00 moves strictly clear of the front face (Z >= z_front + 3.0)
+        blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=round(r_out + 0.5, 3), z=round(z_front + 3.0, 3)))
+        blocks.append(
+            ToolpathBlock(
+                motion=MotionType.LINEAR,
+                x=round(r_out, 3),
+                z=round(z_front + 0.3, 3),
+                feed=round(cond.feed_per_rev * 0.65, 3),
+                coolant=CoolantMode.FLOOD,
+            )
+        )
+        blocks.append(ToolpathBlock(motion=MotionType.LINEAR, x=round(r_out, 3), z=round(z_front, 3)))
+        blocks.append(ToolpathBlock(motion=MotionType.LINEAR, x=round(r_in, 3), z=round(z_end, 3)))
+        blocks.append(ToolpathBlock(motion=MotionType.LINEAR, x=r_clear, z=round(z_end, 3)))
+        blocks.append(ToolpathBlock(motion=MotionType.LINEAR, x=r_clear, z=round(z_front + 1.5, 3)))
+        blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=r_clear, z=round(z_front + 3.0, 3)))
+
+        tp = OperationToolpath(
+            operation_id=op.id,
+            operation_name=op.name,
+            operation_kind=op.kind.value,
+            tool_id=tool.id,
+            tool_number=tool.number,
+            tool_offset=tool.offset,
+            tool_comment=tool.comment or tool.name,
+            blocks=blocks,
+        )
+        tp.recompute_metrics()
+        return tp
+
     pilot_r = float(params.get("pilot_diameter", 10.0)) / 2.0
     target_r = float(params.get("target_diameter", 18.0)) / 2.0
     z_start = float(params.get("z_start", 0.0))

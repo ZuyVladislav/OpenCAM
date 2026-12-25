@@ -12,17 +12,20 @@ from .loader import LoadedPart
 
 try:
     from OCP.Bnd import Bnd_Box
-    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.BRepAdaptor import BRepAdaptor_Curve, BRepAdaptor_Surface
     from OCP.BRepBndLib import BRepBndLib
     from OCP.BRepGProp import BRepGProp
+    from OCP.BRepTools import BRepTools_WireExplorer
+    from OCP.GCPnts import GCPnts_UniformDeflection
     from OCP.GeomAbs import (
         GeomAbs_Cone,
         GeomAbs_Cylinder,
+        GeomAbs_Line,
         GeomAbs_Plane,
         GeomAbs_Torus,
     )
     from OCP.GProp import GProp_GProps
-    from OCP.TopAbs import TopAbs_FACE, TopAbs_REVERSED
+    from OCP.TopAbs import TopAbs_FACE, TopAbs_REVERSED, TopAbs_WIRE
     from OCP.TopExp import TopExp_Explorer
     from OCP.TopoDS import TopoDS
 
@@ -131,6 +134,26 @@ class DetectedHole(BaseModel):
     is_through: bool = False
 
 
+class DetectedChamfer(BaseModel):
+    is_internal: bool = False
+    diameter_outer: float
+    diameter_inner: float
+    z_start: float
+    z_end: float
+    angle_deg: float
+    width: float
+
+
+class DetectedEngraving(BaseModel):
+    z_surface: float
+    depth: float
+    center_x: float
+    center_y: float
+    bbox_xy: tuple[float, float, float, float]
+    face_count: int
+    polylines: list[list[tuple[float, float]]] = Field(default_factory=list)
+
+
 class PartAnalysis(BaseModel):
     """Structured Automatic Feature Recognition report for a 3D part."""
 
@@ -153,6 +176,8 @@ class PartAnalysis(BaseModel):
     threads: list[DetectedThread] = Field(default_factory=list)
     hex_features: list[DetectedHex] = Field(default_factory=list)
     holes: list[DetectedHole] = Field(default_factory=list)
+    chamfers: list[DetectedChamfer] = Field(default_factory=list)
+    engravings: list[DetectedEngraving] = Field(default_factory=list)
     outer_profile: list[ProfilePoint] = Field(default_factory=list)
     inner_profile: list[ProfilePoint] = Field(default_factory=list)
 
@@ -720,6 +745,7 @@ def _analyze_brep_faces(
 
     # Merge split cylindrical halves (e.g. 2x180deg B-Rep faces of the same cylinder)
     merged_cyls = _merge_cylinders(cylinders)
+    merged_cones = _dedup_cones(cones)
 
     # Detect hexagonal flats: 6 unique normal directions at same distance from Z axis and same Z span
     hex_features: list[DetectedHex] = []
@@ -766,7 +792,224 @@ def _analyze_brep_faces(
                 )
             )
 
-    return merged_cyls, cones, fillets, hex_features, holes
+    return merged_cyls, merged_cones, fillets, hex_features, holes
+
+
+def _dedup_cones(cones: list[DetectedCone]) -> list[DetectedCone]:
+    """Collapse duplicate coaxial cone faces (e.g. 6 hex corner chamfer faces) into unique features."""
+    deduped: list[DetectedCone] = []
+    for c in cones:
+        found = False
+        for m in deduped:
+            if m.is_internal != c.is_internal or abs(m.half_angle_deg - c.half_angle_deg) > 0.5:
+                continue
+            same_order = (
+                abs(m.d1 - c.d1) < 0.05
+                and abs(m.d2 - c.d2) < 0.05
+                and abs(m.z1 - c.z1) < 0.05
+                and abs(m.z2 - c.z2) < 0.05
+            )
+            swapped_order = (
+                abs(m.d1 - c.d2) < 0.05
+                and abs(m.d2 - c.d1) < 0.05
+                and abs(m.z1 - c.z2) < 0.05
+                and abs(m.z2 - c.z1) < 0.05
+            )
+            if same_order or swapped_order:
+                found = True
+                break
+        if not found:
+            deduped.append(c.model_copy())
+    deduped.sort(key=lambda item: (item.is_internal, min(item.z1, item.z2)))
+    return deduped
+
+
+def _extract_chamfers(cones: list[DetectedCone]) -> list[DetectedChamfer]:
+    """Classify narrow conical entry/edge chamfers (including 0.15..2.5 mm internal micro-chamfers)."""
+    chamfers: list[DetectedChamfer] = []
+    for c in cones:
+        dr = abs(c.d2 - c.d1) / 2.0
+        dz = abs(c.z2 - c.z1)
+        if 0.1 <= dz <= 2.5 and 0.1 <= dr <= 2.5 and 15.0 <= c.half_angle_deg <= 75.0:
+            chamfers.append(
+                DetectedChamfer(
+                    is_internal=c.is_internal,
+                    diameter_outer=round(max(c.d1, c.d2), 3),
+                    diameter_inner=round(min(c.d1, c.d2), 3),
+                    z_start=round(min(c.z1, c.z2), 3),
+                    z_end=round(max(c.z1, c.z2), 3),
+                    angle_deg=round(c.half_angle_deg, 2),
+                    width=round(dz, 3),
+                )
+            )
+    chamfers.sort(key=lambda item: (not item.is_internal, item.z_start))
+    return chamfers
+
+
+def _sample_wire_polyline_xy(wire: Any, face: Any) -> list[tuple[float, float]]:
+    """Sample an ordered B-Rep wire into a clean 2D XY polyline."""
+    pts: list[tuple[float, float]] = []
+    wexp = BRepTools_WireExplorer(wire, face)
+    while wexp.More():
+        edge = wexp.Current()
+        curve = BRepAdaptor_Curve(edge)
+        u0, u1 = curve.FirstParameter(), curve.LastParameter()
+        edge_pts: list[tuple[float, float]] = []
+        if curve.GetType() == GeomAbs_Line:
+            pa = curve.Value(u0)
+            pb = curve.Value(u1)
+            edge_pts = [(round(float(pa.X()), 4), round(float(pa.Y()), 4)), (round(float(pb.X()), 4), round(float(pb.Y()), 4))]
+        else:
+            deflection = GCPnts_UniformDeflection(curve, 0.02, u0, u1, True)
+            if deflection.IsDone() and deflection.NbPoints() >= 2:
+                for idx in range(1, deflection.NbPoints() + 1):
+                    p = deflection.Value(idx)
+                    edge_pts.append((round(float(p.X()), 4), round(float(p.Y()), 4)))
+            else:
+                for k in range(13):
+                    p = curve.Value(u0 + (u1 - u0) * (k / 12.0))
+                    edge_pts.append((round(float(p.X()), 4), round(float(p.Y()), 4)))
+
+        if edge.Orientation() == TopAbs_REVERSED:
+            edge_pts.reverse()
+
+        for pt in edge_pts:
+            if not pts or math.hypot(pt[0] - pts[-1][0], pt[1] - pts[-1][1]) > 1e-3:
+                pts.append(pt)
+        wexp.Next()
+
+    if len(pts) >= 3 and math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) < 0.02:
+        pts[-1] = pts[0]
+    return pts
+
+
+def _detect_engravings(shape: Any) -> list[DetectedEngraving]:
+    """Detect shallow recessed/raised 3D engraving clusters on Z-normal planar faces in STEP B-Rep."""
+    if not HAS_OCP or shape is None:
+        return []
+
+    levels: dict[float, list[dict[str, Any]]] = {}
+    _as_face = getattr(TopoDS, "Face_s", None) or TopoDS.Face
+    explorer = TopExp_Explorer(shape, TopAbs_FACE)
+    while explorer.More():
+        face = _as_face(explorer.Current())
+        surf = BRepAdaptor_Surface(face, True)
+        if surf.GetType() != GeomAbs_Plane:
+            explorer.Next()
+            continue
+        pln = surf.Plane()
+        n = pln.Axis().Direction()
+        if abs(n.Z()) <= 0.98:
+            explorer.Next()
+            continue
+        nz = -n.Z() if face.Orientation() == TopAbs_REVERSED else n.Z()
+        z_val = round(float(pln.Location().Z()), 3)
+        props = GProp_GProps()
+        BRepGProp.SurfaceProperties_s(face, props)
+        area = float(props.Mass())
+        if area < 0.01:
+            explorer.Next()
+            continue
+        fb = Bnd_Box()
+        BRepBndLib.Add_s(face, fb)
+        mn, mx = fb.CornerMin(), fb.CornerMax()
+        entry = {
+            "face": face,
+            "area": area,
+            "nz": 1.0 if nz >= 0.0 else -1.0,
+            "bbox": (float(mn.X()), float(mn.Y()), float(mx.X()), float(mx.Y())),
+        }
+        # Merge into existing Z cluster within 0.01 mm
+        matched_key = None
+        for key in levels:
+            if abs(key - z_val) <= 0.01:
+                matched_key = key
+                break
+        if matched_key is None:
+            levels[z_val] = [entry]
+        else:
+            levels[matched_key].append(entry)
+        explorer.Next()
+
+    if len(levels) < 2:
+        return []
+
+    summaries: list[dict[str, Any]] = []
+    for z_val, items in sorted(levels.items()):
+        total_area = sum(it["area"] for it in items)
+        max_item = max(items, key=lambda it: it["area"])
+        xs_min = min(it["bbox"][0] for it in items)
+        ys_min = min(it["bbox"][1] for it in items)
+        xs_max = max(it["bbox"][2] for it in items)
+        ys_max = max(it["bbox"][3] for it in items)
+        summaries.append(
+            {
+                "z": z_val,
+                "items": items,
+                "total_area": total_area,
+                "max_area": max_item["area"],
+                "nz": max_item["nz"],
+                "bbox": (xs_min, ys_min, xs_max, ys_max),
+                "host_bbox": max_item["bbox"],
+            }
+        )
+
+    engravings: list[DetectedEngraving] = []
+    used_floors: set[float] = set()
+    for surf_lvl in summaries:
+        if surf_lvl["total_area"] < 40.0 or surf_lvl["max_area"] < 20.0:
+            continue
+        sx0, sy0, sx1, sy1 = surf_lvl["host_bbox"]
+        for fl_lvl in summaries:
+            if fl_lvl["z"] == surf_lvl["z"] or fl_lvl["z"] in used_floors:
+                continue
+            depth = abs(surf_lvl["z"] - fl_lvl["z"])
+            if not (0.05 <= depth <= 1.0):
+                continue
+            # Engraved floor must share the host face normal direction and lie inside the material
+            if fl_lvl["nz"] != surf_lvl["nz"]:
+                continue
+            if (surf_lvl["z"] - fl_lvl["z"]) * surf_lvl["nz"] <= 0.0:
+                continue
+            # Reject major steps/pockets: engraving glyphs are small relative to the host face
+            if fl_lvl["max_area"] > 0.25 * surf_lvl["max_area"]:
+                continue
+            if fl_lvl["total_area"] > 0.35 * surf_lvl["total_area"]:
+                continue
+            fx0, fy0, fx1, fy1 = fl_lvl["bbox"]
+            if fx0 < sx0 - 0.5 or fy0 < sy0 - 0.5 or fx1 > sx1 + 0.5 or fy1 > sy1 + 0.5:
+                continue
+
+            _as_wire = getattr(TopoDS, "Wire_s", None) or TopoDS.Wire
+            polylines: list[list[tuple[float, float]]] = []
+            for it in fl_lvl["items"]:
+                w_exp = TopExp_Explorer(it["face"], TopAbs_WIRE)
+                while w_exp.More():
+                    poly = _sample_wire_polyline_xy(_as_wire(w_exp.Current()), it["face"])
+                    if len(poly) >= 2:
+                        polylines.append(poly)
+                    w_exp.Next()
+
+            if not polylines:
+                continue
+            # Require either multiple glyph faces or a multi-segment single recessed emblem
+            if len(fl_lvl["items"]) == 1 and (fl_lvl["max_area"] > 35.0 or sum(len(p) for p in polylines) < 4):
+                continue
+
+            used_floors.add(fl_lvl["z"])
+            engravings.append(
+                DetectedEngraving(
+                    z_surface=round(surf_lvl["z"], 3),
+                    depth=round(depth, 3),
+                    center_x=round(0.5 * (fx0 + fx1), 3),
+                    center_y=round(0.5 * (fy0 + fy1), 3),
+                    bbox_xy=(round(fx0, 3), round(fy0, 3), round(fx1, 3), round(fy1, 3)),
+                    face_count=len(fl_lvl["items"]),
+                    polylines=polylines,
+                )
+            )
+
+    return engravings
 
 
 def _merge_cylinders(cyls: list[DetectedCylinder]) -> list[DetectedCylinder]:
@@ -872,9 +1115,13 @@ def analyze_part(loaded: LoadedPart) -> PartAnalysis:
     fillets: list[DetectedFillet] = []
     hex_features: list[DetectedHex] = []
     holes: list[DetectedHole] = []
+    chamfers: list[DetectedChamfer] = []
+    engravings: list[DetectedEngraving] = []
 
     if loaded.shape is not None and HAS_OCP:
         cylinders, cones, fillets, hex_features, holes = _analyze_brep_faces(loaded.shape, z_min, z_max)
+        chamfers = _extract_chamfers(cones)
+        engravings = _detect_engravings(loaded.shape)
         brep_profile, brep_max_od = _extract_brep_turning_profile(
             loaded.shape, mesh, z_min, z_max, hex_features
         )
@@ -926,6 +1173,8 @@ def analyze_part(loaded: LoadedPart) -> PartAnalysis:
         threads=threads,
         hex_features=hex_features,
         holes=holes,
+        chamfers=chamfers,
+        engravings=engravings,
         outer_profile=outer_profile,
         inner_profile=inner_profile,
     )
