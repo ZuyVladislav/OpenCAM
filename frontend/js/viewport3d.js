@@ -1,0 +1,573 @@
+/**
+ * Three.js 3D WebGL Viewport:
+ * - CAD Part, Gouge/Rest Deviation Colormap, Rust WASM & Volumetric SDF Stock
+ * - 3D Machine Kinematics (Chuck, Tailstock, Sub-spindle, 12-station Turret, Vise, 5-Axis Trunnion)
+ * - Interactive OpenCASCADE B-Rep Face Picking & B-Rep Edge/Chain Picking
+ */
+
+import * as THREE from "three";
+import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { OP_LABELS, apiJson, state } from "./state.js";
+
+let scene, camera, renderer, controls, container;
+let grpPart, grpEdges, grpHighlight, grpStock, grpChuck, grpPaths, grpTool;
+let raycaster, pointerNdc, pointerDownPos = null;
+let onFrameChangedCallback = null;
+let onOperationAddedCallback = null;
+
+function clearGroup(g) {
+  while (g && g.children.length) {
+    const obj = g.children[0];
+    if (obj.geometry) obj.geometry.dispose();
+    if (obj.material) obj.material.dispose();
+    g.remove(obj);
+  }
+}
+
+function buildIndexedMesh(vertices, indices, material) {
+  const geom = new THREE.BufferGeometry();
+  geom.setAttribute("position", new THREE.Float32BufferAttribute(vertices, 3));
+  geom.setIndex(indices);
+  geom.computeVertexNormals();
+  return new THREE.Mesh(geom, material);
+}
+
+function applyPartSetupTransform(obj, sim) {
+  if (!sim || sim.is_mill_3axis) return;
+  const setup = state.project?.setups?.find((s) => s.id === state.activeSetupId);
+  const len = setup?.wcs?.part_z_length || 60;
+  if (setup?.wcs?.flipped) {
+    obj.position.z = -len;
+  } else {
+    obj.rotation.y = Math.PI;
+  }
+}
+
+export function initViewport({ onFrameChanged, onOperationAdded }) {
+  onFrameChangedCallback = onFrameChanged;
+  onOperationAddedCallback = onOperationAdded;
+
+  container = document.getElementById("viewport3d");
+  scene = new THREE.Scene();
+  camera = new THREE.PerspectiveCamera(42, 1, 0.2, 2000);
+  camera.position.set(85, 65, 85);
+
+  renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  container.appendChild(renderer.domElement);
+
+  controls = new OrbitControls(camera, renderer.domElement);
+  controls.enableDamping = true;
+  controls.dampingFactor = 0.08;
+
+  scene.add(new THREE.AmbientLight(0xdbeafe, 0.75));
+  const dir1 = new THREE.DirectionalLight(0xffffff, 1.35);
+  dir1.position.set(120, 140, 100);
+  scene.add(dir1);
+  const dir2 = new THREE.DirectionalLight(0x38bdf8, 0.55);
+  dir2.position.set(-110, -60, -90);
+  scene.add(dir2);
+
+  const gridHelper = new THREE.GridHelper(220, 22, 0x2a3b4e, 0x1b2633);
+  gridHelper.rotation.x = Math.PI / 2;
+  gridHelper.position.z = -70;
+  scene.add(gridHelper);
+  scene.add(new THREE.AxesHelper(35));
+
+  grpPart = new THREE.Group();
+  grpEdges = new THREE.Group();
+  grpHighlight = new THREE.Group();
+  grpStock = new THREE.Group();
+  grpChuck = new THREE.Group();
+  grpPaths = new THREE.Group();
+  grpTool = new THREE.Group();
+  scene.add(grpPart, grpEdges, grpHighlight, grpStock, grpChuck, grpPaths, grpTool);
+
+  raycaster = new THREE.Raycaster();
+  raycaster.params.Line.threshold = 1.6;
+  pointerNdc = new THREE.Vector2();
+
+  window.addEventListener("resize", resizeViewport);
+  resizeViewport();
+  bindPickingEvents();
+  requestAnimationFrame(animate);
+}
+
+function resizeViewport() {
+  const w = container.clientWidth || 640;
+  const h = container.clientHeight || 480;
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+  renderer.setSize(w, h);
+}
+
+function animate(ts) {
+  requestAnimationFrame(animate);
+  if (state.playing && state.simPayload?.frames?.length) {
+    const speed = Number(document.getElementById("simSpeed")?.value || 4);
+    if (ts - state.lastTick > 35) {
+      state.lastTick = ts;
+      let next = state.frameIdx + speed;
+      if (next >= state.simPayload.frames.length) {
+        next = 0;
+        state.playing = false;
+        const btn = document.getElementById("btnPlay");
+        if (btn) btn.textContent = "Play";
+      }
+      updatePlaybackFrame(next);
+    }
+  }
+  controls.update();
+  renderer.render(scene, camera);
+}
+
+export function setCameraPreset(mode) {
+  if (mode === "iso") { camera.position.set(85, 65, 85); controls.target.set(0, 0, -25); }
+  if (mode === "side") { camera.position.set(0, 120, -25); controls.target.set(0, 0, -25); }
+  if (mode === "front") { camera.position.set(0, 0, 120); controls.target.set(0, 0, -20); }
+  if (mode === "top") { camera.position.set(0, 130, 0); controls.target.set(0, 0, 0); }
+  controls.update();
+}
+
+export function setLayerVisibility(layer, visible) {
+  const map = { part: grpPart, edges: grpEdges, stock: grpStock, chuck: grpChuck, paths: grpPaths, tool: grpTool };
+  if (map[layer]) map[layer].visible = visible;
+}
+
+function buildMachineFixtures(zFace = -58, outerDiam = 110, asm = null) {
+  clearGroup(grpChuck);
+  const bodyMat = new THREE.MeshStandardMaterial({ color: 0x334155, metalness: 0.75, roughness: 0.35 });
+  const jawMat = new THREE.MeshStandardMaterial({ color: 0x64748b, metalness: 0.85, roughness: 0.25 });
+  const accentMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, metalness: 0.7, roughness: 0.4 });
+
+  if (asm && asm.has_vise) {
+    for (const bx of asm.fixture_boxes || []) {
+      const sx = bx.bmax[0] - bx.bmin[0];
+      const sy = bx.bmax[1] - bx.bmin[1];
+      const sz = bx.bmax[2] - bx.bmin[2];
+      const m = new THREE.Mesh(new THREE.BoxGeometry(sx, sy, sz), bx.name.includes("jaw") ? jawMat : bodyMat);
+      m.position.set(
+        0.5 * (bx.bmin[0] + bx.bmax[0]),
+        0.5 * (bx.bmin[1] + bx.bmax[1]),
+        0.5 * (bx.bmin[2] + bx.bmax[2])
+      );
+      grpChuck.add(m);
+    }
+    if (asm.has_trunnion) {
+      const platterR = (asm.trunnion_diameter || 200) / 2;
+      const platter = new THREE.Mesh(new THREE.CylinderGeometry(platterR, platterR, 14, 48), accentMat);
+      platter.rotation.x = Math.PI / 2;
+      platter.position.z = (asm.trunnion_pivot_z || -38) - 7;
+      grpChuck.add(platter);
+      for (const side of [-1, 1]) {
+        const yoke = new THREE.Mesh(new THREE.BoxGeometry(18, 36, 62), bodyMat);
+        yoke.position.set(side * (platterR + 14), 0, (asm.trunnion_pivot_z || -38) + 8);
+        grpChuck.add(yoke);
+      }
+    }
+    return;
+  }
+
+  const body = new THREE.Mesh(new THREE.CylinderGeometry(outerDiam / 2, outerDiam / 2, 34, 36), bodyMat);
+  body.rotation.x = Math.PI / 2;
+  body.position.z = zFace - 17;
+  grpChuck.add(body);
+
+  for (let i = 0; i < 3; i++) {
+    const ang = (i * 2 * Math.PI) / 3;
+    const jaw = new THREE.Mesh(new THREE.BoxGeometry(14, 24, 22), jawMat);
+    const r = outerDiam * 0.28;
+    jaw.position.set(Math.cos(ang) * r, Math.sin(ang) * r, zFace + 4);
+    jaw.rotation.z = ang + Math.PI / 2;
+    grpChuck.add(jaw);
+  }
+
+  if (asm && asm.has_sub_spindle) {
+    const sub = new THREE.Mesh(new THREE.CylinderGeometry(outerDiam * 0.42, outerDiam * 0.42, 32, 32), accentMat);
+    sub.rotation.x = Math.PI / 2;
+    sub.position.z = 115;
+    grpChuck.add(sub);
+  } else if (asm && asm.has_tailstock) {
+    const quill = new THREE.Mesh(new THREE.ConeGeometry(11, 28, 24), jawMat);
+    quill.rotation.x = -Math.PI / 2;
+    quill.position.z = (asm.tailstock_z || 125) - 18;
+    const tailBody = new THREE.Mesh(new THREE.CylinderGeometry(20, 22, 42, 24), bodyMat);
+    tailBody.rotation.x = Math.PI / 2;
+    tailBody.position.z = (asm.tailstock_z || 125) + 12;
+    grpChuck.add(quill, tailBody);
+  }
+}
+
+function buildToolVisual(isLive = false, asm = null) {
+  clearGroup(grpTool);
+  const shankMat = new THREE.MeshStandardMaterial({ color: 0x475569, metalness: 0.8, roughness: 0.25 });
+  const headMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, metalness: 0.75, roughness: 0.35 });
+  const tipMat = new THREE.MeshStandardMaterial({ color: 0xf59e0b, metalness: 0.6, roughness: 0.2 });
+
+  if (isLive) {
+    const flute = asm?.flute_length_mm || 24;
+    const hLen = asm?.holder_length_mm || 44;
+    const hRad = (asm?.holder_radius_mm || 15) * 0.8;
+    const cutter = new THREE.Mesh(new THREE.CylinderGeometry(3.2, 3.2, flute, 20), tipMat);
+    cutter.rotation.x = Math.PI / 2;
+    cutter.position.z = flute / 2;
+    const holder = new THREE.Mesh(new THREE.CylinderGeometry(hRad * 1.15, hRad * 0.75, hLen, 20), shankMat);
+    holder.rotation.x = Math.PI / 2;
+    holder.position.z = flute + hLen / 2;
+    const spindleNose = new THREE.Mesh(new THREE.CylinderGeometry(28, 24, 34, 24), headMat);
+    spindleNose.rotation.x = Math.PI / 2;
+    spindleNose.position.z = flute + hLen + 17;
+    grpTool.add(cutter, holder, spindleNose);
+  } else {
+    const tip = new THREE.Mesh(new THREE.ConeGeometry(2.6, 8, 4), tipMat);
+    tip.rotation.z = Math.PI / 2;
+    tip.position.x = 4;
+    const shank = new THREE.Mesh(new THREE.BoxGeometry(28, 8, 8), shankMat);
+    shank.position.x = 20;
+    const turretR = (asm?.turret_disk_radius || 90) * 0.45;
+    const turret = new THREE.Mesh(new THREE.CylinderGeometry(turretR, turretR, 22, 12), headMat);
+    turret.rotation.x = Math.PI / 2;
+    turret.position.set(34 + turretR, 0, -4);
+    grpTool.add(tip, shank, turret);
+  }
+}
+
+function updateStockMesh(vertices, indices) {
+  clearGroup(grpStock);
+  if (!vertices || !vertices.length) return;
+  const stockMat = new THREE.MeshStandardMaterial({
+    color: 0x38bdf8,
+    metalness: 0.65,
+    roughness: 0.3,
+    side: THREE.DoubleSide,
+  });
+  grpStock.add(buildIndexedMesh(vertices, indices, stockMat));
+}
+
+export function clearSelectionUI() {
+  state.selectedFaceId = null;
+  state.selectedEdgeId = null;
+  clearGroup(grpHighlight);
+  const box = document.getElementById("faceInspector");
+  if (!box) return;
+  box.classList.remove("picked");
+  document.getElementById("faceTitle").textContent = "B-Rep Face / Edge Picker";
+  document.getElementById("faceDetails").innerHTML =
+    "Click any CAD face or edge in 3D to inspect geometry &amp; add CAM operation";
+  document.getElementById("faceActions").innerHTML = "";
+}
+
+function highlightBRepEdge(edgeInfo) {
+  clearGroup(grpHighlight);
+  state.selectedFaceId = null;
+  state.selectedEdgeId = edgeInfo.edge_id;
+
+  const pts = edgeInfo.points.map((p) => new THREE.Vector3(p[0], p[1], p[2]));
+  const geom = new THREE.BufferGeometry().setFromPoints(pts);
+  const line = new THREE.Line(geom, new THREE.LineBasicMaterial({ color: 0xfacc15, linewidth: 2 }));
+  applyPartSetupTransform(line, state.simPayload);
+  grpHighlight.add(line);
+
+  const box = document.getElementById("faceInspector");
+  box.classList.add("picked");
+  document.getElementById("faceTitle").textContent =
+    `Edge #${edgeInfo.edge_id} — ${edgeInfo.curve_type.toUpperCase()}`;
+  const dim = edgeInfo.diameter != null ? `D${edgeInfo.diameter} mm (R${edgeInfo.radius})` : `L = ${edgeInfo.length_mm} mm`;
+  document.getElementById("faceDetails").innerHTML = `
+    <div class="face-grid mono">
+      <span>${dim}</span>
+      <span>Len ${edgeInfo.length_mm} mm</span>
+      <span>Center (${edgeInfo.center.join(", ")})</span>
+      <span>${edgeInfo.points.length} pts</span>
+    </div>
+  `;
+  document.getElementById("faceActions").innerHTML =
+    `<span class="face-hint">Tip: Click adjacent face to attach operation</span>`;
+}
+
+function highlightBRepFace(faceId) {
+  clearGroup(grpHighlight);
+  const pm = state.partMeshPayload;
+  if (!pm || !pm.triangle_face_ids?.length || !state.partMeshRef) return;
+
+  const faceInfo = (pm.faces || []).find((f) => f.face_id === faceId);
+  if (!faceInfo) return;
+  state.selectedFaceId = faceId;
+  state.selectedEdgeId = null;
+
+  const hiVerts = [];
+  const hiIdxs = [];
+  const verts = pm.vertices;
+  const idxs = pm.indices;
+  const tfids = pm.triangle_face_ids;
+  let vCount = 0;
+
+  for (let t = 0; t < tfids.length; t++) {
+    if (tfids[t] !== faceId) continue;
+    const i0 = idxs[t * 3] * 3;
+    const i1 = idxs[t * 3 + 1] * 3;
+    const i2 = idxs[t * 3 + 2] * 3;
+    hiVerts.push(
+      verts[i0], verts[i0 + 1], verts[i0 + 2],
+      verts[i1], verts[i1 + 1], verts[i1 + 2],
+      verts[i2], verts[i2 + 1], verts[i2 + 2]
+    );
+    hiIdxs.push(vCount, vCount + 1, vCount + 2);
+    vCount += 3;
+  }
+
+  if (hiVerts.length) {
+    const hiMat = new THREE.MeshStandardMaterial({
+      color: 0xfacc15,
+      emissive: 0xca8a04,
+      emissiveIntensity: 0.45,
+      roughness: 0.25,
+      metalness: 0.35,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+    });
+    const hiMesh = buildIndexedMesh(hiVerts, hiIdxs, hiMat);
+    hiMesh.position.copy(state.partMeshRef.position);
+    hiMesh.rotation.copy(state.partMeshRef.rotation);
+    grpHighlight.add(hiMesh);
+  }
+
+  const box = document.getElementById("faceInspector");
+  box.classList.add("picked");
+  const sideTag = faceInfo.surface_type === "cylinder" ? (faceInfo.is_internal ? "Internal" : "External") : "";
+  document.getElementById("faceTitle").textContent =
+    `Face #${faceInfo.face_id} — ${faceInfo.surface_type.toUpperCase()} ${sideTag}`.trim();
+  const dimLine = faceInfo.diameter != null ? `D${faceInfo.diameter} mm (R${faceInfo.radius})` : `Area ${faceInfo.area} mm²`;
+  document.getElementById("faceDetails").innerHTML = `
+    <div class="face-grid mono">
+      <span>${dimLine}</span>
+      <span>Z [${faceInfo.z_min} .. ${faceInfo.z_max}]</span>
+      <span>N (${faceInfo.normal.map((n) => n.toFixed(2)).join(", ")})</span>
+      <span>${faceInfo.triangle_count} tris</span>
+    </div>
+  `;
+  const actionsEl = document.getElementById("faceActions");
+  actionsEl.innerHTML = (faceInfo.suggested_ops || [])
+    .map((opKey) => `<button class="face-op-btn" data-action="${opKey}">${OP_LABELS[opKey] || `+ ${opKey}`}</button>`)
+    .join("");
+
+  actionsEl.querySelectorAll(".face-op-btn").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (!state.projectId) return;
+      const res = await apiJson(`/api/projects/${state.projectId}/operations/from-face`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          setup_id: state.activeSetupId,
+          face_id: faceInfo.face_id,
+          action: btn.dataset.action,
+        }),
+      });
+      state.project = res.project;
+      state.selectedOpId = res.added_operation.id;
+      if (onOperationAddedCallback) await onOperationAddedCallback();
+    });
+  });
+}
+
+function bindPickingEvents() {
+  renderer.domElement.addEventListener("pointerdown", (e) => {
+    pointerDownPos = { x: e.clientX, y: e.clientY };
+  });
+
+  renderer.domElement.addEventListener("pointerup", (e) => {
+    if (!pointerDownPos) return;
+    const dist = Math.hypot(e.clientX - pointerDownPos.x, e.clientY - pointerDownPos.y);
+    pointerDownPos = null;
+    if (dist > 5) return;
+
+    const rect = renderer.domElement.getBoundingClientRect();
+    pointerNdc.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+    pointerNdc.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+    raycaster.setFromCamera(pointerNdc, camera);
+
+    // 1. Check B-Rep edge picking when Edges layer is active & Shift held (or edge hit closer)
+    if (grpEdges.visible && e.shiftKey && grpEdges.children.length) {
+      const edgeHits = raycaster.intersectObjects(grpEdges.children, false);
+      if (edgeHits.length && edgeHits[0].object.userData?.edgeInfo) {
+        highlightBRepEdge(edgeHits[0].object.userData.edgeInfo);
+        return;
+      }
+    }
+
+    // 2. B-Rep face picking
+    if (grpPart.visible && state.partMeshPayload?.triangle_face_ids?.length) {
+      const hits = raycaster.intersectObjects(grpPart.children, false);
+      if (hits.length && hits[0].faceIndex != null) {
+        const fid = state.partMeshPayload.triangle_face_ids[hits[0].faceIndex];
+        if (fid != null) {
+          highlightBRepFace(fid);
+          return;
+        }
+      }
+    }
+    clearSelectionUI();
+  });
+}
+
+export function renderSceneGeometry() {
+  clearGroup(grpPart);
+  clearGroup(grpEdges);
+  clearGroup(grpHighlight);
+  clearGroup(grpStock);
+  clearGroup(grpPaths);
+  state.partMeshRef = null;
+  clearSelectionUI();
+
+  const sim = state.simPayload;
+  if (!sim) return;
+
+  const showGouge = Boolean(document.getElementById("chkGougeMap")?.checked);
+  const devMap = sim.deviation_map;
+  const legendEl = document.getElementById("deviationLegend");
+  if (legendEl) {
+    legendEl.style.display = showGouge && devMap ? "block" : "none";
+    if (showGouge && devMap) {
+      document.getElementById("devStats").innerHTML =
+        `Tol ±${devMap.tolerance_mm}mm | In-Tol: <b>${devMap.in_tolerance_percent}%</b><br/>Max Gouge: ${devMap.max_gouge_mm}mm | Max Rest: ${devMap.max_rest_mm}mm`;
+    }
+  }
+
+  // 1. Target CAD Part & B-Rep Edges
+  if (state.partMeshPayload && state.partMeshPayload.vertices.length) {
+    const pm = state.partMeshPayload;
+    const useDevColors = showGouge && devMap && devMap.vertex_colors && devMap.vertex_colors.length === pm.vertices.length;
+    const partMat = new THREE.MeshStandardMaterial({
+      color: useDevColors ? 0xffffff : 0x94a3b8,
+      vertexColors: useDevColors,
+      metalness: useDevColors ? 0.25 : 0.72,
+      roughness: useDevColors ? 0.55 : 0.28,
+      transparent: !useDevColors,
+      opacity: useDevColors ? 1.0 : 0.48,
+      side: THREE.DoubleSide,
+    });
+    const mesh = buildIndexedMesh(pm.vertices, pm.indices, partMat);
+    if (useDevColors) {
+      mesh.geometry.setAttribute("color", new THREE.Float32BufferAttribute(devMap.vertex_colors, 3));
+    }
+    applyPartSetupTransform(mesh, sim);
+    state.partMeshRef = mesh;
+    grpPart.add(mesh);
+
+    // Render B-Rep edges for visual CAD clarity and Shift+Click edge picking
+    const edgeMat = new THREE.LineBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.4 });
+    for (const eInfo of pm.edges || []) {
+      if (!eInfo.points || eInfo.points.length < 2) continue;
+      const g = new THREE.BufferGeometry().setFromPoints(eInfo.points.map((p) => new THREE.Vector3(p[0], p[1], p[2])));
+      const ln = new THREE.Line(g, edgeMat);
+      ln.userData = { edgeInfo: eInfo };
+      applyPartSetupTransform(ln, sim);
+      grpEdges.add(ln);
+    }
+  }
+
+  // 2. Machined Stock Mesh (Volumetric SDF or Live WASM Rust Dexel)
+  const liveCut = document.getElementById("chkLiveCut")?.checked && !sim.is_volumetric_ipw;
+  const setup = state.project?.setups?.find((s) => s.id === state.activeSetupId);
+  if (state.wasmSim && liveCut && setup) {
+    if (sim.is_mill_3axis) {
+      const w = (setup.stock?.width || 100) / 2;
+      const d = (setup.stock?.depth || 80) / 2;
+      const h = setup.stock?.height || 22;
+      const zb = setup.wcs?.origin_z || 0;
+      state.wasmSim.initMill({ xMin: -w, xMax: w, yMin: -d, yMax: d, zMin: zb, zMax: zb + h, nx: 84, ny: 68 });
+    } else {
+      state.wasmSim.initLathe({
+        zMin: -(setup.wcs?.part_z_length || 60),
+        zMax: setup.stock?.face_allowance ?? 1.0,
+        stockRadius: (setup.stock?.diameter || 40) / 2,
+        innerRadius: (setup.stock?.inner_diameter || 0) / 2,
+        isHexBar: setup.stock?.kind === "hex_bar",
+        chuckZLimit: setup.wcs?.chuck_z_limit ?? -55,
+        nZ: 170,
+        nTheta: 54,
+      });
+    }
+    const initMesh = state.wasmSim.extractMesh();
+    if (initMesh) updateStockMesh(initMesh.vertices, initMesh.indices);
+  } else if (sim.mesh_vertices && sim.mesh_vertices.length) {
+    updateStockMesh(sim.mesh_vertices, sim.mesh_indices);
+  }
+
+  // 3. Machine Kinematic Assembly
+  const asm = sim.kinematic_assembly || null;
+  if (!sim.is_mill_3axis) {
+    buildMachineFixtures(asm?.chuck_z_face ?? (setup?.wcs?.part_z_length || 60) * -1 - 2, asm?.chuck_outer_diameter ?? 108, asm);
+  } else {
+    buildMachineFixtures(0, 100, asm);
+  }
+
+  // 4. Color-coded Toolpath Polylines
+  const rapidPts = [];
+  const feedPts = [];
+  const polarPts = [];
+  let prev = null;
+  for (const f of sim.frames || []) {
+    const p = new THREE.Vector3(f.x, f.y, f.z);
+    if (prev) {
+      if (f.motion === "rapid") rapidPts.push(prev, p);
+      else if (f.is_polar) polarPts.push(prev, p);
+      else feedPts.push(prev, p);
+    }
+    prev = p;
+  }
+  if (rapidPts.length) grpPaths.add(new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(rapidPts), new THREE.LineBasicMaterial({ color: 0xf59e0b, transparent: true, opacity: 0.35 })));
+  if (feedPts.length) grpPaths.add(new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(feedPts), new THREE.LineBasicMaterial({ color: 0x22d3ee })));
+  if (polarPts.length) grpPaths.add(new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(polarPts), new THREE.LineBasicMaterial({ color: 0xc084fc })));
+
+  buildToolVisual(sim.is_mill_3axis, asm);
+  state.frameIdx = 0;
+  updatePlaybackFrame(0);
+}
+
+export function updatePlaybackFrame(idx) {
+  const frames = state.simPayload?.frames || [];
+  const slider = document.getElementById("simSlider");
+  const lbl = document.getElementById("simStepLabel");
+  if (!frames.length) {
+    if (lbl) lbl.textContent = "0 / 0";
+    return;
+  }
+  const clamped = Math.max(0, Math.min(frames.length - 1, Math.floor(idx)));
+  state.frameIdx = clamped;
+  slider.max = String(frames.length - 1);
+  slider.value = String(clamped);
+  lbl.textContent = `${clamped + 1} / ${frames.length}`;
+
+  const f = frames[clamped];
+  grpTool.position.set(f.x, f.y, f.z);
+  if (state.simPayload.is_5axis && (f.ax != null || f.ay != null || f.az != null)) {
+    const tAxis = new THREE.Vector3(f.ax || 0, f.ay || 0, f.az != null ? f.az : 1).normalize();
+    grpTool.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), tAxis);
+  } else {
+    grpTool.quaternion.identity();
+  }
+
+  if (state.wasmSim && !state.simPayload.is_volumetric_ipw && document.getElementById("chkLiveCut")?.checked) {
+    const stepMesh = state.wasmSim.stepToFrame(frames, clamped);
+    if (stepMesh) updateStockMesh(stepMesh.vertices, stepMesh.indices);
+  }
+
+  document.getElementById("droX").textContent = (state.simPayload.is_mill_3axis ? f.x : f.x * 2).toFixed(3);
+  document.getElementById("droY").textContent = (f.is_polar || Math.abs(f.c || 0) > 1e-4 ? f.c : f.y).toFixed(3);
+  document.getElementById("droZ").textContent = f.z.toFixed(3);
+  const abVal = Math.abs(f.a || 0) > 1e-4 ? f.a : (f.b || 0);
+  const abEl = document.getElementById("droAB");
+  if (abEl) abEl.textContent = Number(abVal || 0).toFixed(2);
+  document.getElementById("droT").textContent = `T${String(f.tool_number).padStart(2, "0")}`;
+  document.getElementById("droS").textContent = String(Math.round(f.spindle_rpm || 0));
+  document.getElementById("droF").textContent = Number(f.feed || 0).toFixed(2);
+
+  document.querySelectorAll(".op-card").forEach((el) => {
+    el.classList.toggle("active-op", el.dataset.opId === f.op_id);
+  });
+
+  if (onFrameChangedCallback) onFrameChangedCallback(f, clamped);
+}

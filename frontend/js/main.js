@@ -1,0 +1,238 @@
+/**
+ * OpenCAM Studio — Modular Entrypoint & Orchestrator
+ */
+
+import { WasmStockSimulator } from "/static/wasm_sim.js";
+import { buildGCodeQueryParams, highlightActiveGCodeLine, initGCodeSync, refreshGCode } from "./gcode_sync.js";
+import { initPanels, renderAFR, renderProjectTree, renderSimReport } from "./panels.js";
+import { EXPERIMENTAL_MACHINES, apiJson, state } from "./state.js";
+import {
+  clearSelectionUI,
+  initViewport,
+  renderSceneGeometry,
+  setCameraPreset,
+  setLayerVisibility,
+  updatePlaybackFrame,
+} from "./viewport3d.js";
+
+function updateMaturityBadge() {
+  const mk = document.getElementById("machineSelect").value;
+  const badge = document.getElementById("maturityBadge");
+  if (!badge) return;
+  if (EXPERIMENTAL_MACHINES.has(mk)) {
+    badge.textContent = "EXPERIMENTAL";
+    badge.className = "pill pill-exp";
+  } else {
+    badge.textContent = "PROD 1.0";
+    badge.className = "pill pill-prod";
+  }
+}
+
+async function selectSetup(setupId) {
+  state.activeSetupId = setupId;
+  const tpSummary = await apiJson(`/api/projects/${state.projectId}/calculate`, { method: "POST" });
+  renderProjectTree(tpSummary);
+  state.simPayload = await apiJson(`/api/projects/${state.projectId}/simulation/${setupId}`);
+  renderSceneGeometry();
+  renderSimReport();
+  await refreshGCode();
+}
+
+async function saveProjectEditsAndRecalc() {
+  if (!state.projectId || !state.project) return;
+  const updated = await apiJson(`/api/projects/${state.projectId}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(state.project),
+  });
+  state.project = updated.project;
+  await selectSetup(state.activeSetupId);
+}
+
+async function planAndCalculate() {
+  if (!state.partId) return;
+  updateMaturityBadge();
+  const machineKey = document.getElementById("machineSelect").value;
+  const postKey = document.getElementById("postSelect").value;
+  const plan = await apiJson("/api/projects/plan", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      part_id: state.partId,
+      machine_key: machineKey,
+      postprocessor: postKey,
+      hex_bar_stock: document.getElementById("chkHexBar").checked,
+      engraving_text: document.getElementById("engraveInput").value || "OC-2026",
+      use_g71: document.getElementById("chkG71").checked,
+      use_g76: document.getElementById("chkG76").checked,
+      use_tnrc: document.getElementById("chkTnrc").checked,
+    }),
+  });
+  state.projectId = plan.project_id;
+  state.project = plan.project;
+  state.selectedOpId = null;
+  state.activeSetupId = plan.project.setups[0]?.id || "setup_1";
+  await selectSetup(state.activeSetupId);
+}
+
+async function loadPresetPart() {
+  const family = document.getElementById("partPreset").value;
+  if (family === "pocket_plate") {
+    document.getElementById("machineSelect").value = "haas_vf2_mill";
+    document.getElementById("postSelect").value = "fanuc";
+  } else if (document.getElementById("machineSelect").value === "haas_vf2_mill") {
+    document.getElementById("machineSelect").value = "haas_sl30";
+    document.getElementById("postSelect").value = "haas";
+  }
+  const res = await apiJson("/api/parts/generate", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ family }),
+  });
+  state.partId = res.part_id;
+  state.analysis = res.analysis;
+  state.partMeshPayload = await apiJson(`/api/parts/${res.part_id}/mesh`);
+  renderAFR();
+  await planAndCalculate();
+}
+
+// ---- Wire Controls ----
+document.getElementById("btnGenerate").addEventListener("click", loadPresetPart);
+document.getElementById("btnRecalc").addEventListener("click", planAndCalculate);
+document.getElementById("postSelect").addEventListener("change", refreshGCode);
+document.getElementById("cfgArcFmt")?.addEventListener("change", refreshGCode);
+document.getElementById("cfgRetract")?.addEventListener("change", refreshGCode);
+document.getElementById("cfgLineNums")?.addEventListener("change", refreshGCode);
+document.getElementById("cfgHsmSmooth")?.addEventListener("change", refreshGCode);
+
+document.getElementById("machineSelect").addEventListener("change", (e) => {
+  const mk = e.target.value;
+  const postSel = document.getElementById("postSelect");
+  if (mk === "dmu50_5axis" || mk === "sinumerik_840d_turnmill" || mk === "dual_turret_subspindle") {
+    postSel.value = "sinumerik";
+  } else if (mk === "fanuc_0itf_turnmill") {
+    postSel.value = "fanuc";
+  } else {
+    postSel.value = "haas";
+  }
+  updateMaturityBadge();
+});
+
+document.getElementById("btnDownload").addEventListener("click", () => {
+  if (!state.projectId) return;
+  window.open(`/api/projects/${state.projectId}/gcode/${state.activeSetupId}/download?${buildGCodeQueryParams()}`, "_blank");
+});
+
+document.getElementById("btnSaveProj").addEventListener("click", () => {
+  if (!state.project) return;
+  const blob = new Blob([JSON.stringify(state.project, null, 2)], { type: "application/json" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = `${(state.project.name || "project").replace(/[^a-zA-Z0-9_-]/g, "_")}.ocam.json`;
+  a.click();
+});
+
+document.getElementById("projUpload").addEventListener("change", async (e) => {
+  const file = e.target.files?.[0];
+  if (!file) return;
+  const parsed = JSON.parse(await file.text());
+  const imported = await apiJson("/api/projects/import", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(parsed),
+  });
+  state.projectId = imported.project_id;
+  state.project = imported.project;
+  state.selectedOpId = null;
+  state.activeSetupId = imported.project.setups[0]?.id || "setup_1";
+  await selectSetup(state.activeSetupId);
+});
+
+document.getElementById("fileUpload").addEventListener("change", async (e) => {
+  const file = e.target.files?.[0];
+  if (!file) return;
+  const fd = new FormData();
+  fd.append("file", file);
+  const res = await apiJson("/api/parts/upload", { method: "POST", body: fd });
+  if (res.kind === "stcp") {
+    alert(`Inspected .stcp: Machine=${res.inspection.detected_machine}, Ops=${res.inspection.operations.length}`);
+    return;
+  }
+  state.partId = res.part_id;
+  state.analysis = res.analysis;
+  if (res.format !== "dxf") {
+    state.partMeshPayload = await apiJson(`/api/parts/${res.part_id}/mesh`);
+  }
+  renderAFR();
+  await planAndCalculate();
+});
+
+document.getElementById("btnPlay").addEventListener("click", () => {
+  state.playing = !state.playing;
+  document.getElementById("btnPlay").textContent = state.playing ? "Pause" : "Play";
+});
+document.getElementById("btnResetSim").addEventListener("click", () => {
+  state.playing = false;
+  document.getElementById("btnPlay").textContent = "Play";
+  updatePlaybackFrame(0);
+});
+document.getElementById("simSlider").addEventListener("input", (e) => {
+  state.playing = false;
+  document.getElementById("btnPlay").textContent = "Play";
+  updatePlaybackFrame(Number(e.target.value));
+});
+
+document.querySelectorAll(".mini-btn").forEach((b) => {
+  if (b.dataset.view) b.addEventListener("click", () => setCameraPreset(b.dataset.view));
+});
+document.getElementById("btnClearFace")?.addEventListener("click", clearSelectionUI);
+document.getElementById("visPart")?.addEventListener("change", (e) => setLayerVisibility("part", e.target.checked));
+document.getElementById("visEdges")?.addEventListener("change", (e) => setLayerVisibility("edges", e.target.checked));
+document.getElementById("visStock")?.addEventListener("change", (e) => setLayerVisibility("stock", e.target.checked));
+document.getElementById("visChuck")?.addEventListener("change", (e) => setLayerVisibility("chuck", e.target.checked));
+document.getElementById("visPaths")?.addEventListener("change", (e) => setLayerVisibility("paths", e.target.checked));
+document.getElementById("visTool")?.addEventListener("change", (e) => setLayerVisibility("tool", e.target.checked));
+document.getElementById("chkGougeMap")?.addEventListener("change", () => {
+  if (state.simPayload) renderSceneGeometry();
+});
+
+document.querySelectorAll(".rtab").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll(".rtab").forEach((b) => b.classList.remove("active"));
+    document.querySelectorAll(".tab-pane").forEach((p) => p.classList.remove("active"));
+    btn.classList.add("active");
+    document.getElementById(`tab-${btn.dataset.tab}`)?.classList.add("active");
+  });
+});
+
+// ---- Boot ----
+(async function boot() {
+  initViewport({
+    onFrameChanged: (frame) => highlightActiveGCodeLine(frame),
+    onOperationAdded: () => selectSetup(state.activeSetupId),
+  });
+  initGCodeSync((frameIdx) => updatePlaybackFrame(frameIdx));
+  initPanels({
+    onSelectSetup: selectSetup,
+    onSaveProject: saveProjectEditsAndRecalc,
+  });
+
+  try {
+    state.wasmSim = await WasmStockSimulator.load("/static/wasm/opencam_sim.wasm");
+  } catch (err) {
+    console.warn("WASM simulator unavailable, using static mesh:", err);
+  }
+
+  const [health, mats, holders] = await Promise.all([
+    apiJson("/api/health"),
+    apiJson("/api/materials"),
+    apiJson("/api/libraries/holders"),
+  ]);
+  state.materials = mats;
+  state.holders = holders;
+  document.getElementById("engineStatus").textContent =
+    `v${health.version} | ${health.rust_sim_enabled ? "Rust Dexel/BVH" : "Python"}${state.wasmSim ? " + WASM" : ""} | OpenCASCADE + OpenCAMLib`;
+
+  updateMaturityBadge();
+  await loadPresetPart();
+})();

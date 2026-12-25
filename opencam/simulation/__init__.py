@@ -3,6 +3,7 @@ from .engine import (
     SimulationCollision,
     SimulationFrame,
     SimulationResult,
+    bind_frames_to_gcode_lines,
     simulate_setup,
 )
 from .kinematics import (
@@ -21,6 +22,7 @@ __all__ = [
     "SimulationCollision",
     "SimulationFrame",
     "SimulationResult",
+    "bind_frames_to_gcode_lines",
     "build_machine_assembly",
     "check_kinematic_bvh_collisions",
     "forward_tool_axis",

@@ -1,0 +1,354 @@
+/**
+ * Industrial Technologist Panels:
+ * - Technology Tree & AFR Summary
+ * - Setup / Stock / Material / Fixtures / WCS (G54-G59) Configurator
+ * - Operation Editor with Live Kienzle Cutting Speed/Feed & Spindle Power Meter
+ * - Tool & Holder Library Editor (persists to UserLibraryStore)
+ * - Volumetric Simulation & Gouge/Rest Deviation Report
+ */
+
+import { apiJson, state } from "./state.js";
+
+let onSelectSetupFn = null;
+let onSaveProjectFn = null;
+
+export function initPanels({ onSelectSetup, onSaveProject }) {
+  onSelectSetupFn = onSelectSetup;
+  onSaveProjectFn = onSaveProject;
+}
+
+export function renderAFR() {
+  const a = state.analysis;
+  const box = document.getElementById("afrBox");
+  if (!a || !box) return;
+  const rows = [
+    ["Part", a.part_name],
+    ["Class", a.is_rotational ? "Rotational (Mill-Turn)" : "Prismatic (Milling)"],
+    ["Length / Max OD", `${a.total_length} mm / D${a.max_outer_diameter}`],
+    ["Rec. Stock", `${a.recommended_stock_kind} D${a.recommended_stock_diameter}x${a.recommended_stock_length}`],
+    ["Steel Mass", `${a.estimated_mass_kg_steel} kg`],
+    ["Threads", a.threads.map((t) => t.designation).join(", ") || "None"],
+    ["Hex Flats", a.hex_features.map((h) => `S${h.across_flats} (W=${h.width})`).join(", ") || "None"],
+    ["Grooves", a.grooves.map((g) => `D${g.bottom_diameter}x${g.width}`).join(", ") || "None"],
+    ["Holes", a.holes.map((h) => `D${h.diameter}`).join(", ") || "None"],
+  ];
+  box.innerHTML = rows.map(([k, v]) => `<div class="afr-row"><span>${k}</span><span>${v}</span></div>`).join("");
+}
+
+export function renderProjectTree(tpSummary) {
+  const tabsEl = document.getElementById("setupTabs");
+  const setups = state.project?.setups || [];
+  tabsEl.innerHTML = setups
+    .map(
+      (s) =>
+        `<button class="setup-tab ${s.id === state.activeSetupId ? "active" : ""}" data-sid="${s.id}">${s.name.split("(")[0].trim()} (${s.wcs?.code || "G54"})</button>`
+    )
+    .join("");
+  tabsEl.querySelectorAll(".setup-tab").forEach((btn) => {
+    btn.addEventListener("click", () => onSelectSetupFn?.(btn.dataset.sid));
+  });
+
+  const activeTp = tpSummary?.setups?.find((s) => s.setup_id === state.activeSetupId);
+  document.getElementById("cycleTimeBadge").textContent = activeTp ? `${activeTp.total_time_sec} s` : "-- s";
+
+  const setup = setups.find((s) => s.id === state.activeSetupId);
+  const specOps = setup?.operations || [];
+  const tpById = new Map((activeTp?.operations || []).map((o) => [o.id, o]));
+
+  const list = document.getElementById("opList");
+  list.innerHTML = specOps
+    .map((op) => {
+      const m = tpById.get(op.id);
+      const tool = (state.project?.tools || []).find((t) => t.id === op.tool_id);
+      const tnum = m ? m.tool_number : (tool ? tool.number : 1);
+      const isLive = m ? m.live_tool : Boolean(tool?.live_tool);
+      const isPolar = m ? m.is_polar : false;
+      const isExp = op.kind.includes("5axis") || op.kind.includes("multichannel") || op.kind.includes("subspindle");
+      return `
+      <div class="op-card ${op.enabled ? "" : "disabled-op"} ${state.selectedOpId === op.id ? "active-op" : ""}" data-op-id="${op.id}">
+        <div class="op-top">
+          <span class="op-name">${op.name}</span>
+          <span>
+            ${isExp ? '<span class="badge badge-exp">EXP</span> ' : ""}
+            <span class="badge ${isLive ? "badge-live" : ""}">T${String(tnum).padStart(2, "0")}${isPolar ? " C" : ""}</span>
+          </span>
+        </div>
+        <div class="op-meta mono">
+          <span>${m ? `${m.cutting_length_mm} mm` : "disabled"}</span>
+          <span>${m ? `${m.estimated_time_sec} s` : "--"}</span>
+          <span>${m ? `${m.block_count} blk` : ""}</span>
+        </div>
+      </div>`;
+    })
+    .join("");
+
+  list.querySelectorAll(".op-card").forEach((card) => {
+    card.addEventListener("click", () => {
+      state.selectedOpId = card.dataset.opId;
+      renderOperationEditor();
+      document.querySelector('.rtab[data-tab="opedit"]')?.click();
+    });
+  });
+
+  if (!state.selectedOpId && specOps.length) state.selectedOpId = specOps[0].id;
+  renderSetupConfigPanel();
+  renderOperationEditor();
+  renderToolTable();
+}
+
+export function renderSetupConfigPanel() {
+  const box = document.getElementById("setupConfigBox");
+  const setup = state.project?.setups?.find((s) => s.id === state.activeSetupId);
+  if (!box || !setup) return;
+
+  const wcsOpts = ["G54", "G55", "G56", "G57", "G58", "G59"]
+    .map((c) => `<option value="${c}" ${setup.wcs.code === c ? "selected" : ""}>${c}</option>`)
+    .join("");
+
+  const matOpts = (state.materials || [])
+    .map((m) => `<option value="${m.key}" ${setup.stock.material === m.key ? "selected" : ""}>[${m.iso_group}] ${m.gost_grade}</option>`)
+    .join("");
+
+  const kindOpts = ["cylinder", "hex_bar", "box"]
+    .map((k) => `<option value="${k}" ${setup.stock.kind === k ? "selected" : ""}>${k}</option>`)
+    .join("");
+
+  const isBox = setup.stock.kind === "box";
+  box.innerHTML = `
+    <div class="stat-card">
+      <div style="font-weight:700;margin-bottom:6px">WCS &amp; Material</div>
+      <div class="form-row"><label>Work Offset (WCS)</label><select id="cfgWcs">${wcsOpts}</select></div>
+      <div class="form-row"><label>Material (GOST/ISO)</label><select id="cfgMat">${matOpts}</select></div>
+    </div>
+    <div class="stat-card">
+      <div style="font-weight:700;margin-bottom:6px">Stock &amp; Fixture Envelope</div>
+      <div class="form-row"><label>Stock Kind</label><select id="cfgStockKind">${kindOpts}</select></div>
+      ${
+        isBox
+          ? `
+        <div class="form-row"><label>Width X (mm)</label><input id="cfgStockW" type="number" step="1" value="${setup.stock.width}" /></div>
+        <div class="form-row"><label>Depth Y (mm)</label><input id="cfgStockD" type="number" step="1" value="${setup.stock.depth}" /></div>
+        <div class="form-row"><label>Height Z (mm)</label><input id="cfgStockH" type="number" step="1" value="${setup.stock.height}" /></div>
+      `
+          : `
+        <div class="form-row"><label>Stock D / S (mm)</label><input id="cfgStockDiam" type="number" step="0.5" value="${setup.stock.diameter}" /></div>
+        <div class="form-row"><label>Face Allow (mm)</label><input id="cfgFaceAllow" type="number" step="0.2" value="${setup.stock.face_allowance}" /></div>
+        <div class="form-row"><label>Chuck Z Limit</label><input id="cfgChuckZ" type="number" step="1" value="${setup.wcs.chuck_z_limit}" /></div>
+      `
+      }
+    </div>
+    <button id="btnApplySetup" class="btn btn-accent" style="width:100%">Apply Setup &amp; Recalculate</button>
+  `;
+
+  document.getElementById("btnApplySetup").addEventListener("click", async () => {
+    const body = {
+      wcs_code: document.getElementById("cfgWcs").value,
+      material: document.getElementById("cfgMat").value,
+      stock_kind: document.getElementById("cfgStockKind").value,
+    };
+    if (isBox) {
+      body.stock_width = Number(document.getElementById("cfgStockW").value);
+      body.stock_depth = Number(document.getElementById("cfgStockD").value);
+      body.stock_height = Number(document.getElementById("cfgStockH").value);
+    } else {
+      body.stock_diameter = Number(document.getElementById("cfgStockDiam").value);
+      body.face_allowance = Number(document.getElementById("cfgFaceAllow").value);
+      body.chuck_z_limit = Number(document.getElementById("cfgChuckZ").value);
+    }
+    const res = await apiJson(`/api/projects/${state.projectId}/setups/${state.activeSetupId}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    state.project = res.project;
+    await onSelectSetupFn?.(state.activeSetupId);
+  });
+}
+
+export async function renderOperationEditor() {
+  const box = document.getElementById("opEditorBox");
+  const setup = state.project?.setups?.find((s) => s.id === state.activeSetupId);
+  const op = setup?.operations?.find((o) => o.id === state.selectedOpId);
+  if (!op || !box) return;
+
+  const toolOpts = (state.project.tools || [])
+    .map((t) => `<option value="${t.id}" ${t.id === op.tool_id ? "selected" : ""}>T${String(t.number).padStart(2, "0")} — ${t.name}</option>`)
+    .join("");
+
+  const editableKeys = Object.entries(op.params || {}).filter(
+    ([, v]) => typeof v === "number" || typeof v === "string" || typeof v === "boolean"
+  );
+
+  const paramRows = editableKeys
+    .map(([k, v]) => {
+      if (typeof v === "boolean") {
+        return `<div class="form-row"><label>${k}</label><input type="checkbox" data-param="${k}" data-type="bool" ${v ? "checked" : ""} /></div>`;
+      }
+      const itype = typeof v === "number" ? "number" : "text";
+      return `<div class="form-row"><label>${k}</label><input type="${itype}" step="any" data-param="${k}" data-type="${itype}" value="${v}" /></div>`;
+    })
+    .join("");
+
+  box.innerHTML = `
+    <div class="stat-card">
+      <div class="form-row"><label>Name</label><input id="edOpName" type="text" value="${op.name}" /></div>
+      <div class="form-row"><label>Kind</label><span class="mono">${op.kind}</span></div>
+      <div class="form-row"><label>Enabled</label><input id="edOpEnabled" type="checkbox" ${op.enabled ? "checked" : ""} /></div>
+      <div class="form-row"><label>Tool</label><select id="edOpTool">${toolOpts}</select></div>
+    </div>
+    <div id="powerMeterCard" class="stat-card mono" style="font-size:11px">Calculating Kienzle spindle load...</div>
+    <div class="stat-card">
+      <div style="font-weight:700;margin-bottom:6px">Operation Parameters</div>
+      ${paramRows || '<div style="color:#8fa1b5">Geometry-driven parameters</div>'}
+    </div>
+    <button id="btnApplyOp" class="btn btn-accent" style="width:100%">Apply &amp; Recalculate</button>
+  `;
+
+  document.getElementById("btnApplyOp").addEventListener("click", async () => {
+    op.name = document.getElementById("edOpName").value;
+    op.enabled = document.getElementById("edOpEnabled").checked;
+    op.tool_id = document.getElementById("edOpTool").value;
+    box.querySelectorAll("[data-param]").forEach((inp) => {
+      const k = inp.dataset.param;
+      const t = inp.dataset.type;
+      if (t === "bool") op.params[k] = inp.checked;
+      else if (t === "number") op.params[k] = Number(inp.value);
+      else op.params[k] = inp.value;
+    });
+    await onSaveProjectFn?.();
+  });
+
+  // Live Kienzle cutting condition & spindle power calculation
+  const tool = (state.project.tools || []).find((t) => t.id === op.tool_id);
+  const meterEl = document.getElementById("powerMeterCard");
+  if (tool && meterEl) {
+    try {
+      const calc = await apiJson("/api/cutting-calc", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          tool,
+          material: setup.stock?.material || "steel_45",
+          machine_key: state.project.machine_key || "haas_sl30",
+          diameter_mm: setup.stock?.diameter || 35.0,
+          ap_mm: Number(op.params?.depth_of_cut || op.params?.z_step || 2.0),
+        }),
+      });
+      const pct = Math.min(100, calc.power_utilization_pct || 0);
+      const cls = calc.spindle_overload ? "err-tag" : (pct > 80 ? "warn-tag" : "ok-tag");
+      meterEl.innerHTML = `
+        <div style="font-weight:700;margin-bottom:4px">Cutting Regime &amp; Spindle Power (${calc.material_key})</div>
+        <div>Vc=${calc.surface_speed_m_min} m/min | S=${calc.rpm} RPM | F=${calc.feed_per_min} mm/min</div>
+        <div>Fc=${calc.cutting_force_n} N | Q=${calc.mrr_cm3_min} cm³/min | Mt=${calc.torque_nm} Nm</div>
+        <div class="${cls}">Power: ${calc.cutting_power_kw} / ${calc.spindle_power_limit_kw} kW (${calc.power_utilization_pct}%)</div>
+        <div class="power-bar"><div class="power-fill ${calc.spindle_overload ? "over" : ""}" style="width:${pct}%"></div></div>
+      `;
+    } catch {
+      meterEl.textContent = "Spindle power estimator unavailable.";
+    }
+  }
+}
+
+export function renderToolTable() {
+  const box = document.getElementById("toolTableBox");
+  const tools = state.project?.tools || [];
+  if (!box || !tools.length) return;
+  const holderOpts = (hid) =>
+    `<option value="">-- default --</option>` +
+    (state.holders || [])
+      .map((h) => `<option value="${h.id}" ${hid === h.id ? "selected" : ""}>${h.taper}: ${h.name}</option>`)
+      .join("");
+
+  box.innerHTML = `
+    ${tools
+      .map(
+        (t, idx) => `
+      <div class="tool-row" data-tidx="${idx}">
+        <div class="tool-row-head">
+          <span>T${String(t.number).padStart(2, "0")} — ${t.name}</span>
+          <span class="badge">${t.category}</span>
+        </div>
+        <div class="tool-fields mono">
+          <label>D (mm)<input type="number" step="0.1" data-tf="diameter" value="${t.diameter}" /></label>
+          <label>Re (mm)<input type="number" step="0.05" data-tf="nose_radius" value="${t.nose_radius}" /></label>
+          <label>Vc (m/min)<input type="number" step="5" data-tf="default_vc" value="${t.default_vc}" /></label>
+          <label>Feed<input type="number" step="0.01" data-tf="default_feed" value="${t.default_feed}" /></label>
+        </div>
+        <div class="form-row" style="margin-top:5px;margin-bottom:0">
+          <label>Holder</label>
+          <select data-th="${idx}" style="width:185px">${holderOpts(t.holder_id)}</select>
+        </div>
+      </div>`
+      )
+      .join("")}
+    <div style="display:flex;gap:6px;margin-top:6px">
+      <button id="btnApplyTools" class="btn btn-accent" style="flex:1">Apply &amp; Recalc</button>
+      <button id="btnSaveUserLib" class="btn btn-ghost" title="Persist tools to User Library">Save to Library</button>
+    </div>
+  `;
+
+  document.getElementById("btnApplyTools").addEventListener("click", async () => {
+    syncToolInputs(box);
+    await onSaveProjectFn?.();
+  });
+
+  document.getElementById("btnSaveUserLib").addEventListener("click", async () => {
+    syncToolInputs(box);
+    for (const t of state.project.tools) {
+      await apiJson("/api/libraries/tools", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(t),
+      });
+    }
+    const btn = document.getElementById("btnSaveUserLib");
+    btn.textContent = "Saved!";
+    setTimeout(() => { btn.textContent = "Save to Library"; }, 1400);
+  });
+}
+
+function syncToolInputs(box) {
+  box.querySelectorAll(".tool-row").forEach((row) => {
+    const idx = Number(row.dataset.tidx);
+    const t = state.project.tools[idx];
+    row.querySelectorAll("[data-tf]").forEach((inp) => { t[inp.dataset.tf] = Number(inp.value); });
+    const hSel = row.querySelector(`[data-th="${idx}"]`);
+    if (hSel) t.holder_id = hSel.value || null;
+  });
+}
+
+export function renderSimReport() {
+  const sim = state.simPayload;
+  if (!sim) return;
+  const dro = document.getElementById("droCollision");
+  dro.textContent = sim.collision_free ? "COLLISION-FREE" : `${sim.collisions.length} COLLISIONS`;
+  dro.classList.toggle("error", !sim.collision_free);
+
+  const collHtml = sim.collisions.length
+    ? sim.collisions
+        .map((c) => `<div class="stat-card"><span class="err-tag">${c.code}</span> (${c.operation_id}): ${c.message}</div>`)
+        .join("")
+    : `<div class="stat-card"><span class="ok-tag">PASS — 0 collisions detected</span> (Dexel/Voxel IPW &amp; Rust BVH Fixture/Holder clearance verified)</div>`;
+
+  const dev = sim.deviation_map;
+  const devHtml = dev
+    ? `<div class="stat-card">
+        <div><strong>Deviation Map (±${dev.tolerance_mm} mm):</strong></div>
+        <div><strong>In-Tolerance:</strong> <span class="ok-tag">${dev.in_tolerance_percent}%</span> (${dev.in_tolerance_count} / ${dev.vertex_count})</div>
+        <div><strong>Max Gouge:</strong> <span class="${dev.max_gouge_mm > dev.tolerance_mm ? "err-tag" : "ok-tag"}">${dev.max_gouge_mm} mm</span> (${dev.gouge_count} verts)</div>
+        <div><strong>Max Rest Stock:</strong> ${dev.max_rest_mm} mm (${dev.rest_count} verts)</div>
+      </div>`
+    : "";
+
+  document.getElementById("simReportBox").innerHTML = `
+    <div class="stat-card">
+      <div><strong>Engine:</strong> ${sim.engine}</div>
+      <div><strong>Initial Stock:</strong> ${(sim.initial_volume_mm3 / 1000).toFixed(2)} cm³</div>
+      <div><strong>Material Removed:</strong> ${(sim.removed_volume_mm3 / 1000).toFixed(2)} cm³ (${sim.removal_percent}%)</div>
+      <div><strong>Final Part Volume:</strong> ${(sim.final_volume_mm3 / 1000).toFixed(2)} cm³</div>
+      <div><strong>Simulation Frames:</strong> ${sim.frames.length}</div>
+    </div>
+    ${devHtml}
+    ${collHtml}
+  `;
+}
