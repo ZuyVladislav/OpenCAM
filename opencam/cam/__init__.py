@@ -3,6 +3,7 @@ from .engine import calculate_operation, calculate_project, calculate_setup
 from .five_axis import (
     ToolAxisOptimizationConfig,
     ToolAxisOptimizationReport,
+    generate_millturn_baxis_feature_toolpath,
     optimize_5axis_tool_axes,
     solve_5axis_ik,
     solve_5axis_ik_within_limits,
@@ -34,6 +35,7 @@ __all__ = [
     "generate_3d_constant_scallop_toolpath",
     "generate_curved_engraving_toolpath",
     "generate_hsm_adaptive_pocket_toolpath",
+    "generate_millturn_baxis_feature_toolpath",
     "generate_rest_machining_toolpath",
     "optimize_5axis_tool_axes",
     "project_polylines_to_curved_surface",

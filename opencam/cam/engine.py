@@ -14,6 +14,7 @@ from .five_axis import (
     generate_3plus2_indexed_toolpath,
     generate_5axis_surface_toolpath,
     generate_5axis_swarf_toolpath,
+    generate_millturn_baxis_feature_toolpath,
     generate_multichannel_pinch_turn_toolpath,
     generate_subspindle_transfer_toolpath,
 )
@@ -87,6 +88,11 @@ def calculate_operation(
         )
     if k == OperationKind.MILLTURN_RADIAL_DRILL:
         return generate_radial_drill_toolpath(op, setup, tool, same_tool_as_prev=same_tool_as_prev)
+    if k == OperationKind.MILLTURN_BAXIS_FEATURE:
+        machine = machine_profile if machine_profile is not None else get_machine_profile(project.machine_key)
+        return generate_millturn_baxis_feature_toolpath(
+            op, setup, tool, machine=machine, same_tool_as_prev=same_tool_as_prev
+        )
     if k == OperationKind.MILL_2D_CONTOUR:
         return generate_2d_contour_toolpath(op, setup, tool, same_tool_as_prev=same_tool_as_prev)
     if k == OperationKind.MILL_2D_POCKET:

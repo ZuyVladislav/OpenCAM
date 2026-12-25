@@ -26,7 +26,7 @@ from opencam.simulation.kinematics import (
     _rust_sim,
     boxes_to_mesh,
     build_machine_assembly,
-    evaluate_tool_assembly_clearance,
+    evaluate_tool_assembly_clearances_batch,
     forward_tool_axis,
 )
 
@@ -95,6 +95,9 @@ class ToolAxisOptimizationConfig(BaseModel):
     check_fixture_collisions: bool = True
     check_spindle_head: bool = True
     enforce_axis_limits: bool = True
+    swarf_gouge_guard: bool = False
+    swarf_max_side_tilt_deg: float = Field(default=6.0, ge=0.0, le=45.0)
+    swarf_max_gouge_mm: float = Field(default=0.05, ge=0.0, le=2.0)
 
 
 class ToolAxisOptimizationReport(BaseModel):
@@ -105,6 +108,8 @@ class ToolAxisOptimizationReport(BaseModel):
     collision_fixes: int = 0
     limit_fixes: int = 0
     smoothed_blocks: int = 0
+    swarf_gouge_guarded_blocks: int = 0
+    max_swarf_side_deviation_deg: float = 0.0
     max_tilt_change_deg: float = 0.0
     max_angular_step_deg: float = 0.0
     remaining_collisions: int = 0
@@ -278,7 +283,11 @@ def _generate_candidate_axes(
         base[0] * u[1] - base[1] * u[0],
     )
 
-    ring_angles = [a for a in (4.0, 8.0, 12.0, 18.0, 24.0, 32.0, 42.0, 52.0, 62.0, 75.0) if a <= max_tilt_change_deg + 1e-3]
+    ring_angles = [
+        a
+        for a in (1.0, 2.5, 4.0, 6.0, 8.0, 12.0, 18.0, 24.0, 32.0, 42.0, 52.0, 62.0, 75.0)
+        if a <= max_tilt_change_deg + 1e-3
+    ]
     if max_tilt_change_deg not in ring_angles and max_tilt_change_deg > 1.0:
         ring_angles.append(float(max_tilt_change_deg))
 
@@ -324,6 +333,84 @@ def _generate_candidate_axes(
     return cands
 
 
+def _estimate_swarf_wall_normal(
+    entries: list[dict[str, Any]],
+    idx: int,
+    orig_axis: tuple[float, float, float],
+) -> Optional[tuple[float, float, float]]:
+    """Estimate outward ruled-wall normal perpendicular to tool axis and feed tangent."""
+    cur_tip = entries[idx]["tip"]
+    tangent: Optional[tuple[float, float, float]] = None
+    if idx + 1 < len(entries) and entries[idx + 1]["is_cut"]:
+        nt = entries[idx + 1]["tip"]
+        dx, dy, dz = nt[0] - cur_tip[0], nt[1] - cur_tip[1], nt[2] - cur_tip[2]
+        if dx * dx + dy * dy + dz * dz > 1e-6:
+            tangent = _normalize_vec3((dx, dy, dz))
+    if tangent is None and idx > 0 and entries[idx - 1]["is_cut"]:
+        pt = entries[idx - 1]["tip"]
+        dx, dy, dz = cur_tip[0] - pt[0], cur_tip[1] - pt[1], cur_tip[2] - pt[2]
+        if dx * dx + dy * dy + dz * dz > 1e-6:
+            tangent = _normalize_vec3((dx, dy, dz))
+    if tangent is None:
+        return None
+    # wall_n = normalize(tangent x orig_axis)
+    nx = tangent[1] * orig_axis[2] - tangent[2] * orig_axis[1]
+    ny = tangent[2] * orig_axis[0] - tangent[0] * orig_axis[2]
+    nz = tangent[0] * orig_axis[1] - tangent[1] * orig_axis[0]
+    n_len = math.sqrt(nx * nx + ny * ny + nz * nz)
+    if n_len < 1e-6:
+        return None
+    wn = (nx / n_len, ny / n_len, nz / n_len)
+    # Orient outward away from spindle/part radial center (0, 0) when tip is radially offset
+    radial_dot = wn[0] * cur_tip[0] + wn[1] * cur_tip[1]
+    if radial_dot < -1e-4:
+        wn = (-wn[0], -wn[1], -wn[2])
+    return wn
+
+
+def _swarf_candidate_allowed(
+    cand: tuple[float, float, float],
+    orig_axis: tuple[float, float, float],
+    wall_normal: Optional[tuple[float, float, float]],
+    contact_length_mm: float,
+    max_side_tilt_deg: float,
+    max_gouge_mm: float,
+) -> tuple[bool, float]:
+    """Check whether a candidate Swarf tool axis stays gouge-safe against the ruled flank wall.
+
+    Returns (allowed, lateral_side_deviation_deg).
+    - Tilting inward toward the wall (-wall_normal) is strictly bounded so `contact_length * (-n_comp) <= max_gouge_mm`.
+    - Tilting away from the wall (+wall_normal) is bounded by `max_side_tilt_deg` so flank contact is preserved.
+    """
+    if wall_normal is None:
+        dev = _angle_between_deg(cand, orig_axis)
+        return (dev <= max_side_tilt_deg + 1e-3), dev
+
+    # Orthogonalize wall_normal against orig_axis just in case
+    dot_o = wall_normal[0] * orig_axis[0] + wall_normal[1] * orig_axis[1] + wall_normal[2] * orig_axis[2]
+    wn = _normalize_vec3(
+        (
+            wall_normal[0] - dot_o * orig_axis[0],
+            wall_normal[1] - dot_o * orig_axis[1],
+            wall_normal[2] - dot_o * orig_axis[2],
+        )
+    )
+    n_comp = cand[0] * wn[0] + cand[1] * wn[1] + cand[2] * wn[2]
+    side_deg = math.degrees(math.asin(max(-1.0, min(1.0, abs(n_comp)))))
+
+    # Reject inward tilt that would gouge the ruled wall beyond max_gouge_mm
+    if n_comp < 0.0:
+        est_gouge = contact_length_mm * (-n_comp)
+        if est_gouge > max_gouge_mm + 1e-6:
+            return False, side_deg
+
+    # Reject excessive lateral deviation from the ruled flank
+    if side_deg > max_side_tilt_deg + 1e-3:
+        return False, side_deg
+
+    return True, side_deg
+
+
 def optimize_5axis_tool_axes(
     op_tp: OperationToolpath,
     setup: SetupSpec,
@@ -334,15 +421,13 @@ def optimize_5axis_tool_axes(
     extra_fixture_boxes: Optional[list[BoxFixture]] = None,
     holder: Optional[HolderSpec] = None,
     config: Optional[ToolAxisOptimizationConfig] = None,
+    swarf_wall_normals: Optional[dict[int, tuple[float, float, float]]] = None,
+    swarf_contact_length_mm: Optional[float] = None,
 ) -> tuple[OperationToolpath, ToolAxisOptimizationReport]:
     """Automatically tilt & smooth 5-axis tool-axis vectors to eliminate BVH collisions and rotary-limit excursions.
 
-    Performs three deterministic stages:
-      1. Collision & rotary-limit detection on every 5-axis block using exact Rust `TriangleBvh`
-         (fixtures + custom obstacles + target part mesh) and machine `AxisLimits`.
-      2. Concentric angular tilt search choosing the minimum-deviation, smooth, collision-free
-         in-limit orientation vector.
-      3. Collision-verified spherical Laplacian smoothing + slew-rate clamping and continuous IK unwrap.
+    Uses single-call native Rust `TriangleBvh.check_capsules_batch` acceleration across all candidate
+    poses, and enforces optional Swarf ruled-wall gouge-guard limits when `swarf_gouge_guard=True`.
     """
     cfg = config or ToolAxisOptimizationConfig()
     optimized = op_tp.model_copy(deep=True)
@@ -350,6 +435,9 @@ def optimize_5axis_tool_axes(
 
     if not optimized.blocks:
         return optimized, report
+
+    # Auto-enable Swarf gouge-guard if explicitly configured or on Swarf operations when requested
+    use_swarf_guard = bool(cfg.swarf_gouge_guard)
 
     # Build BVH obstacles matching simulation/kinematics.py 1-to-1
     assembly = build_machine_assembly(machine, setup)
@@ -385,17 +473,18 @@ def optimize_5axis_tool_axes(
         collet_r = None
     head_r = assembly.spindle_head_radius_mm
     head_h = assembly.spindle_head_height_mm
+    contact_len = float(swarf_contact_length_mm) if swarf_contact_length_mm is not None else max(8.0, min(flute_len, 24.0))
 
-    def _eval_clearance(
-        tip: tuple[float, float, float],
-        axis: tuple[float, float, float],
+    def _eval_batch(
+        poses: list[tuple[tuple[float, float, float], tuple[float, float, float]]],
         margin: float,
-    ) -> tuple[bool, float, str]:
+    ) -> list[tuple[bool, float, str]]:
+        if not poses:
+            return []
         if fix_bvh is None and part_bvh is None:
-            return (False, 0.0, "")
-        return evaluate_tool_assembly_clearance(
-            tip,
-            axis,
+            return [(False, 0.0, "") for _ in poses]
+        return evaluate_tool_assembly_clearances_batch(
+            poses,
             fix_bvh=fix_bvh,
             part_bvh=part_bvh,
             flute_length_mm=flute_len,
@@ -410,6 +499,7 @@ def optimize_5axis_tool_axes(
         )
 
     # Pre-pass: subdivide long 5-axis motion segments (>10 mm) whenever an intermediate point collides with BVH
+    # Uses a single native batch BVH check across all candidate intermediate poses!
     if fix_bvh is not None or part_bvh is not None:
         z_top_pre = setup.wcs.origin_z + max(setup.stock.height, setup.stock.length, 20.0)
         px, py, pz = 0.0, 0.0, z_top_pre + 22.0
@@ -417,27 +507,25 @@ def optimize_5axis_tool_axes(
         pax = (0.0, 0.0, 1.0)
         have_prev_5ax = False
         in_rtcp_pre = False
-        subdivided_blocks: list[ToolpathBlock] = []
+        seg_samples: list[tuple[int, list[tuple[tuple[float, float, float], tuple[float, float, float]]]]] = []
+        flat_pre_poses: list[tuple[tuple[float, float, float], tuple[float, float, float]]] = []
+        pre_ranges: list[tuple[int, int, int]] = []  # (block_idx, start_in_flat, count)
 
-        for b in optimized.blocks:
+        for b_idx_pre, b in enumerate(optimized.blocks):
             if b.motion == MotionType.RTCP_ON:
                 in_rtcp_pre = True
                 have_prev_5ax = False
-                subdivided_blocks.append(b)
                 continue
             if b.motion == MotionType.RTCP_OFF:
                 in_rtcp_pre = False
                 have_prev_5ax = False
-                subdivided_blocks.append(b)
                 continue
             if b.motion == MotionType.TOOL_CHANGE:
                 pz = z_top_pre + 22.0
                 pax = (0.0, 0.0, 1.0)
                 have_prev_5ax = False
-                subdivided_blocks.append(b)
                 continue
             if b.motion not in {MotionType.RAPID, MotionType.LINEAR, MotionType.ARC_CW, MotionType.ARC_CCW}:
-                subdivided_blocks.append(b)
                 continue
 
             nx = px if b.x is None else float(b.x)
@@ -463,7 +551,7 @@ def optimize_5axis_tool_axes(
                 seg_dist = math.sqrt((nx - px) ** 2 + (ny - py) ** 2 + (nz - pz) ** 2)
                 if seg_dist > 10.0:
                     n_sub = min(20, max(2, int(math.ceil(seg_dist / 6.0))))
-                    mid_hit = False
+                    s_list: list[tuple[tuple[float, float, float], tuple[float, float, float]]] = []
                     for sk in range(1, n_sub):
                         t_s = sk / n_sub
                         st = (px + t_s * (nx - px), py + t_s * (ny - py), pz + t_s * (nz - pz))
@@ -474,39 +562,53 @@ def optimize_5axis_tool_axes(
                                 (1.0 - t_s) * pax[2] + t_s * nax[2],
                             )
                         )
-                        hit_s, _, _ = _eval_clearance(st, sa_v, margin=cfg.safety_margin_mm)
-                        if hit_s:
-                            mid_hit = True
-                            break
-                    if mid_hit:
-                        for sk in range(1, n_sub):
-                            t_s = sk / n_sub
-                            st = (px + t_s * (nx - px), py + t_s * (ny - py), pz + t_s * (nz - pz))
-                            sa_v = _normalize_vec3(
-                                (
-                                    (1.0 - t_s) * pax[0] + t_s * nax[0],
-                                    (1.0 - t_s) * pax[1] + t_s * nax[1],
-                                    (1.0 - t_s) * pax[2] + t_s * nax[2],
-                                )
-                            )
-                            mid_blk = b.model_copy(deep=True)
-                            mid_blk.x = round(st[0], 3)
-                            mid_blk.y = round(st[1], 3)
-                            mid_blk.z = round(st[2], 3)
-                            mid_blk.tool_axis = (round(sa_v[0], 6), round(sa_v[1], 6), round(sa_v[2], 6))
-                            if sk > 1:
-                                mid_blk.coolant = None
-                            subdivided_blocks.append(mid_blk)
-                        b = b.model_copy(deep=True)
-                        b.coolant = None
+                        s_list.append((st, sa_v))
+                    start_f = len(flat_pre_poses)
+                    flat_pre_poses.extend(s_list)
+                    pre_ranges.append((b_idx_pre, start_f, len(s_list)))
+                    seg_samples.append((b_idx_pre, s_list))
 
-            subdivided_blocks.append(b)
             px, py, pz = nx, ny, nz
             pa, pb, pc = na, nb, nc
             pax = nax
             have_prev_5ax = has_5ax
 
-        optimized.blocks = subdivided_blocks
+        if flat_pre_poses:
+            pre_res = _eval_batch(flat_pre_poses, margin=cfg.safety_margin_mm)
+            hits_by_blk: dict[int, list[tuple[tuple[float, float, float], tuple[float, float, float]]]] = {}
+            samples_map = dict(seg_samples)
+            for b_idx_pre, start_f, cnt in pre_ranges:
+                if any(pre_res[k][0] for k in range(start_f, start_f + cnt)):
+                    hits_by_blk[b_idx_pre] = samples_map[b_idx_pre]
+            if hits_by_blk:
+                remapped_normals: dict[int, tuple[float, float, float]] = {}
+                subdivided_blocks: list[ToolpathBlock] = []
+                for orig_idx, b in enumerate(optimized.blocks):
+                    if orig_idx in hits_by_blk:
+                        s_list = hits_by_blk[orig_idx]
+                        for sk_idx, (st, sa_v) in enumerate(s_list):
+                            mid_blk = b.model_copy(deep=True)
+                            mid_blk.x = round(st[0], 3)
+                            mid_blk.y = round(st[1], 3)
+                            mid_blk.z = round(st[2], 3)
+                            mid_blk.tool_axis = (round(sa_v[0], 6), round(sa_v[1], 6), round(sa_v[2], 6))
+                            if sk_idx > 0:
+                                mid_blk.coolant = None
+                            if swarf_wall_normals and orig_idx in swarf_wall_normals:
+                                remapped_normals[len(subdivided_blocks)] = swarf_wall_normals[orig_idx]
+                            subdivided_blocks.append(mid_blk)
+                        b_tail = b.model_copy(deep=True)
+                        b_tail.coolant = None
+                        if swarf_wall_normals and orig_idx in swarf_wall_normals:
+                            remapped_normals[len(subdivided_blocks)] = swarf_wall_normals[orig_idx]
+                        subdivided_blocks.append(b_tail)
+                    else:
+                        if swarf_wall_normals and orig_idx in swarf_wall_normals:
+                            remapped_normals[len(subdivided_blocks)] = swarf_wall_normals[orig_idx]
+                        subdivided_blocks.append(b)
+                optimized.blocks = subdivided_blocks
+                if swarf_wall_normals is not None:
+                    swarf_wall_normals = remapped_normals
 
     # Track modal position and collect 5-axis motion entries
     z_top = setup.wcs.origin_z + max(setup.stock.height, setup.stock.length, 20.0)
@@ -558,6 +660,7 @@ def optimize_5axis_tool_axes(
                     "tip": (nx, ny, nz),
                     "orig_axis": nax,
                     "axis": nax,
+                    "wall_normal": swarf_wall_normals.get(b_idx) if swarf_wall_normals else None,
                     "adjusted": False,
                     "safe_with_margin": False,
                 }
@@ -571,21 +674,35 @@ def optimize_5axis_tool_axes(
     if not entries:
         return optimized, report
 
-    # Stage 1 & 2: Per-frame collision & rotary-limit optimization
+    # Fill estimated ruled-wall normals for Swarf gouge-guard if not explicitly supplied
+    if use_swarf_guard:
+        for i, ent in enumerate(entries):
+            if ent["is_cut"] and ent["wall_normal"] is None:
+                ent["wall_normal"] = _estimate_swarf_wall_normal(entries, i, ent["orig_axis"])
+
+    # Stage 1: Single batch BVH check across ALL original poses (margin=0 and safety_margin_mm)
+    orig_poses = [(e["tip"], e["orig_axis"]) for e in entries]
+    orig_clear_zero = _eval_batch(orig_poses, margin=0.0)
+    orig_clear_margin = (
+        _eval_batch(orig_poses, margin=cfg.safety_margin_mm)
+        if cfg.safety_margin_mm > 0.0
+        else orig_clear_zero
+    )
+
+    # Stage 2: Per-frame collision & rotary-limit optimization with single-call batch BVH candidate evaluation
     prev_a, prev_b, prev_c = 0.0, 0.0, 0.0
     prev_axis: Optional[tuple[float, float, float]] = None
 
-    for ent in entries:
+    for ent_idx, ent in enumerate(entries):
         tip = ent["tip"]
         orig_axis = ent["orig_axis"]
         a_try, b_try, c_try, in_lim = solve_5axis_ik_within_limits(orig_axis, machine, prev_a, prev_b, prev_c)
         lim_bad = cfg.enforce_axis_limits and (not in_lim)
-        coll_bad, _, _ = _eval_clearance(tip, orig_axis, margin=0.0)
+        coll_bad = orig_clear_zero[ent_idx][0]
 
         if not lim_bad and not coll_bad:
             ent["axis"] = orig_axis
-            hit_m, _, _ = _eval_clearance(tip, orig_axis, margin=cfg.safety_margin_mm)
-            ent["safe_with_margin"] = not hit_m
+            ent["safe_with_margin"] = not orig_clear_margin[ent_idx][0]
             if a_try is not None:
                 prev_a = a_try
             if b_try is not None:
@@ -594,21 +711,48 @@ def optimize_5axis_tool_axes(
             prev_axis = orig_axis
             continue
 
-        # Search candidates: first strict safety_margin_mm, then relaxed margin=0.0
-        # Non-cutting RAPID moves may tilt more freely to clear overhead clamps/fixtures.
+        # Build candidate pool; enforce Swarf gouge-guard on cutting blocks before BVH batch query
         eff_max_tilt = cfg.max_tilt_change_deg if ent["is_cut"] else min(85.0, cfg.max_tilt_change_deg + 25.0)
-        cands = _generate_candidate_axes(orig_axis, prev_axis, machine, eff_max_tilt)
+        raw_cands = _generate_candidate_axes(orig_axis, prev_axis, machine, eff_max_tilt)
+
+        # Pre-filter candidates by IK limits & Swarf gouge-guard so only admissible orientations enter BVH batch
+        admissible: list[tuple[tuple[float, float, float], Optional[float], Optional[float], float]] = []
+        swarf_rejected = 0
+        for cand in raw_cands:
+            if use_swarf_guard and ent["is_cut"]:
+                ok_swarf, _ = _swarf_candidate_allowed(
+                    cand,
+                    orig_axis,
+                    ent["wall_normal"],
+                    contact_len,
+                    cfg.swarf_max_side_tilt_deg,
+                    cfg.swarf_max_gouge_mm,
+                )
+                if not ok_swarf:
+                    swarf_rejected += 1
+                    continue
+            ac, bc, cc, ok_lim = solve_5axis_ik_within_limits(cand, machine, prev_a, prev_b, prev_c)
+            if cfg.enforce_axis_limits and not ok_lim:
+                continue
+            admissible.append((cand, ac, bc, cc))
+
+        if swarf_rejected > 0 and use_swarf_guard and ent["is_cut"]:
+            report.swarf_gouge_guarded_blocks += 1
+
+        cand_poses = [(tip, c[0]) for c in admissible]
         best_axis: Optional[tuple[float, float, float]] = None
         best_ik: Optional[tuple[Optional[float], Optional[float], float]] = None
         best_score = float("inf")
         found_with_margin = False
 
-        for margin in ([cfg.safety_margin_mm, 0.0] if cfg.safety_margin_mm > 0.0 else [0.0]):
-            for cand in cands:
-                ac, bc, cc, ok_lim = solve_5axis_ik_within_limits(cand, machine, prev_a, prev_b, prev_c)
-                if cfg.enforce_axis_limits and not ok_lim:
-                    continue
-                hit, _, _ = _eval_clearance(tip, cand, margin=margin)
+        margins = [cfg.safety_margin_mm, 0.0] if cfg.safety_margin_mm > 0.0 else [0.0]
+        last_batch_res: list[tuple[bool, float, str]] = []
+        for margin in margins:
+            if not cand_poses:
+                break
+            batch_res = _eval_batch(cand_poses, margin=margin)
+            last_batch_res = batch_res
+            for (cand, ac, bc, cc), (hit, _, _) in zip(admissible, batch_res):
                 if hit:
                     continue
                 dev_orig = _angle_between_deg(cand, orig_axis)
@@ -628,19 +772,17 @@ def optimize_5axis_tool_axes(
                 break
 
         if best_axis is None:
-            # Fallback: pick minimum-penetration in-limit candidate
-            min_pen = float("inf")
-            for cand in cands:
-                ac, bc, cc, ok_lim = solve_5axis_ik_within_limits(cand, machine, prev_a, prev_b, prev_c)
-                if cfg.enforce_axis_limits and not ok_lim:
-                    continue
-                _, pen, _ = _eval_clearance(tip, cand, margin=0.0)
-                if pen < min_pen:
-                    min_pen = pen
-                    best_axis = cand
-                    best_ik = (ac, bc, cc)
+            # Fallback: pick minimum-penetration gouge-safe in-limit candidate (never violate Swarf gouge-guard!)
+            if admissible:
+                res_zero = last_batch_res if (margins[-1] == 0.0 and len(last_batch_res) == len(admissible)) else _eval_batch(cand_poses, margin=0.0)
+                min_pen = float("inf")
+                for (cand, ac, bc, cc), (_, pen, _) in zip(admissible, res_zero):
+                    if pen < min_pen:
+                        min_pen = pen
+                        best_axis = cand
+                        best_ik = (ac, bc, cc)
             if best_axis is None:
-                best_axis = _clamp_axis_to_machine_cone(orig_axis, machine)
+                best_axis = orig_axis if (use_swarf_guard and ent["is_cut"]) else _clamp_axis_to_machine_cone(orig_axis, machine)
                 ac, bc, cc, _ = solve_5axis_ik_within_limits(best_axis, machine, prev_a, prev_b, prev_c)
                 best_ik = (ac, bc, cc)
 
@@ -661,40 +803,66 @@ def optimize_5axis_tool_axes(
             prev_c = best_ik[2]
         prev_axis = best_axis
 
-    # Stage 3: Collision-verified spherical Laplacian smoothing over contiguous cutting segments
+    # Stage 3: Collision-verified spherical Laplacian smoothing (batched per pass)
     if cfg.smoothing_passes > 0 and len(entries) >= 3:
         for _ in range(cfg.smoothing_passes):
+            proposals: list[tuple[int, tuple[float, float, float], float]] = []
+            for i in range(1, len(entries) - 1):
+                if not (entries[i - 1]["is_cut"] and entries[i]["is_cut"] and entries[i + 1]["is_cut"]):
+                    continue
+                v_prev = entries[i - 1]["axis"]
+                v_cur = entries[i]["axis"]
+                v_next = entries[i + 1]["axis"]
+                avg = _normalize_vec3(
+                    (
+                        0.25 * v_prev[0] + 0.5 * v_cur[0] + 0.25 * v_next[0],
+                        0.25 * v_prev[1] + 0.5 * v_cur[1] + 0.25 * v_next[1],
+                        0.25 * v_prev[2] + 0.5 * v_cur[2] + 0.25 * v_next[2],
+                    )
+                )
+                if _angle_between_deg(avg, entries[i]["orig_axis"]) > cfg.max_tilt_change_deg + 1e-3:
+                    continue
+                if use_swarf_guard:
+                    ok_sw, _ = _swarf_candidate_allowed(
+                        avg,
+                        entries[i]["orig_axis"],
+                        entries[i]["wall_normal"],
+                        contact_len,
+                        cfg.swarf_max_side_tilt_deg,
+                        cfg.swarf_max_gouge_mm,
+                    )
+                    if not ok_sw:
+                        continue
+                eff_m = cfg.safety_margin_mm if entries[i]["safe_with_margin"] else 0.0
+                proposals.append((i, avg, eff_m))
+
+            # Batch BVH check split into margin=0 and margin=safety_margin_mm groups
+            safe_map: dict[int, bool] = {}
+            for m_val in ({cfg.safety_margin_mm, 0.0} if cfg.safety_margin_mm > 0.0 else {0.0}):
+                grp = [(i, avg) for i, avg, em in proposals if abs(em - m_val) < 1e-9]
+                if not grp:
+                    continue
+                res_g = _eval_batch([(entries[i]["tip"], avg) for i, avg in grp], margin=m_val)
+                for (i, _), (hit, _, _) in zip(grp, res_g):
+                    safe_map[i] = not hit
+
+            prop_by_i = {i: avg for i, avg, _ in proposals}
             proposed = [e["axis"] for e in entries]
             s_prev_a, s_prev_b, s_prev_c = 0.0, 0.0, 0.0
             for i in range(len(entries)):
-                if 0 < i < len(entries) - 1 and (
-                    entries[i - 1]["is_cut"] and entries[i]["is_cut"] and entries[i + 1]["is_cut"]
-                ):
-                    v_prev = entries[i - 1]["axis"]
-                    v_cur = entries[i]["axis"]
-                    v_next = entries[i + 1]["axis"]
-                    avg = _normalize_vec3(
-                        (
-                            0.25 * v_prev[0] + 0.5 * v_cur[0] + 0.25 * v_next[0],
-                            0.25 * v_prev[1] + 0.5 * v_cur[1] + 0.25 * v_next[1],
-                            0.25 * v_prev[2] + 0.5 * v_cur[2] + 0.25 * v_next[2],
-                        )
-                    )
-                    if _angle_between_deg(avg, entries[i]["orig_axis"]) <= cfg.max_tilt_change_deg + 1e-3:
-                        sa, sb, sc, ok_lim = solve_5axis_ik_within_limits(avg, machine, s_prev_a, s_prev_b, s_prev_c)
-                        if (not cfg.enforce_axis_limits) or ok_lim:
-                            eff_m = cfg.safety_margin_mm if entries[i]["safe_with_margin"] else 0.0
-                            hit, _, _ = _eval_clearance(entries[i]["tip"], avg, margin=eff_m)
-                            if not hit:
-                                if _angle_between_deg(avg, v_cur) > 0.05:
-                                    report.smoothed_blocks += 1
-                                proposed[i] = avg
-                                if sa is not None:
-                                    s_prev_a = sa
-                                if sb is not None:
-                                    s_prev_b = sb
-                                s_prev_c = sc
-                                continue
+                if i in prop_by_i and safe_map.get(i, False):
+                    avg = prop_by_i[i]
+                    sa, sb, sc, ok_lim = solve_5axis_ik_within_limits(avg, machine, s_prev_a, s_prev_b, s_prev_c)
+                    if (not cfg.enforce_axis_limits) or ok_lim:
+                        if _angle_between_deg(avg, entries[i]["axis"]) > 0.05:
+                            report.smoothed_blocks += 1
+                        proposed[i] = avg
+                        if sa is not None:
+                            s_prev_a = sa
+                        if sb is not None:
+                            s_prev_b = sb
+                        s_prev_c = sc
+                        continue
                 sa, sb, sc, _ = solve_5axis_ik_within_limits(proposed[i], machine, s_prev_a, s_prev_b, s_prev_c)
                 if sa is not None:
                     s_prev_a = sa
@@ -704,7 +872,7 @@ def optimize_5axis_tool_axes(
             for i, vec in enumerate(proposed):
                 entries[i]["axis"] = vec
 
-    # Stage 4: Slew-rate clamping between adjacent cutting frames (when safe and within tilt bounds)
+    # Stage 4: Slew-rate clamping between adjacent cutting frames (when safe and within tilt & Swarf bounds)
     if len(entries) >= 2 and cfg.max_step_deg > 0.0:
         s_prev_a, s_prev_b, s_prev_c = 0.0, 0.0, 0.0
         for i in range(len(entries)):
@@ -721,10 +889,20 @@ def optimize_5axis_tool_axes(
                             (1.0 - frac) * v_prev[2] + frac * v_cur[2],
                         )
                     )
-                    if _angle_between_deg(cand, entries[i]["orig_axis"]) <= cfg.max_tilt_change_deg + 1e-3:
+                    swarf_ok = True
+                    if use_swarf_guard:
+                        swarf_ok, _ = _swarf_candidate_allowed(
+                            cand,
+                            entries[i]["orig_axis"],
+                            entries[i]["wall_normal"],
+                            contact_len,
+                            cfg.swarf_max_side_tilt_deg,
+                            cfg.swarf_max_gouge_mm,
+                        )
+                    if swarf_ok and _angle_between_deg(cand, entries[i]["orig_axis"]) <= cfg.max_tilt_change_deg + 1e-3:
                         sa, sb, sc, ok_lim = solve_5axis_ik_within_limits(cand, machine, s_prev_a, s_prev_b, s_prev_c)
                         eff_m = cfg.safety_margin_mm if entries[i]["safe_with_margin"] else 0.0
-                        hit, _, _ = _eval_clearance(entries[i]["tip"], cand, margin=eff_m)
+                        hit, _, _ = _eval_batch([(entries[i]["tip"], cand)], margin=eff_m)[0]
                         if (not cfg.enforce_axis_limits or ok_lim) and not hit:
                             entries[i]["axis"] = cand
                             if sa is not None:
@@ -740,16 +918,20 @@ def optimize_5axis_tool_axes(
                 s_prev_b = sb
             s_prev_c = sc
 
-    # Final continuous IK solve, write-back, and post-verification metrics
+    # Final continuous IK solve, write-back, and single-batch post-verification metrics
+    final_poses = [(e["tip"], _normalize_vec3(e["axis"])) for e in entries]
+    final_clear = _eval_batch(final_poses, margin=0.0)
+
     prev_a, prev_b, prev_c = 0.0, 0.0, 0.0
     prev_final_axis: Optional[tuple[float, float, float]] = None
     max_tilt_chg = 0.0
     max_step = 0.0
+    max_swarf_side = 0.0
 
-    for ent in entries:
-        vec = _normalize_vec3(ent["axis"])
+    for ent_idx, ent in enumerate(entries):
+        vec = final_poses[ent_idx][1]
         af, bf, cf, ok_lim = solve_5axis_ik_within_limits(vec, machine, prev_a, prev_b, prev_c)
-        hit, pen, code = _eval_clearance(ent["tip"], vec, margin=0.0)
+        hit, _, _ = final_clear[ent_idx]
         if hit:
             report.remaining_collisions += 1
         if cfg.enforce_axis_limits and not ok_lim:
@@ -764,6 +946,17 @@ def optimize_5axis_tool_axes(
         tilt_chg = _angle_between_deg(vec, ent["orig_axis"])
         if tilt_chg > max_tilt_chg:
             max_tilt_chg = tilt_chg
+        if use_swarf_guard and ent["is_cut"]:
+            _, side_d = _swarf_candidate_allowed(
+                vec,
+                ent["orig_axis"],
+                ent["wall_normal"],
+                contact_len,
+                cfg.swarf_max_side_tilt_deg,
+                cfg.swarf_max_gouge_mm,
+            )
+            if side_d > max_swarf_side:
+                max_swarf_side = side_d
         if prev_final_axis is not None and ent["is_cut"]:
             step_ang = _angle_between_deg(vec, prev_final_axis)
             if step_ang > max_step:
@@ -778,8 +971,17 @@ def optimize_5axis_tool_axes(
 
     report.max_tilt_change_deg = round(max_tilt_chg, 3)
     report.max_angular_step_deg = round(max_step, 3)
+    report.max_swarf_side_deviation_deg = round(max_swarf_side, 3)
     if report.remaining_collisions > 0:
-        msg = f"5-axis tilt optimizer left {report.remaining_collisions} collision block(s) within max_tilt_change_deg={cfg.max_tilt_change_deg}."
+        guard_note = (
+            f" (Swarf gouge-guard active: max side tilt {cfg.swarf_max_side_tilt_deg} deg, max gouge {cfg.swarf_max_gouge_mm} mm)"
+            if use_swarf_guard
+            else ""
+        )
+        msg = (
+            f"5-axis tilt optimizer left {report.remaining_collisions} collision block(s) "
+            f"within max_tilt_change_deg={cfg.max_tilt_change_deg}{guard_note}."
+        )
         report.warnings.append(msg)
         optimized.warnings.append(msg)
     if report.remaining_limit_violations > 0:
@@ -1137,6 +1339,7 @@ def generate_5axis_swarf_toolpath(
     blocks.append(ToolpathBlock(motion=MotionType.RTCP_ON, tool_offset=tool.offset))
 
     prev_a, prev_b, prev_c = 0.0, 0.0, 0.0
+    swarf_wall_normals: dict[int, tuple[float, float, float]] = {}
     for i in range(n_pts + 1):
         ang = 2.0 * math.pi * i / n_pts
         ca, sa = math.cos(ang), math.sin(ang)
@@ -1146,6 +1349,17 @@ def generate_5axis_swarf_toolpath(
         rule = p_top - p_bot
         rule = rule / max(float(np.linalg.norm(rule)), 1e-9)
         axis_vec = (float(rule[0]), float(rule[1]), float(rule[2]))
+        # Outward wall normal perpendicular to both feed tangent (-sa, ca, 0) and rule vector
+        tang_v = np.array([-sa, ca, 0.0], dtype=np.float64)
+        wn = np.cross(tang_v, rule)
+        wn_n = float(np.linalg.norm(wn))
+        if wn_n > 1e-9:
+            wn = wn / wn_n
+            if float(wn[0] * ca + wn[1] * sa) < 0.0:
+                wn = -wn
+            wall_n_tuple = (float(wn[0]), float(wn[1]), float(wn[2]))
+        else:
+            wall_n_tuple = (ca, sa, 0.0)
         a_deg, b_deg, c_deg = solve_5axis_ik(axis_vec, machine.five_axis_kinematics, prev_a, prev_b, prev_c)
         if a_deg is not None:
             prev_a = a_deg
@@ -1168,6 +1382,7 @@ def generate_5axis_swarf_toolpath(
                     live_tool=True,
                 )
             )
+            swarf_wall_normals[len(blocks)] = wall_n_tuple
             blocks.append(
                 ToolpathBlock(
                     motion=MotionType.LINEAR,
@@ -1184,6 +1399,7 @@ def generate_5axis_swarf_toolpath(
                 )
             )
         else:
+            swarf_wall_normals[len(blocks)] = wall_n_tuple
             blocks.append(
                 ToolpathBlock(
                     motion=MotionType.LINEAR,
@@ -1223,8 +1439,346 @@ def generate_5axis_swarf_toolpath(
             smoothing_passes=int(params.get("tilt_smoothing_passes", 3)),
             check_part_collisions=bool(params.get("tilt_check_part", True)),
             check_fixture_collisions=bool(params.get("tilt_check_fixtures", True)),
+            swarf_gouge_guard=bool(params.get("swarf_gouge_guard", True)),
+            swarf_max_side_tilt_deg=float(params.get("swarf_max_side_tilt_deg", 6.0)),
+            swarf_max_gouge_mm=float(params.get("swarf_max_gouge_mm", 0.05)),
         )
-        tp, _ = optimize_5axis_tool_axes(tp, setup, tool, machine, part_mesh=mesh, config=opt_cfg)
+        contact_len = max(4.0, math.hypot(r_top - r_bottom, z_top - z_bottom))
+        tp, _ = optimize_5axis_tool_axes(
+            tp,
+            setup,
+            tool,
+            machine,
+            part_mesh=mesh,
+            config=opt_cfg,
+            swarf_wall_normals=swarf_wall_normals,
+            swarf_contact_length_mm=contact_len,
+        )
+    return tp
+
+
+def generate_millturn_baxis_feature_toolpath(
+    op: OperationSpec,
+    setup: SetupSpec,
+    tool: ToolSpec,
+    machine: MachineProfile,
+    same_tool_as_prev: bool = False,
+) -> OperationToolpath:
+    """Live B-Axis angled turn-mill milling or drilling on B_HEAD_TURNMILL centers (Integrex, MULTUS, Sinumerik).
+
+    Solves 2-branch inverse kinematics (`solve_5axis_ik_within_limits`) to respect asymmetric B-head limits
+    (e.g. Mazak Integrex i-200 / Okuma MULTUS U3000 B in [-30, +210] deg), clamps the C-axis brake,
+    activates a tilted working plane (`G68.2`/`G53.1`/`G69` or `CYCLE800`), and generates local XY/Z passes
+    or angled peck drilling cycles.
+    """
+    params = op.params
+    feature_type = str(params.get("feature_type", "flat")).lower().strip()
+    origin_raw = params.get("plane_origin", [setup.stock.diameter / 2.0, 0.0, -max(12.0, setup.wcs.part_z_length * 0.35)])
+    origin = (float(origin_raw[0]), float(origin_raw[1]), float(origin_raw[2]))
+
+    if "plane_normal" in params and params["plane_normal"] is not None:
+        pn = params["plane_normal"]
+        axis_vec = _normalize_vec3((float(pn[0]), float(pn[1]), float(pn[2])))
+    else:
+        req_b = float(params.get("b_angle_deg", 45.0))
+        req_c = float(params.get("c_angle_deg", 0.0))
+        axis_vec = _normalize_vec3(forward_tool_axis(0.0, req_b, req_c, "B_HEAD_TURNMILL"))
+
+    a_deg, b_deg, c_deg, in_limits = solve_5axis_ik_within_limits(axis_vec, machine, prev_a=0.0, prev_b=0.0, prev_c=0.0)
+    if b_deg is None:
+        # Fallback if a non-B-head profile was passed
+        b_deg = float(params.get("b_angle_deg", 45.0))
+
+    max_rpm = machine.live_tool_max_rpm if machine.live_tool_max_rpm > 0 else machine.spindle_max_rpm
+    cond = op.cutting or compute_cutting_conditions(
+        tool,
+        setup.stock.material,
+        tool.diameter,
+        max_rpm=max_rpm,
+        spindle_power_kw=machine.spindle_power_kw,
+    )
+
+    warnings: list[str] = []
+    if not in_limits:
+        warnings.append(
+            f"Requested B-axis orientation (B={b_deg:.2f} deg, C={c_deg:.2f} deg) exceeds machine limits "
+            f"[{machine.axis_limits.b_min}, {machine.axis_limits.b_max}] deg."
+        )
+
+    blocks: list[ToolpathBlock] = [ToolpathBlock(motion=MotionType.COMMENT, comment=op.name, channel=op.channel)]
+    if not same_tool_as_prev:
+        blocks.append(
+            ToolpathBlock(
+                motion=MotionType.TOOL_CHANGE,
+                tool_number=tool.number,
+                tool_offset=tool.offset,
+                live_tool=True,
+                feed_mode="G98",
+                channel=op.channel,
+                comment=tool.comment or tool.name,
+            )
+        )
+    blocks.append(
+        ToolpathBlock(
+            motion=MotionType.SPINDLE,
+            spindle_mode=SpindleMode.LIVE,
+            spindle_speed=float(cond.rpm),
+            spindle_dir="CW",
+            live_tool=True,
+            channel=op.channel,
+        )
+    )
+    # Index C-axis and clamp spindle brake before tilting working plane
+    blocks.append(
+        ToolpathBlock(
+            motion=MotionType.C_INDEX,
+            c=round(c_deg, 3),
+            brake_clamp=True,
+            live_tool=True,
+            channel=op.channel,
+        )
+    )
+    blocks.append(
+        ToolpathBlock(
+            motion=MotionType.TILTED_PLANE_ON,
+            x=round(origin[0], 3),
+            y=round(origin[1], 3),
+            z=round(origin[2], 3),
+            a=a_deg,
+            b=round(b_deg, 3),
+            c=round(c_deg, 3),
+            tool_axis=(round(axis_vec[0], 6), round(axis_vec[1], 6), round(axis_vec[2], 6)),
+            live_tool=True,
+            channel=op.channel,
+        )
+    )
+
+    clearance = max(3.0, float(params.get("clearance", 12.0)))
+    r_plane = max(1.5, float(params.get("r_plane", 2.5)))
+
+    if feature_type == "drill":
+        hole_depth = abs(float(params.get("hole_depth", 14.0)))
+        peck_q = max(1.0, float(params.get("peck_q", 4.0)))
+        holes_raw = params.get("holes", [(0.0, 0.0)])
+        holes = [(float(p[0]), float(p[1])) for p in holes_raw] if holes_raw else [(0.0, 0.0)]
+        plunge_feed = max(30.0, float(cond.feed_per_min if cond.feed_mode == "G98" else cond.plunge_feed_per_min))
+
+        blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=round(clearance, 3), live_tool=True, channel=op.channel))
+        for h_idx, (hx, hy) in enumerate(holes):
+            blocks.append(
+                ToolpathBlock(
+                    motion=MotionType.RAPID,
+                    x=round(hx, 3),
+                    y=round(hy, 3),
+                    z=round(clearance, 3),
+                    live_tool=True,
+                    channel=op.channel,
+                )
+            )
+            blocks.append(
+                ToolpathBlock(
+                    motion=MotionType.RAPID,
+                    x=round(hx, 3),
+                    y=round(hy, 3),
+                    z=round(r_plane, 3),
+                    live_tool=True,
+                    channel=op.channel,
+                )
+            )
+            # Explicit peck strokes in tilted working plane (portable across Mazak/Okuma/Sinumerik/Fanuc)
+            cur_d = 0.0
+            first_cut = h_idx == 0
+            while cur_d < hole_depth - 1e-4:
+                cur_d = min(hole_depth, cur_d + peck_q)
+                blocks.append(
+                    ToolpathBlock(
+                        motion=MotionType.LINEAR,
+                        x=round(hx, 3),
+                        y=round(hy, 3),
+                        z=round(-cur_d, 3),
+                        feed=round(plunge_feed, 1),
+                        coolant=CoolantMode.FLOOD if first_cut else None,
+                        live_tool=True,
+                        channel=op.channel,
+                    )
+                )
+                first_cut = False
+                blocks.append(
+                    ToolpathBlock(
+                        motion=MotionType.RAPID,
+                        x=round(hx, 3),
+                        y=round(hy, 3),
+                        z=round(r_plane, 3),
+                        live_tool=True,
+                        channel=op.channel,
+                    )
+                )
+            blocks.append(
+                ToolpathBlock(
+                    motion=MotionType.RAPID,
+                    x=round(hx, 3),
+                    y=round(hy, 3),
+                    z=round(clearance, 3),
+                    live_tool=True,
+                    channel=op.channel,
+                )
+            )
+    else:
+        # Angled B-axis milling (flat / pocket / contour)
+        width = max(2.0, float(params.get("width", 16.0)))
+        length = max(2.0, float(params.get("length", 14.0)))
+        depth = abs(float(params.get("depth", 3.0)))
+        z_step = max(0.25, float(params.get("z_step", 1.5)))
+        stepover = max(1.0, float(params.get("stepover", max(tool.diameter * 0.55, 2.0))))
+        contour_raw = params.get("contour")
+
+        z_levels: list[float] = []
+        cz = 0.0
+        while cz + z_step < depth - 1e-4:
+            cz += z_step
+            z_levels.append(round(-cz, 3))
+        z_levels.append(round(-depth, 3))
+
+        if contour_raw and len(contour_raw) >= 3:
+            pts = [(float(p[0]), float(p[1])) for p in contour_raw]
+            closed = pts + [pts[0]]
+            blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=round(clearance, 3), live_tool=True, channel=op.channel))
+            blocks.append(
+                ToolpathBlock(
+                    motion=MotionType.RAPID,
+                    x=round(closed[0][0], 3),
+                    y=round(closed[0][1], 3),
+                    z=round(clearance, 3),
+                    live_tool=True,
+                    channel=op.channel,
+                )
+            )
+            first_z = True
+            for zl in z_levels:
+                blocks.append(
+                    ToolpathBlock(
+                        motion=MotionType.LINEAR,
+                        z=zl,
+                        feed=round(cond.plunge_feed_per_min, 1),
+                        coolant=CoolantMode.FLOOD if first_z else None,
+                        live_tool=True,
+                        channel=op.channel,
+                    )
+                )
+                for p_idx, (px, py) in enumerate(closed[1:]):
+                    blocks.append(
+                        ToolpathBlock(
+                            motion=MotionType.LINEAR,
+                            x=round(px, 3),
+                            y=round(py, 3),
+                            feed=round(cond.feed_per_min, 1) if p_idx == 0 else None,
+                            live_tool=True,
+                            channel=op.channel,
+                        )
+                    )
+                first_z = False
+        else:
+            # Zig-zag face/flat clearing over [-width/2..width/2] x [-length/2..length/2]
+            hx = width / 2.0
+            hy = length / 2.0
+            n_lanes = max(2, int(math.ceil(length / stepover)) + 1)
+            ys = [round(-hy + (length * i / (n_lanes - 1)), 3) for i in range(n_lanes)]
+            blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=round(clearance, 3), live_tool=True, channel=op.channel))
+            blocks.append(
+                ToolpathBlock(
+                    motion=MotionType.RAPID,
+                    x=round(-hx, 3),
+                    y=ys[0],
+                    z=round(clearance, 3),
+                    live_tool=True,
+                    channel=op.channel,
+                )
+            )
+            first_z = True
+            for zl in z_levels:
+                blocks.append(
+                    ToolpathBlock(
+                        motion=MotionType.LINEAR,
+                        x=round(-hx, 3),
+                        y=ys[0],
+                        z=zl,
+                        feed=round(cond.plunge_feed_per_min, 1),
+                        coolant=CoolantMode.FLOOD if first_z else None,
+                        live_tool=True,
+                        channel=op.channel,
+                    )
+                )
+                for li, ly in enumerate(ys):
+                    x_a, x_b = (-hx, hx) if (li % 2 == 0) else (hx, -hx)
+                    if li > 0:
+                        blocks.append(
+                            ToolpathBlock(
+                                motion=MotionType.LINEAR,
+                                x=round(x_a, 3),
+                                y=ly,
+                                feed=round(cond.feed_per_min, 1) if li == 1 else None,
+                                live_tool=True,
+                                channel=op.channel,
+                            )
+                        )
+                    blocks.append(
+                        ToolpathBlock(
+                            motion=MotionType.LINEAR,
+                            x=round(x_b, 3),
+                            y=ly,
+                            feed=round(cond.feed_per_min, 1) if li == 0 else None,
+                            live_tool=True,
+                            channel=op.channel,
+                        )
+                    )
+                blocks.append(
+                    ToolpathBlock(
+                        motion=MotionType.RAPID,
+                        z=round(clearance, 3),
+                        live_tool=True,
+                        channel=op.channel,
+                    )
+                )
+                if zl != z_levels[-1]:
+                    blocks.append(
+                        ToolpathBlock(
+                            motion=MotionType.RAPID,
+                            x=round(-hx, 3),
+                            y=ys[0],
+                            z=round(clearance, 3),
+                            live_tool=True,
+                            channel=op.channel,
+                        )
+                    )
+                first_z = False
+
+        blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=round(clearance, 3), live_tool=True, channel=op.channel))
+
+    blocks.append(ToolpathBlock(motion=MotionType.TILTED_PLANE_OFF, channel=op.channel))
+    blocks.append(
+        ToolpathBlock(
+            motion=MotionType.C_INDEX,
+            brake_clamp=False,
+            live_tool=True,
+            channel=op.channel,
+        )
+    )
+
+    tp = OperationToolpath(
+        operation_id=op.id,
+        operation_name=op.name,
+        operation_kind=op.kind.value,
+        tool_id=tool.id,
+        tool_number=tool.number,
+        tool_offset=tool.offset,
+        tool_comment=tool.comment or tool.name,
+        live_tool=True,
+        is_5axis=True,
+        channel=op.channel,
+        blocks=blocks,
+        warnings=warnings,
+    )
+    tp.recompute_metrics()
     return tp
 
 

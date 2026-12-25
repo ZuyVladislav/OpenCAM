@@ -491,6 +491,43 @@ mod py_bindings {
             serde_json::to_string(&hit).unwrap_or_else(|_| "{}".into())
         }
 
+        fn check_capsule(
+            &self,
+            p0: (f64, f64, f64),
+            p1: (f64, f64, f64),
+            radius: f64,
+        ) -> (bool, f64, (f64, f64, f64)) {
+            let hit = self
+                .inner
+                .check_capsule_collision([p0.0, p0.1, p0.2], [p1.0, p1.1, p1.2], radius);
+            (
+                hit.hit,
+                hit.penetration_mm,
+                (hit.contact_point[0], hit.contact_point[1], hit.contact_point[2]),
+            )
+        }
+
+        fn check_capsules_batch(
+            &self,
+            capsules: Vec<((f64, f64, f64), (f64, f64, f64), f64)>,
+        ) -> Vec<(bool, f64, (f64, f64, f64))> {
+            let raw: Vec<(bvh::Vec3, bvh::Vec3, f64)> = capsules
+                .into_iter()
+                .map(|(p0, p1, r)| ([p0.0, p0.1, p0.2], [p1.0, p1.1, p1.2], r))
+                .collect();
+            self.inner
+                .check_capsules_batch(&raw)
+                .into_iter()
+                .map(|h| {
+                    (
+                        h.hit,
+                        h.penetration_mm,
+                        (h.contact_point[0], h.contact_point[1], h.contact_point[2]),
+                    )
+                })
+                .collect()
+        }
+
         fn check_aabb(&self, bmin: (f64, f64, f64), bmax: (f64, f64, f64)) -> bool {
             self.inner
                 .check_aabb_collision([bmin.0, bmin.1, bmin.2], [bmax.0, bmax.1, bmax.2])
@@ -645,6 +682,19 @@ mod tests {
         // AABB check
         assert!(!bvh.check_aabb_collision([40.0, 40.0, 40.0], [60.0, 60.0, 60.0]));
         assert!(bvh.check_aabb_collision([-5.0, -5.0, 20.0], [5.0, 5.0, 35.0]));
+
+        // Batch capsule check: empty + mixed hit/miss/zero-radius must match single-capsule results
+        assert!(bvh.check_capsules_batch(&[]).is_empty());
+        let batch = bvh.check_capsules_batch(&[
+            ([-30.0, 0.0, 40.0], [30.0, 0.0, 40.0], 5.0),
+            ([0.0, 0.0, 27.0], [0.0, 0.0, 50.0], 5.0),
+            ([0.0, 0.0, 10.0], [0.0, 0.0, 20.0], 0.0),
+        ]);
+        assert_eq!(batch.len(), 3);
+        assert!(!batch[0].hit);
+        assert!(batch[1].hit);
+        assert!((batch[1].penetration_mm - hit.penetration_mm).abs() < 1e-9);
+        assert!(!batch[2].hit);
     }
 
     #[test]

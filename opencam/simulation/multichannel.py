@@ -97,12 +97,34 @@ class TurretInterferenceEvent(BaseModel):
     message: str
 
 
+class MultichannelTimelineFrame(BaseModel):
+    """Synchronized dual-turret + sub-spindle 3D animation keyframe at exact cycle time t."""
+
+    t: float
+    ch1_x: float
+    ch1_z: float
+    ch1_op_id: str = ""
+    ch1_kind: str = "idle"
+    ch1_parked: bool = False
+    ch1_is_axial: bool = False
+    ch2_x: float
+    ch2_z: float
+    ch2_op_id: str = ""
+    ch2_kind: str = "idle"
+    ch2_parked: bool = False
+    ch2_is_axial: bool = False
+    ch2_is_subspindle: bool = False
+    subspindle_w: float = 220.0
+
+
 class DualTurretGanttResult(BaseModel):
     """Complete synchronized dual-channel Gantt schedule & dynamic 3D turret interference report."""
 
     setup_id: str
     is_multichannel: bool = False
     channels: list[int] = Field(default_factory=list)
+    ch2_azimuth_deg: float = 180.0
+    subspindle_home_w: float = 220.0
     parallel_cycle_time_sec: float = 0.0
     serial_cycle_time_sec: float = 0.0
     time_saved_sec: float = 0.0
@@ -115,6 +137,7 @@ class DualTurretGanttResult(BaseModel):
     ch2_utilization_pct: float = 0.0
     segments: list[GanttSegment] = Field(default_factory=list)
     sync_barriers: list[SyncBarrierEvent] = Field(default_factory=list)
+    timeline_frames: list[MultichannelTimelineFrame] = Field(default_factory=list)
     interference_free: bool = True
     interferences: list[TurretInterferenceEvent] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
@@ -612,8 +635,10 @@ def _turret_capsules_3d(
     holder_radius_mm: float = 9.0,
     turret_radius_mm: float = 22.0,
     subspindle_radius_mm: float = 42.0,
+    subspindle_grip_radius_mm: float = 18.0,
+    subspindle_jaw_protrusion_mm: float = 22.0,
 ) -> list[tuple[tuple[float, float, float], tuple[float, float, float], float]]:
-    """Build 3D capsule primitives representing a channel's active tool, holder, and turret/sub-spindle."""
+    """Build 3D capsule primitives representing a channel's active tool, holder, turret, or 3-jaw sub-spindle."""
     if state["parked"]:
         return []
     ca, sa = math.cos(azimuth_rad), math.sin(azimuth_rad)
@@ -622,8 +647,33 @@ def _turret_capsules_3d(
 
     if state["is_subspindle"]:
         w = float(state["w"])
-        # Sub-spindle chuck body extends from W to W + 55 mm along +Z centered on spindle axis
-        return [((0.0, 0.0, w), (0.0, 0.0, w + 55.0), subspindle_radius_mm)]
+        # Flat-faced sub-spindle chuck body starting at z=W (shifted by +radius so spherical cap never bulges past W)
+        # + flat chuck face rim capsules + swept 3-jaw clamping ring protruding forward (-Z) by jaw_protrusion!
+        rim_r = min(5.0, max(3.0, subspindle_radius_mm * 0.12))
+        rim_arm = max(2.0, subspindle_radius_mm - rim_r)
+        face_z = w + rim_r
+        capsules: list[tuple[tuple[float, float, float], tuple[float, float, float], float]] = [
+            ((0.0, 0.0, w + subspindle_radius_mm), (0.0, 0.0, w + subspindle_radius_mm + 55.0), subspindle_radius_mm),
+            ((-rim_arm, 0.0, face_z), (rim_arm, 0.0, face_z), rim_r),
+            ((0.0, -rim_arm, face_z), (0.0, rim_arm, face_z), rim_r),
+        ]
+        jaw_cap_r = min(5.0, max(3.5, subspindle_radius_mm * 0.12))
+        jaw_r_in = max(subspindle_grip_radius_mm + jaw_cap_r * 0.5, 10.0)
+        jaw_r_out = max(jaw_r_in + 4.0, subspindle_radius_mm * 0.92 - jaw_cap_r)
+        jaw_z_front = w - max(4.0, subspindle_jaw_protrusion_mm) + jaw_cap_r
+        jaw_z_back = w
+        # Model 3 protruding clamping jaws swept across rotation (6 angular lobes covering 0/60/120/180/240/300 deg)
+        for k in range(6):
+            ang = 2.0 * math.pi * k / 6.0
+            jc, js = math.cos(ang), math.sin(ang)
+            r_mid = 0.5 * (jaw_r_in + jaw_r_out)
+            capsules.append(
+                ((r_mid * jc, r_mid * js, jaw_z_front), (r_mid * jc, r_mid * js, jaw_z_back), jaw_cap_r)
+            )
+            capsules.append(
+                ((jaw_r_in * jc, jaw_r_in * js, jaw_z_front), (jaw_r_out * jc, jaw_r_out * js, jaw_z_front), jaw_cap_r)
+            )
+        return capsules
 
     tip = (x_r * ca, x_r * sa, z)
     if state["is_axial"]:
@@ -679,6 +729,11 @@ def simulate_dual_turret_gantt(
     home_z = float(machine.tool_change_pos[2]) if machine is not None else 120.0
     stock_r = (float(setup.stock.diameter) / 2.0) if setup is not None else 25.0
     subspindle_r = max(32.0, stock_r * 1.35)
+    subspindle_jaw_protrusion = (
+        min(26.0, max(18.0, float(machine.chuck.jaw_length) * 0.6))
+        if (machine is not None and machine.chuck is not None)
+        else 22.0
+    )
 
     ev_by_ch: dict[int, list[dict[str, Any]]] = {
         ch: _compile_channel_events(by_ch[ch], ch, rapid_mm_min=rapid_rate, home_x=home_x, home_z=home_z)
@@ -973,6 +1028,8 @@ def simulate_dual_turret_gantt(
             holder_radius_mm=holder_radius_mm,
             turret_radius_mm=turret_radius_mm,
             subspindle_radius_mm=subspindle_r,
+            subspindle_grip_radius_mm=stock_r,
+            subspindle_jaw_protrusion_mm=subspindle_jaw_protrusion,
         )
         caps2 = _turret_capsules_3d(
             st2,
@@ -982,6 +1039,8 @@ def simulate_dual_turret_gantt(
             holder_radius_mm=holder_radius_mm,
             turret_radius_mm=turret_radius_mm,
             subspindle_radius_mm=subspindle_r,
+            subspindle_grip_radius_mm=stock_r,
+            subspindle_jaw_protrusion_mm=subspindle_jaw_protrusion,
         )
         if not caps1 or not caps2:
             _flush_hit()
@@ -1038,10 +1097,71 @@ def simulate_dual_turret_gantt(
     _flush_hit()
 
     all_segs = sorted(segs1 + segs2, key=lambda s: (s.channel, s.t_start, s.t_end))
+
+    # Build compact synchronized timeline_frames for live 3D dual-turret + sub-spindle animation
+    home_w = 220.0
+    must_keep: set[float] = {0.0, round(parallel_t, 4)}
+    key_times: set[float] = set(must_keep)
+    for seg in all_segs:
+        ts_r, te_r = round(seg.t_start, 4), round(seg.t_end, 4)
+        key_times.add(ts_r)
+        key_times.add(te_r)
+        if seg.is_subspindle or seg.kind == "wait":
+            must_keep.add(ts_r)
+            must_keep.add(te_r)
+    for hit in interferences:
+        must_keep.add(round(hit.t_sec, 4))
+        must_keep.add(round(hit.t_end_sec, 4))
+        key_times.add(round(hit.t_sec, 4))
+        key_times.add(round(hit.t_end_sec, 4))
+    if parallel_t > 0.0:
+        n_uniform = 120
+        for k in range(n_uniform + 1):
+            key_times.add(round(parallel_t * k / n_uniform, 4))
+
+    sorted_key_t = sorted(key_times)
+    # Keep payload compact (<= 240 keyframes) while always preserving must_keep boundaries
+    if len(sorted_key_t) > 240:
+        optional = [t for t in sorted_key_t if t not in must_keep]
+        budget = max(20, 240 - len(must_keep))
+        stride = max(1, int(math.ceil(len(optional) / budget)))
+        sorted_key_t = sorted(must_keep.union(optional[::stride]))
+
+    timeline_frames: list[MultichannelTimelineFrame] = []
+    last_w = home_w
+    for kt in sorted_key_t:
+        s1 = _sample_channel_state(segs1, kt, home_x=home_x, home_z=home_z, home_w=home_w, starts=starts1)
+        s2 = _sample_channel_state(segs2, kt, home_x=home_x, home_z=home_z, home_w=last_w, starts=starts2)
+        if s1 is None or s2 is None:
+            continue
+        cur_w = float(s2["w"]) if s2["is_subspindle"] else last_w
+        last_w = cur_w
+        timeline_frames.append(
+            MultichannelTimelineFrame(
+                t=round(kt, 3),
+                ch1_x=round(float(s1["x"]), 3),
+                ch1_z=round(float(s1["z"]), 3),
+                ch1_op_id=str(s1["op_id"]),
+                ch1_kind=str(s1["kind"]),
+                ch1_parked=bool(s1["parked"]),
+                ch1_is_axial=bool(s1["is_axial"]),
+                ch2_x=round(float(s2["x"]), 3),
+                ch2_z=round(float(s2["z"]), 3),
+                ch2_op_id=str(s2["op_id"]),
+                ch2_kind=str(s2["kind"]),
+                ch2_parked=bool(s2["parked"]),
+                ch2_is_axial=bool(s2["is_axial"]),
+                ch2_is_subspindle=bool(s2["is_subspindle"]),
+                subspindle_w=round(cur_w, 3),
+            )
+        )
+
     return DualTurretGanttResult(
         setup_id=setup_tp.setup_id,
         is_multichannel=True,
         channels=channels,
+        ch2_azimuth_deg=round(float(ch2_azimuth_deg), 2),
+        subspindle_home_w=home_w,
         parallel_cycle_time_sec=round(parallel_t, 3),
         serial_cycle_time_sec=round(serial_t, 3),
         time_saved_sec=round(time_saved, 3),
@@ -1054,6 +1174,7 @@ def simulate_dual_turret_gantt(
         ch2_utilization_pct=round(100.0 * ch2_active / max(parallel_t, 1e-6), 1),
         segments=all_segs,
         sync_barriers=barriers,
+        timeline_frames=timeline_frames,
         interference_free=len(interferences) == 0,
         interferences=interferences,
         warnings=warnings,

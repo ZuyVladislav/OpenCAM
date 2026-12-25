@@ -13,6 +13,8 @@ let onSelectSetupFn = null;
 let onSaveProjectFn = null;
 let onRecalcOperationFn = null;
 let onJumpToCollisionFn = null;
+let onJumpToGanttTimeFn = null;
+let onBeforeMutateFn = null;
 
 function escAttr(str) {
   return String(str ?? "")
@@ -22,11 +24,20 @@ function escAttr(str) {
     .replace(/"/g, "&quot;");
 }
 
-export function initPanels({ onSelectSetup, onSaveProject, onRecalcOperation, onJumpToCollision }) {
+export function initPanels({
+  onSelectSetup,
+  onSaveProject,
+  onRecalcOperation,
+  onJumpToCollision,
+  onJumpToGanttTime,
+  onBeforeMutate,
+}) {
   onSelectSetupFn = onSelectSetup;
   onSaveProjectFn = onSaveProject;
   onRecalcOperationFn = onRecalcOperation;
   onJumpToCollisionFn = onJumpToCollision || null;
+  onJumpToGanttTimeFn = onJumpToGanttTime || null;
+  onBeforeMutateFn = onBeforeMutate || null;
 }
 
 export function renderAFR() {
@@ -115,6 +126,7 @@ export function renderProjectTree(tpSummary) {
       const updated = { ...target, enabled: chk.checked, params: { ...(target.params || {}) } };
       chk.disabled = true;
       try {
+        onBeforeMutateFn?.(`${chk.checked ? "Enable" : "Disable"} ${target.name}`);
         if (onRecalcOperationFn) {
           await onRecalcOperationFn(opId, updated);
         } else {
@@ -225,6 +237,7 @@ export function renderSetupConfigPanel() {
 
   document.getElementById("btnApplySetup").addEventListener("click", async () => {
     try {
+      onBeforeMutateFn?.("Update setup configuration");
       const selectedKind = document.getElementById("cfgStockKind").value;
       const body = {
         wcs_code: document.getElementById("cfgWcs").value,
@@ -310,6 +323,7 @@ export async function renderOperationEditor() {
         tool_id: document.getElementById("edOpTool").value,
         params: nextParams,
       };
+      onBeforeMutateFn?.(`Edit op ${op.name}`);
       btn.disabled = true;
       btn.textContent = "Recalculating Op...";
       if (onRecalcOperationFn) {
@@ -358,28 +372,191 @@ export async function renderOperationEditor() {
   }
 }
 
+function _resolveToolHolder(tool) {
+  if (!tool) return null;
+  if (tool.holder_id) {
+    const found = (state.holders || []).find((h) => h.id === tool.holder_id);
+    if (found) return found;
+  }
+  return {
+    id: "DEFAULT",
+    name: tool.live_tool ? "Default Collet Chuck" : "Default Turret Block",
+    taper: tool.live_tool ? "BT40" : "VDI30",
+    gauge_length_mm: 55.0,
+    body_diameter_mm: 42.0,
+    collet_diameter_mm: 26.0,
+    max_rpm: 12000,
+  };
+}
+
+function _buildToolAssemblyPreviewHtml(tool) {
+  if (!tool) return "";
+  const holder = _resolveToolHolder(tool);
+  const cat = String(tool.category || "endmill");
+  const isTurning = ["turning_rough", "turning_finish", "grooving", "parting", "threading"].includes(cat);
+
+  const d = Math.max(0.3, Number(tool.diameter || 10));
+  const fluteL = Math.max(4, Number(tool.flute_length || 24));
+  const oal = Math.max(fluteL + 10, Number(tool.overall_length || 65));
+  const gaugeL = Math.max(20, Number(holder.gauge_length_mm || 55));
+  const bodyD = Math.max(16, Number(holder.body_diameter_mm || 42));
+  const colletD = Math.max(10, Math.min(bodyD, Number(holder.collet_diameter_mm || 26)));
+
+  // Exposed stickout from collet face to tool tip
+  const stickout = isTurning
+    ? Math.max(18, Number(tool.holder_size || 25) * 1.4)
+    : Math.max(fluteL + 6, Math.round(oal * 0.68 * 10) / 10);
+  const totalReach = Math.round((gaugeL + stickout) * 10) / 10;
+  const effD = isTurning ? Math.max(8, Number(tool.holder_size || 25)) : d;
+  const ldRatio = stickout / Math.max(effD, 0.3);
+  const isSlender = !isTurning && ldRatio > 5.0;
+
+  // Compute uniform pixel scaling into 310x170 SVG viewport (vertical assembly: taper top -> tip bottom)
+  const svgW = 310;
+  const svgH = 170;
+  const cx = 132;
+  const taperH = 18;
+  const topPad = 10;
+  const botPad = 14;
+  const availH = svgH - topPad - botPad - taperH;
+  const availW = 148;
+  const scale = Math.min(availH / Math.max(totalReach, 20), availW / Math.max(bodyD, d, 20));
+
+  const yTaperTop = topPad;
+  const yGaugeTop = yTaperTop + taperH;
+  const colletH = Math.min(gaugeL * 0.32, 18);
+  const bodyH = Math.max(6, gaugeL - colletH);
+  const yBodyBot = yGaugeTop + bodyH * scale;
+  const yColletBot = yGaugeTop + gaugeL * scale;
+  const yTip = yColletBot + stickout * scale;
+  const yFluteTop = Math.max(yColletBot, yTip - fluteL * scale);
+
+  const rBody = Math.max(10, (bodyD * 0.5) * scale);
+  const rCollet = Math.max(7, (colletD * 0.5) * scale);
+  const rTool = Math.max(2.5, (effD * 0.5) * scale);
+  const rTaperTop = Math.max(8, rBody * 0.52);
+  const rTaperBot = Math.max(11, rBody * 0.88);
+
+  const stickColor = isSlender ? "#ef4444" : "#38bdf8";
+  const fluteColor = isSlender ? "#f87171" : "#f59e0b";
+
+  // Build category-specific tool tip geometry
+  let toolShapeSvg = "";
+  if (isTurning) {
+    // Turning shank + diamond/grooving insert
+    toolShapeSvg = `
+      <rect x="${(cx - rTool).toFixed(1)}" y="${yColletBot.toFixed(1)}" width="${(rTool * 2).toFixed(1)}" height="${Math.max(4, yTip - yColletBot - 8).toFixed(1)}" fill="#475569" stroke="#94a3b8" stroke-width="1" />
+      <polygon points="${(cx - rTool * 0.8).toFixed(1)},${(yTip - 10).toFixed(1)} ${(cx + rTool * 0.9).toFixed(1)},${(yTip - 6).toFixed(1)} ${cx.toFixed(1)},${yTip.toFixed(1)}" fill="#f59e0b" stroke="#fde68a" stroke-width="1" />
+    `;
+  } else {
+    const shankH = Math.max(0, yFluteTop - yColletBot);
+    const shankSvg = shankH > 0.5
+      ? `<rect x="${(cx - rTool).toFixed(1)}" y="${yColletBot.toFixed(1)}" width="${(rTool * 2).toFixed(1)}" height="${shankH.toFixed(1)}" fill="#64748b" stroke="#cbd5e1" stroke-width="0.9" />`
+      : "";
+    if (cat === "drill" || cat === "engraver") {
+      const angRad = (Math.max(30, Math.min(160, Number(tool.tip_angle_deg || 118))) * Math.PI) / 360;
+      const tipH = Math.min(Math.max(4, yTip - yFluteTop), rTool / Math.max(Math.tan(angRad), 0.25));
+      const yConeTop = yTip - tipH;
+      toolShapeSvg = `
+        ${shankSvg}
+        <rect x="${(cx - rTool).toFixed(1)}" y="${yFluteTop.toFixed(1)}" width="${(rTool * 2).toFixed(1)}" height="${Math.max(1, yConeTop - yFluteTop).toFixed(1)}" fill="${fluteColor}" fill-opacity="0.82" stroke="${stickColor}" stroke-width="1" />
+        <polygon points="${(cx - rTool).toFixed(1)},${yConeTop.toFixed(1)} ${(cx + rTool).toFixed(1)},${yConeTop.toFixed(1)} ${cx.toFixed(1)},${yTip.toFixed(1)}" fill="${fluteColor}" stroke="#fde68a" stroke-width="1" />
+      `;
+    } else if (cat === "ballmill") {
+      const ballR = Math.min(rTool, Math.max(2, yTip - yFluteTop));
+      const yCylBot = yTip - ballR;
+      toolShapeSvg = `
+        ${shankSvg}
+        <rect x="${(cx - rTool).toFixed(1)}" y="${yFluteTop.toFixed(1)}" width="${(rTool * 2).toFixed(1)}" height="${Math.max(1, yCylBot - yFluteTop).toFixed(1)}" fill="${fluteColor}" fill-opacity="0.82" stroke="${stickColor}" stroke-width="1" />
+        <path d="M ${(cx - rTool).toFixed(1)} ${yCylBot.toFixed(1)} A ${rTool.toFixed(1)} ${ballR.toFixed(1)} 0 0 0 ${(cx + rTool).toFixed(1)} ${yCylBot.toFixed(1)} Z" fill="${fluteColor}" stroke="#fde68a" stroke-width="1" />
+      `;
+    } else {
+      toolShapeSvg = `
+        ${shankSvg}
+        <rect x="${(cx - rTool).toFixed(1)}" y="${yFluteTop.toFixed(1)}" width="${(rTool * 2).toFixed(1)}" height="${Math.max(2, yTip - yFluteTop).toFixed(1)}" fill="${fluteColor}" fill-opacity="0.82" stroke="${stickColor}" stroke-width="1" />
+      `;
+    }
+  }
+
+  const dimX1 = cx + Math.max(rBody, rTool) + 18;
+  const dimX2 = dimX1 + 56;
+  const warnBanner = isSlender
+    ? `<div id="toolLdWarning" class="tool-ld-warning">WARNING: Slender stickout L/D = ${ldRatio.toFixed(1)} &gt; 5.0 — high chatter &amp; deflection risk!</div>`
+    : `<div id="toolLdWarning" class="tool-ld-ok">Rigid assembly: L/D = ${ldRatio.toFixed(1)} (&le; 5.0)</div>`;
+
+  return `
+    <div id="toolAssemblyPreview" class="tool-preview-card">
+      <div class="tool-preview-head">
+        <span>T${String(tool.number).padStart(2, "0")} Assembly Preview</span>
+        <span class="badge">${escAttr(holder.taper)}</span>
+      </div>
+      <svg class="tool-preview-svg" viewBox="0 0 ${svgW} ${svgH}" role="img" aria-label="Tool and holder assembly profile">
+        <!-- Centerline -->
+        <line x1="${cx}" y1="4" x2="${cx}" y2="${svgH - 4}" stroke="#334155" stroke-dasharray="4 3" stroke-width="1" />
+        <!-- Spindle Taper -->
+        <polygon points="${(cx - rTaperTop).toFixed(1)},${yTaperTop.toFixed(1)} ${(cx + rTaperTop).toFixed(1)},${yTaperTop.toFixed(1)} ${(cx + rTaperBot).toFixed(1)},${yGaugeTop.toFixed(1)} ${(cx - rTaperBot).toFixed(1)},${yGaugeTop.toFixed(1)}" fill="#1e293b" stroke="#64748b" stroke-width="1" />
+        <!-- Holder Body -->
+        <rect x="${(cx - rBody).toFixed(1)}" y="${yGaugeTop.toFixed(1)}" width="${(rBody * 2).toFixed(1)}" height="${(yBodyBot - yGaugeTop).toFixed(1)}" rx="2" fill="#334155" stroke="#94a3b8" stroke-width="1.1" />
+        <!-- Collet Nut -->
+        <rect x="${(cx - rCollet).toFixed(1)}" y="${yBodyBot.toFixed(1)}" width="${(rCollet * 2).toFixed(1)}" height="${Math.max(4, yColletBot - yBodyBot).toFixed(1)}" rx="1.5" fill="#1e293b" stroke="#38bdf8" stroke-width="1" />
+        <!-- Cutting Tool -->
+        ${toolShapeSvg}
+        <!-- Dimension: Gauge Length -->
+        <line x1="${dimX1.toFixed(1)}" y1="${yGaugeTop.toFixed(1)}" x2="${dimX1.toFixed(1)}" y2="${yColletBot.toFixed(1)}" stroke="#94a3b8" stroke-width="1" />
+        <line x1="${(dimX1 - 4).toFixed(1)}" y1="${yGaugeTop.toFixed(1)}" x2="${(dimX1 + 4).toFixed(1)}" y2="${yGaugeTop.toFixed(1)}" stroke="#94a3b8" stroke-width="1" />
+        <line x1="${(dimX1 - 4).toFixed(1)}" y1="${yColletBot.toFixed(1)}" x2="${(dimX1 + 4).toFixed(1)}" y2="${yColletBot.toFixed(1)}" stroke="#94a3b8" stroke-width="1" />
+        <text x="${(dimX1 + 5).toFixed(1)}" y="${((yGaugeTop + yColletBot) * 0.5 + 3).toFixed(1)}" fill="#cbd5e1" font-size="9.5" font-family="monospace">G=${gaugeL.toFixed(0)}</text>
+        <!-- Dimension: Stickout -->
+        <line x1="${dimX1.toFixed(1)}" y1="${yColletBot.toFixed(1)}" x2="${dimX1.toFixed(1)}" y2="${yTip.toFixed(1)}" stroke="${stickColor}" stroke-width="1.2" />
+        <line x1="${(dimX1 - 4).toFixed(1)}" y1="${yTip.toFixed(1)}" x2="${(dimX1 + 4).toFixed(1)}" y2="${yTip.toFixed(1)}" stroke="${stickColor}" stroke-width="1.2" />
+        <text x="${(dimX1 + 5).toFixed(1)}" y="${((yColletBot + yTip) * 0.5 + 3).toFixed(1)}" fill="${stickColor}" font-size="9.5" font-family="monospace">L=${stickout.toFixed(1)}</text>
+        <!-- Dimension: Total Reach -->
+        <line x1="${dimX2.toFixed(1)}" y1="${yGaugeTop.toFixed(1)}" x2="${dimX2.toFixed(1)}" y2="${yTip.toFixed(1)}" stroke="#64748b" stroke-width="0.9" stroke-dasharray="2 2" />
+        <text x="${(dimX2 + 4).toFixed(1)}" y="${((yGaugeTop + yTip) * 0.5 + 3).toFixed(1)}" fill="#94a3b8" font-size="9" font-family="monospace">Tot ${totalReach.toFixed(0)}</text>
+        <!-- Left Labels: Taper / Body / Tool D -->
+        <text x="6" y="${(yGaugeTop - 4).toFixed(1)}" fill="#94a3b8" font-size="9" font-family="monospace">${escAttr(holder.taper)}</text>
+        <text x="6" y="${((yGaugeTop + yBodyBot) * 0.5 + 3).toFixed(1)}" fill="#cbd5e1" font-size="9" font-family="monospace">Ø${bodyD.toFixed(0)}</text>
+        <text x="6" y="${((yColletBot + yTip) * 0.5 + 3).toFixed(1)}" fill="#fde68a" font-size="9.5" font-family="monospace">D${effD.toFixed(1)}</text>
+      </svg>
+      <div class="tool-preview-metrics mono">
+        <span>Holder: <strong>${escAttr(holder.name)}</strong></span>
+        <span>Flute: ${fluteL.toFixed(1)} mm</span>
+        <span>Stickout: ${stickout.toFixed(1)} mm</span>
+        <span>L/D: <strong>${ldRatio.toFixed(2)}</strong></span>
+      </div>
+      ${warnBanner}
+    </div>
+  `;
+}
+
 export function renderToolTable() {
   const box = document.getElementById("toolTableBox");
   const tools = state.project?.tools || [];
   if (!box || !tools.length) return;
+  const selIdx = Math.max(0, Math.min(tools.length - 1, Number(state.selectedToolIdx || 0)));
+  state.selectedToolIdx = selIdx;
+
   const holderOpts = (hid) =>
     `<option value="">-- default --</option>` +
     (state.holders || [])
-      .map((h) => `<option value="${h.id}" ${hid === h.id ? "selected" : ""}>${h.taper}: ${h.name}</option>`)
+      .map((h) => `<option value="${escAttr(h.id)}" ${hid === h.id ? "selected" : ""}>${escAttr(h.taper)}: ${escAttr(h.name)}</option>`)
       .join("");
 
   box.innerHTML = `
+    <div id="toolPreviewSlot">${_buildToolAssemblyPreviewHtml(tools[selIdx])}</div>
     ${tools
       .map(
         (t, idx) => `
-      <div class="tool-row" data-tidx="${idx}">
+      <div class="tool-row ${idx === selIdx ? "selected-tool" : ""}" data-tidx="${idx}">
         <div class="tool-row-head">
-          <span>T${String(t.number).padStart(2, "0")} — ${t.name}</span>
-          <span class="badge">${t.category}</span>
+          <span>T${String(t.number).padStart(2, "0")} — ${escAttr(t.name)}</span>
+          <span class="badge">${escAttr(t.category)}</span>
         </div>
         <div class="tool-fields mono">
           <label>D (mm)<input type="number" step="0.1" data-tf="diameter" value="${t.diameter}" /></label>
           <label>Re (mm)<input type="number" step="0.05" data-tf="nose_radius" value="${t.nose_radius}" /></label>
+          <label>Flute L<input type="number" step="1" data-tf="flute_length" value="${t.flute_length ?? 30}" /></label>
+          <label>OAL (mm)<input type="number" step="1" data-tf="overall_length" value="${t.overall_length ?? 65}" /></label>
           <label>Vc (m/min)<input type="number" step="5" data-tf="default_vc" value="${t.default_vc}" /></label>
           <label>Feed<input type="number" step="0.01" data-tf="default_feed" value="${t.default_feed}" /></label>
         </div>
@@ -404,9 +581,38 @@ export function renderToolTable() {
     </div>
   `;
 
+  const refreshPreview = (idx) => {
+    state.selectedToolIdx = idx;
+    box.querySelectorAll(".tool-row").forEach((r) => {
+      r.classList.toggle("selected-tool", Number(r.dataset.tidx) === idx);
+    });
+    const row = box.querySelector(`.tool-row[data-tidx="${idx}"]`);
+    const baseTool = tools[idx];
+    if (!row || !baseTool) return;
+    const draft = { ...baseTool };
+    row.querySelectorAll("[data-tf]").forEach((inp) => {
+      const v = Number(inp.value);
+      if (Number.isFinite(v) && v > 0) draft[inp.dataset.tf] = v;
+    });
+    const hSel = row.querySelector(`[data-th="${idx}"]`);
+    if (hSel) draft.holder_id = hSel.value || null;
+    const slot = document.getElementById("toolPreviewSlot");
+    if (slot) slot.innerHTML = _buildToolAssemblyPreviewHtml(draft);
+  };
+
+  box.querySelectorAll(".tool-row").forEach((row) => {
+    const idx = Number(row.dataset.tidx);
+    row.addEventListener("click", () => refreshPreview(idx));
+    row.querySelectorAll("input, select").forEach((el) => {
+      el.addEventListener("input", () => refreshPreview(idx));
+      el.addEventListener("change", () => refreshPreview(idx));
+    });
+  });
+
   document.getElementById("btnApplyTools").addEventListener("click", async () => {
     const btn = document.getElementById("btnApplyTools");
     try {
+      onBeforeMutateFn?.("Update tools & holders");
       syncToolInputs(box);
       btn.textContent = "Recalculating...";
       await onSaveProjectFn?.();
@@ -450,6 +656,7 @@ export function renderToolTable() {
         body: JSON.stringify({ content, format: "auto", merge: true, strict: false }),
       });
       if (state.project && Array.isArray(res.tools) && res.tools.length) {
+        onBeforeMutateFn?.("Import tool catalog");
         const byId = new Map((state.project.tools || []).map((t) => [t.id, t]));
         for (const t of res.tools) byId.set(t.id, t);
         state.project.tools = Array.from(byId.values());
@@ -528,11 +735,14 @@ function _renderMultichannelGantt(gantt) {
   const renderLane = (chNum, title) => {
     const chSegs = segs.filter((s) => Number(s.channel) === chNum);
     const bars = chSegs
-      .map((s) => {
-        const leftPct = Math.max(0, Math.min(100, (Number(s.t_start) / totalT) * 100));
+      .map((s, sIdx) => {
+        const tStart = Number(s.t_start || 0);
+        const tEnd = Number(s.t_end || tStart);
+        const tMid = 0.5 * (tStart + tEnd);
+        const leftPct = Math.max(0, Math.min(100, (tStart / totalT) * 100));
         const widthPct = Math.max(0.8, Math.min(100 - leftPct, (Number(s.duration_sec) / totalT) * 100));
-        const tip = `${title} ${s.kind}: ${s.label || s.op_name} (${Number(s.t_start).toFixed(2)}s - ${Number(s.t_end).toFixed(2)}s)`;
-        return `<div class="gantt-seg gantt-${escAttr(s.kind)}" style="left:${leftPct.toFixed(2)}%;width:${widthPct.toFixed(2)}%" title="${escAttr(tip)}"></div>`;
+        const tip = `${title} ${s.kind}: ${s.label || s.op_name} (${tStart.toFixed(2)}s - ${tEnd.toFixed(2)}s) — click to inspect 3D`;
+        return `<div class="gantt-seg gantt-${escAttr(s.kind)}" data-ch="${chNum}" data-seg-idx="${sIdx}" data-op-id="${escAttr(s.op_id)}" data-t-start="${tStart.toFixed(4)}" data-t-end="${tEnd.toFixed(4)}" data-t-mid="${tMid.toFixed(4)}" style="left:${leftPct.toFixed(2)}%;width:${widthPct.toFixed(2)}%" title="${escAttr(tip)}"></div>`;
       })
       .join("");
     const bLines = barriers
@@ -542,16 +752,19 @@ function _renderMultichannelGantt(gantt) {
       })
       .join("");
     const hitMarks = hits
-      .map((h) => {
-        const lPct = Math.max(0, Math.min(100, (Number(h.t_sec) / totalT) * 100));
-        const wPct = Math.max(1.5, Math.min(100 - lPct, ((Number(h.t_end_sec) - Number(h.t_sec)) / totalT) * 100));
-        return `<div class="gantt-hit" style="left:${lPct.toFixed(2)}%;width:${wPct.toFixed(2)}%" title="${escAttr(h.message)}"></div>`;
+      .map((h, hIdx) => {
+        const tStart = Number(h.t_sec || 0);
+        const tEnd = Number(h.t_end_sec || tStart);
+        const tMid = 0.5 * (tStart + tEnd);
+        const lPct = Math.max(0, Math.min(100, (tStart / totalT) * 100));
+        const wPct = Math.max(1.5, Math.min(100 - lPct, ((tEnd - tStart) / totalT) * 100));
+        return `<div class="gantt-hit" data-hit-idx="${hIdx}" data-t-mid="${tMid.toFixed(4)}" style="left:${lPct.toFixed(2)}%;width:${wPct.toFixed(2)}%" title="${escAttr(h.message)} — click to jump 3D"></div>`;
       })
       .join("");
     return `
       <div class="gantt-lane">
         <div class="gantt-lane-lbl mono">${escAttr(title)}</div>
-        <div class="gantt-track">${bars}${bLines}${hitMarks}</div>
+        <div class="gantt-track">${bars}${bLines}${hitMarks}<div class="gantt-playhead" style="left:0%"></div></div>
       </div>
     `;
   };
@@ -572,6 +785,7 @@ function _renderMultichannelGantt(gantt) {
         <div>CH1 util: ${Number(gantt.ch1_utilization_pct).toFixed(0)}% (wait ${Number(gantt.ch1_wait_sec).toFixed(2)}s) | CH2 util: ${Number(gantt.ch2_utilization_pct).toFixed(0)}% (wait ${Number(gantt.ch2_wait_sec).toFixed(2)}s)</div>
         <div>Barriers: ${barriers.length} | <span class="${statusCls}">${escAttr(statusTxt)}</span></div>
       </div>
+      <div id="ganttTimeReadout" class="gantt-time-readout mono">Click any Gantt segment to jump 3D dual-turret &amp; sub-spindle</div>
       ${renderLane(1, "CH1")}
       ${renderLane(2, "CH2")}
       <div class="gantt-axis mono">
@@ -690,6 +904,30 @@ export function renderSimReport() {
       const idx = Number(card.dataset.issueIdx);
       const issue = sim.collisions[idx];
       if (issue && onJumpToCollisionFn) onJumpToCollisionFn(issue, idx);
+    });
+  });
+
+  box.querySelectorAll(".gantt-seg").forEach((segEl) => {
+    segEl.addEventListener("click", () => {
+      box.querySelectorAll(".gantt-seg").forEach((el) => el.classList.remove("active-gantt-seg"));
+      segEl.classList.add("active-gantt-seg");
+      const tMid = Number(segEl.dataset.tMid || 0);
+      if (onJumpToGanttTimeFn) {
+        onJumpToGanttTimeFn(tMid, {
+          opId: segEl.dataset.opId || "",
+          channel: Number(segEl.dataset.ch || 1),
+          tStart: Number(segEl.dataset.tStart || 0),
+          tEnd: Number(segEl.dataset.tEnd || 0),
+        });
+      }
+    });
+  });
+
+  box.querySelectorAll(".gantt-hit").forEach((hitEl) => {
+    hitEl.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const tMid = Number(hitEl.dataset.tMid || 0);
+      if (onJumpToGanttTimeFn) onJumpToGanttTimeFn(tMid, null);
     });
   });
 }
