@@ -180,27 +180,38 @@ impl LatheDexelStock {
                     continue;
                 }
 
-                // Facing pass near Z=0..z_max removes slices completely if cutting across center
+                // Turning tip geometry: programmed (r, z) is the theoretical corner tangent to +Z and +X.
+                // Never gouge behind the tip into z_slice < z; apply circular nose-radius arc only on z_slice >= z.
                 if !is_internal {
-                    // Also sweep small nose_radius neighborhood along Z
-                    let span = ((nose_radius.max(0.15)) / dz).ceil() as isize;
+                    let re = nose_radius.max(0.0);
+                    let z_cut_lo = z - 0.5 * dz;
+                    let z_cut_hi = z + re.max(0.5 * dz);
+                    let span_hi = ((z_cut_hi - z) / dz).ceil() as isize;
                     let iz_i = iz as isize;
-                    for d_iz in -span..=span {
+                    let is_facing_cut = (z1 - z0).abs() < 0.05 && (r1 - r0).abs() > 0.05;
+                    for d_iz in 0..=span_hi {
                         let jz = iz_i + d_iz;
                         if jz < 0 || jz >= self.n_z as isize {
                             continue;
                         }
                         let jzu = jz as usize;
                         let z_slice = self.z_min + (jzu as f64) * dz;
-                        let dz_local = (z_slice - z).abs();
-                        if dz_local > nose_radius.max(0.15) {
+                        if z_slice < z_cut_lo || z_slice > z_cut_hi {
                             continue;
                         }
+                        let r_eff = if re <= 1e-4 || is_facing_cut || d_iz == 0 {
+                            r
+                        } else {
+                            // Arc center at (r + re, z + re): lower tangent curve along [z, z + re]
+                            let dz_from_center = (z + re) - z_slice;
+                            let under = (re * re - dz_from_center * dz_from_center).max(0.0);
+                            (r + re - under.sqrt()).max(r)
+                        };
                         let b = jzu * self.n_theta;
                         for it in 0..self.n_theta {
                             let old_r = self.outer_r[b + it];
-                            if r < old_r {
-                                let new_r = r.max(self.inner_r[jzu]);
+                            if r_eff < old_r {
+                                let new_r = r_eff.max(self.inner_r[jzu]);
                                 self.removed_volume_mm3 +=
                                     0.5 * (old_r * old_r - new_r * new_r) * dtheta * dz;
                                 self.outer_r[b + it] = new_r;

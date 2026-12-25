@@ -9,17 +9,20 @@ Shared without duplication by:
 from __future__ import annotations
 
 import math
+import re
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
+import trimesh
 from pydantic import BaseModel, Field
 
 from opencam.batch import BatchReport, BatchVariantSpec, default_25_fitting_variants, run_batch
 from opencam.cam import build_auto_project, calculate_project
 from opencam.compat import StcpInspectionReport, inspect_stcp, stcp_to_ocam_project
 from opencam.geometry import (
+    BRepEdgeInfo,
     FittingParams,
     FlangeParams,
     LoadedPart,
@@ -145,6 +148,7 @@ class PostprocessSetupResult(BaseModel):
     output_file: Optional[str] = None
     verification: GCodeVerificationReport
     gcode: str
+    frame_gcode_lines: list[Optional[int]] = Field(default_factory=list)
 
 
 class PostprocessResponse(BaseModel):
@@ -170,6 +174,20 @@ class OpenCAMService:
     def list_materials(self) -> list[dict[str, Any]]:
         return [m.model_dump() for m in self.libraries.list_materials()]
 
+    def _resolve_machine(self, machine_key: str) -> MachineProfile:
+        key = machine_key.strip().lower()
+        for m in self.libraries.list_machines():
+            if m.key.lower() == key:
+                return m
+        return get_machine_profile(machine_key)
+
+    def _resolve_material(self, material_key: str) -> Optional[MaterialSpec]:
+        key = material_key.strip().lower()
+        for m in self.libraries.list_materials():
+            if m.key.lower() == key:
+                return m
+        return None
+
     def calculate_cutting_regime(
         self,
         tool: ToolSpec,
@@ -182,11 +200,12 @@ class OpenCAMService:
         feed_override: Optional[float] = None,
     ) -> dict[str, Any]:
         try:
-            mach = get_machine_profile(machine_key)
+            mach = self._resolve_machine(machine_key)
             max_rpm = mach.live_tool_max_rpm if tool.live_tool else mach.spindle_max_rpm
             power_kw = mach.spindle_power_kw
         except KeyError:
             max_rpm, power_kw = 6000, 18.5
+        mat_spec = self._resolve_material(material)
         cond = compute_cutting_conditions(
             tool=tool,
             material=material,
@@ -197,11 +216,15 @@ class OpenCAMService:
             ap_mm=ap_mm,
             ae_mm=ae_mm,
             spindle_power_kw=power_kw,
+            material_spec=mat_spec,
         )
         return cond.model_dump()
 
     def upsert_library_tool(self, tool: ToolSpec) -> list[dict[str, Any]]:
         return [t.model_dump() for t in self.libraries.upsert_tool(tool)]
+
+    def upsert_library_tools_batch(self, tools: list[ToolSpec]) -> list[dict[str, Any]]:
+        return [t.model_dump() for t in self.libraries.upsert_tools_batch(tools)]
 
     def delete_library_tool(self, tool_id: str) -> list[dict[str, Any]]:
         return [t.model_dump() for t in self.libraries.delete_tool(tool_id)]
@@ -215,8 +238,14 @@ class OpenCAMService:
     def upsert_library_machine(self, machine: MachineProfile) -> list[dict[str, Any]]:
         return [m.model_dump() for m in self.libraries.upsert_machine(machine)]
 
+    def delete_library_machine(self, machine_key: str) -> list[dict[str, Any]]:
+        return [m.model_dump() for m in self.libraries.delete_machine(machine_key)]
+
     def upsert_library_material(self, mat: MaterialSpec) -> list[dict[str, Any]]:
         return [m.model_dump() for m in self.libraries.upsert_material(mat)]
+
+    def delete_library_material(self, material_key: str) -> list[dict[str, Any]]:
+        return [m.model_dump() for m in self.libraries.delete_material(material_key)]
 
     def list_postprocessors(self) -> list[dict[str, str]]:
         return list_postprocessors()
@@ -239,20 +268,57 @@ class OpenCAMService:
             chains = load_dxf_contours(p)
             xs = [pt[0] for ch in chains for pt in ch] or [0.0]
             ys = [pt[1] for ch in chains for pt in ch] or [0.0]
-            w = max(xs) - min(xs)
-            h = max(ys) - min(ys)
+            min_x, max_x = float(min(xs)), float(max(xs))
+            min_y, max_y = float(min(ys)), float(max(ys))
+            w = max(10.0, max_x - min_x)
+            h = max(10.0, max_y - min_y)
+            plate_h = 10.0
+            box_mesh = trimesh.creation.box(extents=[w, h, plate_h])
+            box_mesh.apply_translation([0.5 * (min_x + max_x), 0.5 * (min_y + max_y), -0.5 * plate_h])
+            edges: list[BRepEdgeInfo] = []
+            for e_idx, ch in enumerate(chains, start=1):
+                if len(ch) < 2:
+                    continue
+                pts3d = [(round(float(x), 3), round(float(y), 3), 0.0) for x, y in ch]
+                length = sum(
+                    math.hypot(pts3d[k + 1][0] - pts3d[k][0], pts3d[k + 1][1] - pts3d[k][1])
+                    for k in range(len(pts3d) - 1)
+                )
+                cx = sum(pt[0] for pt in pts3d) / len(pts3d)
+                cy = sum(pt[1] for pt in pts3d) / len(pts3d)
+                edges.append(
+                    BRepEdgeInfo(
+                        edge_id=e_idx,
+                        curve_type="line",
+                        length_mm=round(length, 3),
+                        center=(round(cx, 3), round(cy, 3), 0.0),
+                        points=pts3d,
+                    )
+                )
             analysis = PartAnalysis(
                 part_name=p.stem,
                 is_rotational=False,
-                total_length=0.0,
+                total_length=plate_h,
                 max_outer_diameter=round(max(w, h), 3),
-                min_z=0.0,
+                min_z=-plate_h,
                 max_z=0.0,
-                volume_mm3=0.0,
-                estimated_mass_kg_steel=0.0,
+                volume_mm3=round(w * h * plate_h, 2),
+                estimated_mass_kg_steel=round(w * h * plate_h * 7.85e-6, 3),
                 recommended_stock_kind="box",
+                recommended_stock_diameter=round(max(w, h) + 6.0, 2),
+                recommended_stock_length=plate_h + 2.0,
+            )
+            loaded_dxf = LoadedPart(
+                path=p,
+                format="dxf",
+                mesh=box_mesh,
+                bbox_min=(round(min_x, 3), round(min_y, 3), -plate_h),
+                bbox_max=(round(max_x, 3), round(max_y, 3), 0.0),
+                volume_mm3=analysis.volume_mm3,
+                edge_catalog=edges,
             )
             part_id = f"dxf_{uuid.uuid4().hex[:10]}"
+            self._parts[part_id] = _PartSession(part_id=part_id, loaded=loaded_dxf, analysis=analysis)
             return ImportPartResponse(
                 part_id=part_id,
                 file_path=str(p),
@@ -341,8 +407,11 @@ class OpenCAMService:
         setup = next((s for s in sess.project.setups if s.id == setup_id), None)
         if setup is None:
             raise KeyError(f"Setup '{setup_id}' not found")
-        if wcs_code:
-            setup.wcs.code = wcs_code.strip().upper()
+        if wcs_code is not None:
+            clean_wcs = wcs_code.strip().upper()
+            if not re.fullmatch(r"G5[4-9](\.1\s*P([1-9]|[1-9]\d))?", clean_wcs):
+                raise ValueError(f"Invalid WCS code '{wcs_code}'. Allowed: G54..G59 or G54.1 P1..P99")
+            setup.wcs.code = clean_wcs
         if chuck_z_limit is not None:
             setup.wcs.chuck_z_limit = float(chuck_z_limit)
         if material:
@@ -351,15 +420,25 @@ class OpenCAMService:
             from opencam.models.project import StockKind
 
             setup.stock.kind = StockKind(stock_kind)
-        if stock_diameter is not None and stock_diameter > 0:
+        if stock_diameter is not None:
+            if stock_diameter <= 0:
+                raise ValueError("stock_diameter must be > 0")
             setup.stock.diameter = float(stock_diameter)
-        if stock_width is not None and stock_width > 0:
+        if stock_width is not None:
+            if stock_width <= 0:
+                raise ValueError("stock_width must be > 0")
             setup.stock.width = float(stock_width)
-        if stock_depth is not None and stock_depth > 0:
+        if stock_depth is not None:
+            if stock_depth <= 0:
+                raise ValueError("stock_depth must be > 0")
             setup.stock.depth = float(stock_depth)
-        if stock_height is not None and stock_height > 0:
+        if stock_height is not None:
+            if stock_height <= 0:
+                raise ValueError("stock_height must be > 0")
             setup.stock.height = float(stock_height)
-        if face_allowance is not None and face_allowance >= 0:
+        if face_allowance is not None:
+            if face_allowance < 0:
+                raise ValueError("face_allowance must be >= 0")
             setup.stock.face_allowance = float(face_allowance)
         sess.toolpaths.clear()
         sess.simulations.clear()
@@ -388,7 +467,7 @@ class OpenCAMService:
         if setup is None:
             raise KeyError(f"Setup '{setup_id}' not found in project '{project_id}'")
 
-        machine = get_machine_profile(sess.project.machine_key)
+        machine = self._resolve_machine(sess.project.machine_key)
         is_mill = machine.kind in {MachineKind.MILL_3AXIS, MachineKind.MILL_5AXIS}
         kind_str = (action or (face.suggested_ops[0] if face.suggested_ops else "lathe_od_finish")).lower().strip()
         kind = OperationKind(kind_str)
@@ -404,9 +483,11 @@ class OpenCAMService:
             z_hi, z_lo = max(za, zb), min(za, zb)
 
         def _pick_tool(preferred_cats: tuple[str, ...]) -> str:
-            for t in sess.project.tools:
-                if t.category.value in preferred_cats:
-                    return t.id
+            # Iterate in strict priority order of preferred categories!
+            for cat in preferred_cats:
+                for t in sess.project.tools:
+                    if t.category.value == cat:
+                        return t.id
             return sess.project.tools[0].id
 
         rad = float(face.radius if face.radius is not None else max(6.0, ps.analysis.max_outer_diameter / 2.0))
@@ -416,7 +497,7 @@ class OpenCAMService:
         params: dict[str, Any] = {}
 
         if kind == OperationKind.LATHE_OD_FINISH:
-            tool_id = _pick_tool(("turning_od_finish", "turning_od_rough"))
+            tool_id = _pick_tool(("turning_finish", "turning_rough"))
             params = {
                 "profile": [[rad, z_hi], [rad, z_lo]],
                 "z_min_limit": round(z_lo - 0.5, 3),
@@ -424,17 +505,18 @@ class OpenCAMService:
             }
             op_name = f"{op_num:02d} Face#{face_id} OD Finish D{diam:g}"
         elif kind == OperationKind.LATHE_OD_GROOVE:
-            tool_id = _pick_tool(("grooving", "turning_od_finish"))
+            tool_id = _pick_tool(("grooving", "parting", "turning_finish"))
             params = {
                 "stock_radius": setup.stock.diameter / 2.0,
-                "bottom_radius": rad,
+                "bottom_diameter": diam,
+                "outer_diameter": setup.stock.diameter,
                 "z_start": z_hi,
                 "z_end": z_lo,
                 "width": max(2.0, round(abs(z_hi - z_lo), 3)),
             }
             op_name = f"{op_num:02d} Face#{face_id} OD Groove D{diam:g}"
         elif kind == OperationKind.LATHE_OD_THREAD:
-            tool_id = _pick_tool(("threading", "turning_od_finish"))
+            tool_id = _pick_tool(("threading", "turning_finish"))
             pitch = 1.5 if diam >= 16.0 else 1.0
             params = {
                 "major_diameter": diam,
@@ -444,10 +526,10 @@ class OpenCAMService:
             }
             op_name = f"{op_num:02d} Face#{face_id} Thread M{diam:g}x{pitch:g}"
         elif kind == OperationKind.LATHE_ID_BORE:
-            tool_id = _pick_tool(("turning_id_bore", "drill"))
+            tool_id = _pick_tool(("boring", "turning_finish", "drill"))
             params = {
-                "start_radius": max(2.0, round(rad - 2.0, 3)),
-                "target_radius": rad,
+                "pilot_diameter": max(4.0, round(diam - 4.0, 3)),
+                "target_diameter": diam,
                 "z_start": round(min(1.0, z_hi + 1.0), 3),
                 "z_end": z_lo,
             }
@@ -461,7 +543,7 @@ class OpenCAMService:
             }
             op_name = f"{op_num:02d} Face#{face_id} Drill D{diam:g}"
         elif kind == OperationKind.LATHE_TAP:
-            tool_id = _pick_tool(("drill", "turning_id_bore"))
+            tool_id = _pick_tool(("tap", "drill", "boring"))
             params = {
                 "diameter": diam,
                 "pitch": 1.25 if diam <= 12.0 else 1.5,
@@ -470,7 +552,7 @@ class OpenCAMService:
             }
             op_name = f"{op_num:02d} Face#{face_id} Tap M{diam:g}"
         elif kind == OperationKind.LATHE_FACE:
-            tool_id = _pick_tool(("turning_od_rough", "turning_od_finish"))
+            tool_id = _pick_tool(("turning_rough", "turning_finish"))
             params = {
                 "stock_radius": setup.stock.diameter / 2.0,
                 "z_start": round(z_hi + 1.0, 3),
@@ -479,7 +561,7 @@ class OpenCAMService:
             }
             op_name = f"{op_num:02d} Face#{face_id} Facing Z{z_hi:g}"
         elif kind == OperationKind.LATHE_PARTING:
-            tool_id = _pick_tool(("grooving", "turning_od_finish"))
+            tool_id = _pick_tool(("parting", "grooving", "turning_finish"))
             params = {
                 "stock_radius": setup.stock.diameter / 2.0,
                 "z_cut": z_lo,
@@ -586,6 +668,7 @@ class OpenCAMService:
         if part_id not in self._parts:
             raise KeyError(f"Unknown part_id '{part_id}'. Call cam_import_step first.")
         ps = self._parts[part_id]
+        mach = self._resolve_machine(machine_key)
         proj = build_auto_project(
             ps.analysis,
             part_file=str(ps.loaded.path),
@@ -597,6 +680,7 @@ class OpenCAMService:
             use_g76=use_g76,
             use_tnrc=use_tnrc,
             program_base=program_base,
+            machine_profile=mach,
         )
         proj_id = f"proj_{uuid.uuid4().hex[:10]}"
         self._projects[proj_id] = _ProjectSession(project_id=proj_id, project=proj, part_id=part_id)
@@ -631,8 +715,9 @@ class OpenCAMService:
             raise KeyError(f"Unknown project_id '{project_id}'")
         sess = self._projects[project_id]
         mesh = self._parts[sess.part_id].loaded.mesh if (sess.part_id and sess.part_id in self._parts) else None
+        mach = self._resolve_machine(sess.project.machine_key)
 
-        tps = calculate_project(sess.project, mesh=mesh)
+        tps = calculate_project(sess.project, mesh=mesh, machine_profile=mach)
         sess.toolpaths = tps
 
         summaries: list[SetupToolpathSummary] = []
@@ -678,7 +763,7 @@ class OpenCAMService:
         if not sess.toolpaths:
             self.generate_toolpath(project_id)
 
-        machine = get_machine_profile(sess.project.machine_key)
+        machine = self._resolve_machine(sess.project.machine_key)
         part_mesh_tuple: Optional[tuple[list[float], list[int]]] = None
         if sess.part_id and sess.part_id in self._parts:
             mp = self.get_part_mesh_payload(sess.part_id)
@@ -743,7 +828,7 @@ class OpenCAMService:
         if cache_key not in sess.gcodes:
             self.postprocess(project_id, setup_id=setup_id, postprocessor=post_key)
         if cache_key in sess.gcodes:
-            bind_frames_to_gcode_lines(sim.frames, sess.gcodes[cache_key])
+            bind_frames_to_gcode_lines(sim.frames, sess.gcodes[cache_key], dialect=post_key)
         return sim
 
     def get_deviation_map(
@@ -753,6 +838,8 @@ class OpenCAMService:
         tolerance_mm: float = 0.08,
     ) -> dict[str, Any]:
         """Compute or return the Gouge/In-Tolerance/Rest deviation color map for a setup at custom tolerance."""
+        if tolerance_mm <= 0:
+            raise ValueError("tolerance_mm must be > 0")
         if project_id not in self._projects:
             raise KeyError(f"Unknown project_id '{project_id}'")
         sess = self._projects[project_id]
@@ -761,7 +848,7 @@ class OpenCAMService:
         setup = next((s for s in sess.project.setups if s.id == setup_id), None)
         if setup is None:
             raise KeyError(f"Setup '{setup_id}' not found")
-        machine = get_machine_profile(sess.project.machine_key)
+        machine = self._resolve_machine(sess.project.machine_key)
         part_mesh_tuple: Optional[tuple[list[float], list[int]]] = None
         if sess.part_id and sess.part_id in self._parts:
             mp = self.get_part_mesh_payload(sess.part_id)
@@ -799,7 +886,7 @@ class OpenCAMService:
             self.generate_toolpath(project_id)
 
         post_key = postprocessor or sess.project.postprocessor
-        machine = get_machine_profile(sess.project.machine_key)
+        machine = self._resolve_machine(sess.project.machine_key)
         post = get_postprocessor(post_key)
 
         cfg = get_post_config_preset(preset) if preset else PostProcessorConfig(**(sess.project.post_config or {}))
@@ -820,6 +907,12 @@ class OpenCAMService:
             if not rep.valid:
                 all_valid = False
 
+            frame_lines: list[Optional[int]] = []
+            if setup.id in sess.simulations:
+                frame_lines = bind_frames_to_gcode_lines(
+                    sess.simulations[setup.id].frames, gcode, dialect=post_key
+                )
+
             out_file: Optional[str] = None
             if out_dir is not None:
                 p = Path(out_dir) / f"{project_id}_{setup.id}{post.file_extension}"
@@ -836,6 +929,7 @@ class OpenCAMService:
                     output_file=out_file,
                     verification=rep,
                     gcode=gcode,
+                    frame_gcode_lines=frame_lines,
                 )
             )
         return PostprocessResponse(

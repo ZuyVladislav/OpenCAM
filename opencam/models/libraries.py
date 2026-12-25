@@ -55,6 +55,14 @@ class UserLibraryStore:
         self._save_list(self._tools_path, items)
         return items
 
+    def upsert_tools_batch(self, tools: list[ToolSpec]) -> list[ToolSpec]:
+        by_id = {t.id: t for t in self.list_tools()}
+        for t in tools:
+            by_id[t.id] = t
+        items = list(by_id.values())
+        self._save_list(self._tools_path, items)
+        return items
+
     def delete_tool(self, tool_id: str) -> list[ToolSpec]:
         items = [t for t in self.list_tools() if t.id != tool_id]
         self._save_list(self._tools_path, items)
@@ -97,5 +105,10 @@ class UserLibraryStore:
     def upsert_material(self, mat: MaterialSpec) -> list[MaterialSpec]:
         items = [m for m in self.list_materials() if m.key != mat.key]
         items.append(mat)
+        self._save_list(self._materials_path, items)
+        return items
+
+    def delete_material(self, material_key: str) -> list[MaterialSpec]:
+        items = [m for m in self.list_materials() if m.key != material_key]
         self._save_list(self._materials_path, items)
         return items
