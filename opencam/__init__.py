@@ -1,4 +1,4 @@
-"""OpenCAM — Open-Source Turning, Milling & Mill-Turn CNC CAM Platform."""
+"""OpenCAM — Open-Source Turning, Milling, Mill-Turn, 5-Axis & Multi-Channel CNC CAM Platform."""
 
-__version__ = "0.5.0"
+__version__ = "1.0.0"
 __all__ = ["__version__"]
