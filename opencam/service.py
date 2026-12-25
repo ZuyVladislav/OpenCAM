@@ -1,0 +1,440 @@
+"""Clean Service API layer over OpenCAM Core Engine.
+
+Shared without duplication by:
+- CLI (`opencam`)
+- FastAPI HTTP/JSON API & 3D Web/Tauri Studio (`opencam serve`)
+- Built-in Model Context Protocol server (`opencam-mcp`, stdio & Streamable HTTP)
+"""
+
+from __future__ import annotations
+
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Optional
+
+from pydantic import BaseModel, Field
+
+from opencam.batch import BatchReport, BatchVariantSpec, default_25_fitting_variants, run_batch
+from opencam.cam import build_auto_project, calculate_project
+from opencam.compat import StcpInspectionReport, inspect_stcp, stcp_to_ocam_project
+from opencam.geometry import (
+    FittingParams,
+    FlangeParams,
+    LoadedPart,
+    PartAnalysis,
+    PocketPlateParams,
+    ShaftParams,
+    analyze_part,
+    generate_fitting_step,
+    generate_flange_step,
+    generate_pocket_plate_step,
+    generate_shaft_step,
+    load_dxf_contours,
+    load_part,
+)
+from opencam.models import (
+    ProjectSpec,
+    SetupToolpath,
+    get_machine_profile,
+    list_machine_profiles,
+)
+from opencam.postprocessors import (
+    GCodeVerificationReport,
+    get_postprocessor,
+    list_postprocessors,
+    verify_gcode,
+)
+from opencam.simulation import SimulationResult, render_simulation_snapshot, simulate_setup
+
+
+@dataclass
+class _PartSession:
+    part_id: str
+    loaded: LoadedPart
+    analysis: PartAnalysis
+
+
+@dataclass
+class _ProjectSession:
+    project_id: str
+    project: ProjectSpec
+    part_id: Optional[str] = None
+    toolpaths: dict[str, SetupToolpath] = field(default_factory=dict)
+    simulations: dict[str, SimulationResult] = field(default_factory=dict)
+    gcodes: dict[str, str] = field(default_factory=dict)
+
+
+class ImportPartResponse(BaseModel):
+    part_id: str
+    file_path: str
+    format: str
+    analysis: PartAnalysis
+    mesh_vertices_count: int
+    mesh_faces_count: int
+
+
+class PlanOperationsResponse(BaseModel):
+    project_id: str
+    part_id: Optional[str] = None
+    project: ProjectSpec
+
+
+class SetupToolpathSummary(BaseModel):
+    setup_id: str
+    setup_name: str
+    program_number: int
+    operation_count: int
+    total_cutting_length_mm: float
+    total_time_sec: float
+    operations: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class GenerateToolpathResponse(BaseModel):
+    project_id: str
+    setups: list[SetupToolpathSummary] = Field(default_factory=list)
+
+
+class SimulateSetupSummary(BaseModel):
+    setup_id: str
+    engine: str
+    initial_volume_mm3: float
+    removed_volume_mm3: float
+    final_volume_mm3: float
+    removal_percent: float
+    collision_free: bool
+    collision_count: int
+    collisions: list[dict[str, Any]] = Field(default_factory=list)
+    frame_count: int
+    snapshot_path: Optional[str] = None
+
+
+class SimulateResponse(BaseModel):
+    project_id: str
+    all_collision_free: bool
+    setups: list[SimulateSetupSummary] = Field(default_factory=list)
+
+
+class PostprocessSetupResult(BaseModel):
+    setup_id: str
+    program_number: int
+    dialect: str
+    file_extension: str
+    output_file: Optional[str] = None
+    verification: GCodeVerificationReport
+    gcode: str
+
+
+class PostprocessResponse(BaseModel):
+    project_id: str
+    postprocessor: str
+    all_valid: bool
+    setups: list[PostprocessSetupResult] = Field(default_factory=list)
+
+
+class OpenCAMService:
+    """Stateful session-managed service facade with stable JSON contracts."""
+
+    def __init__(self, workspace_dir: str | Path = "out/workspace") -> None:
+        self.workspace_dir = Path(workspace_dir)
+        self.workspace_dir.mkdir(parents=True, exist_ok=True)
+        self._parts: dict[str, _PartSession] = {}
+        self._projects: dict[str, _ProjectSession] = {}
+
+    def list_machines(self) -> list[dict[str, Any]]:
+        return [m.model_dump() for m in list_machine_profiles()]
+
+    def list_postprocessors(self) -> list[dict[str, str]]:
+        return list_postprocessors()
+
+    def inspect_stcp_file(self, file_path: str | Path) -> StcpInspectionReport:
+        return inspect_stcp(file_path)
+
+    def migrate_stcp_file(self, file_path: str | Path) -> PlanOperationsResponse:
+        proj = stcp_to_ocam_project(file_path)
+        pid = f"proj_{uuid.uuid4().hex[:10]}"
+        self._projects[pid] = _ProjectSession(project_id=pid, project=proj)
+        return PlanOperationsResponse(project_id=pid, project=proj)
+
+    def import_part(self, file_path: str | Path) -> ImportPartResponse:
+        p = Path(file_path)
+        if p.suffix.lower() == ".dxf":
+            chains = load_dxf_contours(p)
+            xs = [pt[0] for ch in chains for pt in ch] or [0.0]
+            ys = [pt[1] for ch in chains for pt in ch] or [0.0]
+            w = max(xs) - min(xs)
+            h = max(ys) - min(ys)
+            analysis = PartAnalysis(
+                part_name=p.stem,
+                is_rotational=False,
+                total_length=0.0,
+                max_outer_diameter=round(max(w, h), 3),
+                min_z=0.0,
+                max_z=0.0,
+                volume_mm3=0.0,
+                estimated_mass_kg_steel=0.0,
+                recommended_stock_kind="box",
+            )
+            part_id = f"dxf_{uuid.uuid4().hex[:10]}"
+            return ImportPartResponse(
+                part_id=part_id,
+                file_path=str(p),
+                format="dxf",
+                analysis=analysis,
+                mesh_vertices_count=sum(len(ch) for ch in chains),
+                mesh_faces_count=len(chains),
+            )
+
+        loaded = load_part(p)
+        analysis = analyze_part(loaded)
+        part_id = f"part_{uuid.uuid4().hex[:10]}"
+        self._parts[part_id] = _PartSession(part_id=part_id, loaded=loaded, analysis=analysis)
+        return ImportPartResponse(
+            part_id=part_id,
+            file_path=str(p),
+            format=loaded.format,
+            analysis=analysis,
+            mesh_vertices_count=int(len(loaded.mesh.vertices)),
+            mesh_faces_count=int(len(loaded.mesh.faces)),
+        )
+
+    def generate_reference_part(
+        self,
+        family: str = "fitting",
+        params: Optional[dict[str, Any]] = None,
+        out_path: Optional[str | Path] = None,
+    ) -> ImportPartResponse:
+        fam = family.lower().strip()
+        pdict = params or {}
+        target = Path(out_path) if out_path else (self.workspace_dir / f"ref_{fam}_{uuid.uuid4().hex[:6]}.step")
+        if fam == "fitting":
+            generate_fitting_step(target, FittingParams(**pdict))
+        elif fam == "shaft":
+            generate_shaft_step(target, ShaftParams(**pdict))
+        elif fam == "flange":
+            generate_flange_step(target, FlangeParams(**pdict))
+        elif fam in {"plate", "pocket_plate"}:
+            generate_pocket_plate_step(target, PocketPlateParams(**pdict))
+        else:
+            raise ValueError(f"Unknown reference part family '{family}'. Choose: fitting, shaft, flange, pocket_plate")
+        return self.import_part(target)
+
+    def get_part_mesh_payload(self, part_id: str) -> dict[str, Any]:
+        sess = self._parts[part_id]
+        mesh = sess.loaded.mesh
+        return {
+            "part_id": part_id,
+            "vertices": mesh.vertices.astype(float).ravel().tolist(),
+            "indices": mesh.faces.astype(int).ravel().tolist(),
+            "bbox_min": list(sess.loaded.bbox_min),
+            "bbox_max": list(sess.loaded.bbox_max),
+        }
+
+    def plan_operations(
+        self,
+        part_id: str,
+        machine_key: str = "haas_sl30",
+        postprocessor: Optional[str] = None,
+        hex_bar_stock: bool = False,
+        engraving_text: str = "OC-2026",
+        use_g71: bool = False,
+        use_g76: bool = False,
+        program_base: int = 2021,
+    ) -> PlanOperationsResponse:
+        if part_id not in self._parts:
+            raise KeyError(f"Unknown part_id '{part_id}'. Call cam_import_step first.")
+        ps = self._parts[part_id]
+        proj = build_auto_project(
+            ps.analysis,
+            part_file=str(ps.loaded.path),
+            machine_key=machine_key,
+            postprocessor=postprocessor,
+            hex_bar_stock=hex_bar_stock,
+            engraving_text=engraving_text,
+            use_g71=use_g71,
+            use_g76=use_g76,
+            program_base=program_base,
+        )
+        proj_id = f"proj_{uuid.uuid4().hex[:10]}"
+        self._projects[proj_id] = _ProjectSession(project_id=proj_id, project=proj, part_id=part_id)
+        return PlanOperationsResponse(project_id=proj_id, part_id=part_id, project=proj)
+
+    def update_project(self, project_id: str, project: ProjectSpec) -> PlanOperationsResponse:
+        if project_id not in self._projects:
+            raise KeyError(f"Unknown project_id '{project_id}'")
+        sess = self._projects[project_id]
+        sess.project = project
+        sess.toolpaths.clear()
+        sess.simulations.clear()
+        sess.gcodes.clear()
+        return PlanOperationsResponse(project_id=project_id, part_id=sess.part_id, project=project)
+
+    def get_project(self, project_id: str) -> ProjectSpec:
+        if project_id not in self._projects:
+            raise KeyError(f"Unknown project_id '{project_id}'")
+        return self._projects[project_id].project
+
+    def generate_toolpath(
+        self,
+        project_id: str,
+        setup_id: Optional[str] = None,
+    ) -> GenerateToolpathResponse:
+        if project_id not in self._projects:
+            raise KeyError(f"Unknown project_id '{project_id}'")
+        sess = self._projects[project_id]
+        mesh = self._parts[sess.part_id].loaded.mesh if (sess.part_id and sess.part_id in self._parts) else None
+
+        tps = calculate_project(sess.project, mesh=mesh)
+        sess.toolpaths = tps
+
+        summaries: list[SetupToolpathSummary] = []
+        for sid, stp in tps.items():
+            if setup_id and sid != setup_id:
+                continue
+            summaries.append(
+                SetupToolpathSummary(
+                    setup_id=sid,
+                    setup_name=stp.setup_name,
+                    program_number=stp.program_number,
+                    operation_count=len(stp.operations),
+                    total_cutting_length_mm=stp.total_cutting_length_mm,
+                    total_time_sec=stp.total_time_sec,
+                    operations=[
+                        {
+                            "id": op.operation_id,
+                            "name": op.operation_name,
+                            "kind": op.operation_kind,
+                            "tool_number": op.tool_number,
+                            "live_tool": op.live_tool,
+                            "is_polar": op.is_polar,
+                            "cutting_length_mm": op.cutting_length_mm,
+                            "estimated_time_sec": op.estimated_time_sec,
+                            "block_count": len(op.blocks),
+                        }
+                        for op in stp.operations
+                    ],
+                )
+            )
+        return GenerateToolpathResponse(project_id=project_id, setups=summaries)
+
+    def simulate(
+        self,
+        project_id: str,
+        setup_id: Optional[str] = None,
+        render_png_dir: Optional[str | Path] = None,
+        include_mesh: bool = True,
+    ) -> SimulateResponse:
+        if project_id not in self._projects:
+            raise KeyError(f"Unknown project_id '{project_id}'")
+        sess = self._projects[project_id]
+        if not sess.toolpaths:
+            self.generate_toolpath(project_id)
+
+        machine = get_machine_profile(sess.project.machine_key)
+        summaries: list[SimulateSetupSummary] = []
+        all_free = True
+
+        for setup in sess.project.setups:
+            if setup_id and setup.id != setup_id:
+                continue
+            stp = sess.toolpaths[setup.id]
+            sim = simulate_setup(setup, stp, sess.project, machine, include_mesh=include_mesh)
+            sess.simulations[setup.id] = sim
+            if not sim.collision_free:
+                all_free = False
+
+            snap_str: Optional[str] = None
+            if render_png_dir is not None:
+                p_out = Path(render_png_dir) / f"{project_id}_{setup.id}.png"
+                render_simulation_snapshot(sim, p_out)
+                snap_str = str(p_out)
+
+            summaries.append(
+                SimulateSetupSummary(
+                    setup_id=setup.id,
+                    engine=sim.engine,
+                    initial_volume_mm3=sim.initial_volume_mm3,
+                    removed_volume_mm3=sim.removed_volume_mm3,
+                    final_volume_mm3=sim.final_volume_mm3,
+                    removal_percent=sim.removal_percent,
+                    collision_free=sim.collision_free,
+                    collision_count=len(sim.collisions),
+                    collisions=[c.model_dump() for c in sim.collisions],
+                    frame_count=len(sim.frames),
+                    snapshot_path=snap_str,
+                )
+            )
+        return SimulateResponse(project_id=project_id, all_collision_free=all_free, setups=summaries)
+
+    def get_simulation_payload(self, project_id: str, setup_id: str) -> SimulationResult:
+        sess = self._projects[project_id]
+        if setup_id not in sess.simulations:
+            self.simulate(project_id, setup_id=setup_id, include_mesh=True)
+        return sess.simulations[setup_id]
+
+    def postprocess(
+        self,
+        project_id: str,
+        setup_id: Optional[str] = None,
+        postprocessor: Optional[str] = None,
+        out_dir: Optional[str | Path] = None,
+    ) -> PostprocessResponse:
+        if project_id not in self._projects:
+            raise KeyError(f"Unknown project_id '{project_id}'")
+        sess = self._projects[project_id]
+        if not sess.toolpaths:
+            self.generate_toolpath(project_id)
+
+        post_key = postprocessor or sess.project.postprocessor
+        machine = get_machine_profile(sess.project.machine_key)
+        post = get_postprocessor(post_key)
+
+        results: list[PostprocessSetupResult] = []
+        all_valid = True
+        for setup in sess.project.setups:
+            if setup_id and setup.id != setup_id:
+                continue
+            stp = sess.toolpaths[setup.id]
+            gcode = post.post_process(stp, machine, wcs_code=setup.wcs.code)
+            sess.gcodes[f"{setup.id}:{post_key}"] = gcode
+            rep = verify_gcode(gcode, dialect=post_key, machine=machine)
+            if not rep.valid:
+                all_valid = False
+
+            out_file: Optional[str] = None
+            if out_dir is not None:
+                p = Path(out_dir) / f"{project_id}_{setup.id}{post.file_extension}"
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(gcode, encoding="utf-8")
+                out_file = str(p)
+
+            results.append(
+                PostprocessSetupResult(
+                    setup_id=setup.id,
+                    program_number=stp.program_number,
+                    dialect=post_key,
+                    file_extension=post.file_extension,
+                    output_file=out_file,
+                    verification=rep,
+                    gcode=gcode,
+                )
+            )
+        return PostprocessResponse(
+            project_id=project_id,
+            postprocessor=post_key,
+            all_valid=all_valid,
+            setups=results,
+        )
+
+    def batch_variants(
+        self,
+        out_dir: str | Path,
+        variants: Optional[list[dict[str, Any]]] = None,
+        count: int = 5,
+        render_snapshots: bool = True,
+    ) -> BatchReport:
+        if variants:
+            specs = [BatchVariantSpec(**v) for v in variants]
+        else:
+            specs = default_25_fitting_variants()[: max(1, min(25, count))]
+        return run_batch(specs, out_dir=out_dir, render_snapshots=render_snapshots)

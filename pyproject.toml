@@ -70,6 +70,7 @@ dev = [
 
 [project.scripts]
 opencam = "opencam.cli:main"
+opencam-mcp = "opencam.mcp.server:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
