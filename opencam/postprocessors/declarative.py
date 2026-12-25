@@ -125,8 +125,7 @@ class DeclarativePostDefinition(BaseModel):
 
         if runtime_override is not None:
             rt_dump = runtime_override.model_dump()
-            rt_fields = runtime_override.model_fields_set
-            for k in (rt_fields if rt_fields else rt_dump.keys()):
+            for k in runtime_override.model_fields_set:
                 # Keep declarative headers/footers unless runtime explicitly provided replacements
                 if k in {"program_header_lines", "program_footer_lines"} and not rt_dump[k]:
                     continue
@@ -135,28 +134,33 @@ class DeclarativePostDefinition(BaseModel):
 
 
 def _replace_outside_comments(line: str, replacements: dict[str, str], dialect: str) -> str:
-    """Apply token-boundary replacements only to executable NC segments, never corrupting comments."""
+    """Apply single-pass token-boundary replacements only to executable NC segments, never corrupting comments."""
     if not replacements:
         return line
     stripped = line.strip()
-    if not stripped or stripped.startswith(";") or (stripped.startswith("(") and stripped.endswith(")")):
+    if not stripped or stripped.startswith(";"):
         return line
 
-    # Split inline comment tail
-    comment_tail = ""
-    code_part = line
-    if dialect in {"sinumerik", "heidenhain"} and ";" in line:
-        idx = line.index(";")
-        code_part, comment_tail = line[:idx], line[idx:]
-    elif "(" in line:
-        idx = line.index("(")
-        code_part, comment_tail = line[:idx], line[idx:]
+    sorted_keys = sorted(replacements.keys(), key=len, reverse=True)
+    pat = re.compile(
+        "|".join(rf"(?<![A-Za-z0-9_.]){re.escape(src)}(?![A-Za-z0-9_.])" for src in sorted_keys)
+    )
 
-    updated = code_part
-    for src, dst in replacements.items():
-        pat = re.compile(rf"(?<![A-Za-z0-9_.]){re.escape(src)}(?![A-Za-z0-9_.])")
-        updated = pat.sub(dst, updated)
-    return updated + comment_tail
+    def _sub_code(segment: str) -> str:
+        return pat.sub(lambda m: replacements[m.group(0)], segment)
+
+    if dialect in {"sinumerik", "heidenhain"}:
+        if ";" in line:
+            idx = line.index(";")
+            return _sub_code(line[:idx]) + line[idx:]
+        return _sub_code(line)
+
+    # Haas / Fanuc / Mazak: preserve every parenthesized comment "(...)" while rewriting all code segments
+    parts = re.split(r"(\([^)]*\))", line)
+    for i in range(0, len(parts), 2):
+        if parts[i]:
+            parts[i] = _sub_code(parts[i])
+    return "".join(parts)
 
 
 def _format_banner_line(banner: str, dialect: str) -> str:
@@ -185,6 +189,20 @@ class DeclarativePostProcessor(PostProcessor):
     ) -> str:
         base_post = get_postprocessor(self.definition.base_dialect)
         eff_cfg = self.definition.resolved_config(runtime_override=config)
+        # For Heidenhain Klartext, inject comment_banner via program_header_lines so BEGIN PGM remains block 0
+        # and sequential block numbering (0, 1, 2, ...) stays intact.
+        inject_banner_post = bool(self.definition.comment_banner)
+        if self.definition.comment_banner and self.definition.base_dialect == "heidenhain":
+            eff_cfg = eff_cfg.model_copy(
+                update={
+                    "program_header_lines": [
+                        self.definition.comment_banner,
+                        *eff_cfg.program_header_lines,
+                    ]
+                }
+            )
+            inject_banner_post = False
+
         raw_gcode = base_post.post_process(setup_tp, machine, wcs_code=wcs_code, config=eff_cfg)
 
         lines = raw_gcode.splitlines()
@@ -194,12 +212,12 @@ class DeclarativePostProcessor(PostProcessor):
                 for ln in lines
             ]
 
-        if self.definition.comment_banner:
+        if inject_banner_post and self.definition.comment_banner:
             banner_line = _format_banner_line(self.definition.comment_banner, self.definition.base_dialect)
-            # Insert right after % / O-program header or BEGIN PGM line
+            # Insert right after % / O-program header or Sinumerik ; _N_ header line
             insert_at = 0
             for idx, ln in enumerate(lines[:4]):
-                s = ln.strip()
+                s = re.sub(r"^(?:N\d+|\d+)\s+", "", ln.strip())
                 if s == "%" or s.startswith(("O", "BEGIN PGM", "; _N_")):
                     insert_at = idx + 1
             lines.insert(insert_at, banner_line)
@@ -208,6 +226,59 @@ class DeclarativePostProcessor(PostProcessor):
 
 
 # ---- Dependency-free YAML subset parser (used when PyYAML is not installed) ----
+
+def _split_yaml_flow_items(inner: str) -> list[str]:
+    items: list[str] = []
+    buf: list[str] = []
+    in_single = False
+    in_double = False
+    escape = False
+    for ch in inner:
+        if escape:
+            buf.append(ch)
+            escape = False
+            continue
+        if ch == "\\" and in_double:
+            buf.append(ch)
+            escape = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            buf.append(ch)
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+            buf.append(ch)
+        elif ch == "," and not in_single and not in_double:
+            items.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        items.append(tail)
+    return items
+
+
+def _find_yaml_colon(content: str) -> int:
+    in_single = False
+    in_double = False
+    escape = False
+    for idx, ch in enumerate(content):
+        if escape:
+            escape = False
+            continue
+        if ch == "\\" and in_double:
+            escape = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == ":" and not in_single and not in_double:
+            if idx + 1 == len(content) or content[idx + 1].isspace():
+                return idx
+    return -1
+
 
 def _parse_yaml_scalar(token: str) -> Any:
     s = token.strip()
@@ -228,7 +299,7 @@ def _parse_yaml_scalar(token: str) -> Any:
         inner = s[1:-1].strip()
         if not inner:
             return []
-        return [_parse_yaml_scalar(part) for part in inner.split(",")]
+        return [_parse_yaml_scalar(part) for part in _split_yaml_flow_items(inner)]
     if s.startswith("{") and s.endswith("}"):
         try:
             return json.loads(s)
@@ -265,23 +336,31 @@ def _parse_simple_yaml(text: str) -> Any:
         if "\t" in raw[: len(raw) - len(raw.lstrip(" \t"))]:
             raise ValueError(f"YAML indentation error on line {lineno}: tabs are not allowed")
         cleaned = _strip_yaml_inline_comment(raw)
-        if not cleaned.strip():
+        stripped = cleaned.strip()
+        if not stripped:
             continue
+        if stripped == "---":
+            continue
+        if stripped == "...":
+            break
         indent = len(cleaned) - len(cleaned.lstrip(" "))
         raw_lines.append((indent, cleaned.lstrip(" ")))
 
     if not raw_lines:
         return {}
 
+    def _is_seq_line(content: str) -> bool:
+        return content.startswith("- ") or content == "-"
+
     def _parse_block(start: int, base_indent: int) -> tuple[Any, int]:
-        if raw_lines[start][1].startswith("- ") or raw_lines[start][1] == "-":
+        if _is_seq_line(raw_lines[start][1]):
             arr: list[Any] = []
             idx = start
             while idx < len(raw_lines):
                 ind, content = raw_lines[idx]
                 if ind < base_indent:
                     break
-                if ind != base_indent or not (content.startswith("- ") or content == "-"):
+                if ind != base_indent or not _is_seq_line(content):
                     break
                 rest = content[2:].strip() if content.startswith("- ") else ""
                 if rest:
@@ -304,21 +383,25 @@ def _parse_simple_yaml(text: str) -> Any:
                 break
             if ind > base_indent:
                 raise ValueError(f"Unexpected YAML indentation near '{content}'")
-            if ":" not in content:
+            colon_idx = _find_yaml_colon(content)
+            if colon_idx < 0:
                 raise ValueError(f"Expected 'key: value' mapping entry near '{content}'")
-            key_raw, val_raw = content.split(":", 1)
+            key_raw = content[:colon_idx]
+            val_raw = content[colon_idx + 1 :]
             key = str(_parse_yaml_scalar(key_raw.strip()))
             val_str = val_raw.strip()
             if val_str:
                 mapping[key] = _parse_yaml_scalar(val_str)
                 idx += 1
             else:
-                if idx + 1 < len(raw_lines) and raw_lines[idx + 1][0] > base_indent:
-                    sub, idx = _parse_block(idx + 1, raw_lines[idx + 1][0])
-                    mapping[key] = sub
-                else:
-                    mapping[key] = None
-                    idx += 1
+                if idx + 1 < len(raw_lines):
+                    next_ind, next_content = raw_lines[idx + 1]
+                    if next_ind > base_indent or (next_ind == base_indent and _is_seq_line(next_content)):
+                        sub, idx = _parse_block(idx + 1, next_ind)
+                        mapping[key] = sub
+                        continue
+                mapping[key] = None
+                idx += 1
         return mapping, idx
 
     result, _ = _parse_block(0, raw_lines[0][0])
@@ -380,7 +463,15 @@ def dump_post_definition_yaml(defn: DeclarativePostDefinition) -> str:
         if isinstance(val, (int, float)):
             return str(val)
         s = str(val)
-        if not s or any(ch in s for ch in (":", "#", "{", "}", "[", "]", '"', "'")) or s.lower() in {"true", "false", "null"}:
+        needs_quote = (
+            not s
+            or s != s.strip()
+            or any(ch in s for ch in (":", "#", "{", "}", "[", "]", '"', "'", "\n", "\r"))
+            or s[0] in ("-", "?", "!", "&", "*", "@", "%", "`", "|", ">", ",")
+            or s.lower() in {"true", "false", "null", "yes", "no", "on", "off", "~"}
+            or bool(re.fullmatch(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", s))
+        )
+        if needs_quote:
             return json.dumps(s, ensure_ascii=False)
         return s
 

@@ -257,31 +257,58 @@ function updateStockMesh(vertices, indices) {
   grpStock.add(buildIndexedMesh(vertices, indices, stockMat));
 }
 
+function _computeMarkerScale() {
+  const setup = state.project?.setups?.find((s) => s.id === state.activeSetupId);
+  let extent = 80;
+  if (setup?.stock) {
+    extent = Math.max(
+      Number(setup.stock.width || 0),
+      Number(setup.stock.depth || 0),
+      Number(setup.stock.height || 0),
+      Number(setup.stock.diameter || 0),
+      Number(setup.wcs?.part_z_length || 0),
+      10
+    );
+  } else if (state.partMeshPayload?.bbox_min && state.partMeshPayload?.bbox_max) {
+    const mn = state.partMeshPayload.bbox_min;
+    const mx = state.partMeshPayload.bbox_max;
+    extent = Math.max(mx[0] - mn[0], mx[1] - mn[1], mx[2] - mn[2], 10);
+  }
+  return Math.max(0.8, Math.min(10.0, extent * 0.03));
+}
+
 export function highlightCollisionPoint(collision, focusCamera = true) {
   clearGroup(grpCollisionMarker);
   if (!collision) return;
   const isLimit = collision.code === "ROTARY_LIMIT_EXCEEDED";
   const color = isLimit ? 0xf59e0b : 0xef4444;
-  const cx = Number(collision.x || 0);
+  // LatheDexelStock reports diameter X (2*r) for CHUCK_COLLISION / RAPID_IN_STOCK while 3D lathe view uses radius r.
+  const isLatheDiam =
+    state.simPayload &&
+    !state.simPayload.is_mill_3axis &&
+    (collision.code === "CHUCK_COLLISION" || collision.code === "RAPID_IN_STOCK");
+  const cx = isLatheDiam ? Number(collision.x || 0) * 0.5 : Number(collision.x || 0);
   const cy = Number(collision.y || 0);
   const cz = Number(collision.z || 0);
+  const r = _computeMarkerScale();
 
   const sphere = new THREE.Mesh(
-    new THREE.SphereGeometry(2.6, 20, 20),
+    new THREE.SphereGeometry(r, 20, 20),
     new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.78, depthTest: false })
   );
   sphere.position.set(cx, cy, cz);
 
   const ring = new THREE.Mesh(
-    new THREE.RingGeometry(3.6, 4.8, 28),
+    new THREE.RingGeometry(r * 1.4, r * 1.85, 28),
     new THREE.MeshBasicMaterial({ color, side: THREE.DoubleSide, transparent: true, opacity: 0.9, depthTest: false })
   );
   ring.position.set(cx, cy, cz);
 
+  const arm = r * 2.3;
   const crossPts = [
-    new THREE.Vector3(cx - 6, cy, cz), new THREE.Vector3(cx + 6, cy, cz),
-    new THREE.Vector3(cx, cy - 6, cz), new THREE.Vector3(cx, cy + 6, cz),
-    new THREE.Vector3(cx, cy, cz - 6), new THREE.Vector3(cx, cy, cz + 6),
+    new THREE.Vector3(cx - arm, cy, cz), new THREE.Vector3(cx + arm, cy, cz),
+    new THREE.Vector3(cx, cy - arm, cz), new THREE.Vector3(cx, cy + arm, cz),
+    new THREE.Vector3(cx, cy, cz - arm), new THREE.Vector3(cx, cy, cz + arm),
   ];
   const cross = new THREE.LineSegments(
     new THREE.BufferGeometry().setFromPoints(crossPts),
@@ -677,7 +704,7 @@ export function updatePlaybackFrame(idx) {
         if (bVal < lim.b_min - 1e-3 || bVal > lim.b_max + 1e-3) limErr = true;
         else if (bVal < lim.b_min + 5 || bVal > lim.b_max - 5) limWarn = true;
       }
-      if (lim.c_continuous === false && Math.abs(cVal) > 360.0) limErr = true;
+      if (lim.c_continuous === false && !f.is_polar && Math.abs(cVal) > 360.0) limErr = true;
     }
     abEl.classList.toggle("dro-limit-err", limErr);
     abEl.classList.toggle("dro-limit-warn", !limErr && limWarn);

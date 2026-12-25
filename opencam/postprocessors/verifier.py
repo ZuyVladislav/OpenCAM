@@ -70,6 +70,15 @@ def _verify_heidenhain(
     for idx, raw in enumerate(lines, start=1):
         # Strip optional leading block number (e.g. "12 L X+10 Y+0")
         body = re.sub(r"^\d+\s+", "", raw).strip()
+        if idx == 1 and not re.match(r"BEGIN\s+PGM\s+\S+", body.upper()):
+            issues.append(
+                GCodeIssue(
+                    severity="error",
+                    line=idx,
+                    code="BEGIN_PGM_NOT_FIRST",
+                    message="Heidenhain Klartext program must start with BEGIN PGM on the first line",
+                )
+            )
         if not body or body.startswith(";"):
             continue
         code = body.split(";", 1)[0].strip()

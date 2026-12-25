@@ -244,25 +244,6 @@ export function renderSetupConfigPanel() {
       window.dispatchEvent(new CustomEvent("opencam:error", { detail: err?.message || String(err) }));
     }
   });
-
-  document.getElementById("toolCatalogUpload")?.addEventListener("change", async (e) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    try {
-      const content = await file.text();
-      const res = await apiJson("/api/libraries/tools/import", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ content, format: "auto", merge: true, strict: false }),
-      });
-      const msg = `Imported ${res.imported_count} tool(s) (${res.detected_format})${res.skipped_count ? `, skipped ${res.skipped_count}` : ""}`;
-      window.dispatchEvent(new CustomEvent("opencam:toast", { detail: msg }));
-    } catch (err) {
-      window.dispatchEvent(new CustomEvent("opencam:error", { detail: err?.message || String(err) }));
-    } finally {
-      e.target.value = "";
-    }
-  });
 }
 
 export async function renderOperationEditor() {
@@ -406,8 +387,12 @@ export function renderToolTable() {
       <button id="btnApplyTools" class="btn btn-accent" style="flex:1">Apply &amp; Recalc</button>
       <button id="btnSaveUserLib" class="btn btn-ghost" title="Persist tools to User Library">Save to Library</button>
       <label class="btn btn-ghost file-btn" title="Import CSV, JSON, or ISO 13399 XML tool catalog">
-        Import Catalog
+        Import Tools
         <input id="toolCatalogUpload" type="file" accept=".csv,.json,.xml" hidden />
+      </label>
+      <label class="btn btn-ghost file-btn" title="Import CSV, JSON, or ISO 13399 XML tool holder catalog">
+        Import Holders
+        <input id="holderCatalogUpload" type="file" accept=".csv,.json,.xml" hidden />
       </label>
     </div>
   `;
@@ -457,7 +442,37 @@ export function renderToolTable() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ content, format: "auto", merge: true, strict: false }),
       });
+      if (state.project && Array.isArray(res.tools) && res.tools.length) {
+        const byId = new Map((state.project.tools || []).map((t) => [t.id, t]));
+        for (const t of res.tools) byId.set(t.id, t);
+        state.project.tools = Array.from(byId.values());
+        renderToolTable();
+        renderOperationEditor();
+      }
       const msg = `Imported ${res.imported_count} tool(s) (${res.detected_format})${res.skipped_count ? `, skipped ${res.skipped_count}` : ""}`;
+      window.dispatchEvent(new CustomEvent("opencam:toast", { detail: msg }));
+    } catch (err) {
+      window.dispatchEvent(new CustomEvent("opencam:error", { detail: err?.message || String(err) }));
+    } finally {
+      e.target.value = "";
+    }
+  });
+
+  document.getElementById("holderCatalogUpload")?.addEventListener("change", async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const content = await file.text();
+      const res = await apiJson("/api/libraries/holders/import", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content, format: "auto", merge: true, strict: false }),
+      });
+      if (Array.isArray(res.library_holders)) {
+        state.holders = res.library_holders;
+        renderToolTable();
+      }
+      const msg = `Imported ${res.imported_count} holder(s) (${res.detected_format})${res.skipped_count ? `, skipped ${res.skipped_count}` : ""}`;
       window.dispatchEvent(new CustomEvent("opencam:toast", { detail: msg }));
     } catch (err) {
       window.dispatchEvent(new CustomEvent("opencam:error", { detail: err?.message || String(err) }));
@@ -511,7 +526,7 @@ export function renderSimReport() {
     for (const f of frames) {
       const a = Number(f.a || 0);
       const b = Number(f.b || 0);
-      const c = Number(f.c || 0);
+      const c = f.is_polar ? 0 : Number(f.c || 0);
       if (a < aMin) aMin = a;
       if (a > aMax) aMax = a;
       if (b < bMin) bMin = b;

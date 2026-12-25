@@ -27,6 +27,7 @@ from opencam.models import (
     UserLibraryStore,
     WorkpieceCoordinateSystem,
     default_mill_tool_library,
+    default_turnmill_tool_library,
     export_holders_csv,
     export_tools_csv,
     get_machine_profile,
@@ -43,11 +44,14 @@ from opencam.models.cldata import (
 from opencam.postprocessors import (
     DeclarativePostDefinition,
     DeclarativePostProcessor,
+    PostProcessorConfig,
     dump_post_definition_yaml,
     load_post_definition_file,
     parse_post_definition_text,
+    verify_gcode,
 )
-from opencam.postprocessors.declarative import _parse_simple_yaml
+from opencam.postprocessors.declarative import _parse_simple_yaml, _replace_outside_comments
+from opencam.service import OpenCAMService
 from opencam.simulation.engine import SimulationFrame, simulate_setup
 from opencam.simulation.kinematics import check_rotary_and_axis_limits
 
@@ -507,4 +511,320 @@ code_replacements:
     assert "highlightCollisionPoint" in (_REPO_ROOT / "frontend/js/viewport3d.js").read_text(encoding="utf-8")
     assert "ROTARY_LIMIT_EXCEEDED" in (_REPO_ROOT / "frontend/js/panels.js").read_text(encoding="utf-8")
     assert "/api/libraries/tools/import" in (_REPO_ROOT / "frontend/js/panels.js").read_text(encoding="utf-8")
+    assert "/api/libraries/holders/import" in (_REPO_ROOT / "frontend/js/panels.js").read_text(encoding="utf-8")
     assert "/api/postprocessors/definitions" in (_REPO_ROOT / "frontend/js/main.js").read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# 5. Review Hardening Regressions (Nested ISO 13399, YAML/Heidenhain, Custom Holders, Lathe Frame Index)
+# ---------------------------------------------------------------------------
+
+def test_nested_iso13399_xml_and_duplicate_id_detection() -> None:
+    nested_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <GTC xmlns="urn:iso:std:iso:13399">
+      <CuttingTool id="CT_10" designation="Master Mill D10">
+        <Parameter name="CUTTING_ITEM_TYPE" value="endmill"/>
+        <Parameter name="DC" value="10.0"/>
+        <Parameter name="OAL" value="75.0"/>
+        <CuttingItem id="INS_01" designation="Insert 01">
+          <Parameter name="RE" value="0.8"/>
+        </CuttingItem>
+        <AdaptiveItem id="H_BT40_NEST" designation="BT40 Holder">
+          <Parameter name="ADINTMS" value="BT40"/>
+          <Parameter name="LPR" value="90.0"/>
+          <Parameter name="OAL" value="140.0"/>
+          <Parameter name="BD" value="50.0"/>
+        </AdaptiveItem>
+      </CuttingTool>
+    </GTC>
+    """
+    t_res = import_tools(nested_xml, fmt="iso13399_xml", strict=True)
+    assert t_res.imported_count == 1
+    tool = t_res.tools[0]
+    assert tool.id == "CT_10"
+    assert tool.name == "Master Mill D10"
+    assert tool.overall_length == 75.0  # Not overwritten by holder OAL=140
+    assert tool.nose_radius == 0.8  # Inherited from nested CuttingItem
+    assert tool.holder_id == "H_BT40_NEST"  # Auto-linked to nested AdaptiveItem
+
+    h_res = import_holders(nested_xml, fmt="iso13399_xml", strict=True)
+    assert h_res.imported_count == 1
+    assert h_res.holders[0].id == "H_BT40_NEST"
+    assert h_res.holders[0].gauge_length_mm == 90.0
+
+    # Duplicate IDs in the same payload are flagged and rejected in strict mode
+    dup_csv = "id,number,name,category,diameter\nDUP_T1,1,First,endmill,10\nDUP_T1,2,Second,endmill,12\n"
+    partial = import_tools(dup_csv, fmt="csv", strict=False)
+    assert partial.imported_count == 1
+    assert partial.skipped_count == 1
+    assert partial.errors[0].field == "id"
+    assert partial.errors[0].raw_id == "DUP_T1"
+    with pytest.raises(ValueError, match="Duplicate tool id"):
+        import_tools(dup_csv, fmt="csv", strict=True)
+
+    dup_holders = json.dumps(
+        [
+            {"id": "DUP_H", "taper": "BT40", "gauge_length_mm": 70, "body_diameter_mm": 40},
+            {"id": "DUP_H", "taper": "BT40", "gauge_length_mm": 80, "body_diameter_mm": 44},
+        ]
+    )
+    h_partial = import_holders(dup_holders, fmt="json", strict=False)
+    assert h_partial.imported_count == 1 and h_partial.skipped_count == 1
+    with pytest.raises(ValueError, match="Duplicate holder id"):
+        import_holders(dup_holders, fmt="json", strict=True)
+
+
+def test_declarative_post_hardening_heidenhain_swap_and_yaml_edge_cases() -> None:
+    # 1. Heidenhain comment_banner must keep BEGIN PGM at line 0 with sequential block numbers
+    hh_def = parse_post_definition_text(
+        """---
+key: hh_shop_banner
+name: Heidenhain Shop Banner
+base_dialect: heidenhain
+comment_banner: "SHOP BANNER"
+config:
+  use_line_numbers: true
+  program_header_lines:
+  - "G-NOTE 1"
+code_replacements:
+  M3: M13
+...
+""",
+        fmt="yaml",
+    )
+    mach_hh = get_machine_profile("heidenhain_tnc640_5axis")
+    stp = SetupToolpath(
+        setup_id="s1",
+        setup_name="S1",
+        program_number=1001,
+        operations=[
+            OperationToolpath(
+                operation_id="op1",
+                operation_name="Op1",
+                operation_kind="mill_2d_contour",
+                tool_id="M02_ENDMILL_12",
+                tool_number=2,
+                tool_offset=2,
+                blocks=[
+                    ToolpathBlock(motion=MotionType.TOOL_CHANGE, tool_number=2, tool_offset=2, spindle_speed=4000),
+                    ToolpathBlock(motion=MotionType.RAPID, x=0.0, y=0.0, z=20.0),
+                    ToolpathBlock(motion=MotionType.LINEAR, x=10.0, y=0.0, z=-2.0, feed=500.0),
+                    ToolpathBlock(motion=MotionType.RAPID, x=10.0, y=0.0, z=20.0),
+                ],
+            )
+        ],
+    )
+    gc_hh = DeclarativePostProcessor(hh_def).post_process(stp, mach_hh)
+    hh_lines = gc_hh.splitlines()
+    assert hh_lines[0].startswith("0 BEGIN PGM P1001 MM")
+    assert any("; SHOP BANNER" in ln for ln in hh_lines[1:4])
+    for expected_n, ln in enumerate(hh_lines[:6]):
+        assert ln.startswith(f"{expected_n} "), f"Broken Heidenhain numbering on line {expected_n}: {ln}"
+    rep_hh = verify_gcode(gc_hh, dialect="heidenhain", machine=mach_hh)
+    assert rep_hh.valid is True, rep_hh.issues
+
+    # Verifier rejects Heidenhain programs with lines before BEGIN PGM
+    bad_hh = "; STRAY COMMENT\n" + gc_hh
+    bad_rep = verify_gcode(bad_hh, dialect="heidenhain", machine=mach_hh)
+    assert bad_rep.valid is False
+    assert any(i.code == "BEGIN_PGM_NOT_FIRST" for i in bad_rep.issues)
+
+    # 2. resolved_config with an empty PostProcessorConfig() must NOT clobber declarative settings
+    yaml_post = parse_post_definition_text(
+        """
+key: custom_haas_keep
+name: Custom HAAS Keep
+base_dialect: haas
+config:
+  use_line_numbers: true
+  retract_mode: G53
+  arc_format: IJ
+""",
+        fmt="yaml",
+    )
+    rc_empty = yaml_post.resolved_config(PostProcessorConfig())
+    assert rc_empty.use_line_numbers is True
+    assert rc_empty.retract_mode == "G53"
+    assert rc_empty.arc_format == "IJ"
+
+    # 3. Single-pass _replace_outside_comments handles swaps, mid-line comments, and backslashes safely
+    assert _replace_outside_comments("M08 M88", {"M08": "M88", "M88": "M08"}, "haas") == "M88 M08"
+    assert (
+        _replace_outside_comments("(PREP M08) G00 X10 M08 (KEEP M08)", {"M08": "M88"}, "haas")
+        == "(PREP M08) G00 X10 M88 (KEEP M08)"
+    )
+    assert _replace_outside_comments("M08", {"M08": r"M88 \1"}, "haas") == r"M88 \1"
+
+    # 4. Fallback YAML parser handles --- / ..., zero-indent sequences, and quoted commas in flow lists
+    parsed_fb = _parse_simple_yaml(
+        '---\nkey: fb_test\nname: FB\nitems: ["a, b", "c"]\nconfig:\n  program_header_lines:\n  - G90\n  - G17\n...\n'
+    )
+    assert parsed_fb["items"] == ["a, b", "c"]
+    assert parsed_fb["config"]["program_header_lines"] == ["G90", "G17"]
+
+    # 5. dump_post_definition_yaml preserves numeric & special-char string headers cleanly on round-trip
+    d_special = DeclarativePostDefinition(
+        key="special_hdr",
+        name="Special Headers",
+        base_dialect="haas",
+        config=PostProcessorConfig(program_header_lines=["123", "% SAFE", "true"]),
+    )
+    dumped = dump_post_definition_yaml(d_special)
+    reloaded = parse_post_definition_text(dumped, fmt="yaml")
+    assert reloaded.config.program_header_lines == ["123", "% SAFE", "true"]
+
+
+def test_custom_imported_holder_bvh_and_lathe_collision_frame_binding(tmp_path: Path) -> None:
+    # 1. User-imported oversized HolderSpec MUST trigger BVH HOLDER_FIXTURE_COLLISION in OpenCAMService,
+    #    while a slim custom holder on the exact same toolpath remains collision-free.
+    svc = OpenCAMService(workspace_dir=tmp_path / "ws_custom_holder")
+    holders_json = json.dumps(
+        [
+            HolderSpec(
+                id="H_CUSTOM_SLIM",
+                name="Slim Custom Holder",
+                taper="BT40",
+                gauge_length_mm=80.0,
+                body_diameter_mm=20.0,
+                collet_diameter_mm=16.0,
+                max_rpm=12000,
+            ).model_dump(),
+            HolderSpec(
+                id="H_CUSTOM_GIANT",
+                name="Oversized Custom Holder",
+                taper="BT40",
+                gauge_length_mm=80.0,
+                body_diameter_mm=120.0,
+                collet_diameter_mm=100.0,
+                max_rpm=6000,
+            ).model_dump(),
+        ]
+    )
+    imp = svc.import_library_holders(holders_json, fmt="json", merge=True, strict=True)
+    assert imp["imported_count"] == 2
+
+    def _run_holder_sim(holder_id: str):
+        tools = default_mill_tool_library()
+        em = next(t for t in tools if t.id == "M02_ENDMILL_12")
+        em.holder_id = holder_id
+        em.flute_length = 5.0
+        setup = SetupSpec(
+            id="s_hold",
+            name="Holder Test",
+            program_number=5201,
+            stock=StockSpec(kind=StockKind.BOX, width=80.0, depth=80.0, height=32.0),
+            wcs=WorkpieceCoordinateSystem(code="G54", origin_z=0.0, part_z_length=32.0),
+            operations=[
+                OperationSpec(
+                    id="op1",
+                    name="Contour",
+                    kind=OperationKind.MILL_2D_CONTOUR,
+                    tool_id=em.id,
+                    params={
+                        "contour": [(-20.0, -20.0), (20.0, -20.0), (20.0, 20.0), (-20.0, 20.0)],
+                        "z_top": 10.0,
+                        "z_bottom": 0.5,
+                        "z_step": 5.0,
+                        "z_safe": 35.0,
+                    },
+                )
+            ],
+        )
+        proj = ProjectSpec(
+            name=f"HolderBVH_{holder_id}",
+            machine_key="haas_vf2_mill",
+            postprocessor="haas",
+            tools=tools,
+            setups=[setup],
+        )
+        reg = svc.register_project(proj)
+        return svc.simulate(reg.project_id)
+
+    sim_slim = _run_holder_sim("H_CUSTOM_SLIM")
+    assert sim_slim.all_collision_free is True
+
+    sim_giant = _run_holder_sim("H_CUSTOM_GIANT")
+    assert sim_giant.all_collision_free is False
+    codes = {c["code"] for c in sim_giant.setups[0].collisions}
+    assert "HOLDER_FIXTURE_COLLISION" in codes
+
+    # 2. Lathe RAPID_IN_STOCK & CHUCK_COLLISION map to exact frame_index (despite diameter X)
+    mach_lathe = get_machine_profile("haas_sl30")
+    l_tools = default_turnmill_tool_library()
+    t_rough = next(t for t in l_tools if t.id == "T03_OD_ROUGH")
+    setup_l = SetupSpec(
+        id="s_lathe",
+        name="Lathe Coll",
+        program_number=2101,
+        stock=StockSpec(kind=StockKind.CYLINDER, diameter=40.0, face_allowance=1.0),
+        wcs=WorkpieceCoordinateSystem(code="G54", origin_z=0.0, part_z_length=50.0, chuck_z_limit=-45.0),
+        operations=[OperationSpec(id="op_bad", name="Bad Rapid", kind=OperationKind.LATHE_OD_ROUGH, tool_id=t_rough.id)],
+    )
+    proj_l = ProjectSpec(name="LatheColl", machine_key="haas_sl30", postprocessor="haas", tools=l_tools, setups=[setup_l])
+    stp_l = SetupToolpath(
+        setup_id="s_lathe",
+        setup_name="Lathe Coll",
+        program_number=2101,
+        operations=[
+            OperationToolpath(
+                operation_id="op_bad",
+                operation_name="Bad Rapid",
+                operation_kind="lathe_od_rough",
+                tool_id=t_rough.id,
+                tool_number=3,
+                tool_offset=3,
+                blocks=[
+                    ToolpathBlock(motion=MotionType.RAPID, x=22.0, z=5.0),
+                    ToolpathBlock(motion=MotionType.RAPID, x=10.0, z=-10.0),
+                    ToolpathBlock(motion=MotionType.LINEAR, x=19.0, z=-10.0, feed=0.2),
+                    ToolpathBlock(motion=MotionType.LINEAR, x=19.0, z=-48.0, feed=0.2),
+                ],
+            )
+        ],
+    )
+    sim_l = simulate_setup(setup_l, stp_l, proj_l, mach_lathe, include_mesh=False)
+    rapid_c = next(c for c in sim_l.collisions if c.code == "RAPID_IN_STOCK")
+    chuck_c = next(c for c in sim_l.collisions if c.code == "CHUCK_COLLISION")
+    assert rapid_c.frame_index == 1
+    assert chuck_c.frame_index == 3
+
+    # 3. Polar C-axis frames (virtual Cartesian mm) must not trigger rotary degree limit errors
+    mill3 = get_machine_profile("haas_vf2_mill")
+    polar_frames = [
+        SimulationFrame(
+            op_id="op_pol",
+            op_name="Polar",
+            tool_number=5,
+            is_polar=True,
+            motion="linear",
+            x=15.0,
+            y=400.0,
+            z=-2.0,
+            c=400.0,
+        )
+    ]
+    assert check_rotary_and_axis_limits(polar_frames, mill3) == []
+
+    # 4. Declarative Sinumerik post exposes effective_config & binds simulation frames using base_dialect
+    svc.upsert_post_definition(
+        """
+key: shop_sinu_840d
+name: Shop Sinumerik 840D
+base_dialect: sinumerik
+config:
+  use_line_numbers: true
+  retract_mode: SUPA
+""",
+        fmt="yaml",
+    )
+    posts = svc.list_postprocessors()
+    sinu_entry = next(p for p in posts if p["key"] == "shop_sinu_840d")
+    assert sinu_entry["effective_config"]["use_line_numbers"] is True
+    assert sinu_entry["effective_config"]["retract_mode"] == "SUPA"
+    part = svc.generate_reference_part("shaft")
+    planned = svc.plan_operations(part.part_id, machine_key="sinumerik_840d_turnmill", postprocessor="shop_sinu_840d")
+    payload = svc.get_simulation_payload(planned.project_id, "setup_1")
+    gcode_lines = svc._projects[planned.project_id].gcodes["setup_1:shop_sinu_840d"].splitlines()
+    first_mapped = payload.frames[0].gcode_line
+    assert first_mapped is not None
+    assert "DIAMON" not in gcode_lines[first_mapped - 1]

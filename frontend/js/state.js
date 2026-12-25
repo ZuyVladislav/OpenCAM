@@ -16,6 +16,7 @@ export const state = {
   partMeshPayload: null,
   materials: [],
   holders: [],
+  postprocessors: [],
   wasmSim: null,
   playing: false,
   frameIdx: 0,

@@ -212,6 +212,11 @@ html, body {
 .sim-collision-marker.marker-collision { background: var(--red); }
 .sim-collision-marker.marker-limit { background: var(--amber); }
 .sim-collision-marker:hover { opacity: 1; filter: brightness(1.2); }
+.sim-collision-marker.active-issue {
+  opacity: 1;
+  outline: 1px solid #ffffff;
+  z-index: 3;
+}
 .issue-nav-btn {
   border-color: #7f1d1d !important;
   color: #fca5a5 !important;
@@ -245,6 +250,7 @@ html, body {
 }
 .issue-card.issue-limit { border-left-color: var(--amber); }
 .issue-card:hover { background: #1e293b; border-color: var(--accent); }
+.issue-card.active-issue { background: #1e293b; border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
 .issue-card-head {
   display: flex;
   justify-content: space-between;
