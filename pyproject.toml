@@ -1,0 +1,88 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "opencam"
+version = "0.2.0"
+description = "Open-Source Turning, Milling & Mill-Turn CNC CAM Platform (OpenCASCADE + OpenCAMLib + Clipper2 + Three.js)"
+readme = "README.md"
+license = { file = "LICENSE" }
+authors = [{ name = "Vladislav Zyuzin", email = "vlados9597@mail.ru" }]
+requires-python = ">=3.10"
+keywords = [
+    "cam",
+    "cnc",
+    "gcode",
+    "turning",
+    "milling",
+    "mill-turn",
+    "opencascade",
+    "opencamlib",
+    "fanuc",
+    "haas",
+    "sinumerik",
+    "step",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Manufacturing",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering",
+]
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.11",
+    "shapely>=2.0",
+    "trimesh>=4.0",
+    "ezdxf>=1.1",
+    "pyclipr>=0.1.6",
+    "pydantic>=2.5",
+    "fastapi>=0.110",
+    "uvicorn[standard]>=0.27",
+    "python-multipart>=0.0.9",
+    "matplotlib>=3.8",
+    "pillow>=10.0",
+]
+
+[project.optional-dependencies]
+cad = [
+    "cadquery-ocp>=7.7",
+]
+cam3d = [
+    "opencamlib>=2023.1",
+]
+full = [
+    "cadquery-ocp>=7.7",
+    "opencamlib>=2023.1",
+]
+dev = [
+    "pytest>=8.0",
+    "httpx>=0.27",
+    "ruff>=0.4",
+]
+
+[project.scripts]
+opencam = "opencam.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["opencam*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W"]
+ignore = ["E501"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
