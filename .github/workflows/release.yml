@@ -31,17 +31,25 @@ jobs:
 
       - name: Set up Rust stable
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: crates/opencam-sim
+          workspaces: |
+            crates/opencam-sim
+            desktop/src-tauri
 
-      - name: Build Python sdist/wheel and Rust PyO3 wheel
+      - name: Build Python sdist/wheel, Rust PyO3 wheel, WASM & Desktop binary
         run: |
           python -m pip install --upgrade pip build maturin
+          cargo build --manifest-path crates/opencam-sim/Cargo.toml --target wasm32-unknown-unknown --release --features wasm
+          cp target/wasm32-unknown-unknown/release/opencam_sim.wasm frontend/wasm/opencam_sim.wasm || cp crates/opencam-sim/target/wasm32-unknown-unknown/release/opencam_sim.wasm frontend/wasm/opencam_sim.wasm || true
           python -m build --outdir dist
           maturin build --release --features python --manifest-path crates/opencam-sim/Cargo.toml --out dist
+          cargo build --manifest-path desktop/src-tauri/Cargo.toml --release
+          cp desktop/src-tauri/target/release/opencam-desktop dist/opencam-desktop-linux-x86_64
 
       - name: Upload Release Artifacts
         uses: actions/upload-artifact@v4

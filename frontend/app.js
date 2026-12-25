@@ -8,6 +8,7 @@ const state = {
   project: null,
   analysis: null,
   activeSetupId: "setup_1",
+  selectedOpId: null,
   simPayload: null,
   partMeshPayload: null,
   wasmSim: null,
@@ -351,24 +352,147 @@ function renderProjectTree(tpSummary) {
   const activeTp = tpSummary?.setups?.find((s) => s.setup_id === state.activeSetupId);
   document.getElementById("cycleTimeBadge").textContent = activeTp ? `${activeTp.total_time_sec} s` : "-- s";
 
+  const setup = setups.find((s) => s.id === state.activeSetupId);
+  const specOps = setup?.operations || [];
+  const tpById = new Map((activeTp?.operations || []).map((o) => [o.id, o]));
+
   const list = document.getElementById("opList");
-  const ops = activeTp?.operations || [];
-  list.innerHTML = ops
-    .map(
-      (op) => `
-      <div class="op-card" data-op-id="${op.id}">
+  list.innerHTML = specOps
+    .map((op) => {
+      const m = tpById.get(op.id);
+      const tool = (state.project?.tools || []).find((t) => t.id === op.tool_id);
+      const tnum = m ? m.tool_number : (tool ? tool.number : 1);
+      const isLive = m ? m.live_tool : Boolean(tool?.live_tool);
+      const isPolar = m ? m.is_polar : false;
+      return `
+      <div class="op-card ${op.enabled ? "" : "disabled-op"} ${state.selectedOpId === op.id ? "active-op" : ""}" data-op-id="${op.id}">
         <div class="op-top">
           <span class="op-name">${op.name}</span>
-          <span class="badge ${op.live_tool ? "badge-live" : ""}">T${String(op.tool_number).padStart(2, "0")}${op.is_polar ? " C" : ""}</span>
+          <span class="badge ${isLive ? "badge-live" : ""}">T${String(tnum).padStart(2, "0")}${isPolar ? " C" : ""}</span>
         </div>
         <div class="op-meta mono">
-          <span>${op.cutting_length_mm} mm</span>
-          <span>${op.estimated_time_sec} s</span>
-          <span>${op.block_count} blk</span>
+          <span>${m ? `${m.cutting_length_mm} mm` : "disabled"}</span>
+          <span>${m ? `${m.estimated_time_sec} s` : "--"}</span>
+          <span>${m ? `${m.block_count} blk` : ""}</span>
+        </div>
+      </div>`;
+    })
+    .join("");
+
+  list.querySelectorAll(".op-card").forEach((card) => {
+    card.addEventListener("click", () => {
+      state.selectedOpId = card.dataset.opId;
+      renderOperationEditor();
+      document.querySelector('.rtab[data-tab="opedit"]')?.click();
+    });
+  });
+
+  if (!state.selectedOpId && specOps.length) {
+    state.selectedOpId = specOps[0].id;
+  }
+  renderOperationEditor();
+  renderToolTable();
+}
+
+function renderOperationEditor() {
+  const box = document.getElementById("opEditorBox");
+  const setup = state.project?.setups?.find((s) => s.id === state.activeSetupId);
+  const op = setup?.operations?.find((o) => o.id === state.selectedOpId);
+  if (!op || !box) return;
+
+  const toolOpts = (state.project.tools || [])
+    .map((t) => `<option value="${t.id}" ${t.id === op.tool_id ? "selected" : ""}>T${String(t.number).padStart(2, "0")} — ${t.name}</option>`)
+    .join("");
+
+  const editableKeys = Object.entries(op.params || {}).filter(
+    ([, v]) => typeof v === "number" || typeof v === "string" || typeof v === "boolean"
+  );
+
+  const paramRows = editableKeys
+    .map(([k, v]) => {
+      if (typeof v === "boolean") {
+        return `<div class="form-row"><label>${k}</label><input type="checkbox" data-param="${k}" data-type="bool" ${v ? "checked" : ""} /></div>`;
+      }
+      const itype = typeof v === "number" ? "number" : "text";
+      return `<div class="form-row"><label>${k}</label><input type="${itype}" step="any" data-param="${k}" data-type="${itype}" value="${v}" /></div>`;
+    })
+    .join("");
+
+  box.innerHTML = `
+    <div class="stat-card">
+      <div class="form-row"><label>Name</label><input id="edOpName" type="text" value="${op.name}" /></div>
+      <div class="form-row"><label>Kind</label><span class="mono">${op.kind}</span></div>
+      <div class="form-row"><label>Enabled</label><input id="edOpEnabled" type="checkbox" ${op.enabled ? "checked" : ""} /></div>
+      <div class="form-row"><label>Tool</label><select id="edOpTool">${toolOpts}</select></div>
+    </div>
+    <div class="stat-card">
+      <div style="font-weight:700;margin-bottom:6px">Operation Parameters</div>
+      ${paramRows || '<div style="color:#8fa1b5">Geometry-driven parameters</div>'}
+    </div>
+    <button id="btnApplyOp" class="btn btn-accent" style="width:100%">Apply &amp; Recalculate</button>
+  `;
+
+  document.getElementById("btnApplyOp").addEventListener("click", async () => {
+    op.name = document.getElementById("edOpName").value;
+    op.enabled = document.getElementById("edOpEnabled").checked;
+    op.tool_id = document.getElementById("edOpTool").value;
+    box.querySelectorAll("[data-param]").forEach((inp) => {
+      const k = inp.dataset.param;
+      const t = inp.dataset.type;
+      if (t === "bool") op.params[k] = inp.checked;
+      else if (t === "number") op.params[k] = Number(inp.value);
+      else op.params[k] = inp.value;
+    });
+    await saveProjectEditsAndRecalc();
+  });
+}
+
+function renderToolTable() {
+  const box = document.getElementById("toolTableBox");
+  const tools = state.project?.tools || [];
+  if (!box || !tools.length) return;
+  box.innerHTML = `
+    ${tools
+      .map(
+        (t, idx) => `
+      <div class="tool-row" data-tidx="${idx}">
+        <div class="tool-row-head">
+          <span>T${String(t.number).padStart(2, "0")} — ${t.name}</span>
+          <span class="badge">${t.category}</span>
+        </div>
+        <div class="tool-fields mono">
+          <label>D (mm)<input type="number" step="0.1" data-tf="diameter" value="${t.diameter}" /></label>
+          <label>Re (mm)<input type="number" step="0.05" data-tf="nose_radius" value="${t.nose_radius}" /></label>
+          <label>Vc (m/min)<input type="number" step="5" data-tf="default_vc" value="${t.default_vc}" /></label>
+          <label>Feed<input type="number" step="0.01" data-tf="default_feed" value="${t.default_feed}" /></label>
         </div>
       </div>`
-    )
-    .join("");
+      )
+      .join("")}
+    <button id="btnApplyTools" class="btn btn-accent" style="width:100%;margin-top:6px">Apply Tool Library &amp; Recalculate</button>
+  `;
+
+  document.getElementById("btnApplyTools").addEventListener("click", async () => {
+    box.querySelectorAll(".tool-row").forEach((row) => {
+      const idx = Number(row.dataset.tidx);
+      const t = state.project.tools[idx];
+      row.querySelectorAll("[data-tf]").forEach((inp) => {
+        t[inp.dataset.tf] = Number(inp.value);
+      });
+    });
+    await saveProjectEditsAndRecalc();
+  });
+}
+
+async function saveProjectEditsAndRecalc() {
+  if (!state.projectId || !state.project) return;
+  const updated = await apiJson(`/api/projects/${state.projectId}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(state.project),
+  });
+  state.project = updated.project;
+  await selectSetup(state.activeSetupId);
 }
 
 async function refreshGCode() {
@@ -437,10 +561,12 @@ async function planAndCalculate() {
       engraving_text: document.getElementById("engraveInput").value || "OC-2026",
       use_g71: document.getElementById("chkG71").checked,
       use_g76: document.getElementById("chkG76").checked,
+      use_tnrc: document.getElementById("chkTnrc").checked,
     }),
   });
   state.projectId = plan.project_id;
   state.project = plan.project;
+  state.selectedOpId = null;
   state.activeSetupId = plan.project.setups[0]?.id || "setup_1";
   await selectSetup(state.activeSetupId);
 }
@@ -474,6 +600,31 @@ document.getElementById("btnDownload").addEventListener("click", () => {
   if (!state.projectId) return;
   const post = document.getElementById("postSelect").value;
   window.open(`/api/projects/${state.projectId}/gcode/${state.activeSetupId}/download?postprocessor=${post}`, "_blank");
+});
+
+document.getElementById("btnSaveProj").addEventListener("click", () => {
+  if (!state.project) return;
+  const blob = new Blob([JSON.stringify(state.project, null, 2)], { type: "application/json" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = `${(state.project.name || "project").replace(/[^a-zA-Z0-9_-]/g, "_")}.ocam.json`;
+  a.click();
+});
+
+document.getElementById("projUpload").addEventListener("change", async (e) => {
+  const file = e.target.files?.[0];
+  if (!file) return;
+  const parsed = JSON.parse(await file.text());
+  const imported = await apiJson("/api/projects/import", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(parsed),
+  });
+  state.projectId = imported.project_id;
+  state.project = imported.project;
+  state.selectedOpId = null;
+  state.activeSetupId = imported.project.setups[0]?.id || "setup_1";
+  await selectSetup(state.activeSetupId);
 });
 
 document.getElementById("fileUpload").addEventListener("change", async (e) => {

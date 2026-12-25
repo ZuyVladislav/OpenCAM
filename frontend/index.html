@@ -56,9 +56,15 @@
       <label class="chk"><input type="checkbox" id="chkHexBar" /> Hex Bar</label>
       <label class="chk"><input type="checkbox" id="chkG71" /> G71</label>
       <label class="chk"><input type="checkbox" id="chkG76" /> G76</label>
+      <label class="chk"><input type="checkbox" id="chkTnrc" /> G42</label>
 
       <button id="btnRecalc" class="btn btn-accent">Calculate &amp; Sim</button>
       <button id="btnDownload" class="btn btn-ghost">Download NC</button>
+      <button id="btnSaveProj" class="btn btn-ghost" title="Export .ocam.json">Save Project</button>
+      <label class="btn btn-ghost file-btn" title="Open .ocam.json">
+        Open Project
+        <input id="projUpload" type="file" accept=".json,.ocam.json" hidden />
+      </label>
     </div>
   </header>
 
@@ -128,13 +134,23 @@
     <aside class="panel panel-right">
       <div class="right-tabs">
         <button class="rtab active" data-tab="gcode">G-Code</button>
-        <button class="rtab" data-tab="sim">Simulation</button>
-        <button class="rtab" data-tab="api">MCP / API</button>
+        <button class="rtab" data-tab="opedit">Operation</button>
+        <button class="rtab" data-tab="tools">Tools</button>
+        <button class="rtab" data-tab="sim">Sim</button>
+        <button class="rtab" data-tab="api">MCP</button>
       </div>
 
       <div id="tab-gcode" class="tab-pane active">
         <div class="gcode-meta" id="gcodeMeta"></div>
         <pre id="gcodeView" class="gcode-view mono"></pre>
+      </div>
+
+      <div id="tab-opedit" class="tab-pane">
+        <div id="opEditorBox" class="sim-report">Select an operation in the Technology Tree to edit parameters.</div>
+      </div>
+
+      <div id="tab-tools" class="tab-pane">
+        <div id="toolTableBox" class="sim-report"></div>
       </div>
 
       <div id="tab-sim" class="tab-pane">
