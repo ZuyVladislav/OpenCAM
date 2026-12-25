@@ -10,6 +10,7 @@ import {
   apiJson,
   clearHistory,
   cloneProjectSnapshot,
+  popUndoSnapshot,
   pushUndoSnapshot,
   state,
 } from "./state.js";
@@ -21,6 +22,7 @@ import {
   renderSceneGeometry,
   setCameraPreset,
   setLayerVisibility,
+  updateDualTurretAtTime,
   updatePlaybackFrame,
 } from "./viewport3d.js";
 
@@ -69,6 +71,11 @@ function updateUndoRedoButtons() {
 function recordUndoPoint(label) {
   if (!state.project) return;
   pushUndoSnapshot(label);
+  updateUndoRedoButtons();
+}
+
+function rollbackUndoPoint(restoreProject = false) {
+  popUndoSnapshot(restoreProject);
   updateUndoRedoButtons();
 }
 
@@ -232,6 +239,9 @@ async function selectSetup(setupId) {
   }
   renderSceneGeometry();
   renderSimReport();
+  if (state.ganttPayload?.is_multichannel && state.ganttPayload?.timeline_frames?.length) {
+    updateDualTurretAtTime(0);
+  }
   await refreshGCode();
 }
 
@@ -524,6 +534,7 @@ document.querySelectorAll(".rtab").forEach((btn) => {
     onFrameChanged: (frame) => highlightActiveGCodeLine(frame),
     onOperationAdded: () => selectSetup(state.activeSetupId),
     onBeforeMutate: (label) => recordUndoPoint(label),
+    onRollbackMutate: (restore) => rollbackUndoPoint(restore),
     onCollisionMarkerClick: (issue, idx) => jumpToCollision(issue, idx),
   });
   initGCodeSync((frameIdx) => updatePlaybackFrame(frameIdx));
@@ -534,6 +545,7 @@ document.querySelectorAll(".rtab").forEach((btn) => {
     onJumpToCollision: (issue, idx) => jumpToCollision(issue, idx),
     onJumpToGanttTime: (tSec, segMeta) => jumpToGanttTime(tSec, segMeta),
     onBeforeMutate: (label) => recordUndoPoint(label),
+    onRollbackMutate: (restore) => rollbackUndoPoint(restore),
   });
   updateUndoRedoButtons();
 

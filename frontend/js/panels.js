@@ -15,6 +15,7 @@ let onRecalcOperationFn = null;
 let onJumpToCollisionFn = null;
 let onJumpToGanttTimeFn = null;
 let onBeforeMutateFn = null;
+let onRollbackMutateFn = null;
 
 function escAttr(str) {
   return String(str ?? "")
@@ -31,6 +32,7 @@ export function initPanels({
   onJumpToCollision,
   onJumpToGanttTime,
   onBeforeMutate,
+  onRollbackMutate,
 }) {
   onSelectSetupFn = onSelectSetup;
   onSaveProjectFn = onSaveProject;
@@ -38,6 +40,7 @@ export function initPanels({
   onJumpToCollisionFn = onJumpToCollision || null;
   onJumpToGanttTimeFn = onJumpToGanttTime || null;
   onBeforeMutateFn = onBeforeMutate || null;
+  onRollbackMutateFn = onRollbackMutate || null;
 }
 
 export function renderAFR() {
@@ -125,8 +128,10 @@ export function renderProjectTree(tpSummary) {
       if (!target) return;
       const updated = { ...target, enabled: chk.checked, params: { ...(target.params || {}) } };
       chk.disabled = true;
+      let pushed = false;
       try {
         onBeforeMutateFn?.(`${chk.checked ? "Enable" : "Disable"} ${target.name}`);
+        pushed = true;
         if (onRecalcOperationFn) {
           await onRecalcOperationFn(opId, updated);
         } else {
@@ -134,6 +139,7 @@ export function renderProjectTree(tpSummary) {
           await onSaveProjectFn?.();
         }
       } catch (err) {
+        if (pushed) onRollbackMutateFn?.(false);
         chk.checked = !chk.checked;
         window.dispatchEvent(new CustomEvent("opencam:error", { detail: err?.message || String(err) }));
       } finally {
@@ -236,8 +242,10 @@ export function renderSetupConfigPanel() {
   });
 
   document.getElementById("btnApplySetup").addEventListener("click", async () => {
+    let pushed = false;
     try {
       onBeforeMutateFn?.("Update setup configuration");
+      pushed = true;
       const selectedKind = document.getElementById("cfgStockKind").value;
       const body = {
         wcs_code: document.getElementById("cfgWcs").value,
@@ -261,6 +269,7 @@ export function renderSetupConfigPanel() {
       state.project = res.project;
       await onSelectSetupFn?.(state.activeSetupId);
     } catch (err) {
+      if (pushed) onRollbackMutateFn?.(false);
       window.dispatchEvent(new CustomEvent("opencam:error", { detail: err?.message || String(err) }));
     }
   });
@@ -307,6 +316,7 @@ export async function renderOperationEditor() {
 
   document.getElementById("btnApplyOp").addEventListener("click", async () => {
     const btn = document.getElementById("btnApplyOp");
+    let pushed = false;
     try {
       const nextParams = { ...(op.params || {}) };
       box.querySelectorAll("[data-param]").forEach((inp) => {
@@ -324,6 +334,7 @@ export async function renderOperationEditor() {
         params: nextParams,
       };
       onBeforeMutateFn?.(`Edit op ${op.name}`);
+      pushed = true;
       btn.disabled = true;
       btn.textContent = "Recalculating Op...";
       if (onRecalcOperationFn) {
@@ -335,6 +346,7 @@ export async function renderOperationEditor() {
       btn.textContent = "Apply & Recalc Op";
       btn.disabled = false;
     } catch (err) {
+      if (pushed) onRollbackMutateFn?.(false);
       btn.textContent = "Apply & Recalc Op";
       btn.disabled = false;
       window.dispatchEvent(new CustomEvent("opencam:error", { detail: err?.message || String(err) }));
@@ -389,18 +401,23 @@ function _resolveToolHolder(tool) {
   };
 }
 
+function _safePosNum(val, fallback, minVal = 0.01) {
+  const n = Number(val);
+  return Number.isFinite(n) && n > 0 ? Math.max(minVal, n) : fallback;
+}
+
 function _buildToolAssemblyPreviewHtml(tool) {
   if (!tool) return "";
   const holder = _resolveToolHolder(tool);
   const cat = String(tool.category || "endmill");
   const isTurning = ["turning_rough", "turning_finish", "grooving", "parting", "threading"].includes(cat);
 
-  const d = Math.max(0.3, Number(tool.diameter || 10));
-  const fluteL = Math.max(4, Number(tool.flute_length || 24));
-  const oal = Math.max(fluteL + 10, Number(tool.overall_length || 65));
-  const gaugeL = Math.max(20, Number(holder.gauge_length_mm || 55));
-  const bodyD = Math.max(16, Number(holder.body_diameter_mm || 42));
-  const colletD = Math.max(10, Math.min(bodyD, Number(holder.collet_diameter_mm || 26)));
+  const d = _safePosNum(tool.diameter, 10, 0.3);
+  const fluteL = _safePosNum(tool.flute_length, 24, 4);
+  const oal = Math.max(fluteL + 10, _safePosNum(tool.overall_length, 65, 14));
+  const gaugeL = _safePosNum(holder.gauge_length_mm, 55, 20);
+  const bodyD = _safePosNum(holder.body_diameter_mm, 42, 16);
+  const colletD = Math.min(bodyD, _safePosNum(holder.collet_diameter_mm, 26, 10));
 
   // Exposed stickout from collet face to tool tip
   const stickout = isTurning
@@ -611,14 +628,18 @@ export function renderToolTable() {
 
   document.getElementById("btnApplyTools").addEventListener("click", async () => {
     const btn = document.getElementById("btnApplyTools");
+    let pushed = false;
     try {
+      const updates = collectValidatedToolUpdates(box);
       onBeforeMutateFn?.("Update tools & holders");
-      syncToolInputs(box);
+      pushed = true;
+      applyValidatedToolUpdates(updates);
       btn.textContent = "Recalculating...";
       await onSaveProjectFn?.();
       btn.textContent = "Applied!";
       setTimeout(() => { btn.textContent = "Apply & Recalc"; }, 1200);
     } catch (err) {
+      if (pushed) onRollbackMutateFn?.(true);
       btn.textContent = "Apply & Recalc";
       window.dispatchEvent(new CustomEvent("opencam:error", { detail: err?.message || String(err) }));
     }
@@ -696,14 +717,43 @@ export function renderToolTable() {
   });
 }
 
-function syncToolInputs(box) {
+function collectValidatedToolUpdates(box) {
+  const updates = [];
+  const allowZeroFields = new Set(["nose_radius"]);
   box.querySelectorAll(".tool-row").forEach((row) => {
     const idx = Number(row.dataset.tidx);
     const t = state.project.tools[idx];
-    row.querySelectorAll("[data-tf]").forEach((inp) => { t[inp.dataset.tf] = Number(inp.value); });
+    if (!t) return;
+    const fields = {};
+    row.querySelectorAll("[data-tf]").forEach((inp) => {
+      const key = inp.dataset.tf;
+      const raw = String(inp.value ?? "").trim();
+      const v = Number(raw);
+      const minOk = allowZeroFields.has(key) ? v >= 0 : v > 0;
+      if (raw === "" || !Number.isFinite(v) || !minOk) {
+        throw new Error(
+          `Invalid value for T${String(t.number).padStart(2, "0")} ${key}: must be ${allowZeroFields.has(key) ? ">= 0" : "> 0"}`
+        );
+      }
+      fields[key] = v;
+    });
     const hSel = row.querySelector(`[data-th="${idx}"]`);
-    if (hSel) t.holder_id = hSel.value || null;
+    updates.push({ idx, fields, holder_id: hSel ? (hSel.value || null) : t.holder_id });
   });
+  return updates;
+}
+
+function applyValidatedToolUpdates(updates) {
+  for (const u of updates) {
+    const t = state.project.tools[u.idx];
+    if (!t) continue;
+    Object.assign(t, u.fields);
+    t.holder_id = u.holder_id;
+  }
+}
+
+function syncToolInputs(box) {
+  applyValidatedToolUpdates(collectValidatedToolUpdates(box));
 }
 
 function _renderRotaryAxisBar(label, minVal, maxVal, limMin, limMax) {

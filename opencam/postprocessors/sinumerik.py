@@ -21,6 +21,7 @@ from .base import (
     fmt_num,
     register_postprocessor,
     sanitize_comment,
+    tilted_plane_zyx_angles,
 )
 
 
@@ -211,16 +212,14 @@ class SinumerikPostProcessor(PostProcessor):
             ox = b.x if b.x is not None else 0.0
             oy = b.y if b.y is not None else 0.0
             oz = b.z if b.z is not None else 0.0
-            ia = b.a if b.a is not None else 0.0
-            jb = b.b if b.b is not None else 0.0
-            kc = b.c if b.c is not None else 0.0
+            rz, ry, rx = tilted_plane_zyx_angles(b.tool_axis, b.a, b.b, b.c, ctx.machine.five_axis_kinematics)
             swivel = "HEAD" if ctx.machine.five_axis_kinematics == "B_HEAD_TURNMILL" else "TABLE"
             if not is_mill:
                 ctx.lines.append("DIAMOF")
                 ctx.lines.append("G17")
             ctx.lines.append(
                 f'CYCLE800(1,"{swivel}",100000,57,{fmt_num(ox)},{fmt_num(oy)},{fmt_num(oz)},'
-                f'{fmt_num(ia)},{fmt_num(jb)},{fmt_num(kc)},0,0,0,1,100,1)'
+                f'{fmt_num(rz)},{fmt_num(ry)},{fmt_num(rx)},0,0,0,1,100,1)'
             )
             ctx.tilted_plane_active = True
             ctx.reset_motion_modals()

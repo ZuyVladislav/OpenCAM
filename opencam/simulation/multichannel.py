@@ -662,16 +662,21 @@ def _turret_capsules_3d(
         jaw_r_out = max(jaw_r_in + 4.0, subspindle_radius_mm * 0.92 - jaw_cap_r)
         jaw_z_front = w - max(4.0, subspindle_jaw_protrusion_mm) + jaw_cap_r
         jaw_z_back = w
-        # Model 3 protruding clamping jaws swept across rotation (6 angular lobes covering 0/60/120/180/240/300 deg)
+        # Model 3 protruding clamping jaws swept across rotation: 6 axial/radial lobes + closed swept front ring
+        r_mid = 0.5 * (jaw_r_in + jaw_r_out)
         for k in range(6):
             ang = 2.0 * math.pi * k / 6.0
+            ang_next = 2.0 * math.pi * ((k + 1) % 6) / 6.0
             jc, js = math.cos(ang), math.sin(ang)
-            r_mid = 0.5 * (jaw_r_in + jaw_r_out)
+            nc, ns = math.cos(ang_next), math.sin(ang_next)
             capsules.append(
                 ((r_mid * jc, r_mid * js, jaw_z_front), (r_mid * jc, r_mid * js, jaw_z_back), jaw_cap_r)
             )
             capsules.append(
                 ((jaw_r_in * jc, jaw_r_in * js, jaw_z_front), (jaw_r_out * jc, jaw_r_out * js, jaw_z_front), jaw_cap_r)
+            )
+            capsules.append(
+                ((r_mid * jc, r_mid * js, jaw_z_front), (r_mid * nc, r_mid * ns, jaw_z_front), jaw_cap_r)
             )
         return capsules
 

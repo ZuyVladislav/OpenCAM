@@ -683,18 +683,22 @@ mod tests {
         assert!(!bvh.check_aabb_collision([40.0, 40.0, 40.0], [60.0, 60.0, 60.0]));
         assert!(bvh.check_aabb_collision([-5.0, -5.0, 20.0], [5.0, 5.0, 35.0]));
 
-        // Batch capsule check: empty + mixed hit/miss/zero-radius must match single-capsule results
+        // Batch capsule check: empty + mixed hit/miss/zero-radius/NaN must match single-capsule results
         assert!(bvh.check_capsules_batch(&[]).is_empty());
         let batch = bvh.check_capsules_batch(&[
             ([-30.0, 0.0, 40.0], [30.0, 0.0, 40.0], 5.0),
             ([0.0, 0.0, 27.0], [0.0, 0.0, 50.0], 5.0),
             ([0.0, 0.0, 10.0], [0.0, 0.0, 20.0], 0.0),
+            ([0.0, 0.0, 10.0], [0.0, 0.0, 20.0], f64::NAN),
+            ([f64::NAN, 0.0, 10.0], [0.0, 0.0, 20.0], 5.0),
         ]);
-        assert_eq!(batch.len(), 3);
+        assert_eq!(batch.len(), 5);
         assert!(!batch[0].hit);
         assert!(batch[1].hit);
         assert!((batch[1].penetration_mm - hit.penetration_mm).abs() < 1e-9);
         assert!(!batch[2].hit);
+        assert!(!batch[3].hit);
+        assert!(!batch[4].hit);
     }
 
     #[test]

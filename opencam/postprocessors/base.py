@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Literal, Optional
@@ -47,6 +48,90 @@ def fmt_num(value: float, decimals: int = 3) -> str:
     if not s.endswith("."):
         return s
     return s
+
+
+def _resolve_plane_axis(
+    tool_axis: Optional[tuple[float, float, float]],
+    a_deg: Optional[float],
+    b_deg: Optional[float],
+    c_deg: Optional[float],
+    kinematics: str = "AC_TABLE",
+) -> tuple[float, float, float]:
+    """Resolve unit tool-axis vector for a TILTED_PLANE_ON block from explicit tool_axis or rotary angles."""
+    if tool_axis is not None:
+        alen = math.sqrt(tool_axis[0] ** 2 + tool_axis[1] ** 2 + tool_axis[2] ** 2)
+        if alen > 1e-9:
+            return (tool_axis[0] / alen, tool_axis[1] / alen, tool_axis[2] / alen)
+    ar = math.radians(a_deg or 0.0)
+    br = math.radians(b_deg or 0.0)
+    cr = math.radians(c_deg or 0.0)
+    if kinematics == "AC_TABLE" and (b_deg is None or abs(b_deg) < 1e-6):
+        sa, ca = math.sin(ar), math.cos(ar)
+        return (sa * math.sin(cr), -sa * math.cos(cr), ca)
+    sb, cb = math.sin(br), math.cos(br)
+    return (sb * math.cos(cr), sb * math.sin(cr), cb)
+
+
+def tilted_plane_basis(
+    axis_vec: tuple[float, float, float],
+) -> tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float]]:
+    """Build deterministic right-handed orthonormal tilted working plane basis (u, v, n) matching simulation."""
+    alen = math.sqrt(axis_vec[0] ** 2 + axis_vec[1] ** 2 + axis_vec[2] ** 2)
+    n = (axis_vec[0] / alen, axis_vec[1] / alen, axis_vec[2] / alen) if alen > 1e-9 else (0.0, 0.0, 1.0)
+    ref = (0.0, 0.0, 1.0) if abs(n[2]) < 0.9 else (1.0, 0.0, 0.0)
+    ux = ref[1] * n[2] - ref[2] * n[1]
+    uy = ref[2] * n[0] - ref[0] * n[2]
+    uz = ref[0] * n[1] - ref[1] * n[0]
+    ul = math.sqrt(ux * ux + uy * uy + uz * uz) or 1.0
+    u = (ux / ul, uy / ul, uz / ul)
+    v = (
+        n[1] * u[2] - n[2] * u[1],
+        n[2] * u[0] - n[0] * u[2],
+        n[0] * u[1] - n[1] * u[0],
+    )
+    return u, v, n
+
+
+def tilted_plane_euler_zxz(
+    tool_axis: Optional[tuple[float, float, float]],
+    a_deg: Optional[float] = None,
+    b_deg: Optional[float] = None,
+    c_deg: Optional[float] = None,
+    kinematics: str = "AC_TABLE",
+) -> tuple[float, float, float]:
+    """Compute exact Z-X-Z Euler angles (I, J, K) for Fanuc/Mazak/Okuma/Haas G68.2 so Rz(I)*Rx(J)*Rz(K) = [u, v, n]."""
+    ax = _resolve_plane_axis(tool_axis, a_deg, b_deg, c_deg, kinematics)
+    u, v, n = tilted_plane_basis(ax)
+    j_rad = math.acos(max(-1.0, min(1.0, n[2])))
+    j_deg = math.degrees(j_rad)
+    if abs(math.sin(j_rad)) > 1e-6:
+        i_deg = math.degrees(math.atan2(n[0], -n[1]))
+        k_deg = math.degrees(math.atan2(u[2], v[2]))
+    else:
+        i_deg = math.degrees(math.atan2(u[1], u[0]))
+        k_deg = 0.0
+    return (round(i_deg, 3), round(j_deg, 3), round(k_deg, 3))
+
+
+def tilted_plane_zyx_angles(
+    tool_axis: Optional[tuple[float, float, float]],
+    a_deg: Optional[float] = None,
+    b_deg: Optional[float] = None,
+    c_deg: Optional[float] = None,
+    kinematics: str = "AC_TABLE",
+) -> tuple[float, float, float]:
+    """Compute exact Z-Y-X angles (rotZ, rotY, rotX) for Sinumerik CYCLE800(MODE=57) & Heidenhain PLANE SPATIAL."""
+    ax = _resolve_plane_axis(tool_axis, a_deg, b_deg, c_deg, kinematics)
+    u, v, n = tilted_plane_basis(ax)
+    b_rad = math.asin(max(-1.0, min(1.0, -u[2])))
+    b_out = math.degrees(b_rad)
+    if abs(math.cos(b_rad)) > 1e-6:
+        a_out = math.degrees(math.atan2(u[1], u[0]))
+        c_out = math.degrees(math.atan2(v[2], n[2]))
+    else:
+        c_out = 0.0
+        a_out = math.degrees(math.atan2(-v[0], v[1])) if u[2] < 0.0 else math.degrees(math.atan2(v[0], v[1]))
+    return (round(a_out, 3), round(b_out, 3), round(c_out, 3))
 
 
 class PostProcessorConfig(BaseModel):

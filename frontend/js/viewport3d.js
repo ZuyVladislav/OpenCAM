@@ -15,6 +15,7 @@ let raycaster, pointerNdc, pointerDownPos = null;
 let onFrameChangedCallback = null;
 let onOperationAddedCallback = null;
 let onBeforeMutateCallback = null;
+let onRollbackMutateCallback = null;
 let onCollisionMarkerClickCallback = null;
 let _suppressGanttSync = false;
 
@@ -56,10 +57,11 @@ function applyPartSetupTransform(obj, sim) {
   }
 }
 
-export function initViewport({ onFrameChanged, onOperationAdded, onBeforeMutate, onCollisionMarkerClick }) {
+export function initViewport({ onFrameChanged, onOperationAdded, onBeforeMutate, onRollbackMutate, onCollisionMarkerClick }) {
   onFrameChangedCallback = onFrameChanged;
   onOperationAddedCallback = onOperationAdded;
   onBeforeMutateCallback = onBeforeMutate || null;
+  onRollbackMutateCallback = onRollbackMutate || null;
   onCollisionMarkerClickCallback = onCollisionMarkerClick || null;
 
   container = document.getElementById("viewport3d");
@@ -165,8 +167,13 @@ export function setLayerVisibility(layer, visible) {
     return;
   }
   if (layer === "tool") {
-    if (grpTool) grpTool.visible = visible;
-    if (grpToolCh2) grpToolCh2.visible = visible;
+    const gantt = state.ganttPayload || state.simPayload?.multichannel_gantt;
+    if (gantt?.is_multichannel && gantt?.timeline_frames?.length) {
+      updateDualTurretAtTime(state.ganttTimeSec || 0);
+    } else {
+      if (grpTool) grpTool.visible = visible;
+      if (grpToolCh2) grpToolCh2.visible = false;
+    }
     return;
   }
   const map = { part: grpPart, edges: grpEdges, stock: grpStock, paths: grpPaths };
@@ -286,9 +293,9 @@ function buildToolVisual(isLive = false, asm = null) {
     turret.position.set(34 + turretR, 0, -4);
     grpTool.add(tip, shank, turret);
 
-    // Build CH2 opposed lower turret assembly when running a multi-channel machine
+    // Build CH2 opposed lower turret assembly only when running a multi-channel schedule
     const gantt = state.ganttPayload || state.simPayload?.multichannel_gantt;
-    if (gantt?.is_multichannel || asm?.has_sub_spindle) {
+    if (gantt?.is_multichannel) {
       const ch2TipMat = new THREE.MeshStandardMaterial({ color: 0x22d3ee, metalness: 0.6, roughness: 0.2 });
       const ch2ShankMat = new THREE.MeshStandardMaterial({ color: 0x0f766e, metalness: 0.75, roughness: 0.3 });
       const ch2HeadMat = new THREE.MeshStandardMaterial({ color: 0x164e63, metalness: 0.75, roughness: 0.35 });
@@ -537,8 +544,10 @@ function highlightBRepFace(faceId) {
   actionsEl.querySelectorAll(".face-op-btn").forEach((btn) => {
     btn.addEventListener("click", async () => {
       if (!state.projectId) return;
+      let pushed = false;
       try {
         onBeforeMutateCallback?.(`Add ${btn.dataset.action} from face #${faceInfo.face_id}`);
+        pushed = true;
         const res = await apiJson(`/api/projects/${state.projectId}/operations/from-face`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -552,6 +561,7 @@ function highlightBRepFace(faceId) {
         state.selectedOpId = res.added_operation.id;
         if (onOperationAddedCallback) await onOperationAddedCallback();
       } catch (err) {
+        if (pushed) onRollbackMutateCallback?.(false);
         window.dispatchEvent(new CustomEvent("opencam:error", { detail: err?.message || String(err) }));
       }
     });
@@ -861,10 +871,11 @@ export function updatePlaybackFrame(idx) {
   const gantt = state.ganttPayload || state.simPayload?.multichannel_gantt;
   const hasDualTimeline = Boolean(gantt?.is_multichannel && gantt?.timeline_frames?.length);
 
+  let dualKf = null;
   if (hasDualTimeline && !_suppressGanttSync) {
     const totalT = Number(gantt.parallel_cycle_time_sec || 0);
     const tSec = frames.length > 1 ? (clamped / (frames.length - 1)) * totalT : 0;
-    updateDualTurretAtTime(tSec);
+    dualKf = updateDualTurretAtTime(tSec);
   } else if (!hasDualTimeline) {
     grpTool.position.set(f.x, f.y, f.z);
     if (state.simPayload.is_5axis && (f.ax != null || f.ay != null || f.az != null)) {
@@ -880,9 +891,17 @@ export function updatePlaybackFrame(idx) {
     if (stepMesh) updateStockMesh(stepMesh.vertices, stepMesh.indices);
   }
 
-  document.getElementById("droX").textContent = (state.simPayload.is_mill_3axis ? f.x : f.x * 2).toFixed(3);
-  document.getElementById("droY").textContent = (f.is_polar || Math.abs(f.c || 0) > 1e-4 ? f.c : f.y).toFixed(3);
-  document.getElementById("droZ").textContent = f.z.toFixed(3);
+  if (dualKf) {
+    document.getElementById("droX").textContent = (dualKf.ch1_x * 2).toFixed(3);
+    document.getElementById("droY").textContent = dualKf.ch2_is_subspindle
+      ? `W${dualKf.subspindle_w.toFixed(1)}`
+      : (dualKf.ch2_x * 2).toFixed(3);
+    document.getElementById("droZ").textContent = dualKf.ch1_z.toFixed(3);
+  } else {
+    document.getElementById("droX").textContent = (state.simPayload.is_mill_3axis ? f.x : f.x * 2).toFixed(3);
+    document.getElementById("droY").textContent = (f.is_polar || Math.abs(f.c || 0) > 1e-4 ? f.c : f.y).toFixed(3);
+    document.getElementById("droZ").textContent = f.z.toFixed(3);
+  }
   const aVal = Number(f.a || 0);
   const bVal = Number(f.b || 0);
   const cVal = Number(f.c || 0);

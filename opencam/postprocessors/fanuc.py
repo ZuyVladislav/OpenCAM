@@ -21,6 +21,7 @@ from .base import (
     fmt_num,
     register_postprocessor,
     sanitize_comment,
+    tilted_plane_euler_zxz,
 )
 
 
@@ -216,9 +217,7 @@ class FanucPostProcessor(PostProcessor):
             ox = b.x if b.x is not None else 0.0
             oy = b.y if b.y is not None else 0.0
             oz = b.z if b.z is not None else 0.0
-            ia = b.a if b.a is not None else 0.0
-            jb = b.b if b.b is not None else 0.0
-            kc = b.c if b.c is not None else 0.0
+            ia, jb, kc = tilted_plane_euler_zxz(b.tool_axis, b.a, b.b, b.c, ctx.machine.five_axis_kinematics)
             if not is_mill:
                 ctx.lines.append("G17")
             ctx.lines.append(

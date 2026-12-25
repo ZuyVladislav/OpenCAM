@@ -493,7 +493,8 @@ impl TriangleBvh {
 
     /// Test whether a 3D capsule (segment p0..p1 with radius) collides with this mesh.
     pub fn check_capsule_collision(&self, p0: Vec3, p1: Vec3, radius: f64) -> CapsuleHit {
-        if self.nodes.is_empty() || radius <= 0.0 {
+        let coords_ok = p0.iter().all(|v| v.is_finite()) && p1.iter().all(|v| v.is_finite());
+        if self.nodes.is_empty() || !radius.is_finite() || radius <= 0.0 || !coords_ok {
             return CapsuleHit {
                 hit: false,
                 distance_mm: f64::INFINITY,
