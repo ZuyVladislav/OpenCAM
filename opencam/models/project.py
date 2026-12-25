@@ -26,6 +26,7 @@ class StockSpec(BaseModel):
     height: float = Field(default=30.0, gt=0.0, description="Box Z height (mm)")
     face_allowance: float = Field(default=1.0, ge=0.0)
     inner_diameter: float = Field(default=0.0, ge=0.0)
+    hex_phase_deg: float = Field(default=0.0, description="Hex bar rotation around Z in degrees (0 = corners at k*60 deg)")
     material: str = "steel_45"
 
 
