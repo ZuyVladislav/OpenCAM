@@ -1,14 +1,15 @@
 # OpenCAM
 
-**Open-Source Turning, Milling & Mill-Turn (C-Axis) CNC CAM Platform**
+**Open-Source Turning, Milling, Mill-Turn (C-Axis), 5-Axis RTCP & Multi-Channel CNC CAM Platform**
 
 [![CI](https://github.com/ZuyVladislav/OpenCAM/actions/workflows/ci.yml/badge.svg)](https://github.com/ZuyVladislav/OpenCAM/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/ZuyVladislav/OpenCAM)](https://github.com/ZuyVladislav/OpenCAM/releases)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](pyproject.toml)
 [![Rust](https://img.shields.io/badge/Rust-opencam--sim-DEA584.svg)](crates/opencam-sim/Cargo.toml)
 [![MCP](https://img.shields.io/badge/MCP-stdio%20%26%20HTTP-10b981.svg)](opencam/mcp/server.py)
 
-**OpenCAM** is a modular, production-oriented open-source CAM system for **CNC turning, 2.5D/3D milling, and C-axis mill-turn machining**. It combines battle-tested open-source C++ CAD/CAM kernels (**OpenCASCADE**, **OpenCAMLib**, **Clipper2**) with a native **Rust 3D Dexel simulation & collision engine (`opencam-sim`)**, an interactive **Three.js 3D Web/Tauri Studio**, a **25-variant parametric batch pipeline**, clean-room **HAAS / Fanuc / Sinumerik** postprocessors, and a built-in **Model Context Protocol (MCP)** server.
+**OpenCAM** is a modular, production-grade open-source CAM system for **CNC turning, 2.5D/3D milling, C-axis mill-turn, 3+2 / simultaneous 5-axis RTCP machining, and multi-channel 2-turret + sub-spindle lathes**. It combines battle-tested open-source C++ CAD/CAM kernels (**OpenCASCADE**, **OpenCAMLib**, **Clipper2**) with a native **Rust + WebAssembly 3D Dexel simulation & collision engine (`opencam-sim`)**, an interactive **Three.js 3D Studio with OpenCASCADE B-Rep face picking**, a **25-variant parametric batch pipeline**, clean-room **HAAS / Fanuc / Sinumerik** postprocessors, and a built-in **Model Context Protocol (MCP)** server.
 
 ---
 
@@ -59,7 +60,9 @@ Generated directly by OpenCAM's Rust `opencam-sim` 3D Dexel engine and headless 
 | **Turning** | Facing, OD Roughing (explicit & `G71`), OD Finishing (`G01`/`G02`/`G03`, TNRC `G41`/`G42`/`G40`, `no_plunge` insert guard), ID Boring, Multi-plunge Grooving, Parting Cutoff, Threading (`G32` & `G76`), Deep Peck Drilling (`G83`/`CYCLE83`), Rigid Tapping (`G84`/`CYCLE84`) | OpenCASCADE B-Rep + Shapely + Clean-Room Turning Core |
 | **Mill-Turn (C-Axis)** | Polar interpolation (`G112`/`G113`, `G12.1`/`G13.1`, `TRANSMIT`/`TRAFOOF`) hex/polygon milling from round bar, radial live-tool cross-drilling with C-indexing & spindle brake (`M14/M15`, `M68/M69`, `SPOS`), single-stroke Latin/Cyrillic face engraving | Clipper2 (`pyclipr`) + Built-in Stroke Font |
 | **2.5D & 3D Milling** | Outside/Inside 2.5D Contours, Concentric Pocket Clearing (safe vertical retract), 3D Surface Raster Finishing (`PathDropCutter`), 3D Z-Level `Waterline` | Clipper2 (`pyclipr`) + **OpenCAMLib (`ocl`)** |
-| **Auto-CAM Planner** | Orientation-invariant conversion of B-Rep AFR results into multi-setup `.ocam.json` projects with automatic tool & cutting speed/feed selection | OpenCAM Auto-Process Engine |
+| **5-Axis (3+2 & RTCP)** | Inverse kinematics (`AC_TABLE`, `BC_TABLE`, `B_HEAD_TURNMILL`) with pole singularity guard & continuous angle unwrapping; 3+2 tilted working planes (`G68.2`/`G53.1`, `CYCLE800`); simultaneous 5-axis RTCP/TRAORI surface finishing (lead/tilt) & Swarf flank milling (`G43.4`, `G234`, `TRAORI`) | OpenCAM 5-Axis Kinematics & Tool-Axis Kernel |
+| **Multi-Channel & Sub-Spindle** | Balanced 2-turret pinch turning (CH1 Upper + CH2 Lower) & synchronous main-to-sub-spindle workpiece transfer (`W`-axis, `COUPON`/`COUPOF`, `G114.1`, `M199`, `WAITM`/`M200+N`) with per-channel G-code splitting | OpenCAM Multi-Channel Synchronizer |
+| **Auto-CAM & B-Rep Picking** | Orientation-invariant conversion of B-Rep AFR results into multi-setup `.ocam.json` projects + interactive 3D clicking of individual OpenCASCADE B-Rep faces for one-click operation creation | OpenCASCADE B-Rep Face Map + Auto-Process Engine |
 
 ### 3. Native Rust 3D Simulation, WASM Live Cutting & Collision Detection (`crates/opencam-sim`)
 - **`LatheDexelStock` & `MillDexelStock`**: Polar-radial 3D Dexel (`n_z × n_theta`) and 3-axis Z-Dexel heightmap simulation exporting watertight 3D triangle meshes.
@@ -68,9 +71,9 @@ Generated directly by OpenCAM's Rust `opencam-sim` 3D Dexel engine and headless 
 - **Fast Rust G-Code Verifier**: Streaming parser checking syntax, tape delimiters, `M30`, modal polar balance (`G112`/`G113`, `G12.1`/`G13.1`, `TRANSMIT`/`TRAFOOF`), coolant balance (`M08`/`M09`), and axis limits.
 
 ### 4. Clean-Room CNC Postprocessors
-- **`haas`**: HAAS SL-30 / ST / VF (`.nc` — `G96/G97`, `G50`, `G32/G76`, `G71`, `G83`, `M154/M155`, `M133/M135`, `G112/G113`).
-- **`fanuc`**: Fanuc 0i-TF / 0i-MF / 21i-TB (`.nc` — 2-block `G71`, 2-block `G76`, micron `G83 Q`, `G12.1/G13.1`, `M28/M29`, `M13/M15`).
-- **`sinumerik`**: Siemens Sinumerik 840D sl (`.mpf` — `DIAMON`, `LIMS=`, `G33`/`CYCLE97`, `CYCLE83`, `SETMS(2)`, `TRANSMIT`/`TRAFOOF`).
+- **`haas`**: HAAS SL-30 / ST / VF / UMC-750 (`.nc` — `G96/G97`, `G50`, `G32/G76`, `G71`, `G83/G84`, `M154/M155`, `M133/M135`, `G112/G113`, 5-axis `G234`/`G68.2`/`G53.1`, multi-channel `M199`/`M200+N`).
+- **`fanuc`**: Fanuc 0i-TF / 0i-MF / 30i-B (`.nc` — 2-block `G71`, 2-block `G76`, micron `G83 Q`, `M29`/`G84`, `G12.1/G13.1`, 5-axis `G43.4`/`G68.2`/`G53.1`, multi-channel `G114.1`/`M200+N`).
+- **`sinumerik`**: Siemens Sinumerik 840D sl (`.mpf` — `DIAMON`, `LIMS=`, `G33`/`CYCLE97`, `CYCLE83`/`CYCLE84`, `SETMS(2)`, `TRANSMIT`/`TRAFOOF`, 5-axis `TRAORI`/`ORIWKS`/`CYCLE800`, multi-channel `COUPON`/`COUPOF`/`WAITM`).
 
 ### 5. Open Project Format & Interoperability
 - Open, versioned **`.ocam.json`** project schema validated with Pydantic v2.
@@ -126,7 +129,8 @@ opencam serve --host 127.0.0.1 --port 8760
 ### 2. Interactive 3D Web Studio & Native Desktop Launcher
 
 Start the backend (`opencam serve --port 8760`) and open **`http://127.0.0.1:8760`** in any modern browser:
-- Interactive **Three.js WebGL** viewport with CAD overlay, **live frame-by-frame Rust WebAssembly (`opencam_sim.wasm`) material removal**, 3-jaw chuck, color-coded toolpaths, animated tool, and live CNC DRO readout.
+- Interactive **Three.js WebGL** viewport with CAD overlay, **live frame-by-frame Rust WebAssembly (`opencam_sim.wasm`) material removal**, 3-jaw chuck, color-coded toolpaths, animated tool, and live 5-axis CNC DRO (`X / Y-C / Z / A-B / Tool / RPM / Feed`).
+- **Interactive 3D B-Rep Face Picking**: click any individual OpenCASCADE B-Rep face (cylinder, bore, plane, cone, torus, freeform) directly on the 3D CAD part to highlight it in gold, inspect analytical dimensions/normals, and create a parameterized CAM operation in one click (`POST /api/projects/{id}/operations/from-face`).
 - **Interactive Operation & Tool Library Editor**: click any operation in the technology tree to toggle/edit parameters (`ap`, allowances, TNRC `G42`, `G71`/`G76`, engraving text, tool assignment) or modify tool dimensions/speeds & recalculate live.
 - **Project Persistence**: one-click **Save `.ocam.json`** and **Open `.ocam.json`**, plus live postprocessor switching (`HAAS` / `Fanuc` / `Sinumerik`) with `.nc`/`.mpf` download.
 - **Native Rust Desktop Launcher (`desktop/src-tauri/`)**: compiles to a lightweight native binary (`cargo build --manifest-path desktop/src-tauri/Cargo.toml --release`) with built-in offline Rust G-code verification (`opencam-desktop --verify part.nc haas`) and Tauri 2 configuration.
