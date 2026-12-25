@@ -54,6 +54,10 @@ ISO_METRIC_THREADS: dict[float, float] = {
 class ProfilePoint(BaseModel):
     z: float
     radius: float
+    arc: str | None = None  # "cw" | "ccw" | None for segment ending at this point
+    arc_r: float | None = None
+    arc_zc: float | None = None
+    arc_rc: float | None = None
 
 
 class DetectedCylinder(BaseModel):
@@ -223,6 +227,360 @@ def _extract_mesh_turning_profile(
             simplified.append(ProfilePoint(z=zc, radius=rc))
     simplified.append(ProfilePoint(z=round(z_max, 3), radius=raw_pts[-1][1]))
     return simplified, round(max_r * 2.0, 3)
+
+
+def _sample_mesh_radius_at_z(mesh: Any, z_query: float) -> float:
+    """Intersect mesh edges with a single Z plane to obtain the outer radial envelope at z_query."""
+    verts = np.asarray(mesh.vertices, dtype=np.float64)
+    edges = np.asarray(mesh.edges_unique, dtype=np.int64)
+    if len(edges) == 0:
+        return 0.0
+    p0 = verts[edges[:, 0]]
+    p1 = verts[edges[:, 1]]
+    ez_min = np.minimum(p0[:, 2], p1[:, 2])
+    ez_max = np.maximum(p0[:, 2], p1[:, 2])
+    mask = (ez_min <= z_query) & (ez_max >= z_query)
+    if not np.any(mask):
+        return 0.0
+    p0_m = p0[mask]
+    p1_m = p1[mask]
+    dz_m = p1_m[:, 2] - p0_m[:, 2]
+    safe_dz = np.where(np.abs(dz_m) > 1e-9, dz_m, 1.0)
+    t = np.clip(np.where(np.abs(dz_m) > 1e-9, (z_query - p0_m[:, 2]) / safe_dz, 0.5), 0.0, 1.0)
+    ix = p0_m[:, 0] + t * (p1_m[:, 0] - p0_m[:, 0])
+    iy = p0_m[:, 1] + t * (p1_m[:, 1] - p0_m[:, 1])
+    rmax = float(np.max(np.hypot(ix, iy)))
+    horiz = np.abs(dz_m) <= 1e-6
+    if np.any(horiz):
+        rmax = max(
+            rmax,
+            float(np.max(np.hypot(p0_m[horiz, 0], p0_m[horiz, 1]))),
+            float(np.max(np.hypot(p1_m[horiz, 0], p1_m[horiz, 1]))),
+        )
+    return rmax
+
+
+def _arc_dir_zx(z0: float, r0: float, z1: float, r1: float, zc: float, rc: float) -> str:
+    """Compute G18 (Z horizontal, X vertical) arc direction ('cw'=G02, 'ccw'=G03) for arc < 180 deg."""
+    cross = (z0 - zc) * (r1 - rc) - (r0 - rc) * (z1 - zc)
+    return "cw" if cross < 0.0 else "ccw"
+
+
+def _eval_torus_arc_radius(
+    z_q: float,
+    zc: float,
+    rc: float,
+    minor_r: float,
+    r_ref: float,
+) -> float:
+    """Evaluate exact radius on a torus meridional circle (zc, rc, minor_r) closest to r_ref at z_q."""
+    dz = z_q - zc
+    disc = max(0.0, minor_r * minor_r - dz * dz)
+    dr = math.sqrt(disc)
+    cand_a = rc + dr
+    cand_b = rc - dr
+    return cand_a if abs(cand_a - r_ref) <= abs(cand_b - r_ref) else cand_b
+
+
+def _extract_brep_turning_profile(
+    shape: Any,
+    mesh: Any,
+    z_min: float,
+    z_max: float,
+    hex_features: list[DetectedHex],
+) -> tuple[list[ProfilePoint], float]:
+    """Extract an exact analytical outer turning envelope R(z) directly from OpenCASCADE B-Rep faces.
+
+    Supports Cylinder, Cone, Torus (emitted as explicit CW/CCW arcs), Plane boundaries, and
+    hexagonal wrench flats (circumscribed radius envelope). Preserves exact vertices within <= 0.01 mm.
+    """
+    if not HAS_OCP or shape is None:
+        return [], 0.0
+
+    # Each segment is a dict: z0, z1 (with z0 < z1), r0, r1, kind, optional arc_r/arc_zc/arc_rc/r_mid
+    segs: list[dict[str, Any]] = []
+    plane_zs: list[float] = []
+
+    _as_face = getattr(TopoDS, "Face_s", None) or TopoDS.Face
+    explorer = TopExp_Explorer(shape, TopAbs_FACE)
+    while explorer.More():
+        face = _as_face(explorer.Current())
+        surf = BRepAdaptor_Surface(face, True)
+        stype = surf.GetType()
+
+        props = GProp_GProps()
+        BRepGProp.SurfaceProperties_s(face, props)
+        if props.Mass() < 0.05:
+            explorer.Next()
+            continue
+
+        u0, u1 = surf.FirstUParameter(), surf.LastUParameter()
+        v0, v1 = surf.FirstVParameter(), surf.LastVParameter()
+        u_mid = 0.5 * (u0 + u1)
+        v_mid = 0.5 * (v0 + v1)
+        is_rev = face.Orientation() == TopAbs_REVERSED
+
+        if stype == GeomAbs_Cylinder:
+            cyl = surf.Cylinder()
+            ax = cyl.Axis()
+            d = ax.Direction()
+            loc = ax.Location()
+            if abs(d.Z()) > 0.98 and math.hypot(loc.X(), loc.Y()) < 0.25:
+                p_a = surf.Value(u_mid, v0)
+                p_b = surf.Value(u_mid, v1)
+                p_m = surf.Value(u_mid, v_mid)
+                p_u = surf.DN(u_mid, v_mid, 1, 0)
+                p_v = surf.DN(u_mid, v_mid, 0, 1)
+                n_vec = np.cross([p_u.X(), p_u.Y(), p_u.Z()], [p_v.X(), p_v.Y(), p_v.Z()])
+                if is_rev:
+                    n_vec = -n_vec
+                is_internal = (n_vec[0] * (p_m.X() - loc.X()) + n_vec[1] * (p_m.Y() - loc.Y())) < 0.0
+                if not is_internal:
+                    za, zb = min(float(p_a.Z()), float(p_b.Z())), max(float(p_a.Z()), float(p_b.Z()))
+                    r = float(cyl.Radius())
+                    if zb - za > 1e-3 and r > 1e-3:
+                        segs.append({"z0": za, "z1": zb, "r0": r, "r1": r, "kind": "cyl", "r_mid": r})
+
+        elif stype == GeomAbs_Cone:
+            cone = surf.Cone()
+            ax = cone.Axis()
+            d = ax.Direction()
+            loc = ax.Location()
+            if abs(d.Z()) > 0.98 and math.hypot(loc.X(), loc.Y()) < 0.25:
+                p_a = surf.Value(u_mid, v0)
+                p_b = surf.Value(u_mid, v1)
+                p_m = surf.Value(u_mid, v_mid)
+                p_u = surf.DN(u_mid, v_mid, 1, 0)
+                p_v = surf.DN(u_mid, v_mid, 0, 1)
+                n_vec = np.cross([p_u.X(), p_u.Y(), p_u.Z()], [p_v.X(), p_v.Y(), p_v.Z()])
+                if is_rev:
+                    n_vec = -n_vec
+                is_internal = (n_vec[0] * (p_m.X() - loc.X()) + n_vec[1] * (p_m.Y() - loc.Y())) < 0.0
+                if not is_internal:
+                    if float(p_a.Z()) <= float(p_b.Z()):
+                        za, zb = float(p_a.Z()), float(p_b.Z())
+                        ra = math.hypot(p_a.X() - loc.X(), p_a.Y() - loc.Y())
+                        rb = math.hypot(p_b.X() - loc.X(), p_b.Y() - loc.Y())
+                    else:
+                        za, zb = float(p_b.Z()), float(p_a.Z())
+                        ra = math.hypot(p_b.X() - loc.X(), p_b.Y() - loc.Y())
+                        rb = math.hypot(p_a.X() - loc.X(), p_a.Y() - loc.Y())
+                    if zb - za > 1e-3:
+                        segs.append(
+                            {
+                                "z0": za,
+                                "z1": zb,
+                                "r0": ra,
+                                "r1": rb,
+                                "kind": "cone",
+                                "r_mid": 0.5 * (ra + rb),
+                            }
+                        )
+
+        elif stype == GeomAbs_Torus:
+            tor = surf.Torus()
+            ax = tor.Axis()
+            d = ax.Direction()
+            loc = ax.Location()
+            if abs(d.Z()) > 0.98 and math.hypot(loc.X(), loc.Y()) < 0.25:
+                minor_r = float(tor.MinorRadius())
+                major_r = float(tor.MajorRadius())
+                zc = float(loc.Z())
+                if 0.05 <= minor_r <= 30.0 and major_r > 0.05:
+                    # Split v-interval at Z extrema (sin(v)=+-1 -> v = pi/2 + k*pi) so each arc is monotonic in Z
+                    v_lo, v_hi = min(v0, v1), max(v0, v1)
+                    splits = [v_lo]
+                    k_start = math.floor((v_lo - 0.5 * math.pi) / math.pi)
+                    k_end = math.ceil((v_hi - 0.5 * math.pi) / math.pi)
+                    for k in range(k_start, k_end + 1):
+                        vk = 0.5 * math.pi + k * math.pi
+                        if v_lo + 1e-3 < vk < v_hi - 1e-3:
+                            splits.append(vk)
+                    splits.append(v_hi)
+
+                    for s_idx in range(len(splits) - 1):
+                        sv0, sv1 = splits[s_idx], splits[s_idx + 1]
+                        if sv1 - sv0 < 1e-3:
+                            continue
+                        svm = 0.5 * (sv0 + sv1)
+                        p_a = surf.Value(u_mid, sv0)
+                        p_b = surf.Value(u_mid, sv1)
+                        p_m = surf.Value(u_mid, svm)
+                        if float(p_a.Z()) <= float(p_b.Z()):
+                            za, zb = float(p_a.Z()), float(p_b.Z())
+                            ra = math.hypot(p_a.X() - loc.X(), p_a.Y() - loc.Y())
+                            rb = math.hypot(p_b.X() - loc.X(), p_b.Y() - loc.Y())
+                        else:
+                            za, zb = float(p_b.Z()), float(p_a.Z())
+                            ra = math.hypot(p_b.X() - loc.X(), p_b.Y() - loc.Y())
+                            rb = math.hypot(p_a.X() - loc.X(), p_a.Y() - loc.Y())
+                        rm = math.hypot(p_m.X() - loc.X(), p_m.Y() - loc.Y())
+                        if zb - za > 1e-3:
+                            segs.append(
+                                {
+                                    "z0": za,
+                                    "z1": zb,
+                                    "r0": ra,
+                                    "r1": rb,
+                                    "kind": "torus",
+                                    "r_mid": rm,
+                                    "arc_r": minor_r,
+                                    "arc_zc": zc,
+                                    "arc_rc": major_r,
+                                    "r_sample_mid": rm,
+                                }
+                            )
+
+        elif stype == GeomAbs_Plane:
+            pln = surf.Plane()
+            n = pln.Axis().Direction()
+            if abs(n.Z()) > 0.98:
+                plane_zs.append(float(pln.Location().Z()))
+
+        explorer.Next()
+
+    # Add circumscribed envelope of detected hex wrench flats
+    for h in hex_features:
+        hz0, hz1 = min(h.z_start, h.z_end), max(h.z_start, h.z_end)
+        r_circ = h.circumscribed_diameter / 2.0
+        if hz1 - hz0 > 1e-3 and r_circ > 1e-3:
+            segs.append({"z0": hz0, "z1": hz1, "r0": r_circ, "r1": r_circ, "kind": "hex", "r_mid": r_circ})
+
+    if not segs:
+        return [], 0.0
+
+    # Build deduplicated sorted Z breakpoints (merge within 0.004 mm)
+    raw_zs = [z_min, z_max]
+    for s in segs:
+        raw_zs.append(max(z_min, min(z_max, s["z0"])))
+        raw_zs.append(max(z_min, min(z_max, s["z1"])))
+    for pz in plane_zs:
+        if z_min - 0.01 <= pz <= z_max + 0.01:
+            raw_zs.append(max(z_min, min(z_max, pz)))
+    raw_zs.sort()
+
+    z_nodes: list[float] = [raw_zs[0]]
+    for zval in raw_zs[1:]:
+        if zval - z_nodes[-1] > 0.004:
+            z_nodes.append(zval)
+
+    def _eval_seg(seg: dict[str, Any], zq: float) -> float:
+        span = seg["z1"] - seg["z0"]
+        if span <= 1e-9:
+            return max(seg["r0"], seg["r1"])
+        if seg["kind"] == "torus":
+            if abs(zq - seg["z0"]) <= 1e-3:
+                return seg["r0"]
+            if abs(zq - seg["z1"]) <= 1e-3:
+                return seg["r1"]
+            t = max(0.0, min(1.0, (zq - seg["z0"]) / span))
+            r_lin = seg["r0"] + t * (seg["r1"] - seg["r0"])
+            return _eval_torus_arc_radius(zq, seg["arc_zc"], seg["arc_rc"], seg["arc_r"], r_lin)
+        t = max(0.0, min(1.0, (zq - seg["z0"]) / span))
+        return seg["r0"] + t * (seg["r1"] - seg["r0"])
+
+    # Resolve dominant outermost segment on each elementary Z interval [za, zb]
+    resolved: list[dict[str, Any]] = []
+    covered_len = 0.0
+    for i in range(len(z_nodes) - 1):
+        za, zb = z_nodes[i], z_nodes[i + 1]
+        if zb - za < 0.003:
+            continue
+        zm = 0.5 * (za + zb)
+        active = [s for s in segs if s["z0"] <= zm + 0.002 and s["z1"] >= zm - 0.002]
+        if active:
+            best = max(active, key=lambda s: _eval_seg(s, zm))
+            ra = _eval_seg(best, za)
+            rb = _eval_seg(best, zb)
+            covered_len += zb - za
+            item: dict[str, Any] = {
+                "z0": za,
+                "z1": zb,
+                "r0": ra,
+                "r1": rb,
+                "kind": best["kind"],
+            }
+            if best["kind"] == "torus":
+                item["arc_r"] = best["arc_r"]
+                item["arc_zc"] = best["arc_zc"]
+                item["arc_rc"] = best["arc_rc"]
+            resolved.append(item)
+        else:
+            rm = _sample_mesh_radius_at_z(mesh, zm)
+            if rm > 1e-3:
+                resolved.append({"z0": za, "z1": zb, "r0": rm, "r1": rm, "kind": "mesh"})
+
+    total_span = max(z_max - z_min, 1e-3)
+    if not resolved or covered_len < 0.85 * total_span:
+        return [], 0.0
+
+    # Merge adjacent collinear linear segments (e.g. split cylinder or cylinder cut by plane marker)
+    merged_segs: list[dict[str, Any]] = [resolved[0]]
+    for seg in resolved[1:]:
+        prev = merged_segs[-1]
+        same_z = abs(seg["z0"] - prev["z1"]) < 0.005
+        same_r = abs(seg["r0"] - prev["r1"]) < 0.005
+        if (
+            same_z
+            and same_r
+            and prev["kind"] in {"cyl", "cone", "hex"}
+            and seg["kind"] in {"cyl", "cone", "hex"}
+        ):
+            prev_slope = (prev["r1"] - prev["r0"]) / max(prev["z1"] - prev["z0"], 1e-9)
+            cur_slope = (seg["r1"] - seg["r0"]) / max(seg["z1"] - seg["z0"], 1e-9)
+            if abs(prev_slope - cur_slope) < 1e-3:
+                prev["z1"] = seg["z1"]
+                prev["r1"] = seg["r1"]
+                continue
+        if (
+            same_z
+            and same_r
+            and prev["kind"] == "torus"
+            and seg["kind"] == "torus"
+            and abs(prev["arc_r"] - seg["arc_r"]) < 1e-3
+            and abs(prev["arc_zc"] - seg["arc_zc"]) < 1e-3
+            and abs(prev["arc_rc"] - seg["arc_rc"]) < 1e-3
+        ):
+            prev["z1"] = seg["z1"]
+            prev["r1"] = seg["r1"]
+            continue
+        merged_segs.append(seg)
+
+    # Emit exact ProfilePoint sequence in ascending Z order with explicit arc metadata on end point
+    profile: list[ProfilePoint] = [
+        ProfilePoint(z=round(merged_segs[0]["z0"], 3), radius=round(merged_segs[0]["r0"], 3))
+    ]
+    max_r = merged_segs[0]["r0"]
+    for seg in merged_segs:
+        za = round(seg["z0"], 3)
+        ra = round(seg["r0"], 3)
+        zb = round(seg["z1"], 3)
+        rb = round(seg["r1"], 3)
+        max_r = max(max_r, ra, rb)
+
+        # Preserve vertical step / shoulder when radius jumps at the same Z
+        if abs(ra - profile[-1].radius) > 0.01 or abs(za - profile[-1].z) > 0.01:
+            profile.append(ProfilePoint(z=za, radius=ra))
+
+        if seg["kind"] == "torus":
+            arc_r = round(float(seg["arc_r"]), 3)
+            arc_zc = round(float(seg["arc_zc"]), 3)
+            arc_rc = round(float(seg["arc_rc"]), 3)
+            arc_dir = _arc_dir_zx(za, ra, zb, rb, arc_zc, arc_rc)
+            profile.append(
+                ProfilePoint(
+                    z=zb,
+                    radius=rb,
+                    arc=arc_dir,
+                    arc_r=arc_r,
+                    arc_zc=arc_zc,
+                    arc_rc=arc_rc,
+                )
+            )
+        else:
+            profile.append(ProfilePoint(z=zb, radius=rb))
+
+    return profile, round(max_r * 2.0, 3)
 
 
 def _analyze_brep_faces(
@@ -517,6 +875,12 @@ def analyze_part(loaded: LoadedPart) -> PartAnalysis:
 
     if loaded.shape is not None and HAS_OCP:
         cylinders, cones, fillets, hex_features, holes = _analyze_brep_faces(loaded.shape, z_min, z_max)
+        brep_profile, brep_max_od = _extract_brep_turning_profile(
+            loaded.shape, mesh, z_min, z_max, hex_features
+        )
+        if brep_profile:
+            outer_profile = brep_profile
+            max_od = round(max(max_od, brep_max_od), 3)
         if cylinders:
             ext_max = max((c.diameter for c in cylinders if not c.is_internal), default=0.0)
             hex_max = max((h.circumscribed_diameter for h in hex_features), default=0.0)

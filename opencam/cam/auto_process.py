@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Optional
+import math
+from typing import Any, Optional
 
 from opencam.geometry.analyzer import PartAnalysis
 from opencam.models.machines import MachineKind, MachineProfile, get_machine_profile
@@ -26,22 +27,130 @@ def _to_local_z(z_global: float, origin_is_max_z: bool, min_z: float, max_z: flo
     return round(z_global - max_z, 3) if origin_is_max_z else round(min_z - z_global, 3)
 
 
+def _arc_dir_local_zx(z0: float, r0: float, z1: float, r1: float, zc: float, rc: float) -> str:
+    """Compute G18 (Z horizontal, X vertical) arc direction ('cw'=G02, 'ccw'=G03) in setup coordinates."""
+    cross = (z0 - zc) * (r1 - rc) - (r0 - rc) * (z1 - zc)
+    return "cw" if cross < 0.0 else "ccw"
+
+
+def _eval_arc_r_at_z(z_q: float, zc: float, rc: float, arc_r: float, r_ref: float) -> float:
+    dz = z_q - zc
+    dr = math.sqrt(max(0.0, arc_r * arc_r - dz * dz))
+    cand_a = rc + dr
+    cand_b = rc - dr
+    return cand_a if abs(cand_a - r_ref) <= abs(cand_b - r_ref) else cand_b
+
+
 def _extract_setup_profile(
     analysis: PartAnalysis,
     origin_is_max_z: bool,
     z_limit_abs: float,
-) -> list[list[float]]:
-    """Convert global Z outer profile [min_z..max_z] into setup-local [radius, z<=0] list."""
-    pts: list[tuple[float, float]] = []
-    for p in analysis.outer_profile:
-        local_z = _to_local_z(p.z, origin_is_max_z, analysis.min_z, analysis.max_z)
-        if local_z >= z_limit_abs - 0.05:
-            pts.append((round(p.radius, 3), local_z))
-    pts.sort(key=lambda item: item[1], reverse=True)
-    cleaned: list[list[float]] = []
-    for r, z in pts:
-        if not cleaned or abs(r - cleaned[-1][0]) > 0.05 or abs(z - cleaned[-1][1]) > 0.05:
-            cleaned.append([r, z])
+) -> list[Any]:
+    """Convert global Z outer profile [min_z..max_z] into setup-local profile descending from Z=0.
+
+    Linear points are emitted as [radius, z]. Analytical torus fillets are emitted as dicts:
+    {"r": radius, "z": z, "arc": "cw"|"ccw", "arc_r": float, "arc_zc": float, "arc_rc": float}.
+    """
+    raw = analysis.outer_profile
+    if not raw:
+        return []
+    if len(raw) == 1:
+        lz = _to_local_z(raw[0].z, origin_is_max_z, analysis.min_z, analysis.max_z)
+        return [[round(raw[0].radius, 3), lz]] if lz >= z_limit_abs - 0.05 else []
+
+    # Build oriented segments in setup-local Z (descending: 0.0 -> -L)
+    segs: list[dict[str, Any]] = []
+    for i in range(len(raw) - 1):
+        pa = raw[i]
+        pb = raw[i + 1]
+        za = _to_local_z(pa.z, origin_is_max_z, analysis.min_z, analysis.max_z)
+        zb = _to_local_z(pb.z, origin_is_max_z, analysis.min_z, analysis.max_z)
+        ra = round(float(pa.radius), 3)
+        rb = round(float(pb.radius), 3)
+
+        arc_meta: dict[str, float] | None = None
+        if pb.arc in {"cw", "ccw"} and pb.arc_r and pb.arc_zc is not None and pb.arc_rc is not None:
+            arc_meta = {
+                "arc_r": float(pb.arc_r),
+                "arc_zc": _to_local_z(pb.arc_zc, origin_is_max_z, analysis.min_z, analysis.max_z),
+                "arc_rc": float(pb.arc_rc),
+            }
+
+        segs.append({"ra": ra, "za": za, "rb": rb, "zb": zb, "arc_meta": arc_meta})
+
+    # Ensure traversal runs from front face (local_z ~ 0) toward chuck (local_z < 0),
+    # even if caller flipped profile Z coordinates without re-sorting the list.
+    if segs[0]["za"] < segs[-1]["zb"]:
+        segs = [
+            {"ra": s["rb"], "za": s["zb"], "rb": s["ra"], "zb": s["za"], "arc_meta": s["arc_meta"]}
+            for s in reversed(segs)
+        ]
+
+    cleaned: list[Any] = []
+    for seg in segs:
+        ra, za, rb, zb = seg["ra"], seg["za"], seg["rb"], seg["zb"]
+        arc_meta = seg["arc_meta"]
+
+        if za < z_limit_abs - 1e-4 and zb < z_limit_abs - 1e-4:
+            continue
+
+        # Clip segment against z_limit_abs when crossing the chuck-side Z boundary
+        if za >= z_limit_abs - 1e-4 and zb < z_limit_abs - 1e-4:
+            t = (za - z_limit_abs) / max(za - zb, 1e-9)
+            r_lin = ra + t * (rb - ra)
+            if arc_meta is not None:
+                rb = round(
+                    _eval_arc_r_at_z(z_limit_abs, arc_meta["arc_zc"], arc_meta["arc_rc"], arc_meta["arc_r"], r_lin),
+                    3,
+                )
+            else:
+                rb = round(r_lin, 3)
+            zb = round(z_limit_abs, 3)
+        elif zb >= z_limit_abs - 1e-4 and za < z_limit_abs - 1e-4:
+            t = (zb - z_limit_abs) / max(zb - za, 1e-9)
+            r_lin = rb + t * (ra - rb)
+            if arc_meta is not None:
+                ra = round(
+                    _eval_arc_r_at_z(z_limit_abs, arc_meta["arc_zc"], arc_meta["arc_rc"], arc_meta["arc_r"], r_lin),
+                    3,
+                )
+            else:
+                ra = round(r_lin, 3)
+            za = round(z_limit_abs, 3)
+
+        if not cleaned:
+            cleaned.append([ra, za])
+        else:
+            prev = cleaned[-1]
+            pr = float(prev["r"]) if isinstance(prev, dict) else float(prev[0])
+            pz = float(prev["z"]) if isinstance(prev, dict) else float(prev[1])
+            if abs(ra - pr) > 0.002 or abs(za - pz) > 0.002:
+                cleaned.append([ra, za])
+
+        prev = cleaned[-1]
+        pr = float(prev["r"]) if isinstance(prev, dict) else float(prev[0])
+        pz = float(prev["z"]) if isinstance(prev, dict) else float(prev[1])
+        if abs(rb - pr) <= 0.002 and abs(zb - pz) <= 0.002:
+            continue
+
+        if arc_meta is not None:
+            arc_r = round(arc_meta["arc_r"], 3)
+            arc_zc = round(arc_meta["arc_zc"], 3)
+            arc_rc = round(arc_meta["arc_rc"], 3)
+            arc_dir = _arc_dir_local_zx(pz, pr, zb, rb, arc_zc, arc_rc)
+            cleaned.append(
+                {
+                    "r": rb,
+                    "z": zb,
+                    "arc": arc_dir,
+                    "arc_r": arc_r,
+                    "arc_zc": arc_zc,
+                    "arc_rc": arc_rc,
+                }
+            )
+        else:
+            cleaned.append([rb, zb])
+
     return cleaned
 
 
