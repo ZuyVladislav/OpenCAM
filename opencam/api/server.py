@@ -8,15 +8,22 @@ import uuid
 from pathlib import Path
 from typing import Any, Optional
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import Body, FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError
 
 from opencam import __version__
 from opencam.mcp import OpenCAMMCPServer, create_mcp_router
-from opencam.models import HolderSpec, MachineProfile, MaterialSpec, ProjectSpec, ToolSpec
+from opencam.models import (
+    HolderSpec,
+    MachineProfile,
+    MaterialSpec,
+    OperationSpec,
+    ProjectSpec,
+    ToolSpec,
+)
 from opencam.service import OpenCAMService
 
 
@@ -305,6 +312,41 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
             return svc.generate_toolpath(project_id, setup_id=setup_id).model_dump()
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/projects/{project_id}/setups/{setup_id}/operations/{op_id}/recalculate")
+    def api_recalculate_operation(
+        project_id: str,
+        setup_id: str,
+        op_id: str,
+        updated_op: Optional[OperationSpec] = Body(default=None),
+    ) -> dict[str, Any]:
+        try:
+            return svc.recalculate_operation(
+                project_id=project_id,
+                setup_id=setup_id,
+                op_id=op_id,
+                updated_op=updated_op,
+            ).model_dump()
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.get("/api/projects/{project_id}/setup-sheet", response_model=None)
+    def api_setup_sheet(
+        project_id: str,
+        fmt: str = Query(default="html", alias="format"),
+        setup_id: Optional[str] = None,
+    ) -> Any:
+        try:
+            res = svc.generate_setup_sheet(project_id, fmt=fmt, setup_id=setup_id)
+            if isinstance(res, str):
+                return HTMLResponse(content=res)
+            return res.model_dump()
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @app.post("/api/projects/{project_id}/simulate")
     def api_simulate(project_id: str, setup_id: Optional[str] = None) -> dict[str, Any]:

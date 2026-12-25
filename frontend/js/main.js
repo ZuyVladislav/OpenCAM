@@ -72,6 +72,28 @@ async function saveProjectEditsAndRecalc() {
   await selectSetup(state.activeSetupId);
 }
 
+async function recalculateSingleOperation(opId, updatedOp = null) {
+  if (!state.projectId || !state.activeSetupId || !opId) return;
+  const opts = { method: "POST" };
+  if (updatedOp !== null) {
+    opts.headers = { "Content-Type": "application/json" };
+    opts.body = JSON.stringify(updatedOp);
+  }
+  const url = `/api/projects/${state.projectId}/setups/${encodeURIComponent(state.activeSetupId)}/operations/${encodeURIComponent(opId)}/recalculate`;
+  const res = await apiJson(url, opts);
+  state.project = res.project;
+  renderProjectTree(res);
+  const dro = document.getElementById("droCollision");
+  if (dro) {
+    dro.textContent = "SIM STALE";
+    dro.classList.remove("error");
+    dro.classList.add("stale");
+  }
+  await refreshGCode();
+  showToast(`Op recalculated in ${res.recalc_ms} ms (reused ${res.reused_count} ops)`);
+  return res;
+}
+
 async function planAndCalculate(preserveSetupPrefs = false) {
   if (!state.partId) return;
   updateMaturityBadge();
@@ -157,6 +179,11 @@ document.getElementById("machineSelect").addEventListener("change", (e) => {
   if (state.partId) {
     runSafe(() => planAndCalculate(true));
   }
+});
+
+document.getElementById("btnSetupSheet")?.addEventListener("click", () => {
+  if (!state.projectId) return;
+  window.open(`/api/projects/${state.projectId}/setup-sheet?format=html`, "_blank", "noopener");
 });
 
 document.getElementById("btnDownload").addEventListener("click", () => {
@@ -271,6 +298,7 @@ document.querySelectorAll(".rtab").forEach((btn) => {
   initPanels({
     onSelectSetup: selectSetup,
     onSaveProject: saveProjectEditsAndRecalc,
+    onRecalcOperation: recalculateSingleOperation,
   });
 
   try {

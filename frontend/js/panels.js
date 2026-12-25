@@ -11,10 +11,20 @@ import { apiJson, state } from "./state.js";
 
 let onSelectSetupFn = null;
 let onSaveProjectFn = null;
+let onRecalcOperationFn = null;
 
-export function initPanels({ onSelectSetup, onSaveProject }) {
+function escAttr(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+export function initPanels({ onSelectSetup, onSaveProject, onRecalcOperation }) {
   onSelectSetupFn = onSelectSetup;
   onSaveProjectFn = onSaveProject;
+  onRecalcOperationFn = onRecalcOperation;
 }
 
 export function renderAFR() {
@@ -65,12 +75,16 @@ export function renderProjectTree(tpSummary) {
       const isPolar = m ? m.is_polar : false;
       const isExp = op.kind.includes("5axis") || op.kind.includes("multichannel") || op.kind.includes("subspindle");
       return `
-      <div class="op-card ${op.enabled ? "" : "disabled-op"} ${state.selectedOpId === op.id ? "selected-op" : ""}" data-op-id="${op.id}">
+      <div class="op-card ${op.enabled ? "" : "disabled-op"} ${state.selectedOpId === op.id ? "selected-op" : ""}" data-op-id="${escAttr(op.id)}">
         <div class="op-top">
-          <span class="op-name">${op.name}</span>
-          <span>
-            ${isExp ? '<span class="badge badge-exp">EXP</span> ' : ""}
+          <div class="op-top-left">
+            <input type="checkbox" class="op-toggle" data-op-id="${escAttr(op.id)}" title="Enable / disable operation" ${op.enabled ? "checked" : ""} />
+            <span class="op-name" title="${escAttr(op.name)}">${escAttr(op.name)}</span>
+          </div>
+          <span class="op-controls">
+            ${isExp ? '<span class="badge badge-exp">EXP</span>' : ""}
             <span class="badge ${isLive ? "badge-live" : ""}">T${String(tnum).padStart(2, "0")}${isPolar ? " C" : ""}</span>
+            <button type="button" class="op-recalc-btn" data-op-id="${escAttr(op.id)}" title="Recalculate this operation only">↻</button>
           </span>
         </div>
         <div class="op-meta mono">
@@ -81,6 +95,50 @@ export function renderProjectTree(tpSummary) {
       </div>`;
     })
     .join("");
+
+  list.querySelectorAll(".op-toggle").forEach((chk) => {
+    chk.addEventListener("click", (ev) => ev.stopPropagation());
+    chk.addEventListener("change", async (ev) => {
+      ev.stopPropagation();
+      const opId = chk.dataset.opId;
+      const target = specOps.find((o) => o.id === opId);
+      if (!target) return;
+      const updated = { ...target, enabled: chk.checked, params: { ...(target.params || {}) } };
+      chk.disabled = true;
+      try {
+        if (onRecalcOperationFn) {
+          await onRecalcOperationFn(opId, updated);
+        } else {
+          target.enabled = chk.checked;
+          await onSaveProjectFn?.();
+        }
+      } catch (err) {
+        chk.checked = !chk.checked;
+        window.dispatchEvent(new CustomEvent("opencam:error", { detail: err?.message || String(err) }));
+      } finally {
+        chk.disabled = false;
+      }
+    });
+  });
+
+  list.querySelectorAll(".op-recalc-btn").forEach((btn) => {
+    btn.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      const opId = btn.dataset.opId;
+      btn.disabled = true;
+      try {
+        if (onRecalcOperationFn) {
+          await onRecalcOperationFn(opId, null);
+        } else {
+          await onSaveProjectFn?.();
+        }
+      } catch (err) {
+        window.dispatchEvent(new CustomEvent("opencam:error", { detail: err?.message || String(err) }));
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  });
 
   list.querySelectorAll(".op-card").forEach((card) => {
     card.addEventListener("click", () => {
@@ -222,23 +280,40 @@ export async function renderOperationEditor() {
       <div style="font-weight:700;margin-bottom:6px">Operation Parameters</div>
       ${paramRows || '<div style="color:#8fa1b5">Geometry-driven parameters</div>'}
     </div>
-    <button id="btnApplyOp" class="btn btn-accent" style="width:100%">Apply &amp; Recalculate</button>
+    <button id="btnApplyOp" class="btn btn-accent" style="width:100%">Apply &amp; Recalc Op</button>
   `;
 
   document.getElementById("btnApplyOp").addEventListener("click", async () => {
+    const btn = document.getElementById("btnApplyOp");
     try {
-      op.name = document.getElementById("edOpName").value;
-      op.enabled = document.getElementById("edOpEnabled").checked;
-      op.tool_id = document.getElementById("edOpTool").value;
+      const nextParams = { ...(op.params || {}) };
       box.querySelectorAll("[data-param]").forEach((inp) => {
         const k = inp.dataset.param;
         const t = inp.dataset.type;
-        if (t === "bool") op.params[k] = inp.checked;
-        else if (t === "number") op.params[k] = Number(inp.value);
-        else op.params[k] = inp.value;
+        if (t === "bool") nextParams[k] = inp.checked;
+        else if (t === "number") nextParams[k] = Number(inp.value);
+        else nextParams[k] = inp.value;
       });
-      await onSaveProjectFn?.();
+      const updatedOp = {
+        ...op,
+        name: document.getElementById("edOpName").value,
+        enabled: document.getElementById("edOpEnabled").checked,
+        tool_id: document.getElementById("edOpTool").value,
+        params: nextParams,
+      };
+      btn.disabled = true;
+      btn.textContent = "Recalculating Op...";
+      if (onRecalcOperationFn) {
+        await onRecalcOperationFn(op.id, updatedOp);
+      } else {
+        Object.assign(op, updatedOp);
+        await onSaveProjectFn?.();
+      }
+      btn.textContent = "Apply & Recalc Op";
+      btn.disabled = false;
     } catch (err) {
+      btn.textContent = "Apply & Recalc Op";
+      btn.disabled = false;
       window.dispatchEvent(new CustomEvent("opencam:error", { detail: err?.message || String(err) }));
     }
   });
@@ -363,6 +438,7 @@ export function renderSimReport() {
   if (!sim) return;
   const dro = document.getElementById("droCollision");
   dro.textContent = sim.collision_free ? "COLLISION-FREE" : `${sim.collisions.length} COLLISIONS`;
+  dro.classList.remove("stale");
   dro.classList.toggle("error", !sim.collision_free);
 
   const collHtml = sim.collisions.length
