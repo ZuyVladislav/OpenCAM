@@ -133,6 +133,19 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_safety_gate(args: argparse.Namespace) -> int:
+    from opencam.benchmarks import default_20_safety_gate_cases, run_safety_gate
+
+    cases = default_20_safety_gate_cases()[: max(1, min(20, args.count))]
+    rep = run_safety_gate(args.out, cases=cases)
+    print(
+        f"[SAFETY GATE] {rep.passed_cases}/{rep.total_cases} PASSED | "
+        f"all_passed={rep.all_passed} | elapsed={rep.total_elapsed_sec:.2f}s -> "
+        f"{Path(args.out) / 'safety_gate_report.md'}"
+    )
+    return 0 if rep.all_passed else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="opencam", description="OpenCAM — Open-Source CNC CAM Platform")
     parser.add_argument("--version", action="version", version=f"opencam {__version__}")
@@ -172,6 +185,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv.add_argument("--port", type=int, default=8760)
     p_srv.add_argument("--reload", action="store_true")
     p_srv.set_defaults(func=_cmd_serve)
+
+    p_sg = sub.add_parser("safety-gate", help="Run the 20-part Industrial Safety Gate benchmark (G-code + BVH/IPW)")
+    p_sg.add_argument("--count", type=int, default=20)
+    p_sg.add_argument("--out", default="out/safety_gate")
+    p_sg.set_defaults(func=_cmd_safety_gate)
 
     return parser
 

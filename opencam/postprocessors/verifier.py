@@ -31,7 +31,9 @@ class GCodeVerificationReport(BaseModel):
     rtcp_balanced: bool = True
     tilted_plane_balanced: bool = True
     hsm_balanced: bool = True
+    tnrc_balanced: bool = True
     coolant_balanced: bool = True
+    has_safe_retract: bool = False
     has_program_end: bool = False
     arcs_count: int = 0
     sync_codes: list[int] = Field(default_factory=list)
@@ -53,7 +55,9 @@ def verify_gcode(
     rtcp_active = False
     tilted_active = False
     hsm_active = False
+    tnrc_active = False
     coolant_on = False
+    has_safe_retract = False
     has_m30 = False
     tool_changes = 0
     arcs_count = 0
@@ -123,12 +127,19 @@ def verify_gcode(
 
         # Skip machine-coordinate retracts (SUPA, G28, G53) for WCS axis checks
         is_supa = "SUPA" in code or "G28" in code or "G53" in code
+        if is_supa:
+            has_safe_retract = True
 
         for letter, val_str in _WORD_RE.findall(code):
             val = float(val_str)
             if letter == "G":
                 if abs(val - 2.0) < 1e-3 or abs(val - 3.0) < 1e-3:
                     arcs_count += 1
+                if abs(val - 41.0) < 1e-3 or abs(val - 42.0) < 1e-3:
+                    tnrc_active = True
+                    cycles.add(f"G{int(round(val))}")
+                elif abs(val - 40.0) < 1e-3:
+                    tnrc_active = False
                 if abs(val - 112.0) < 1e-3 or abs(val - 12.1) < 1e-3:
                     polar_depth += 1
                     cycles.add(f"G{val:g}")
@@ -190,6 +201,8 @@ def verify_gcode(
         issues.append(GCodeIssue(severity="error", line=len(lines), code="TILTED_PLANE_UNBALANCED", message="Tilted plane G68.2/CYCLE800 not cancelled before M30"))
     if hsm_active:
         issues.append(GCodeIssue(severity="error", line=len(lines), code="HSM_SMOOTHING_UNBALANCED", message="HSM smoothing G05.1/G187/CYCLE832 not cancelled before M30"))
+    if tnrc_active:
+        issues.append(GCodeIssue(severity="error", line=len(lines), code="TNRC_UNBALANCED", message="Tool nose/cutter radius compensation G41/G42 not cancelled with G40 before M30"))
     if coolant_on:
         issues.append(GCodeIssue(severity="warning", line=len(lines), code="COOLANT_LEFT_ON", message="Coolant M08 not closed with M09"))
     if dialect in {"haas", "fanuc"} and (not lines or lines[0] != "%" or lines[-1] != "%"):
@@ -208,7 +221,9 @@ def verify_gcode(
         rtcp_balanced=not rtcp_active,
         tilted_plane_balanced=not tilted_active,
         hsm_balanced=not hsm_active,
+        tnrc_balanced=not tnrc_active,
         coolant_balanced=not coolant_on,
+        has_safe_retract=has_safe_retract,
         has_program_end=has_m30,
         arcs_count=arcs_count,
         sync_codes=sync_codes,

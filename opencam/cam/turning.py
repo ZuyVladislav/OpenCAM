@@ -532,7 +532,6 @@ def generate_od_groove_toolpath(
     first = True
     for zp in plunges:
         blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=safe_r, z=zp))
-        blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=round(outer_r + 0.5, 3)))
         blocks.append(
             ToolpathBlock(
                 motion=MotionType.LINEAR,

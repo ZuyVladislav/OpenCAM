@@ -729,6 +729,10 @@ def _simulate_5axis_volumetric(
                 cur_rpm = b.spindle_speed
             if b.feed is not None:
                 cur_feed = b.feed
+            if b.motion == MotionType.TOOL_CHANGE:
+                cur_z = z_top + 22.0
+                cur_ax = (0.0, 0.0, 1.0)
+                continue
             if b.motion == MotionType.TILTED_PLANE_ON:
                 in_tilted = True
                 cur_a = cur_a if b.a is None else b.a
@@ -742,6 +746,7 @@ def _simulate_5axis_volumetric(
                 continue
             if b.motion == MotionType.TILTED_PLANE_OFF:
                 in_tilted = False
+                cur_z = z_top + 22.0
                 cur_ax = (0.0, 0.0, 1.0)
                 continue
             if b.motion not in {MotionType.RAPID, MotionType.LINEAR, MotionType.ARC_CW, MotionType.ARC_CCW}:

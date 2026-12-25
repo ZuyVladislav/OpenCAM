@@ -280,6 +280,7 @@ def generate_5axis_surface_toolpath(
             prev_c = c_deg
 
             if first_pt:
+                blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=round(z_safe, 3), live_tool=True))
                 blocks.append(
                     ToolpathBlock(
                         motion=MotionType.RAPID,
@@ -403,6 +404,7 @@ def generate_5axis_swarf_toolpath(
         prev_c = c_deg
 
         if i == 0:
+            blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=round(z_safe, 3), live_tool=True))
             blocks.append(
                 ToolpathBlock(
                     motion=MotionType.RAPID,
