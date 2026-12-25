@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import math
-from typing import Any
+from typing import Any, Optional
 
 import numpy as np
 from pydantic import BaseModel, Field
@@ -13,13 +13,35 @@ from opencam.models.cldata import MotionType, SetupToolpath
 from opencam.models.machines import MachineKind, MachineProfile
 from opencam.models.project import ProjectSpec, SetupSpec, StockKind
 
+from .kinematics import (
+    build_machine_assembly,
+    check_kinematic_bvh_collisions,
+    forward_tool_axis,
+)
+
 try:
     import opencam_sim as _rust_sim
 
     HAS_RUST_SIM = True
+    HAS_RUST_VOXEL = hasattr(_rust_sim, "VoxelIpwStock")
 except Exception:  # pragma: no cover
     _rust_sim = None
     HAS_RUST_SIM = False
+    HAS_RUST_VOXEL = False
+
+
+class DeviationMapSummary(BaseModel):
+    """Gouge / In-Tolerance / Rest Stock deviation analysis across target CAD mesh vertices."""
+
+    tolerance_mm: float = 0.08
+    vertex_count: int = 0
+    in_tolerance_count: int = 0
+    in_tolerance_percent: float = 100.0
+    gouge_count: int = 0
+    rest_count: int = 0
+    max_gouge_mm: float = 0.0
+    max_rest_mm: float = 0.0
+    vertex_colors: list[float] = Field(default_factory=list)
 
 
 class SimulationCollision(BaseModel):
@@ -53,16 +75,21 @@ class SimulationFrame(BaseModel):
     a: float = 0.0
     b: float = 0.0
     c: float = 0.0
+    ax: float = 0.0
+    ay: float = 0.0
+    az: float = 1.0
     feed: float = 0.0
     spindle_rpm: float = 0.0
 
 
 class SimulationResult(BaseModel):
-    """Full simulation output: stock volume removal, collision report, animation frames, and 3D stock mesh."""
+    """Full simulation output: stock volume removal, collision report, animation frames, deviation map & 3D stock mesh."""
 
     setup_id: str
     engine: str
     is_mill_3axis: bool = False
+    is_5axis: bool = False
+    is_volumetric_ipw: bool = False
     initial_volume_mm3: float
     removed_volume_mm3: float
     final_volume_mm3: float
@@ -76,6 +103,8 @@ class SimulationResult(BaseModel):
     frames: list[SimulationFrame] = Field(default_factory=list)
     mesh_vertices: list[float] = Field(default_factory=list)
     mesh_indices: list[int] = Field(default_factory=list)
+    kinematic_assembly: Optional[dict[str, Any]] = None
+    deviation_map: Optional[DeviationMapSummary] = None
 
 
 class _FallbackLatheStock:
@@ -204,6 +233,23 @@ class _FallbackLatheStock:
         return verts, idxs
 
 
+def _transform_part_verts_for_setup(
+    part_verts: list[float],
+    setup: SetupSpec,
+    is_mill: bool,
+) -> list[float]:
+    """Align CAD part mesh vertices into setup-local coordinates matching the 3D viewport."""
+    if is_mill or not part_verts:
+        return part_verts
+    arr = np.asarray(part_verts, dtype=np.float32).reshape(-1, 3).copy()
+    if setup.wcs.flipped:
+        arr[:, 2] -= float(setup.wcs.part_z_length)
+    else:
+        arr[:, 0] = -arr[:, 0]
+        arr[:, 2] = -arr[:, 2]
+    return arr.ravel().tolist()
+
+
 def simulate_setup(
     setup: SetupSpec,
     setup_tp: SetupToolpath,
@@ -212,19 +258,46 @@ def simulate_setup(
     include_mesh: bool = True,
     n_z: int = 240,
     n_theta: int = 72,
+    part_mesh: Optional[tuple[list[float], list[int]]] = None,
+    deviation_tolerance_mm: float = 0.08,
+    use_volumetric_ipw: Optional[bool] = None,
 ) -> SimulationResult:
-    """Execute 3D Dexel material removal & collision detection for an entire CNC setup."""
+    """Execute 3D Dexel or Volumetric SDF/Voxel IPW simulation & BVH collision detection for a CNC setup."""
+    is_5axis = machine.kind == MachineKind.MILL_5AXIS
     is_mill = machine.kind in {MachineKind.MILL_3AXIS, MachineKind.MILL_5AXIS}
+    volumetric = (use_volumetric_ipw if use_volumetric_ipw is not None else is_5axis) and HAS_RUST_VOXEL
 
+    if is_mill and volumetric:
+        return _simulate_5axis_volumetric(
+            setup,
+            setup_tp,
+            project,
+            machine,
+            include_mesh=include_mesh,
+            part_mesh=part_mesh,
+            deviation_tolerance_mm=deviation_tolerance_mm,
+        )
     if is_mill:
-        return _simulate_mill_3axis(setup, setup_tp, project, include_mesh=include_mesh, is_5axis=(machine.kind == MachineKind.MILL_5AXIS))
+        return _simulate_mill_3axis(
+            setup,
+            setup_tp,
+            project,
+            machine,
+            include_mesh=include_mesh,
+            is_5axis=is_5axis,
+            part_mesh=part_mesh,
+            deviation_tolerance_mm=deviation_tolerance_mm,
+        )
     return _simulate_turnmill(
         setup,
         setup_tp,
         project,
+        machine,
         include_mesh=include_mesh,
         n_z=n_z,
         n_theta=n_theta,
+        part_mesh=part_mesh,
+        deviation_tolerance_mm=deviation_tolerance_mm,
     )
 
 
@@ -232,9 +305,12 @@ def _simulate_turnmill(
     setup: SetupSpec,
     setup_tp: SetupToolpath,
     project: ProjectSpec,
+    machine: MachineProfile,
     include_mesh: bool = True,
     n_z: int = 240,
     n_theta: int = 72,
+    part_mesh: Optional[tuple[list[float], list[int]]] = None,
+    deviation_tolerance_mm: float = 0.08,
 ) -> SimulationResult:
     z_max = round(setup.stock.face_allowance, 3)
     z_min = round(-setup.wcs.part_z_length, 3)
@@ -436,13 +512,34 @@ def _simulate_turnmill(
     fin_v = round(float(stock.current_volume_mm3()), 2)
     pct = round(100.0 * max(0.0, init_v - fin_v) / max(init_v, 1.0), 2)
     raw_colls = json.loads(stock.collisions_json())
+    assembly = build_machine_assembly(machine, setup)
+    local_part_mesh: Optional[tuple[list[float], list[int]]] = None
+    if part_mesh and part_mesh[0] and part_mesh[1]:
+        local_part_mesh = (_transform_part_verts_for_setup(part_mesh[0], setup, is_mill=False), part_mesh[1])
+    raw_colls.extend(check_kinematic_bvh_collisions(frames, assembly, part_mesh=local_part_mesh))
     collisions = [SimulationCollision(**c) for c in raw_colls]
     verts, idxs = stock.to_mesh() if include_mesh else ([], [])
+
+    dev_map: Optional[DeviationMapSummary] = None
+    if (
+        include_mesh
+        and local_part_mesh is not None
+        and verts
+        and idxs
+        and HAS_RUST_SIM
+        and hasattr(_rust_sim, "compute_mesh_deviation_json")
+    ):
+        dev_raw = json.loads(
+            _rust_sim.compute_mesh_deviation_json(verts, idxs, local_part_mesh[0], deviation_tolerance_mm)
+        )
+        dev_map = DeviationMapSummary(**dev_raw)
 
     return SimulationResult(
         setup_id=setup.id,
         engine=engine_name,
         is_mill_3axis=False,
+        is_5axis=False,
+        is_volumetric_ipw=False,
         initial_volume_mm3=init_v,
         removed_volume_mm3=rem_v,
         final_volume_mm3=fin_v,
@@ -453,6 +550,8 @@ def _simulate_turnmill(
         frames=frames,
         mesh_vertices=verts,
         mesh_indices=idxs,
+        kinematic_assembly=assembly.model_dump(),
+        deviation_map=dev_map,
     )
 
 
@@ -460,8 +559,11 @@ def _simulate_mill_3axis(
     setup: SetupSpec,
     setup_tp: SetupToolpath,
     project: ProjectSpec,
+    machine: MachineProfile,
     include_mesh: bool = True,
     is_5axis: bool = False,
+    part_mesh: Optional[tuple[list[float], list[int]]] = None,
+    deviation_tolerance_mm: float = 0.08,
 ) -> SimulationResult:
     w = setup.stock.width / 2.0
     d = setup.stock.depth / 2.0
@@ -543,11 +645,13 @@ def _simulate_mill_3axis(
             cur_x, cur_y, cur_z = nx, ny, nz
             cur_a, cur_b, cur_c = na, nb, nc
 
+    assembly = build_machine_assembly(machine, setup)
     if stock is not None:
         init_v = round(float(stock.initial_volume_mm3()), 2)
         rem_v = round(float(stock.removed_volume_mm3()), 2)
         fin_v = round(max(0.0, init_v - rem_v), 2)
         raw_colls = json.loads(stock.collisions_json())
+        raw_colls.extend(check_kinematic_bvh_collisions(frames, assembly, part_mesh=part_mesh))
         collisions = [SimulationCollision(**c) for c in raw_colls]
         verts, idxs = stock.to_mesh() if include_mesh else ([], [])
     else:
@@ -555,11 +659,28 @@ def _simulate_mill_3axis(
         rem_v, fin_v = 0.0, init_v
         collisions, verts, idxs = [], [], []
 
+    dev_map: Optional[DeviationMapSummary] = None
+    if (
+        include_mesh
+        and part_mesh is not None
+        and part_mesh[0]
+        and verts
+        and idxs
+        and HAS_RUST_SIM
+        and hasattr(_rust_sim, "compute_mesh_deviation_json")
+    ):
+        dev_raw = json.loads(
+            _rust_sim.compute_mesh_deviation_json(verts, idxs, part_mesh[0], deviation_tolerance_mm)
+        )
+        dev_map = DeviationMapSummary(**dev_raw)
+
     pct = round(100.0 * rem_v / max(init_v, 1.0), 2)
     return SimulationResult(
         setup_id=setup.id,
         engine=engine_name,
         is_mill_3axis=True,
+        is_5axis=is_5axis,
+        is_volumetric_ipw=False,
         initial_volume_mm3=init_v,
         removed_volume_mm3=rem_v,
         final_volume_mm3=fin_v,
@@ -569,4 +690,146 @@ def _simulate_mill_3axis(
         frames=frames,
         mesh_vertices=verts,
         mesh_indices=idxs,
+        kinematic_assembly=assembly.model_dump(),
+        deviation_map=dev_map,
+    )
+
+
+def _simulate_5axis_volumetric(
+    setup: SetupSpec,
+    setup_tp: SetupToolpath,
+    project: ProjectSpec,
+    machine: MachineProfile,
+    include_mesh: bool = True,
+    part_mesh: Optional[tuple[list[float], list[int]]] = None,
+    deviation_tolerance_mm: float = 0.08,
+) -> SimulationResult:
+    """True 3D Volumetric SDF/Voxel IPW simulation with 5-axis undercut support and BVH collision detection."""
+    w = setup.stock.width / 2.0
+    d = setup.stock.depth / 2.0
+    h = setup.stock.height
+    z_bot = setup.wcs.origin_z
+    z_top = z_bot + h
+
+    ipw = _rust_sim.VoxelIpwStock.new_box(-w, w, -d, d, z_bot, z_top, 56, 56, 40)
+    assembly = build_machine_assembly(machine, setup)
+
+    frames: list[SimulationFrame] = []
+    cur_x, cur_y, cur_z = 0.0, 0.0, z_top + 22.0
+    cur_a, cur_b, cur_c = 0.0, 0.0, 0.0
+    cur_ax = (0.0, 0.0, 1.0)
+    cur_feed, cur_rpm = 0.0, 0.0
+
+    for op_tp in setup_tp.operations:
+        tool = project.get_tool(op_tp.tool_id)
+        is_ball = tool.category.value == "ballmill"
+        in_tilted = False
+        for b_idx, b in enumerate(op_tp.blocks):
+            if b.spindle_speed is not None:
+                cur_rpm = b.spindle_speed
+            if b.feed is not None:
+                cur_feed = b.feed
+            if b.motion == MotionType.TILTED_PLANE_ON:
+                in_tilted = True
+                cur_a = cur_a if b.a is None else b.a
+                cur_b = cur_b if b.b is None else b.b
+                cur_c = cur_c if b.c is None else b.c
+                cur_ax = (
+                    b.tool_axis
+                    if b.tool_axis is not None
+                    else forward_tool_axis(cur_a, cur_b, cur_c, machine.five_axis_kinematics)
+                )
+                continue
+            if b.motion == MotionType.TILTED_PLANE_OFF:
+                in_tilted = False
+                cur_ax = (0.0, 0.0, 1.0)
+                continue
+            if b.motion not in {MotionType.RAPID, MotionType.LINEAR, MotionType.ARC_CW, MotionType.ARC_CCW}:
+                continue
+
+            nx = cur_x if b.x is None else b.x
+            ny = cur_y if b.y is None else b.y
+            nz = cur_z if b.z is None else b.z
+            na = cur_a if b.a is None else b.a
+            nb = cur_b if b.b is None else b.b
+            nc = cur_c if b.c is None else b.c
+            if b.tool_axis is not None:
+                nax = b.tool_axis
+            elif not in_tilted:
+                nax = forward_tool_axis(na, nb, nc, machine.five_axis_kinematics)
+            else:
+                nax = cur_ax
+
+            if not in_tilted:
+                ipw.apply_5axis_sweep(
+                    (cur_x, cur_y, cur_z),
+                    cur_ax,
+                    (nx, ny, nz),
+                    nax,
+                    tool.diameter / 2.0,
+                    assembly.flute_length_mm,
+                    is_ball,
+                    b.motion == MotionType.RAPID,
+                    op_tp.operation_id,
+                    b_idx,
+                )
+
+            frames.append(
+                SimulationFrame(
+                    op_id=op_tp.operation_id,
+                    op_name=op_tp.operation_name,
+                    tool_number=op_tp.tool_number,
+                    live_tool=True,
+                    is_ball=is_ball,
+                    tool_radius=round(tool.diameter / 2.0, 3),
+                    motion=b.motion.value,
+                    x=nx,
+                    y=ny,
+                    z=nz,
+                    a=na,
+                    b=nb,
+                    c=nc,
+                    ax=round(nax[0], 5),
+                    ay=round(nax[1], 5),
+                    az=round(nax[2], 5),
+                    feed=cur_feed,
+                    spindle_rpm=cur_rpm,
+                )
+            )
+            cur_x, cur_y, cur_z = nx, ny, nz
+            cur_a, cur_b, cur_c = na, nb, nc
+            cur_ax = nax
+
+    init_v = round(float(ipw.initial_volume_mm3()), 2)
+    rem_v = round(float(ipw.removed_volume_mm3()), 2)
+    fin_v = round(float(ipw.current_volume_mm3()), 2)
+    pct = round(100.0 * max(0.0, init_v - fin_v) / max(init_v, 1.0), 2)
+
+    raw_colls = json.loads(ipw.collisions_json())
+    raw_colls.extend(check_kinematic_bvh_collisions(frames, assembly, part_mesh=part_mesh))
+    collisions = [SimulationCollision(**c) for c in raw_colls]
+    verts, idxs = ipw.to_mesh() if include_mesh else ([], [])
+
+    dev_map: Optional[DeviationMapSummary] = None
+    if part_mesh is not None and part_mesh[0]:
+        dev_raw = json.loads(ipw.compute_deviation_json(part_mesh[0], deviation_tolerance_mm))
+        dev_map = DeviationMapSummary(**dev_raw)
+
+    return SimulationResult(
+        setup_id=setup.id,
+        engine="Rust opencam-sim (Volumetric 3D SDF/Voxel IPW + BVH)",
+        is_mill_3axis=True,
+        is_5axis=True,
+        is_volumetric_ipw=True,
+        initial_volume_mm3=init_v,
+        removed_volume_mm3=rem_v,
+        final_volume_mm3=fin_v,
+        removal_percent=pct,
+        collision_free=len(collisions) == 0,
+        collisions=collisions,
+        frames=frames,
+        mesh_vertices=verts,
+        mesh_indices=idxs,
+        kinematic_assembly=assembly.model_dump(),
+        deviation_map=dev_map,
     )

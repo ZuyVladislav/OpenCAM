@@ -190,6 +190,17 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+    @app.get("/api/projects/{project_id}/simulation/{setup_id}/deviation")
+    def api_simulation_deviation(
+        project_id: str,
+        setup_id: str,
+        tolerance_mm: float = 0.08,
+    ) -> dict[str, Any]:
+        try:
+            return svc.get_deviation_map(project_id, setup_id, tolerance_mm=tolerance_mm)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
     @app.get("/api/projects/{project_id}/simulation/{setup_id}/step/{frame_idx}")
     def api_simulation_step_mesh(project_id: str, setup_id: str, frame_idx: int) -> dict[str, Any]:
         """Compute progressive material-removal 3D mesh at any exact animation frame (server-side Rust Dexel)."""
