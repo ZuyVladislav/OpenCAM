@@ -43,9 +43,16 @@ export async function refreshGCode() {
     <span class="pill">${v.cycles_detected.join(", ") || "Linear"}</span>
   `;
 
+  // Sync fresh per-operation frame -> G-code line bindings returned by server
+  const frames = state.simPayload?.frames || [];
+  if (Array.isArray(s.frame_gcode_lines) && s.frame_gcode_lines.length === frames.length) {
+    for (let i = 0; i < frames.length; i++) {
+      frames[i].gcode_line = s.frame_gcode_lines[i];
+    }
+  }
+
   // Build reverse index: gcode_line -> earliest frame index
   state.lineToFrame = new Map();
-  const frames = state.simPayload?.frames || [];
   for (let i = 0; i < frames.length; i++) {
     const ln = frames[i].gcode_line;
     if (ln != null && !state.lineToFrame.has(ln)) {

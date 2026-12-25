@@ -8,8 +8,8 @@
   <script type="importmap">
     {
       "imports": {
-        "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
-        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+        "three": "/static/vendor/three/three.module.js",
+        "three/addons/controls/OrbitControls.js": "/static/vendor/three/OrbitControls.js"
       }
     }
   </script>
@@ -124,6 +124,8 @@
         </div>
         <div id="devStats" class="mono dev-stats">--</div>
       </div>
+
+      <div id="toastBar" class="toast-bar" style="display:none"></div>
 
       <div id="faceInspector" class="face-inspector">
         <div class="face-header">
