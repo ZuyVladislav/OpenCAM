@@ -40,12 +40,172 @@ class GCodeVerificationReport(BaseModel):
     issues: list[GCodeIssue] = Field(default_factory=list)
 
 
+def _verify_heidenhain(
+    gcode: str,
+    machine: Optional[MachineProfile] = None,
+) -> GCodeVerificationReport:
+    """Verify Heidenhain TNC 640 / iTNC 530 Klartext syntax, modal balance, and safety."""
+    lines = [ln.strip() for ln in gcode.splitlines() if ln.strip()]
+    issues: list[GCodeIssue] = []
+    cycles: set[str] = set()
+
+    begin_pgm: Optional[str] = None
+    end_pgm: Optional[str] = None
+    tilted_active = False
+    rtcp_active = False
+    hsm_active = False
+    cycl32_open = False
+    tnrc_active = False
+    coolant_on = False
+    has_safe_retract = False
+    has_m30 = False
+    tool_changes = 0
+    arcs_count = 0
+    xs: list[float] = []
+    zs: list[float] = []
+
+    coord_re = re.compile(r"\b([XYZ])([+-]?\d+(?:\.\d*)?|\.\d+)")
+    feed_re = re.compile(r"\bF([+-]?\d+(?:\.\d*)?|\.\d+)")
+
+    for idx, raw in enumerate(lines, start=1):
+        # Strip optional leading block number (e.g. "12 L X+10 Y+0")
+        body = re.sub(r"^\d+\s+", "", raw).strip()
+        if not body or body.startswith(";"):
+            continue
+        code = body.split(";", 1)[0].strip()
+        if not code:
+            continue
+        upper = code.upper()
+
+        if re.search(r"\b(?:NAN|INF)\b", upper):
+            issues.append(GCodeIssue(severity="error", line=idx, code="NAN_VALUE", message="NaN/Inf detected in Klartext block"))
+
+        m_beg = re.match(r"BEGIN\s+PGM\s+(\S+)", upper)
+        if m_beg:
+            begin_pgm = m_beg.group(1)
+            continue
+        m_end = re.match(r"END\s+PGM\s+(\S+)", upper)
+        if m_end:
+            end_pgm = m_end.group(1)
+            continue
+        if upper.startswith("BLK FORM"):
+            continue
+        if upper.startswith("TOOL CALL"):
+            tool_changes += 1
+            continue
+
+        if "PLANE SPATIAL" in upper:
+            tilted_active = True
+            cycles.add("PLANE")
+        elif "PLANE RESET" in upper:
+            tilted_active = False
+
+        if "FUNCTION TCPM" in upper:
+            rtcp_active = True
+            cycles.add("TCPM")
+        elif "FUNCTION RESET TCPM" in upper or re.search(r"\bM129\b", upper):
+            rtcp_active = False
+
+        if re.search(r"\bM120\b", upper):
+            hsm_active = True
+            cycles.add("M120")
+        elif re.search(r"\bM121\b", upper):
+            hsm_active = False
+
+        if "CYCL DEF 32.1" in upper:
+            cycles.add("CYCL32")
+            if re.search(r"\bT\d", upper):
+                cycl32_open = True
+            else:
+                cycl32_open = False
+        elif "CYCL DEF 200" in upper:
+            cycles.add("CYCL200")
+        elif "CYCL DEF 207" in upper:
+            cycles.add("CYCL207")
+
+        if re.search(r"\bM9[12]\b", upper):
+            has_safe_retract = True
+        if re.search(r"\bM30\b|\bM0?2\b", upper):
+            has_m30 = True
+        if re.search(r"\bM0?8\b", upper):
+            coolant_on = True
+        if re.search(r"\bM0?9\b", upper):
+            coolant_on = False
+
+        if re.search(r"\b(?:RL|RR)\b", upper):
+            tnrc_active = True
+        elif re.search(r"\bR0\b", upper):
+            tnrc_active = False
+
+        if re.match(r"^(?:CR|C)\s+", upper):
+            arcs_count += 1
+
+        for fm in feed_re.finditer(upper):
+            fval = float(fm.group(1))
+            if fval <= 0.0:
+                issues.append(GCodeIssue(severity="error", line=idx, code="ZERO_FEED", message="Zero or negative feedrate F"))
+
+        if not re.search(r"\bM9[12]\b", upper):
+            for axis, val_s in coord_re.findall(upper):
+                val = float(val_s)
+                if axis == "X":
+                    xs.append(val)
+                    if machine and (val < machine.axis_limits.x_min - 1.0 or val > machine.axis_limits.x_max + 1.0):
+                        issues.append(GCodeIssue(severity="warning", line=idx, code="X_LIMIT", message=f"X={val} outside axis limits"))
+                elif axis == "Z":
+                    zs.append(val)
+                    if machine and (val < machine.axis_limits.z_min - 1.0 or val > machine.axis_limits.z_max + 1.0):
+                        issues.append(GCodeIssue(severity="warning", line=idx, code="Z_LIMIT", message=f"Z={val} outside axis limits"))
+
+    if begin_pgm is None or end_pgm is None:
+        issues.append(GCodeIssue(severity="error", line=len(lines), code="MISSING_PGM_BOUNDS", message="Heidenhain program must contain BEGIN PGM and END PGM"))
+    elif begin_pgm != end_pgm:
+        issues.append(GCodeIssue(severity="error", line=len(lines), code="MISMATCH_PGM_NAME", message=f"BEGIN PGM '{begin_pgm}' does not match END PGM '{end_pgm}'"))
+    if not has_m30 and end_pgm is None:
+        issues.append(GCodeIssue(severity="error", line=len(lines), code="NO_M30", message="Missing M30/END PGM program end"))
+    if tilted_active:
+        issues.append(GCodeIssue(severity="error", line=len(lines), code="TILTED_PLANE_UNBALANCED", message="PLANE SPATIAL not cancelled with PLANE RESET"))
+    if rtcp_active:
+        issues.append(GCodeIssue(severity="error", line=len(lines), code="RTCP_UNBALANCED", message="FUNCTION TCPM not cancelled with FUNCTION RESET TCPM / M129"))
+    if hsm_active or cycl32_open:
+        issues.append(GCodeIssue(severity="error", line=len(lines), code="HSM_SMOOTHING_UNBALANCED", message="M120 / CYCL DEF 32 not cancelled before END PGM"))
+    if tnrc_active:
+        issues.append(GCodeIssue(severity="error", line=len(lines), code="TNRC_UNBALANCED", message="Cutter compensation RL/RR not cancelled with R0"))
+    if coolant_on:
+        issues.append(GCodeIssue(severity="warning", line=len(lines), code="COOLANT_LEFT_ON", message="Coolant M8 not closed with M9"))
+
+    has_errors = any(i.severity == "error" for i in issues)
+    return GCodeVerificationReport(
+        valid=not has_errors,
+        dialect="heidenhain",
+        line_count=len(lines),
+        tool_changes=tool_changes,
+        cycles_detected=sorted(cycles),
+        x_range=(round(min(xs), 3), round(max(xs), 3)) if xs else (0.0, 0.0),
+        z_range=(round(min(zs), 3), round(max(zs), 3)) if zs else (0.0, 0.0),
+        polar_balanced=True,
+        rtcp_balanced=not rtcp_active,
+        tilted_plane_balanced=not tilted_active,
+        hsm_balanced=not (hsm_active or cycl32_open),
+        tnrc_balanced=not tnrc_active,
+        coolant_balanced=not coolant_on,
+        has_safe_retract=has_safe_retract,
+        has_program_end=has_m30 or (end_pgm is not None),
+        arcs_count=arcs_count,
+        sync_codes=[],
+        issues=issues,
+    )
+
+
 def verify_gcode(
     gcode: str,
     dialect: str = "haas",
     machine: Optional[MachineProfile] = None,
 ) -> GCodeVerificationReport:
     """Verify generated G-code syntax, modal balance, 5-axis RTCP/tilted-plane & multi-channel sync."""
+    if dialect.lower().strip() == "heidenhain":
+        return _verify_heidenhain(gcode, machine=machine)
+
     lines = [ln.strip() for ln in gcode.splitlines() if ln.strip()]
     issues: list[GCodeIssue] = []
     cycles: set[str] = set()
@@ -67,6 +227,7 @@ def verify_gcode(
     is_lathe_dialect = (machine is None) or (machine.diameter_programming)
     diamon_active = False
     plane_g = 18 if is_lathe_dialect else 17
+    modal_motion_g: Optional[int] = None
     drill_cycle_open = False
     in_transmit = False
 
@@ -113,6 +274,13 @@ def verify_gcode(
                 hsm_active = True
                 cycles.add("G05.1")
             elif re.search(r"Q0\b", code):
+                hsm_active = False
+        elif re.search(r"\bG05\s+P([0-9]+)", code):
+            m_g05 = re.search(r"\bG05\s+P([0-9]+)", code)
+            if m_g05 and int(m_g05.group(1)) > 0:
+                hsm_active = True
+                cycles.add("G05")
+            else:
                 hsm_active = False
         if re.search(r"\bG187\b", code):
             if re.search(r"\b[PE]\d", code):
@@ -170,7 +338,9 @@ def verify_gcode(
         if waitm:
             cycles.add("WAITM")
             sync_codes.append(int(waitm.group(1)))
-        if re.search(r'\bT="', code) or re.search(r"\bT\d{2,4}\b", code):
+        if re.search(r'\bT="', code) or re.search(r"\bT\d{2,4}\b", code) or (
+            re.search(r"\bT\d\b", code) and re.search(r"\bM0?6\b", code)
+        ):
             tool_changes += 1
 
         # Skip machine-coordinate retracts (SUPA, G28, G53) for WCS axis checks
@@ -197,6 +367,7 @@ def verify_gcode(
                 )
             )
 
+        arc_g_explicit = False
         for letter, val_str in _WORD_RE.findall(code):
             val = float(val_str)
             if letter == "G":
@@ -206,7 +377,11 @@ def verify_gcode(
                     plane_g = 18
                 elif abs(val - 19.0) < 1e-3:
                     plane_g = 19
-                if abs(val - 2.0) < 1e-3 or abs(val - 3.0) < 1e-3:
+                if abs(val - 0.0) < 1e-3 or abs(val - 1.0) < 1e-3 or val in {32.0, 33.0, 80.0, 81.0, 83.0, 84.0}:
+                    modal_motion_g = int(round(val))
+                elif abs(val - 2.0) < 1e-3 or abs(val - 3.0) < 1e-3:
+                    modal_motion_g = int(round(val))
+                    arc_g_explicit = True
                     arcs_count += 1
                 if abs(val - 41.0) < 1e-3 or abs(val - 42.0) < 1e-3:
                     tnrc_active = True
@@ -273,6 +448,10 @@ def verify_gcode(
                     if val < machine.axis_limits.z_min - 1.0 or val > machine.axis_limits.z_max + 1.0:
                         issues.append(GCodeIssue(severity="warning", line=idx, code="Z_LIMIT", message=f"Z={val} outside axis limits"))
 
+        if not arc_g_explicit and modal_motion_g in {2, 3} and not is_supa:
+            if re.search(r"\b[IJK]\s*=?\s*[+-]?\d|\bR[+-]?\d|\bCR=", code):
+                arcs_count += 1
+
     if not has_m30:
         issues.append(GCodeIssue(severity="error", line=len(lines), code="NO_M30", message="Missing M30/M02 program end"))
     if polar_depth != 0:
@@ -289,7 +468,7 @@ def verify_gcode(
         issues.append(GCodeIssue(severity="error", line=len(lines), code="DRILL_CYCLE_NO_G80", message="Canned drilling/tapping cycle G81/G83/G84 not cancelled with G80"))
     if coolant_on:
         issues.append(GCodeIssue(severity="warning", line=len(lines), code="COOLANT_LEFT_ON", message="Coolant M08 not closed with M09"))
-    if dialect in {"haas", "fanuc"} and (not lines or lines[0] != "%" or lines[-1] != "%"):
+    if dialect in {"haas", "fanuc", "mazak"} and (not lines or lines[0] != "%" or lines[-1] != "%"):
         issues.append(GCodeIssue(severity="error", line=1, code="MISSING_PERCENT", message="Missing % tape delimiters"))
 
     has_errors = any(i.severity == "error" for i in issues)

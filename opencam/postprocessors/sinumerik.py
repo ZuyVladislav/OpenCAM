@@ -66,6 +66,9 @@ class SinumerikPostProcessor(PostProcessor):
                 self._emit_block(ctx, b, is_mill=is_mill, diam_mult=diam_mult, is_first_tool=first_tool)
                 if b.motion == MotionType.TOOL_CHANGE:
                     first_tool = False
+            if ctx.tnrc_active:
+                ctx.lines.append("G40")
+                ctx.tnrc_active = False
             if ctx.polar_active:
                 ctx.lines.append("TRAFOOF")
                 if not is_mill:
@@ -122,6 +125,9 @@ class SinumerikPostProcessor(PostProcessor):
 
         if m == MotionType.TOOL_CHANGE:
             if not is_first_tool:
+                if ctx.tnrc_active:
+                    ctx.lines.append("G40")
+                    ctx.tnrc_active = False
                 if ctx.coolant_on:
                     ctx.lines.append("M9")
                     ctx.coolant_on = False
@@ -129,6 +135,8 @@ class SinumerikPostProcessor(PostProcessor):
                     ctx.lines.append("M5")
                     ctx.lines.append("SETMS(1)")
                     ctx.live_spindle_on = False
+                if not b.live_tool and ctx.c_axis_engaged:
+                    ctx.c_axis_engaged = False
                 if b.live_tool and ctx.spindle_on:
                     ctx.lines.append("M5")
                     ctx.spindle_on = False
@@ -259,6 +267,9 @@ class SinumerikPostProcessor(PostProcessor):
             return
 
         if m == MotionType.POLAR_OFF:
+            if ctx.tnrc_active:
+                ctx.lines.append("G40")
+                ctx.tnrc_active = False
             if ctx.polar_active:
                 ctx.lines.append("TRAFOOF")
                 if not is_mill:
@@ -387,10 +398,13 @@ class SinumerikPostProcessor(PostProcessor):
 
         if b.comp_mode == "left":
             words.append("G41")
+            ctx.tnrc_active = True
         elif b.comp_mode == "right":
             words.append("G42")
+            ctx.tnrc_active = True
         elif b.comp_mode == "off":
             words.append("G40")
+            ctx.tnrc_active = False
 
         # In TRANSMIT mode Sinumerik uses Cartesian X/Y directly
         if ctx.polar_active:
