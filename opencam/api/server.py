@@ -90,6 +90,19 @@ class BatchRequest(BaseModel):
     variants: Optional[list[dict[str, Any]]] = None
 
 
+class LibraryImportRequest(BaseModel):
+    content: str
+    format: str = "auto"
+    merge: bool = True
+    strict: bool = False
+
+
+class PostDefinitionRequest(BaseModel):
+    content: Optional[str] = None
+    format: str = "auto"
+    definition: Optional[dict[str, Any]] = None
+
+
 def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
     svc = OpenCAMService(workspace_dir=workspace_dir)
     mcp_srv = OpenCAMMCPServer(svc)
@@ -167,6 +180,27 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
     def api_lib_upsert_tools_batch(tools: list[ToolSpec]) -> list[dict[str, Any]]:
         return svc.upsert_library_tools_batch(tools)
 
+    @app.post("/api/libraries/tools/import")
+    def api_lib_import_tools(req: LibraryImportRequest) -> dict[str, Any]:
+        try:
+            return svc.import_library_tools(
+                content=req.content,
+                fmt=req.format,
+                merge=req.merge,
+                strict=req.strict,
+            )
+        except (ValueError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.get("/api/libraries/tools/export")
+    def api_lib_export_tools(fmt: str = Query(default="json", alias="format")) -> PlainTextResponse:
+        try:
+            payload = svc.export_library_tools(fmt=fmt)
+            media = "text/csv" if fmt.strip().lower() == "csv" else "application/json"
+            return PlainTextResponse(content=payload, media_type=media)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     @app.delete("/api/libraries/tools/{tool_id}")
     def api_lib_delete_tool(tool_id: str) -> list[dict[str, Any]]:
         return svc.delete_library_tool(tool_id)
@@ -178,6 +212,31 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
     @app.post("/api/libraries/holders")
     def api_lib_upsert_holder(holder: HolderSpec) -> list[dict[str, Any]]:
         return svc.upsert_library_holder(holder)
+
+    @app.post("/api/libraries/holders/batch")
+    def api_lib_upsert_holders_batch(holders: list[HolderSpec]) -> list[dict[str, Any]]:
+        return svc.upsert_library_holders_batch(holders)
+
+    @app.post("/api/libraries/holders/import")
+    def api_lib_import_holders(req: LibraryImportRequest) -> dict[str, Any]:
+        try:
+            return svc.import_library_holders(
+                content=req.content,
+                fmt=req.format,
+                merge=req.merge,
+                strict=req.strict,
+            )
+        except (ValueError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.get("/api/libraries/holders/export")
+    def api_lib_export_holders(fmt: str = Query(default="json", alias="format")) -> PlainTextResponse:
+        try:
+            payload = svc.export_library_holders(fmt=fmt)
+            media = "text/csv" if fmt.strip().lower() == "csv" else "application/json"
+            return PlainTextResponse(content=payload, media_type=media)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @app.delete("/api/libraries/holders/{holder_id}")
     def api_lib_delete_holder(holder_id: str) -> list[dict[str, Any]]:
@@ -196,8 +255,27 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
         return svc.delete_library_machine(machine_key)
 
     @app.get("/api/postprocessors")
-    def api_postprocessors() -> list[dict[str, str]]:
+    def api_postprocessors() -> list[dict[str, Any]]:
         return svc.list_postprocessors()
+
+    @app.get("/api/postprocessors/definitions")
+    def api_postprocessor_definitions() -> list[dict[str, Any]]:
+        return svc.list_post_definitions()
+
+    @app.post("/api/postprocessors/definitions")
+    def api_upsert_postprocessor_definition(req: PostDefinitionRequest) -> dict[str, Any]:
+        try:
+            if req.content is not None:
+                return svc.upsert_post_definition(req.content, fmt=req.format)
+            if req.definition is not None:
+                return svc.upsert_post_definition(req.definition)
+            raise ValueError("Provide either 'content' (YAML/JSON text) or 'definition' object")
+        except (ValueError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.delete("/api/postprocessors/definitions/{key}")
+    def api_delete_postprocessor_definition(key: str) -> list[dict[str, Any]]:
+        return svc.delete_post_definition(key)
 
     @app.get("/api/postprocessors/presets")
     def api_postprocessor_presets() -> dict[str, dict[str, Any]]:

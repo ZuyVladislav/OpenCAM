@@ -183,7 +183,41 @@ html, body {
   padding: 8px 12px; display: flex; flex-direction: column; gap: 8px;
 }
 .sim-controls { display: flex; align-items: center; gap: 8px; }
-.sim-controls input[type="range"] { flex: 1; accent-color: var(--accent); }
+.sim-slider-wrap {
+  position: relative;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  min-width: 120px;
+}
+.sim-slider-wrap input[type="range"] { width: 100%; margin: 0; accent-color: var(--accent); }
+.sim-collision-track {
+  position: relative;
+  height: 7px;
+  margin-bottom: 3px;
+  background: rgba(148, 163, 184, 0.14);
+  border-radius: 4px;
+  overflow: hidden;
+}
+.sim-collision-marker {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  min-width: 4px;
+  border-radius: 2px;
+  cursor: pointer;
+  opacity: 0.9;
+}
+.sim-collision-marker.marker-collision { background: var(--red); }
+.sim-collision-marker.marker-limit { background: var(--amber); }
+.sim-collision-marker:hover { opacity: 1; filter: brightness(1.2); }
+.issue-nav-btn {
+  border-color: #7f1d1d !important;
+  color: #fca5a5 !important;
+  white-space: nowrap;
+}
+.issue-nav-btn:hover { border-color: var(--red) !important; color: #ffffff !important; }
 .sim-controls select {
   background: var(--bg-2); color: var(--text); border: 1px solid var(--border);
   border-radius: 5px; padding: 4px 6px; font-size: 12px;
@@ -202,6 +236,46 @@ html, body {
 }
 .dro-status.error { color: var(--red); border-color: #7f1d1d; }
 .dro-status.stale { color: var(--amber); border-color: #92400e; }
+.dro-limit-err { color: var(--red); font-weight: 700; }
+.dro-limit-warn { color: var(--amber); font-weight: 700; }
+.issue-card {
+  cursor: pointer;
+  border-left: 3px solid var(--red);
+  transition: border-color 0.15s, background 0.15s;
+}
+.issue-card.issue-limit { border-left-color: var(--amber); }
+.issue-card:hover { background: #1e293b; border-color: var(--accent); }
+.issue-card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 3px;
+}
+.axis-bar-row {
+  margin-top: 5px;
+  font-size: 11px;
+}
+.axis-bar-head {
+  display: flex;
+  justify-content: space-between;
+  margin-bottom: 2px;
+}
+.axis-bar-track {
+  position: relative;
+  height: 6px;
+  background: #0a0f14;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  overflow: hidden;
+}
+.axis-bar-fill {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  background: var(--accent);
+}
+.axis-bar-fill.over { background: var(--red); }
 
 .right-tabs {
   display: flex; border-bottom: 1px solid var(--border);

@@ -13,9 +13,9 @@ See [PRODUCTION_MATRIX.md](PRODUCTION_MATRIX.md) for current release verificatio
 | **CAD & AFR** | STEP AP203/AP214 (OpenCASCADE OCP), analytical B-Rep turning profile (`Cylinder`/`Cone`/`Torus`/`Plane` + Hex envelope), 3D face engraving contour extraction, internal micro-chamfer detection, hex cone deduplication, STL/OBJ/PLY (Trimesh), DXF (ezdxf), B-Rep face & edge picking, 20-part parametric STEP corpus | `.stcp` read-only container inspector & migrator | STEP AP242 PMI / GD&T annotations, 3D engraving AFR projected onto curved cylindrical/conical walls, automatic hex phase alignment |
 | **Turning & Mill-Turn** | Facing, OD roughing (`G71` / explicit), OD finishing with analytical `G02`/`G03` fillet arcs and balanced TNRC (`G41`/`G42`/`G40`), ID boring & internal micro-chamfer passes, grooving, parting, threading (`G32`/`G76`), peck drilling & rigid tapping, C-axis polar (`G112`/`G12.1`/`TRANSMIT`), radial drilling, B-Rep & stroke face engraving | Multi-channel 2-turret pinch turning & sub-spindle transfer (`WAITM`/`M200+N`, `COUPON`/`G114.1`) | Time-synchronized dual-turret Gantt interference simulation, automatic multi-setup part flip optimization, live B-axis turn-mill toolpaths |
 | **Milling (2.5D / 3D / 5-Axis)** | Clipper2 2.5D contours/pockets, constant-engagement HSM adaptive clearing, geometric rest machining, OpenCAMLib 3D DropCutter/Waterline, XY arc fitting (`R` & `I/J`), 3+2 indexed positioning (`G68.2`/`G53.1`/`CYCLE800`, `PLANE SPATIAL`) | Simultaneous 5-axis RTCP (`G43.4`/`G234`/`TRAORI`/`FUNCTION TCPM`) & Swarf flank milling | Automatic 3D collision-avoidance tool-axis tilting, geodesic/scallop 3D finishing, adaptive plunge roughing |
-| **Simulation & Verification** | Rust `LatheDexelStock` & `MillDexelStock` (PyO3 + WebAssembly), Setup 1 -> Setup 2 IPW carry-over, volumetric 3D SDF `VoxelIpwStock` (turning, boring, drilling, polar C-axis, hex bar), `TriangleBvh` holder/fixture collision detection, Gouge/In-Tolerance/Rest deviation colormap, static/modal verifier for all 5 dialects | Live dual-turret & 5-axis kinematics preview | Full 3-jaw chuck / tool-holder `HolderSpec` / spindle-head swept-volume collision UI, dynamic turret-to-turret interference |
-| **Postprocessors** | Clean-room **HAAS NGC** (`.nc`), **Fanuc 0i-TF/0i-MF/31i** (`.nc`), **Sinumerik 840D sl / ONE** (`.mpf`), **Heidenhain TNC 640** (`.h`), **Mazak SmoothX / Integrex** (`.eia`), 13 named `PostProcessorConfig` presets, modal arc & TNRC hardening | Multi-channel splitting presets (`CH1`/`CH2`) | Okuma OSP-P300, YAML/JSON declarative postprocessor loader, controller-certified simulator CI parity checks |
-| **Studio UX & Shop Floor** | Modular offline ES + vendored Three.js UI (all 5 postprocessors + Mazak/Heidenhain machine selectors), Kienzle spindle power meter, persistent tool/holder/machine/material libraries, bidirectional G-code <-> 3D sync, single-operation recalculation, printable B&W Setup Sheet (HTML/PDF + JSON), standalone Windows sidecar bundle | macOS/Linux desktop packaging recipes | 5-axis collision inspector UI, tool assembly 3D preview, custom/localized Setup Sheet templates, undo/redo history stack |
+| **Simulation & Verification** | Rust `LatheDexelStock` & `MillDexelStock` (PyO3 + WebAssembly), Setup 1 -> Setup 2 IPW carry-over, volumetric 3D SDF `VoxelIpwStock` (turning, boring, drilling, polar C-axis, hex bar), `TriangleBvh` 3-jaw chuck / per-tool `HolderSpec` / spindle-head collision detection, rotary-axis limit checker, Gouge/In-Tolerance/Rest deviation colormap, static/modal verifier for all 5 dialects | Live dual-turret & 5-axis kinematics preview | Dynamic turret-to-turret interference simulation |
+| **Postprocessors** | Clean-room **HAAS NGC** (`.nc`), **Fanuc 0i-TF/0i-MF/31i** (`.nc`), **Sinumerik 840D sl / ONE** (`.mpf`), **Heidenhain TNC 640** (`.h`), **Mazak SmoothX / Integrex** (`.eia`), 13 named `PostProcessorConfig` presets, declarative YAML/JSON postprocessor definitions (`DeclarativePostDefinition`), modal arc & TNRC hardening | Multi-channel splitting presets (`CH1`/`CH2`) | Okuma OSP-P300, controller-certified simulator CI parity checks |
+| **Studio UX & Shop Floor** | Modular offline ES + vendored Three.js UI (all 5 postprocessors + declarative YAML/JSON upload + Mazak/Heidenhain machine selectors), 5-axis collision & rotary-limit playback slider inspector, Kienzle spindle power meter, persistent tool/holder/machine/material libraries with CSV/JSON/ISO 13399 importers, bidirectional G-code <-> 3D sync, single-operation recalculation, printable B&W Setup Sheet (HTML/PDF + JSON), standalone Windows sidecar bundle | macOS/Linux desktop packaging recipes | Tool assembly 3D preview, custom/localized Setup Sheet templates, undo/redo history stack |
 
 ---
 
@@ -28,16 +28,17 @@ See [PRODUCTION_MATRIX.md](PRODUCTION_MATRIX.md) for current release verificatio
 - [x] **W6 (`#33`)** — Clean-room **Heidenhain TNC 640** (`.h`) and **Mazak SmoothX / Integrex** (`.eia`) postprocessors, 8 new named presets, automatic TNRC `G40` cancel hardening, and upgraded G-code verifier.
 - [x] **W7 (`#28`)** — Single-operation CLData recalculation with cached sibling reuse and offline printable B&W Setup Sheet (HTML/PDF + JSON).
 - [x] **W8 (`#30`)** — Open-source community documentation (`ROADMAP.md`, `ARCHITECTURE.md`, `CONTRIBUTING.md`) and GitHub issue/PR templates.
+- [x] **v1.1 — Collision Precision & Shop-Floor Polish** — 3D 3-jaw chuck / per-tool `HolderSpec` / spindle-head BVH collisions + automatic hex `phase_angle_deg` alignment (`#36`), 5-axis collision & rotary-limit playback inspector UI, declarative YAML/JSON postprocessor definitions, and CSV / JSON / ISO 13399 XML tool & holder library import/export drivers.
 
 ---
 
-## Next / v1.1 - v2.0 Milestones
+## Next / v1.2 - v2.0 Milestones
 
-### v1.1 — Collision Precision & Shop-Floor Polish
-- [ ] Full 3D 3-jaw chuck, per-tool `HolderSpec`, and spindle-head collision checks plus automatic hex `phase_angle_deg` alignment.
-- [ ] 5-axis collision & rotary-limit inspector UI in Studio playback slider.
-- [ ] Configurable postprocessor YAML/JSON machine definitions without modifying Python source.
-- [ ] Tool & holder library import drivers (CSV / JSON / ISO 13399).
+### v1.1 — Collision Precision & Shop-Floor Polish (Completed)
+- [x] Full 3D 3-jaw chuck, per-tool `HolderSpec`, and spindle-head collision checks plus automatic hex `phase_angle_deg` alignment.
+- [x] 5-axis collision & rotary-limit inspector UI in Studio playback slider.
+- [x] Configurable postprocessor YAML/JSON machine definitions without modifying Python source.
+- [x] Tool & holder library import drivers (CSV / JSON / ISO 13399).
 
 ### v1.2 — Postprocessor Ecosystem & Milling Depth
 - [ ] Clean-room **Okuma OSP-P300** postprocessor & verifier rules.

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import TypeVar
+from typing import Any, TypeVar
 
 from pydantic import BaseModel
 
@@ -31,6 +31,7 @@ class UserLibraryStore:
         self._holders_path = self.dir / "holders.json"
         self._machines_path = self.dir / "machines.json"
         self._materials_path = self.dir / "materials.json"
+        self._post_defs_path = self.dir / "post_definitions.json"
 
     def _load_list(self, path: Path, model_cls: type[T], defaults: list[T]) -> list[T]:
         if not path.exists():
@@ -78,6 +79,14 @@ class UserLibraryStore:
         self._save_list(self._holders_path, items)
         return items
 
+    def upsert_holders_batch(self, holders: list[HolderSpec]) -> list[HolderSpec]:
+        by_id = {h.id: h for h in self.list_holders()}
+        for h in holders:
+            by_id[h.id] = h
+        items = list(by_id.values())
+        self._save_list(self._holders_path, items)
+        return items
+
     def delete_holder(self, holder_id: str) -> list[HolderSpec]:
         items = [h for h in self.list_holders() if h.id != holder_id]
         self._save_list(self._holders_path, items)
@@ -111,4 +120,32 @@ class UserLibraryStore:
     def delete_material(self, material_key: str) -> list[MaterialSpec]:
         items = [m for m in self.list_materials() if m.key != material_key]
         self._save_list(self._materials_path, items)
+        return items
+
+    # ---- Declarative Postprocessor Definitions ----
+    def list_post_definitions(self) -> list[Any]:
+        from opencam.postprocessors.declarative import DeclarativePostDefinition
+
+        if not self._post_defs_path.exists():
+            return []
+        raw = json.loads(self._post_defs_path.read_text(encoding="utf-8"))
+        return [DeclarativePostDefinition.model_validate(item) for item in raw]
+
+    def upsert_post_definition(self, defn: Any) -> list[Any]:
+        from opencam.postprocessors.declarative import DeclarativePostDefinition
+
+        validated = (
+            defn
+            if isinstance(defn, DeclarativePostDefinition)
+            else DeclarativePostDefinition.model_validate(defn)
+        )
+        items = [d for d in self.list_post_definitions() if d.key != validated.key]
+        items.append(validated)
+        self._save_list(self._post_defs_path, items)
+        return items
+
+    def delete_post_definition(self, key: str) -> list[Any]:
+        norm = key.strip().lower()
+        items = [d for d in self.list_post_definitions() if d.key != norm]
+        self._save_list(self._post_defs_path, items)
         return items

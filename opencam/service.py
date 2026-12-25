@@ -8,6 +8,7 @@ Shared without duplication by:
 
 from __future__ import annotations
 
+import json
 import math
 import re
 import time
@@ -51,15 +52,24 @@ from opencam.models import (
     ToolSpec,
     UserLibraryStore,
     compute_cutting_conditions,
+    export_holders_csv,
+    export_tools_csv,
     get_machine_profile,
+    import_holders,
+    import_tools,
 )
 from opencam.postprocessors import (
+    DeclarativePostDefinition,
+    DeclarativePostProcessor,
     GCodeVerificationReport,
+    PostProcessor,
     PostProcessorConfig,
+    dump_post_definition_yaml,
     get_post_config_preset,
     get_postprocessor,
     list_post_config_presets,
     list_postprocessors,
+    parse_post_definition_text,
     verify_gcode,
 )
 from opencam.reports import SetupSheetData, build_setup_sheet_data, generate_setup_sheet_html
@@ -247,8 +257,65 @@ class OpenCAMService:
     def upsert_library_holder(self, holder: HolderSpec) -> list[dict[str, Any]]:
         return [h.model_dump() for h in self.libraries.upsert_holder(holder)]
 
+    def upsert_library_holders_batch(self, holders: list[HolderSpec]) -> list[dict[str, Any]]:
+        return [h.model_dump() for h in self.libraries.upsert_holders_batch(holders)]
+
     def delete_library_holder(self, holder_id: str) -> list[dict[str, Any]]:
         return [h.model_dump() for h in self.libraries.delete_holder(holder_id)]
+
+    def import_library_tools(
+        self,
+        content: str,
+        fmt: str = "auto",
+        merge: bool = True,
+        strict: bool = False,
+    ) -> dict[str, Any]:
+        result = import_tools(content, fmt=fmt, strict=strict)  # type: ignore[arg-type]
+        if merge and result.tools:
+            all_tools = self.libraries.upsert_tools_batch(result.tools)
+        else:
+            all_tools = self.libraries.list_tools()
+        return {
+            **result.model_dump(),
+            "library_count": len(all_tools),
+            "library_tools": [t.model_dump() for t in all_tools],
+        }
+
+    def import_library_holders(
+        self,
+        content: str,
+        fmt: str = "auto",
+        merge: bool = True,
+        strict: bool = False,
+    ) -> dict[str, Any]:
+        result = import_holders(content, fmt=fmt, strict=strict)  # type: ignore[arg-type]
+        if merge and result.holders:
+            all_holders = self.libraries.upsert_holders_batch(result.holders)
+        else:
+            all_holders = self.libraries.list_holders()
+        return {
+            **result.model_dump(),
+            "library_count": len(all_holders),
+            "library_holders": [h.model_dump() for h in all_holders],
+        }
+
+    def export_library_tools(self, fmt: str = "json") -> str:
+        norm = fmt.strip().lower()
+        tools = self.libraries.list_tools()
+        if norm == "csv":
+            return export_tools_csv(tools)
+        if norm == "json":
+            return json.dumps([t.model_dump(mode="json") for t in tools], indent=2, ensure_ascii=False)
+        raise ValueError(f"Unsupported export format '{fmt}'. Choose: json, csv")
+
+    def export_library_holders(self, fmt: str = "json") -> str:
+        norm = fmt.strip().lower()
+        holders = self.libraries.list_holders()
+        if norm == "csv":
+            return export_holders_csv(holders)
+        if norm == "json":
+            return json.dumps([h.model_dump(mode="json") for h in holders], indent=2, ensure_ascii=False)
+        raise ValueError(f"Unsupported export format '{fmt}'. Choose: json, csv")
 
     def upsert_library_machine(self, machine: MachineProfile) -> list[dict[str, Any]]:
         return [m.model_dump() for m in self.libraries.upsert_machine(machine)]
@@ -262,8 +329,53 @@ class OpenCAMService:
     def delete_library_material(self, material_key: str) -> list[dict[str, Any]]:
         return [m.model_dump() for m in self.libraries.delete_material(material_key)]
 
-    def list_postprocessors(self) -> list[dict[str, str]]:
-        return list_postprocessors()
+    def _resolve_postprocessor(self, post_key: str) -> tuple[PostProcessor, str]:
+        k = post_key.strip().lower()
+        for defn in self.libraries.list_post_definitions():
+            if defn.key == k:
+                return DeclarativePostProcessor(defn), defn.base_dialect
+        return get_postprocessor(k), k
+
+    def list_postprocessors(self) -> list[dict[str, Any]]:
+        builtins: list[dict[str, Any]] = [
+            {**item, "declarative": False, "base_dialect": item["key"]}
+            for item in list_postprocessors()
+        ]
+        customs: list[dict[str, Any]] = [
+            {
+                "key": d.key,
+                "name": d.name,
+                "extension": d.file_extension or ".nc",
+                "declarative": True,
+                "base_dialect": d.base_dialect,
+            }
+            for d in self.libraries.list_post_definitions()
+        ]
+        return builtins + customs
+
+    def list_post_definitions(self) -> list[dict[str, Any]]:
+        return [d.model_dump() for d in self.libraries.list_post_definitions()]
+
+    def upsert_post_definition(
+        self,
+        definition: DeclarativePostDefinition | dict[str, Any] | str,
+        fmt: str = "auto",
+    ) -> dict[str, Any]:
+        if isinstance(definition, str):
+            parsed = parse_post_definition_text(definition, fmt=fmt)  # type: ignore[arg-type]
+        elif isinstance(definition, DeclarativePostDefinition):
+            parsed = definition
+        else:
+            parsed = DeclarativePostDefinition.model_validate(definition)
+        items = self.libraries.upsert_post_definition(parsed)
+        return {
+            "definition": parsed.model_dump(),
+            "yaml": dump_post_definition_yaml(parsed),
+            "definitions": [d.model_dump() for d in items],
+        }
+
+    def delete_post_definition(self, key: str) -> list[dict[str, Any]]:
+        return [d.model_dump() for d in self.libraries.delete_post_definition(key)]
 
     def list_post_config_presets(self) -> dict[str, dict[str, Any]]:
         return list_post_config_presets()
@@ -930,13 +1042,23 @@ class OpenCAMService:
 
         post_key = postprocessor or sess.project.postprocessor
         machine = self._resolve_machine(sess.project.machine_key)
-        post = get_postprocessor(post_key)
+        post, verify_dialect = self._resolve_postprocessor(post_key)
 
-        cfg = get_post_config_preset(preset) if preset else PostProcessorConfig(**(sess.project.post_config or {}))
-        if post_config:
-            merged = cfg.model_dump()
-            merged.update({k: v for k, v in post_config.items() if v is not None})
-            cfg = PostProcessorConfig(**merged)
+        if isinstance(post, DeclarativePostProcessor):
+            runtime_dict: dict[str, Any] = {}
+            if preset:
+                runtime_dict.update(get_post_config_preset(preset).model_dump())
+            if sess.project.post_config:
+                runtime_dict.update(sess.project.post_config)
+            if post_config:
+                runtime_dict.update({k: v for k, v in post_config.items() if v is not None})
+            cfg = PostProcessorConfig.model_validate(runtime_dict) if runtime_dict else None
+        else:
+            cfg = get_post_config_preset(preset) if preset else PostProcessorConfig(**(sess.project.post_config or {}))
+            if post_config:
+                merged = cfg.model_dump()
+                merged.update({k: v for k, v in post_config.items() if v is not None})
+                cfg = PostProcessorConfig(**merged)
 
         results: list[PostprocessSetupResult] = []
         all_valid = True
@@ -946,14 +1068,14 @@ class OpenCAMService:
             stp = sess.toolpaths[setup.id]
             gcode = post.post_process(stp, machine, wcs_code=setup.wcs.code, config=cfg)
             sess.gcodes[f"{setup.id}:{post_key}"] = gcode
-            rep = verify_gcode(gcode, dialect=post_key, machine=machine)
+            rep = verify_gcode(gcode, dialect=verify_dialect, machine=machine)
             if not rep.valid:
                 all_valid = False
 
             frame_lines: list[Optional[int]] = []
             if setup.id in sess.simulations:
                 frame_lines = bind_frames_to_gcode_lines(
-                    sess.simulations[setup.id].frames, gcode, dialect=post_key
+                    sess.simulations[setup.id].frames, gcode, dialect=verify_dialect
                 )
 
             out_file: Optional[str] = None
@@ -1135,8 +1257,12 @@ class OpenCAMService:
 
         machine = self._resolve_machine(sess.project.machine_key)
         post_key = sess.project.postprocessor
-        post = get_postprocessor(post_key)
-        cfg = PostProcessorConfig(**(sess.project.post_config or {}))
+        post, verify_dialect = self._resolve_postprocessor(post_key)
+        cfg = (
+            PostProcessorConfig.model_validate(sess.project.post_config)
+            if sess.project.post_config
+            else (None if isinstance(post, DeclarativePostProcessor) else PostProcessorConfig())
+        )
 
         gcode_reports: dict[str, GCodeVerificationReport] = {}
         for s in sess.project.setups:
@@ -1150,7 +1276,7 @@ class OpenCAMService:
             if gcode is None:
                 gcode = post.post_process(stp, machine, wcs_code=s.wcs.code, config=cfg)
                 sess.gcodes[cache_key] = gcode
-            gcode_reports[s.id] = verify_gcode(gcode, dialect=post_key, machine=machine)
+            gcode_reports[s.id] = verify_gcode(gcode, dialect=verify_dialect, machine=machine)
 
         mat_map = {m.key.lower(): m for m in self.libraries.list_materials()}
         holder_map = {h.id: h for h in self.libraries.list_holders()}

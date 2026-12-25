@@ -8,6 +8,13 @@ from .base import (
     list_post_config_presets,
     list_postprocessors,
 )
+from .declarative import (
+    DeclarativePostDefinition,
+    DeclarativePostProcessor,
+    dump_post_definition_yaml,
+    load_post_definition_file,
+    parse_post_definition_text,
+)
 from .fanuc import FanucPostProcessor
 from .haas import HaasPostProcessor
 from .heidenhain import HeidenhainPostProcessor
@@ -16,6 +23,8 @@ from .sinumerik import SinumerikPostProcessor
 from .verifier import GCodeIssue, GCodeVerificationReport, verify_gcode
 
 __all__ = [
+    "DeclarativePostDefinition",
+    "DeclarativePostProcessor",
     "FanucPostProcessor",
     "GCodeIssue",
     "GCodeVerificationReport",
@@ -27,9 +36,12 @@ __all__ = [
     "PostProcessor",
     "PostProcessorConfig",
     "SinumerikPostProcessor",
+    "dump_post_definition_yaml",
     "get_post_config_preset",
     "get_postprocessor",
     "list_post_config_presets",
     "list_postprocessors",
+    "load_post_definition_file",
+    "parse_post_definition_text",
     "verify_gcode",
 ]

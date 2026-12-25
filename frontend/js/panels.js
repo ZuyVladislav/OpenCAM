@@ -12,6 +12,7 @@ import { apiJson, state } from "./state.js";
 let onSelectSetupFn = null;
 let onSaveProjectFn = null;
 let onRecalcOperationFn = null;
+let onJumpToCollisionFn = null;
 
 function escAttr(str) {
   return String(str ?? "")
@@ -21,10 +22,11 @@ function escAttr(str) {
     .replace(/"/g, "&quot;");
 }
 
-export function initPanels({ onSelectSetup, onSaveProject, onRecalcOperation }) {
+export function initPanels({ onSelectSetup, onSaveProject, onRecalcOperation, onJumpToCollision }) {
   onSelectSetupFn = onSelectSetup;
   onSaveProjectFn = onSaveProject;
   onRecalcOperationFn = onRecalcOperation;
+  onJumpToCollisionFn = onJumpToCollision || null;
 }
 
 export function renderAFR() {
@@ -242,6 +244,25 @@ export function renderSetupConfigPanel() {
       window.dispatchEvent(new CustomEvent("opencam:error", { detail: err?.message || String(err) }));
     }
   });
+
+  document.getElementById("toolCatalogUpload")?.addEventListener("change", async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const content = await file.text();
+      const res = await apiJson("/api/libraries/tools/import", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content, format: "auto", merge: true, strict: false }),
+      });
+      const msg = `Imported ${res.imported_count} tool(s) (${res.detected_format})${res.skipped_count ? `, skipped ${res.skipped_count}` : ""}`;
+      window.dispatchEvent(new CustomEvent("opencam:toast", { detail: msg }));
+    } catch (err) {
+      window.dispatchEvent(new CustomEvent("opencam:error", { detail: err?.message || String(err) }));
+    } finally {
+      e.target.value = "";
+    }
+  });
 }
 
 export async function renderOperationEditor() {
@@ -381,9 +402,13 @@ export function renderToolTable() {
       </div>`
       )
       .join("")}
-    <div style="display:flex;gap:6px;margin-top:6px">
+    <div style="display:flex;gap:6px;margin-top:6px;flex-wrap:wrap">
       <button id="btnApplyTools" class="btn btn-accent" style="flex:1">Apply &amp; Recalc</button>
       <button id="btnSaveUserLib" class="btn btn-ghost" title="Persist tools to User Library">Save to Library</button>
+      <label class="btn btn-ghost file-btn" title="Import CSV, JSON, or ISO 13399 XML tool catalog">
+        Import Catalog
+        <input id="toolCatalogUpload" type="file" accept=".csv,.json,.xml" hidden />
+      </label>
     </div>
   `;
 
@@ -421,6 +446,25 @@ export function renderToolTable() {
       window.dispatchEvent(new CustomEvent("opencam:error", { detail: err?.message || String(err) }));
     }
   });
+
+  document.getElementById("toolCatalogUpload")?.addEventListener("change", async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const content = await file.text();
+      const res = await apiJson("/api/libraries/tools/import", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content, format: "auto", merge: true, strict: false }),
+      });
+      const msg = `Imported ${res.imported_count} tool(s) (${res.detected_format})${res.skipped_count ? `, skipped ${res.skipped_count}` : ""}`;
+      window.dispatchEvent(new CustomEvent("opencam:toast", { detail: msg }));
+    } catch (err) {
+      window.dispatchEvent(new CustomEvent("opencam:error", { detail: err?.message || String(err) }));
+    } finally {
+      e.target.value = "";
+    }
+  });
 }
 
 function syncToolInputs(box) {
@@ -433,19 +477,93 @@ function syncToolInputs(box) {
   });
 }
 
+function _renderRotaryAxisBar(label, minVal, maxVal, limMin, limMax) {
+  const span = Math.max(limMax - limMin, 1e-3);
+  const exceeded = minVal < limMin - 1e-3 || maxVal > limMax + 1e-3;
+  const leftPct = Math.max(0, Math.min(100, ((minVal - limMin) / span) * 100));
+  const rightPct = Math.max(leftPct + 1.5, Math.min(100, ((maxVal - limMin) / span) * 100));
+  const cls = exceeded ? "err-tag" : "ok-tag";
+  return `
+    <div class="axis-bar-row mono">
+      <div class="axis-bar-head">
+        <span><strong>${label}</strong> [${minVal.toFixed(1)}° .. ${maxVal.toFixed(1)}°]</span>
+        <span class="${cls}">Limit [${limMin}°, ${limMax}°]</span>
+      </div>
+      <div class="axis-bar-track">
+        <div class="axis-bar-fill ${exceeded ? "over" : ""}" style="left:${leftPct}%;width:${Math.min(100 - leftPct, rightPct - leftPct)}%"></div>
+      </div>
+    </div>
+  `;
+}
+
 export function renderSimReport() {
   const sim = state.simPayload;
   if (!sim) return;
   const dro = document.getElementById("droCollision");
-  dro.textContent = sim.collision_free ? "COLLISION-FREE" : `${sim.collisions.length} COLLISIONS`;
+  dro.textContent = sim.collision_free ? "COLLISION-FREE" : `${sim.collisions.length} ISSUES`;
   dro.classList.remove("stale");
   dro.classList.toggle("error", !sim.collision_free);
 
+  const frames = sim.frames || [];
+  let rotaryHtml = "";
+  if (frames.length) {
+    let aMin = Infinity, aMax = -Infinity, bMin = Infinity, bMax = -Infinity, cMin = Infinity, cMax = -Infinity;
+    for (const f of frames) {
+      const a = Number(f.a || 0);
+      const b = Number(f.b || 0);
+      const c = Number(f.c || 0);
+      if (a < aMin) aMin = a;
+      if (a > aMax) aMax = a;
+      if (b < bMin) bMin = b;
+      if (b > bMax) bMax = b;
+      if (c < cMin) cMin = c;
+      if (c > cMax) cMax = c;
+    }
+    const hasRotaryMotion =
+      sim.is_5axis ||
+      Math.abs(aMin) > 1e-3 || Math.abs(aMax) > 1e-3 ||
+      Math.abs(bMin) > 1e-3 || Math.abs(bMax) > 1e-3 ||
+      Math.abs(cMin) > 1e-3 || Math.abs(cMax) > 1e-3;
+    const lim = sim.axis_limits;
+    if (hasRotaryMotion && lim) {
+      rotaryHtml = `
+        <div class="stat-card">
+          <div><strong>Rotary Envelope &amp; Axis Limits (${sim.is_5axis ? "5-Axis" : "C-Axis"}):</strong></div>
+          ${_renderRotaryAxisBar("A", aMin, aMax, lim.a_min, lim.a_max)}
+          ${_renderRotaryAxisBar("B", bMin, bMax, lim.b_min, lim.b_max)}
+          <div class="axis-bar-row mono">
+            <div class="axis-bar-head">
+              <span><strong>C</strong> [${cMin.toFixed(1)}° .. ${cMax.toFixed(1)}°]</span>
+              <span class="ok-tag">${lim.c_continuous ? "Continuous 360°" : "Indexed [-360°, 360°]"}</span>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+  }
+
   const collHtml = sim.collisions.length
     ? sim.collisions
-        .map((c) => `<div class="stat-card"><span class="err-tag">${c.code}</span> (${c.operation_id}): ${c.message}</div>`)
+        .map((c, idx) => {
+          const isLimit = c.code === "ROTARY_LIMIT_EXCEEDED";
+          const fStart = Number(c.frame_index ?? c.block_index ?? 0);
+          const fEnd = Number(c.frame_end_index ?? fStart);
+          const rangeLabel = fEnd > fStart ? `Frames ${fStart + 1}-${fEnd + 1}` : `Frame ${fStart + 1}`;
+          return `
+            <div class="stat-card issue-card ${isLimit ? "issue-limit" : ""}" data-issue-idx="${idx}" title="Click to jump 3D viewport to this issue">
+              <div class="issue-card-head">
+                <span class="${isLimit ? "warn-tag" : "err-tag"}">${escAttr(c.code)}</span>
+                <span class="pill mono">${rangeLabel}</span>
+              </div>
+              <div>(${escAttr(c.operation_id)}) ${escAttr(c.message)}</div>
+              <div class="mono" style="font-size:10.5px;color:#94a3b8;margin-top:3px">
+                XYZ (${Number(c.x || 0).toFixed(2)}, ${Number(c.y || 0).toFixed(2)}, ${Number(c.z || 0).toFixed(2)}) — click to inspect 3D
+              </div>
+            </div>
+          `;
+        })
         .join("")
-    : `<div class="stat-card"><span class="ok-tag">PASS — 0 collisions detected</span> (Dexel/Voxel IPW &amp; Rust BVH Fixture/Holder clearance verified)</div>`;
+    : `<div class="stat-card"><span class="ok-tag">PASS — 0 collisions detected</span> (Dexel/Voxel IPW, Rotary Limits &amp; Rust BVH Fixture/Holder clearance verified)</div>`;
 
   const dev = sim.deviation_map;
   const devHtml = dev
@@ -457,15 +575,25 @@ export function renderSimReport() {
       </div>`
     : "";
 
-  document.getElementById("simReportBox").innerHTML = `
+  const box = document.getElementById("simReportBox");
+  box.innerHTML = `
     <div class="stat-card">
       <div><strong>Engine:</strong> ${sim.engine}</div>
       <div><strong>Initial Stock:</strong> ${(sim.initial_volume_mm3 / 1000).toFixed(2)} cm³</div>
       <div><strong>Material Removed:</strong> ${(sim.removed_volume_mm3 / 1000).toFixed(2)} cm³ (${sim.removal_percent}%)</div>
       <div><strong>Final Part Volume:</strong> ${(sim.final_volume_mm3 / 1000).toFixed(2)} cm³</div>
-      <div><strong>Simulation Frames:</strong> ${sim.frames.length}</div>
+      <div><strong>Simulation Frames:</strong> ${frames.length}</div>
     </div>
+    ${rotaryHtml}
     ${devHtml}
     ${collHtml}
   `;
+
+  box.querySelectorAll(".issue-card").forEach((card) => {
+    card.addEventListener("click", () => {
+      const idx = Number(card.dataset.issueIdx);
+      const issue = sim.collisions[idx];
+      if (issue && onJumpToCollisionFn) onJumpToCollisionFn(issue, idx);
+    });
+  });
 }

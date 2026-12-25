@@ -18,6 +18,7 @@ from opencam.models.tools import default_holder_library
 from .kinematics import (
     build_machine_assembly,
     check_kinematic_bvh_collisions,
+    check_rotary_and_axis_limits,
     forward_tool_axis,
 )
 
@@ -51,6 +52,8 @@ class SimulationCollision(BaseModel):
     code: str
     operation_id: str
     block_index: int
+    frame_index: Optional[int] = None
+    frame_end_index: Optional[int] = None
     x: float
     y: float
     z: float
@@ -109,6 +112,7 @@ class SimulationResult(BaseModel):
     mesh_vertices: list[float] = Field(default_factory=list)
     mesh_indices: list[int] = Field(default_factory=list)
     kinematic_assembly: Optional[dict[str, Any]] = None
+    axis_limits: Optional[dict[str, Any]] = None
     deviation_map: Optional[DeviationMapSummary] = None
     carried_ipw: Optional[Any] = Field(default=None, exclude=True)
     ipw_carried_over: bool = False
@@ -347,6 +351,52 @@ def _transform_part_verts_for_setup(
         arr[:, 0] = -arr[:, 0]
         arr[:, 2] = -arr[:, 2]
     return arr.ravel().tolist()
+
+
+def _attach_collision_frame_indices(
+    raw_colls: list[dict[str, Any]],
+    frames: list[SimulationFrame],
+) -> list[dict[str, Any]]:
+    """Ensure every collision dict carries valid frame_index / frame_end_index for UI slider inspection."""
+    if not raw_colls or not frames:
+        return raw_colls
+
+    op_frames: dict[str, list[int]] = {}
+    for idx, f in enumerate(frames):
+        op_frames.setdefault(f.op_id, []).append(idx)
+
+    enriched: list[dict[str, Any]] = []
+    max_idx = len(frames) - 1
+    for item in raw_colls:
+        c = dict(item)
+        fi = c.get("frame_index")
+        if fi is None:
+            candidates = op_frames.get(str(c.get("operation_id", "")), [])
+            if candidates:
+                cx = float(c.get("x", 0.0))
+                cy = float(c.get("y", 0.0))
+                cz = float(c.get("z", 0.0))
+                best_idx = min(
+                    candidates,
+                    key=lambda i: (
+                        (frames[i].x - cx) ** 2
+                        + (frames[i].y - cy) ** 2
+                        + (frames[i].z - cz) ** 2
+                    ),
+                )
+                fi = best_idx
+            else:
+                b_idx = int(c.get("block_index", 0) or 0)
+                fi = max(0, min(max_idx, b_idx))
+        else:
+            fi = max(0, min(max_idx, int(fi)))
+
+        fe = c.get("frame_end_index")
+        fe = fi if fe is None else max(fi, min(max_idx, int(fe)))
+        c["frame_index"] = fi
+        c["frame_end_index"] = fe
+        enriched.append(c)
+    return enriched
 
 
 def simulate_setup(
@@ -676,7 +726,8 @@ def _simulate_turnmill(
             tool_holders=_resolve_op_holders(setup_tp, project),
         )
     )
-    collisions = [SimulationCollision(**c) for c in raw_colls]
+    raw_colls.extend(check_rotary_and_axis_limits(frames, machine))
+    collisions = [SimulationCollision(**c) for c in _attach_collision_frame_indices(raw_colls, frames)]
     verts, idxs = stock.to_mesh() if include_mesh else ([], [])
 
     dev_map: Optional[DeviationMapSummary] = None
@@ -716,6 +767,7 @@ def _simulate_turnmill(
         mesh_vertices=verts,
         mesh_indices=idxs,
         kinematic_assembly=assembly.model_dump(),
+        axis_limits=machine.axis_limits.model_dump(),
         deviation_map=dev_map,
         carried_ipw=carried_handle,
         ipw_carried_over=carried_over,
@@ -826,12 +878,15 @@ def _simulate_mill_3axis(
                 tool_holders=_resolve_op_holders(setup_tp, project),
             )
         )
-        collisions = [SimulationCollision(**c) for c in raw_colls]
+        raw_colls.extend(check_rotary_and_axis_limits(frames, machine))
+        collisions = [SimulationCollision(**c) for c in _attach_collision_frame_indices(raw_colls, frames)]
         verts, idxs = stock.to_mesh() if include_mesh else ([], [])
     else:
         init_v = round(setup.stock.width * setup.stock.depth * setup.stock.height, 2)
         rem_v, fin_v = 0.0, init_v
-        collisions, verts, idxs = [], [], []
+        raw_colls = check_rotary_and_axis_limits(frames, machine)
+        collisions = [SimulationCollision(**c) for c in _attach_collision_frame_indices(raw_colls, frames)]
+        verts, idxs = [], []
 
     dev_map: Optional[DeviationMapSummary] = None
     if (
@@ -865,6 +920,7 @@ def _simulate_mill_3axis(
         mesh_vertices=verts,
         mesh_indices=idxs,
         kinematic_assembly=assembly.model_dump(),
+        axis_limits=machine.axis_limits.model_dump(),
         deviation_map=dev_map,
     )
 
@@ -1000,7 +1056,8 @@ def _simulate_5axis_volumetric(
             tool_holders=_resolve_op_holders(setup_tp, project),
         )
     )
-    collisions = [SimulationCollision(**c) for c in raw_colls]
+    raw_colls.extend(check_rotary_and_axis_limits(frames, machine))
+    collisions = [SimulationCollision(**c) for c in _attach_collision_frame_indices(raw_colls, frames)]
     verts, idxs = ipw.to_mesh() if include_mesh else ([], [])
 
     dev_map: Optional[DeviationMapSummary] = None
@@ -1024,6 +1081,7 @@ def _simulate_5axis_volumetric(
         mesh_vertices=verts,
         mesh_indices=idxs,
         kinematic_assembly=assembly.model_dump(),
+        axis_limits=machine.axis_limits.model_dump(),
         deviation_map=dev_map,
         carried_ipw=ipw.clone_stock() if hasattr(ipw, "clone_stock") else None,
         ipw_carried_over=carried_over,

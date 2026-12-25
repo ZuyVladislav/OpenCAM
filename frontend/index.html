@@ -151,7 +151,12 @@
             <option value="12">12x</option>
             <option value="30">30x</option>
           </select>
-          <input id="simSlider" type="range" min="0" max="100" value="0" />
+          <div class="sim-slider-wrap">
+            <div id="simCollisionTrack" class="sim-collision-track" title="Collision & rotary-limit frame markers"></div>
+            <input id="simSlider" type="range" min="0" max="100" value="0" />
+          </div>
+          <button id="btnPrevIssue" class="mini-btn issue-nav-btn" style="display:none" title="Jump to previous collision or axis limit">&#9664; Issue</button>
+          <button id="btnNextIssue" class="mini-btn issue-nav-btn" style="display:none" title="Jump to next collision or axis limit">Issue &#9654;</button>
           <span id="simStepLabel" class="mono">0 / 0</span>
         </div>
         <div class="dro-grid mono">
@@ -191,6 +196,10 @@
           </select>
           <label class="chk"><input type="checkbox" id="cfgLineNums" /> N10</label>
           <label class="chk"><input type="checkbox" id="cfgHsmSmooth" checked /> HSM</label>
+          <label class="mini-btn file-btn" title="Load declarative YAML or JSON postprocessor definition">
+            + Post YAML/JSON
+            <input id="postDefUpload" type="file" accept=".yaml,.yml,.json" hidden />
+          </label>
         </div>
         <div class="gcode-meta" id="gcodeMeta"></div>
         <div id="gcodeView" class="gcode-view mono"></div>
