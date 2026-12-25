@@ -164,6 +164,23 @@ POST_CONFIG_PRESETS: dict[str, PostProcessorConfig] = {
         hsm_mode="finish",
         emit_optional_stop_m01=True,
     ),
+    "okuma_osp_p300l": PostProcessorConfig(
+        arc_format="R",
+        retract_mode="G53",
+        use_line_numbers=False,
+        hsm_smoothing_enabled=False,
+        emit_optional_stop_m01=True,
+    ),
+    "okuma_osp_p300m_5axis": PostProcessorConfig(
+        arc_format="IJ",
+        retract_mode="G53",
+        use_line_numbers=True,
+        line_number_start=10,
+        line_number_step=10,
+        hsm_smoothing_enabled=True,
+        hsm_tolerance_mm=0.008,
+        hsm_mode="finish",
+    ),
 }
 
 
@@ -247,6 +264,11 @@ class PostProcessor(ABC):
     key: str = "base"
     display_name: str = "Base Postprocessor"
     file_extension: str = ".nc"
+
+    @classmethod
+    def default_config(cls) -> PostProcessorConfig:
+        """Default controller formatting configuration for this built-in postprocessor."""
+        return PostProcessorConfig()
 
     @abstractmethod
     def post_process(

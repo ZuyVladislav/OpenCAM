@@ -22,8 +22,8 @@ from .base import (
     sanitize_comment,
 )
 
-BaseDialect = Literal["haas", "fanuc", "sinumerik", "heidenhain", "mazak"]
-_RESERVED_KEYS = {"haas", "fanuc", "sinumerik", "heidenhain", "mazak"}
+BaseDialect = Literal["haas", "fanuc", "sinumerik", "heidenhain", "mazak", "okuma"]
+_RESERVED_KEYS = {"haas", "fanuc", "sinumerik", "heidenhain", "mazak", "okuma"}
 _KEY_RE = re.compile(r"^[a-z][a-z0-9_-]{1,63}$")
 _DEFAULT_EXT_BY_DIALECT: dict[str, str] = {
     "haas": ".nc",
@@ -31,6 +31,7 @@ _DEFAULT_EXT_BY_DIALECT: dict[str, str] = {
     "sinumerik": ".mpf",
     "heidenhain": ".h",
     "mazak": ".eia",
+    "okuma": ".min",
 }
 
 

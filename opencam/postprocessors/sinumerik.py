@@ -39,6 +39,15 @@ class SinumerikPostProcessor(PostProcessor):
     display_name = "Siemens Sinumerik 840D sl (Turn-Mill, 5-Axis & Multi-Channel)"
     file_extension = ".mpf"
 
+    @classmethod
+    def default_config(cls) -> PostProcessorConfig:
+        return PostProcessorConfig(
+            arc_format="R",
+            retract_mode="SUPA",
+            use_line_numbers=False,
+            hsm_smoothing_enabled=True,
+        )
+
     def post_process(
         self,
         setup_tp: SetupToolpath,

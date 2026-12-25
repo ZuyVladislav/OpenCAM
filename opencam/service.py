@@ -338,7 +338,12 @@ class OpenCAMService:
 
     def list_postprocessors(self) -> list[dict[str, Any]]:
         builtins: list[dict[str, Any]] = [
-            {**item, "declarative": False, "base_dialect": item["key"]}
+            {
+                **item,
+                "declarative": False,
+                "base_dialect": item["key"],
+                "effective_config": get_postprocessor(item["key"]).default_config().model_dump(),
+            }
             for item in list_postprocessors()
         ]
         customs: list[dict[str, Any]] = [
@@ -755,6 +760,29 @@ class OpenCAMService:
                 "use_polar": machine.supports_polar_interpolation,
             }
             op_name = f"{op_num:02d} Face#{face_id} C-Axis Engrave"
+        elif kind == OperationKind.MILL_CURVED_ENGRAVE:
+            tool_id = _pick_tool(("engraver", "ballmill", "endmill"))
+            stype = "cone" if face.surface_type == "cone" else "cylinder"
+            params = {
+                "text": "OC-2026",
+                "surface_type": stype,
+                "radius_start": rad,
+                "radius_end": round(rad * 0.85, 3) if stype == "cone" else rad,
+                "z_start": z_lo,
+                "z_end": z_hi,
+                "depth": 0.25,
+                "mode": "5axis_normal" if machine.kind == MachineKind.MILL_5AXIS else "c_axis_wrap",
+            }
+            op_name = f"{op_num:02d} Face#{face_id} Curved {stype.title()} Engrave"
+        elif kind == OperationKind.MILL_3D_CONSTANT_SCALLOP:
+            tool_id = _pick_tool(("ballmill", "endmill"))
+            params = {
+                "scallop_height_mm": 0.05,
+                "pattern": "geodesic_offset",
+                "sampling": 0.8,
+                "z_safe": round(z_hi + 12.0, 3),
+            }
+            op_name = f"{op_num:02d} Face#{face_id} 3D Constant-Scallop"
         else:
             tool_id = _pick_tool(("ballmill", "endmill"))
             params = {"stepover": 4.0, "sampling": 1.0, "z_safe": round(z_hi + 12.0, 3)}

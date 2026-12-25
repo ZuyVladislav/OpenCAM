@@ -16,8 +16,11 @@ from opencam.models.cldata import (
     SpindleMode,
     ToolpathBlock,
 )
+from opencam.models.machines import MachineKind, MachineProfile
 from opencam.models.project import OperationSpec, SetupSpec
 from opencam.models.tools import CuttingConditions, ToolSpec, compute_cutting_conditions
+
+from .five_axis import _unwrap_angle, solve_5axis_ik
 
 try:
     from opencamlib import ocl
@@ -362,9 +365,19 @@ def generate_engraving_toolpath(
     setup: SetupSpec,
     tool: ToolSpec,
     same_tool_as_prev: bool = False,
+    machine: Optional[MachineProfile] = None,
 ) -> OperationToolpath:
-    """Single-stroke text or DXF engraving on a face (supports Mill-Turn G112 C-axis or 3-axis XYZ)."""
+    """Single-stroke text or DXF engraving on a planar, cylindrical, or conical face."""
     params = op.params
+    surf_type = str(params.get("surface_type", "plane")).strip().lower()
+    if surf_type in {"cylinder", "cone"}:
+        return generate_curved_engraving_toolpath(
+            op,
+            setup,
+            tool,
+            machine=machine,
+            same_tool_as_prev=same_tool_as_prev,
+        )
     polylines: list[list[tuple[float, float]]] = params.get("polylines", [])
     if not polylines:
         text = str(params.get("text", "OC-2026"))
@@ -798,6 +811,836 @@ def generate_3d_waterline_toolpath(
                 )
             blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=round(z_safe, 3), live_tool=True))
             first = False
+
+    tp = OperationToolpath(
+        operation_id=op.id,
+        operation_name=op.name,
+        operation_kind=op.kind.value,
+        tool_id=tool.id,
+        tool_number=tool.number,
+        tool_offset=tool.offset,
+        tool_comment=tool.comment or tool.name,
+        live_tool=True,
+        blocks=blocks,
+    )
+    tp.recompute_metrics()
+    return tp
+
+
+# ---------------------------------------------------------------------------
+# Curved Cylindrical / Conical 3D Engraving (4-axis C-wrap & 5-axis RTCP)
+# ---------------------------------------------------------------------------
+
+
+def _subdivide_polyline_2d(
+    pts: list[tuple[float, float]],
+    max_seg_mm: float = 0.4,
+) -> list[tuple[float, float]]:
+    """Subdivide 2D stroke segments so curved cylindrical/conical projection stays accurate."""
+    if len(pts) < 2:
+        return list(pts)
+    step = max(float(max_seg_mm), 0.05)
+    out: list[tuple[float, float]] = [(float(pts[0][0]), float(pts[0][1]))]
+    for i in range(len(pts) - 1):
+        x0, y0 = float(pts[i][0]), float(pts[i][1])
+        x1, y1 = float(pts[i + 1][0]), float(pts[i + 1][1])
+        dist = math.hypot(x1 - x0, y1 - y0)
+        n = max(1, int(math.ceil(dist / step)))
+        for k in range(1, n + 1):
+            t = k / n
+            out.append((x0 + t * (x1 - x0), y0 + t * (y1 - y0)))
+    return out
+
+
+def project_polylines_to_curved_surface(
+    polylines: list[list[tuple[float, float]]],
+    surface_type: str = "cylinder",
+    radius_start: float = 20.0,
+    radius_end: Optional[float] = None,
+    z_start: float = -30.0,
+    z_end: float = -5.0,
+    z_center: Optional[float] = None,
+    start_angle_deg: float = 0.0,
+    depth: float = 0.25,
+    max_chord_mm: float = 0.4,
+) -> list[list[dict[str, float]]]:
+    """Project 2D single-stroke (u_arc_mm, v_axial_mm) polylines onto a cylinder or cone.
+
+    For a cylinder: R(z) = radius_start, outward normal = (cos(theta), sin(theta), 0).
+    For a cone: R(z) linearly interpolates from radius_start at z_start to radius_end at z_end,
+    slope k = dR/dz, outward unit normal = (cos(theta), sin(theta), -k) / sqrt(1 + k^2).
+    """
+    stype = surface_type.strip().lower()
+    if stype not in {"cylinder", "cone"}:
+        raise ValueError(f"Unsupported curved surface_type '{surface_type}'. Expected 'cylinder' or 'cone'.")
+    r1 = max(1.0, float(radius_start))
+    r2 = r1 if (stype == "cylinder" or radius_end is None) else max(1.0, float(radius_end))
+    z1 = float(z_start)
+    z2 = float(z_end)
+    dz = z2 - z1
+    if abs(dz) < 1e-6:
+        dz = 1.0
+    slope = 0.0 if stype == "cylinder" else (r2 - r1) / dz
+    cos_alpha = 1.0 / math.sqrt(1.0 + slope * slope)
+    zc = 0.5 * (z1 + z2) if z_center is None else float(z_center)
+    r_ref = max(1.0, r1 + slope * (zc - z1))
+    theta0 = math.radians(float(start_angle_deg))
+    cut_depth = max(0.0, float(depth))
+
+    projected_strokes: list[list[dict[str, float]]] = []
+    for raw_stroke in polylines:
+        if len(raw_stroke) < 2:
+            continue
+        dense = _subdivide_polyline_2d(raw_stroke, max_seg_mm=max_chord_mm)
+        stroke_pts: list[dict[str, float]] = []
+        for u_mm, v_mm in dense:
+            z_surf = zc + v_mm * cos_alpha
+            r_surf = max(0.5, r1 + slope * (z_surf - z1))
+            theta = theta0 + u_mm / max(r_ref, 1.0)
+            ct, st = math.cos(theta), math.sin(theta)
+            nx = ct * cos_alpha
+            ny = st * cos_alpha
+            nz = -slope * cos_alpha
+
+            xs = r_surf * ct
+            ys = r_surf * st
+            xc = xs - cut_depth * nx
+            yc = ys - cut_depth * ny
+            zc_pt = z_surf - cut_depth * nz
+            r_cut = math.hypot(xc, yc)
+
+            stroke_pts.append(
+                {
+                    "x_surf": round(xs, 4),
+                    "y_surf": round(ys, 4),
+                    "z_surf": round(z_surf, 4),
+                    "x_cut": round(xc, 4),
+                    "y_cut": round(yc, 4),
+                    "z_cut": round(zc_pt, 4),
+                    "nx": round(nx, 6),
+                    "ny": round(ny, 6),
+                    "nz": round(nz, 6),
+                    "r_surf": round(r_surf, 4),
+                    "r_cut": round(r_cut, 4),
+                    "theta_deg": round(math.degrees(theta), 4),
+                }
+            )
+        if len(stroke_pts) >= 2:
+            projected_strokes.append(stroke_pts)
+    return projected_strokes
+
+
+def generate_curved_engraving_toolpath(
+    op: OperationSpec,
+    setup: SetupSpec,
+    tool: ToolSpec,
+    machine: Optional[MachineProfile] = None,
+    same_tool_as_prev: bool = False,
+) -> OperationToolpath:
+    """3D single-stroke text/polyline engraving projected onto cylindrical or conical surfaces.
+
+    Supports two kinematics modes:
+    - 'c_axis_wrap': 4-axis Mill-Turn C-axis wrap (radial live tool: X=radius, Z=axial, C=degrees)
+    - '5axis_normal': Simultaneous 5-axis RTCP surface-normal engraving (X/Y/Z + A/B/C + tool_axis)
+    """
+    params = op.params
+    surface_type = str(params.get("surface_type", "cylinder")).strip().lower()
+    radius_start = float(params.get("radius_start", params.get("radius", setup.stock.diameter / 2.0)))
+    radius_end_raw = params.get("radius_end")
+    radius_end = float(radius_end_raw) if radius_end_raw is not None else radius_start
+    z_start = float(params.get("z_start", -30.0))
+    z_end = float(params.get("z_end", -5.0))
+    z_center_raw = params.get("z_center")
+    z_center = float(z_center_raw) if z_center_raw is not None else 0.5 * (z_start + z_end)
+    start_angle_deg = float(params.get("start_angle_deg", 0.0))
+    depth = float(params.get("depth", 0.25))
+    clearance = float(params.get("clearance", 4.0))
+    max_chord_mm = float(params.get("max_chord_mm", 0.4))
+
+    polylines: list[list[tuple[float, float]]] = params.get("polylines", [])
+    if not polylines:
+        text = str(params.get("text", "OC-2026"))
+        polylines = text_to_engraving_polylines(
+            text=text,
+            char_height=float(params.get("char_height", 3.5)),
+            center_x=0.0,
+            center_y=0.0,
+            angle_deg=float(params.get("angle_deg", 0.0)),
+        )
+
+    projected = project_polylines_to_curved_surface(
+        polylines=polylines,
+        surface_type=surface_type,
+        radius_start=radius_start,
+        radius_end=radius_end,
+        z_start=z_start,
+        z_end=z_end,
+        z_center=z_center,
+        start_angle_deg=start_angle_deg,
+        depth=depth,
+        max_chord_mm=max_chord_mm,
+    )
+
+    is_5axis_machine = machine is not None and machine.kind == MachineKind.MILL_5AXIS
+    mode = str(params.get("mode", "5axis_normal" if is_5axis_machine else "c_axis_wrap")).strip().lower()
+    if mode not in {"c_axis_wrap", "5axis_normal"}:
+        raise ValueError(f"Unsupported curved engraving mode '{mode}'. Expected 'c_axis_wrap' or '5axis_normal'.")
+    is_5axis_mode = mode == "5axis_normal"
+
+    max_rpm = machine.live_tool_max_rpm if machine is not None else 4500
+    cond = op.cutting or compute_cutting_conditions(
+        tool,
+        setup.stock.material,
+        tool.diameter,
+        max_rpm=max_rpm,
+        rpm_override=int(params.get("rpm", 4000)),
+        feed_override=float(params.get("feed", 160.0)),
+    )
+
+    blocks = _milling_header_blocks(op, tool, cond, is_polar=False, same_tool_as_prev=same_tool_as_prev)
+    max_surf_r = max(radius_start, radius_end, setup.stock.diameter / 2.0)
+
+    if is_5axis_mode:
+        if not projected:
+            tp = OperationToolpath(
+                operation_id=op.id,
+                operation_name=op.name,
+                operation_kind=op.kind.value,
+                tool_id=tool.id,
+                tool_number=tool.number,
+                tool_offset=tool.offset,
+                tool_comment=tool.comment or tool.name,
+                live_tool=True,
+                is_5axis=True,
+                blocks=blocks,
+            )
+            tp.recompute_metrics()
+            return tp
+        kin = machine.five_axis_kinematics if machine is not None else "AC_TABLE"
+        blocks.append(ToolpathBlock(motion=MotionType.RTCP_ON, tool_offset=tool.offset))
+        stock_corner_r = (
+            math.hypot(setup.stock.width / 2.0, setup.stock.depth / 2.0)
+            if setup.stock.kind.value == "box"
+            else setup.stock.diameter / 2.0
+        )
+        safe_env_r = max(max_surf_r, stock_corner_r) + max(clearance, 6.0)
+        z_top_safe = max(z_start, z_end, setup.wcs.origin_z + setup.stock.height) + 12.0
+
+        prev_a, prev_b, prev_c = 0.0, 0.0, 0.0
+        prev_theta: Optional[float] = None
+        prev_z_safe: Optional[float] = None
+        first_stroke = True
+
+        for stroke in projected:
+            p0 = stroke[0]
+            axis0 = (p0["nx"], p0["ny"], p0["nz"])
+            a0, b0, c0 = solve_5axis_ik(axis0, kin, prev_a, prev_b, prev_c)
+            if a0 is not None:
+                prev_a = a0
+            if b0 is not None:
+                prev_b = b0
+            prev_c = c0
+
+            rad_clear = max(clearance, safe_env_r - p0["r_surf"])
+            sx0 = round(p0["x_surf"] + rad_clear * p0["nx"], 3)
+            sy0 = round(p0["y_surf"] + rad_clear * p0["ny"], 3)
+            sz0 = round(p0["z_surf"] + rad_clear * p0["nz"], 3)
+
+            if first_stroke:
+                blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=sx0, y=sy0, z=round(z_top_safe, 3), live_tool=True))
+                blocks.append(
+                    ToolpathBlock(
+                        motion=MotionType.RAPID,
+                        x=sx0,
+                        y=sy0,
+                        z=sz0,
+                        a=a0,
+                        b=b0,
+                        c=c0,
+                        tool_axis=axis0,
+                        live_tool=True,
+                    )
+                )
+            else:
+                t_start = prev_theta if prev_theta is not None else p0["theta_deg"]
+                t_end = p0["theta_deg"]
+                d_theta = t_end - t_start
+                n_arc = max(1, int(math.ceil(abs(d_theta) / 15.0)))
+                z_from = prev_z_safe if prev_z_safe is not None else sz0
+                for step_i in range(1, n_arc + 1):
+                    frac = step_i / n_arc
+                    th_deg = t_start + frac * d_theta
+                    th_rad = math.radians(th_deg)
+                    z_mid = z_from + frac * (sz0 - z_from)
+                    horiz_n = math.hypot(p0["nx"], p0["ny"])
+                    ax_mid = (
+                        round(math.cos(th_rad) * horiz_n, 6),
+                        round(math.sin(th_rad) * horiz_n, 6),
+                        p0["nz"],
+                    )
+                    am, bm, cm = solve_5axis_ik(ax_mid, kin, prev_a, prev_b, prev_c)
+                    if am is not None:
+                        prev_a = am
+                    if bm is not None:
+                        prev_b = bm
+                    prev_c = cm
+                    blocks.append(
+                        ToolpathBlock(
+                            motion=MotionType.RAPID,
+                            x=round(safe_env_r * math.cos(th_rad), 3),
+                            y=round(safe_env_r * math.sin(th_rad), 3),
+                            z=round(z_mid, 3),
+                            a=am,
+                            b=bm,
+                            c=cm,
+                            tool_axis=ax_mid,
+                            live_tool=True,
+                        )
+                    )
+
+            blocks.append(
+                ToolpathBlock(
+                    motion=MotionType.LINEAR,
+                    x=round(p0["x_cut"], 3),
+                    y=round(p0["y_cut"], 3),
+                    z=round(p0["z_cut"], 3),
+                    a=a0,
+                    b=b0,
+                    c=c0,
+                    tool_axis=axis0,
+                    feed=cond.plunge_feed_per_min,
+                    coolant=CoolantMode.FLOOD if first_stroke else None,
+                    live_tool=True,
+                )
+            )
+
+            for idx, pt in enumerate(stroke[1:]):
+                ax_v = (pt["nx"], pt["ny"], pt["nz"])
+                ak, bk, ck = solve_5axis_ik(ax_v, kin, prev_a, prev_b, prev_c)
+                if ak is not None:
+                    prev_a = ak
+                if bk is not None:
+                    prev_b = bk
+                prev_c = ck
+                blocks.append(
+                    ToolpathBlock(
+                        motion=MotionType.LINEAR,
+                        x=round(pt["x_cut"], 3),
+                        y=round(pt["y_cut"], 3),
+                        z=round(pt["z_cut"], 3),
+                        a=ak,
+                        b=bk,
+                        c=ck,
+                        tool_axis=ax_v,
+                        feed=cond.feed_per_min if idx == 0 else None,
+                        live_tool=True,
+                    )
+                )
+
+            plast = stroke[-1]
+            ax_l = (plast["nx"], plast["ny"], plast["nz"])
+            rad_clear_l = max(clearance, safe_env_r - plast["r_surf"])
+            rx_l = round(plast["x_surf"] + rad_clear_l * plast["nx"], 3)
+            ry_l = round(plast["y_surf"] + rad_clear_l * plast["ny"], 3)
+            rz_l = round(plast["z_surf"] + rad_clear_l * plast["nz"], 3)
+            blocks.append(
+                ToolpathBlock(
+                    motion=MotionType.LINEAR,
+                    x=rx_l,
+                    y=ry_l,
+                    z=rz_l,
+                    a=prev_a if kin == "AC_TABLE" else None,
+                    b=prev_b if kin != "AC_TABLE" else None,
+                    c=prev_c,
+                    tool_axis=ax_l,
+                    feed=cond.feed_per_min,
+                    live_tool=True,
+                )
+            )
+            prev_theta = plast["theta_deg"]
+            prev_z_safe = rz_l
+            first_stroke = False
+
+        blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=round(z_top_safe, 3), live_tool=True))
+        blocks.append(ToolpathBlock(motion=MotionType.RTCP_OFF))
+
+        tp = OperationToolpath(
+            operation_id=op.id,
+            operation_name=op.name,
+            operation_kind=op.kind.value,
+            tool_id=tool.id,
+            tool_number=tool.number,
+            tool_offset=tool.offset,
+            tool_comment=tool.comment or tool.name,
+            live_tool=True,
+            is_5axis=True,
+            blocks=blocks,
+        )
+        tp.recompute_metrics()
+        return tp
+
+    # 4-axis Mill-Turn C-axis wrap mode (X=radius, Z=axial, C=continuous unwrapped degrees)
+    r_safe = round(max_surf_r + max(clearance, 3.0), 3)
+    prev_c = start_angle_deg
+    first_stroke = True
+    for stroke in projected:
+        p0 = stroke[0]
+        c0 = _unwrap_angle(p0["theta_deg"], prev_c)
+        prev_c = c0
+        blocks.append(
+            ToolpathBlock(
+                motion=MotionType.RAPID,
+                x=r_safe,
+                z=round(p0["z_surf"], 3),
+                c=c0,
+                live_tool=True,
+            )
+        )
+        blocks.append(
+            ToolpathBlock(
+                motion=MotionType.LINEAR,
+                x=round(p0["r_cut"], 3),
+                z=round(p0["z_cut"], 3),
+                c=c0,
+                feed=cond.plunge_feed_per_min,
+                coolant=CoolantMode.FLOOD if first_stroke else None,
+                live_tool=True,
+            )
+        )
+        for idx, pt in enumerate(stroke[1:]):
+            ck = _unwrap_angle(pt["theta_deg"], prev_c)
+            prev_c = ck
+            blocks.append(
+                ToolpathBlock(
+                    motion=MotionType.LINEAR,
+                    x=round(pt["r_cut"], 3),
+                    z=round(pt["z_cut"], 3),
+                    c=ck,
+                    feed=cond.feed_per_min if idx == 0 else None,
+                    live_tool=True,
+                )
+            )
+        blocks.append(
+            ToolpathBlock(
+                motion=MotionType.LINEAR,
+                x=r_safe,
+                feed=cond.feed_per_min,
+                live_tool=True,
+            )
+        )
+        first_stroke = False
+
+    tp = OperationToolpath(
+        operation_id=op.id,
+        operation_name=op.name,
+        operation_kind=op.kind.value,
+        tool_id=tool.id,
+        tool_number=tool.number,
+        tool_offset=tool.offset,
+        tool_comment=tool.comment or tool.name,
+        live_tool=True,
+        is_polar=False,
+        blocks=blocks,
+    )
+    tp.recompute_metrics()
+    return tp
+
+
+# ---------------------------------------------------------------------------
+# Geodesic / Constant-Scallop 3D Surface Finishing (OpenCAMLib + Trimesh)
+# ---------------------------------------------------------------------------
+
+
+def compute_constant_scallop_stepover(
+    tool_radius_mm: float,
+    scallop_height_mm: float,
+    cos_slope: float = 1.0,
+    min_stepover_mm: Optional[float] = None,
+    max_stepover_mm: Optional[float] = None,
+) -> float:
+    """Compute XY stepover preserving a uniform 3D scallop height h on a tilted surface.
+
+    Geodesic surface distance between adjacent passes for effective ball radius R and scallop h:
+        s_geo = 2 * sqrt(2 * R * h - h^2)  (approx 2 * sqrt(2 * R * h))
+    Projected horizontal XY stepover on a surface inclined at angle alpha (cos(alpha) = |n_z|):
+        step_xy = s_geo * cos(alpha)
+    """
+    r = max(float(tool_radius_mm), 0.25)
+    h = max(min(float(scallop_height_mm), r * 0.5), 1e-4)
+    s_geo = 2.0 * math.sqrt(max(0.0, 2.0 * r * h - h * h))
+    c_ang = max(0.15, min(1.0, float(cos_slope)))
+    step_xy = s_geo * c_ang
+    lo = float(min_stepover_mm) if min_stepover_mm is not None else max(0.2, 0.08 * r)
+    hi = float(max_stepover_mm) if max_stepover_mm is not None else min(r * 1.5, max(s_geo, lo))
+    return round(max(lo, min(hi, step_xy)), 4)
+
+
+class _SurfaceDropEvaluator:
+    """Fast vectorized 3D CL-height and local slope evaluator using OpenCAMLib BatchDropCutter (or Trimesh fallback)."""
+
+    def __init__(self, mesh: trimesh.Trimesh, tool: ToolSpec) -> None:
+        self.mesh = mesh
+        self.tool = tool
+        self.z_min = float(mesh.bounds[0][2])
+        self.z_max = float(mesh.bounds[1][2])
+        self.tool_r = float(tool.diameter) / 2.0
+        self._ocl_surf = _mesh_to_ocl_surf(mesh) if HAS_OCL else None
+        self._ocl_cutter = _build_ocl_cutter(tool) if HAS_OCL else None
+
+    def drop_z(self, xy_points: np.ndarray) -> np.ndarray:
+        """Compute gouge-free cutter-location Z for an (N, 2) array of XY coordinates."""
+        if len(xy_points) == 0:
+            return np.empty(0, dtype=np.float64)
+        if HAS_OCL and self._ocl_surf is not None and self._ocl_cutter is not None:
+            bdc = ocl.BatchDropCutter()
+            bdc.setSTL(self._ocl_surf)
+            bdc.setCutter(self._ocl_cutter)
+            z_floor = self.z_min - 1.0
+            for x, y in xy_points:
+                bdc.appendPoint(ocl.CLPoint(float(x), float(y), z_floor))
+            bdc.run()
+            pts = bdc.getCLPoints()
+            return np.asarray([float(p.z) for p in pts], dtype=np.float64)
+
+        n = len(xy_points)
+        origins = np.column_stack([xy_points[:, 0], xy_points[:, 1], np.full(n, self.z_max + 20.0)])
+        dirs = np.tile(np.array([[0.0, 0.0, -1.0]]), (n, 1))
+        locs, idx_ray, _ = self.mesh.ray.intersects_location(origins, dirs, multiple_hits=True)
+        out = np.full(n, self.z_min, dtype=np.float64)
+        for loc, ri in zip(locs, idx_ray):
+            if loc[2] > out[ri]:
+                out[ri] = float(loc[2])
+        return out
+
+    def drop_z_and_cos_slope(self, xy_points: np.ndarray, eps: float = 0.25) -> tuple[np.ndarray, np.ndarray]:
+        """Compute CL-height Z and local surface cos(alpha) = 1 / sqrt(1 + |grad Z|^2)."""
+        n = len(xy_points)
+        if n == 0:
+            return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
+        dx = np.array([eps, 0.0], dtype=np.float64)
+        dy = np.array([0.0, eps], dtype=np.float64)
+        stacked = np.vstack([xy_points, xy_points + dx, xy_points - dx, xy_points + dy, xy_points - dy])
+        zs = self.drop_z(stacked)
+        zc = zs[:n]
+        dz_dx = (zs[n : 2 * n] - zs[2 * n : 3 * n]) / (2.0 * eps)
+        dz_dy = (zs[3 * n : 4 * n] - zs[4 * n : 5 * n]) / (2.0 * eps)
+        cos_slope = 1.0 / np.sqrt(1.0 + dz_dx * dz_dx + dz_dy * dz_dy)
+        return zc, np.clip(cos_slope, 0.15, 1.0)
+
+
+def _resample_closed_polygon(
+    poly: list[tuple[float, float]],
+    sampling_mm: float,
+) -> list[tuple[float, float]]:
+    """Resample a closed 2D polygon evenly along its perimeter."""
+    if len(poly) < 3:
+        return list(poly)
+    pts = list(poly)
+    if math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) > 1e-4:
+        pts.append(pts[0])
+    step = max(float(sampling_mm), 0.15)
+    out: list[tuple[float, float]] = [pts[0]]
+    for i in range(len(pts) - 1):
+        x0, y0 = pts[i]
+        x1, y1 = pts[i + 1]
+        d = math.hypot(x1 - x0, y1 - y0)
+        n = max(1, int(math.ceil(d / step)))
+        for k in range(1, n + 1):
+            t = k / n
+            out.append((x0 + t * (x1 - x0), y0 + t * (y1 - y0)))
+    return out
+
+
+def _signed_area_2d(poly: list[tuple[float, float]]) -> float:
+    area = 0.0
+    n = len(poly)
+    for i in range(n):
+        x0, y0 = poly[i]
+        x1, y1 = poly[(i + 1) % n]
+        area += x0 * y1 - x1 * y0
+    return 0.5 * area
+
+
+def _variable_inward_offset_polygon(
+    poly: list[tuple[float, float]],
+    local_steps: np.ndarray,
+    fallback_step: float,
+) -> list[list[tuple[float, float]]]:
+    """Offset a 2D closed polygon inward by per-vertex local stepovers and clean self-intersections with Clipper2."""
+    ring = (
+        list(poly[:-1])
+        if (len(poly) >= 2 and math.hypot(poly[0][0] - poly[-1][0], poly[0][1] - poly[-1][1]) < 1e-4)
+        else list(poly)
+    )
+    n = len(ring)
+    if n < 3:
+        return []
+    if _signed_area_2d(ring) < 0.0:
+        ring.reverse()
+        steps = local_steps[:n][::-1]
+    else:
+        steps = local_steps[:n]
+
+    shifted: list[tuple[float, float]] = []
+    for i in range(n):
+        p_prev = ring[(i - 1) % n]
+        p_curr = ring[i]
+        p_next = ring[(i + 1) % n]
+        e1x, e1y = p_curr[0] - p_prev[0], p_curr[1] - p_prev[1]
+        e2x, e2y = p_next[0] - p_curr[0], p_next[1] - p_curr[1]
+        l1 = max(math.hypot(e1x, e1y), 1e-9)
+        l2 = max(math.hypot(e2x, e2y), 1e-9)
+        n1x, n1y = -e1y / l1, e1x / l1
+        n2x, n2y = -e2y / l2, e2x / l2
+        bx, by = n1x + n2x, n1y + n2y
+        bl = math.hypot(bx, by)
+        if bl < 1e-6:
+            nx, ny = n1x, n1y
+            miter = 1.0
+        else:
+            nx, ny = bx / bl, by / bl
+            dot = max(0.45, nx * n1x + ny * n1y)
+            miter = min(1.8, 1.0 / dot)
+        d = float(steps[i]) * miter
+        shifted.append((p_curr[0] + nx * d, p_curr[1] + ny * d))
+
+    try:
+        pc = pyclipr.Clipper()
+        pc.scaleFactor = 1000
+        pc.addPaths([np.asarray(ring, dtype=np.float64)], pyclipr.Subject)
+        pc.addPaths([np.asarray(shifted, dtype=np.float64)], pyclipr.Clip)
+        inter = pc.execute(pyclipr.Intersection, pyclipr.FillRule.Positive)
+        out: list[list[tuple[float, float]]] = []
+        orig_area = abs(_signed_area_2d(ring))
+        for path in inter:
+            pts = [(round(float(p[0]), 3), round(float(p[1]), 3)) for p in path]
+            if len(pts) >= 3:
+                a = abs(_signed_area_2d(pts))
+                if a > 0.25 and a < orig_area * 0.995:
+                    pts.append(pts[0])
+                    out.append(pts)
+        if out:
+            return out
+    except Exception:
+        pass
+    return _clipper_offset_polygon(ring, -abs(fallback_step))
+
+
+def generate_3d_constant_scallop_toolpath(
+    op: OperationSpec,
+    setup: SetupSpec,
+    tool: ToolSpec,
+    mesh: Optional[trimesh.Trimesh] = None,
+    same_tool_as_prev: bool = False,
+) -> OperationToolpath:
+    """Geodesic / Constant-Scallop 3D surface finishing with slope-adaptive stepover.
+
+    Maintains target scallop height `scallop_height_mm` across both shallow crests and steep walls
+    using s_geo = 2 * sqrt(2*R*h - h^2) projected by local surface cos(alpha), and drops all CL
+    points onto the 3D surface via OpenCAMLib BatchDropCutter for gouge-free finishing.
+    """
+    if mesh is None:
+        raise ValueError("A 3D mesh is required for Constant-Scallop 3D surface finishing.")
+
+    params = op.params
+    scallop_h = float(params.get("scallop_height_mm", 0.05))
+    if scallop_h <= 0.0:
+        raise ValueError("scallop_height_mm must be > 0.")
+    pattern = str(params.get("pattern", "geodesic_offset")).strip().lower()
+    if pattern not in {"geodesic_offset", "adaptive_raster"}:
+        raise ValueError(f"Unsupported constant-scallop pattern '{pattern}'. Expected 'geodesic_offset' or 'adaptive_raster'.")
+    sampling = float(params.get("sampling", 0.8))
+    min_step = params.get("min_stepover_mm")
+    max_step = params.get("max_stepover_mm")
+    angle_deg = float(params.get("angle_deg", 0.0))
+    max_passes = int(params.get("max_passes", 120))
+    stock_z_top = float(setup.wcs.origin_z + setup.stock.height)
+    mesh_z_max = float(mesh.bounds[1][2])
+    z_safe = float(params.get("z_safe", max(mesh_z_max, stock_z_top) + 12.0))
+
+    bmin, bmax = mesh.bounds
+    xmin, ymin = float(bmin[0]), float(bmin[1])
+    xmax, ymax = float(bmax[0]), float(bmax[1])
+    eff_r = (
+        float(tool.nose_radius)
+        if (tool.category.value != "ballmill" and tool.nose_radius > 0.25)
+        else (float(tool.diameter) / 2.0)
+    )
+
+    evaluator = _SurfaceDropEvaluator(mesh, tool)
+    cond = op.cutting or compute_cutting_conditions(tool, setup.stock.material, tool.diameter)
+    blocks = _milling_header_blocks(op, tool, cond, is_polar=False, same_tool_as_prev=same_tool_as_prev)
+    blocks.append(ToolpathBlock(motion=MotionType.SMOOTHING_ON))
+
+    pass_chains_3d: list[list[tuple[float, float, float]]] = []
+    stepovers_used: list[float] = []
+
+    if pattern == "adaptive_raster":
+        cx, cy = 0.5 * (xmin + xmax), 0.5 * (ymin + ymax)
+        rad = math.radians(angle_deg)
+        ca, sa = math.cos(rad), math.sin(rad)
+        corners = np.array([[xmin, ymin], [xmax, ymin], [xmax, ymax], [xmin, ymax]], dtype=np.float64)
+        rot_u = (corners[:, 0] - cx) * ca + (corners[:, 1] - cy) * sa
+        rot_v = -(corners[:, 0] - cx) * sa + (corners[:, 1] - cy) * ca
+        u_min, u_max = float(rot_u.min()), float(rot_u.max())
+        v_min, v_max = float(rot_v.min()), float(rot_v.max())
+
+        n_u = max(4, int(math.ceil((u_max - u_min) / max(sampling, 0.2))) + 1)
+        u_grid = np.linspace(u_min, u_max, n_u)
+        v_cur = v_min
+        direction = 1
+        for _ in range(max_passes * 2):
+            if v_cur > v_max + 1e-4:
+                break
+            u_seq = u_grid if direction == 1 else u_grid[::-1]
+            xs = cx + u_seq * ca - v_cur * sa
+            ys = cy + u_seq * sa + v_cur * ca
+            xy = np.column_stack([xs, ys])
+            zs, cos_s = evaluator.drop_z_and_cos_slope(xy, eps=max(0.2, sampling * 0.35))
+            chain = [(round(float(xs[i]), 3), round(float(ys[i]), 3), round(float(zs[i]), 3)) for i in range(len(xs))]
+            pass_chains_3d.append(chain)
+
+            cos_eff = float(np.percentile(cos_s, 15))
+            dv = compute_constant_scallop_stepover(
+                eff_r,
+                scallop_h,
+                cos_slope=cos_eff,
+                min_stepover_mm=float(min_step) if min_step is not None else None,
+                max_stepover_mm=float(max_step) if max_step is not None else None,
+            )
+            stepovers_used.append(dv)
+            if v_cur >= v_max - 1e-4:
+                break
+            v_cur = min(v_max, v_cur + dv)
+            direction *= -1
+    else:
+        raw_bnd = params.get("boundary")
+        if raw_bnd and len(raw_bnd) >= 3:
+            seed_loop = [(float(p[0]), float(p[1])) for p in raw_bnd]
+        else:
+            margin = float(params.get("boundary_margin", 0.0))
+            seed_loop = [
+                (xmin + margin, ymin + margin),
+                (xmax - margin, ymin + margin),
+                (xmax - margin, ymax - margin),
+                (xmin + margin, ymax - margin),
+            ]
+        current_loops: list[list[tuple[float, float]]] = [seed_loop]
+
+        for _ in range(max_passes):
+            if not current_loops:
+                break
+            next_loops: list[list[tuple[float, float]]] = []
+            for loop in current_loops:
+                dense = _resample_closed_polygon(loop, sampling_mm=sampling)
+                if len(dense) < 4:
+                    continue
+                xy = np.asarray(dense, dtype=np.float64)
+                zs, cos_s = evaluator.drop_z_and_cos_slope(xy, eps=max(0.2, sampling * 0.35))
+                chain = [
+                    (round(float(xy[i, 0]), 3), round(float(xy[i, 1]), 3), round(float(zs[i]), 3))
+                    for i in range(len(xy))
+                ]
+                pass_chains_3d.append(chain)
+
+                local_steps = np.array(
+                    [
+                        compute_constant_scallop_stepover(
+                            eff_r,
+                            scallop_h,
+                            cos_slope=float(cs),
+                            min_stepover_mm=float(min_step) if min_step is not None else None,
+                            max_stepover_mm=float(max_step) if max_step is not None else None,
+                        )
+                        for cs in cos_s
+                    ],
+                    dtype=np.float64,
+                )
+                stepovers_used.append(float(np.median(local_steps)))
+                fallback_step = float(np.percentile(local_steps, 25))
+                inward = _variable_inward_offset_polygon(dense, local_steps, fallback_step=fallback_step)
+                next_loops.extend(inward)
+            current_loops = next_loops
+
+    base_geo = compute_constant_scallop_stepover(eff_r, scallop_h, cos_slope=1.0)
+    min_used = round(min(stepovers_used), 3) if stepovers_used else base_geo
+    max_used = round(max(stepovers_used), 3) if stepovers_used else base_geo
+    blocks.append(
+        ToolpathBlock(
+            motion=MotionType.COMMENT,
+            comment=(
+                f"Constant-Scallop h={scallop_h:.3f}mm R={eff_r:.2f}mm "
+                f"passes={len(pass_chains_3d)} stepXY={min_used:.3f}..{max_used:.3f}mm"
+            ),
+        )
+    )
+
+    first = True
+    prev_end: Optional[tuple[float, float, float]] = None
+    link_limit = max(base_geo * 2.5, tool.diameter * 0.75)
+
+    for chain in pass_chains_3d:
+        if len(chain) < 2:
+            continue
+        p0 = chain[0]
+        can_surface_link = (
+            prev_end is not None
+            and math.hypot(p0[0] - prev_end[0], p0[1] - prev_end[1]) <= link_limit
+        )
+        if can_surface_link and prev_end is not None:
+            link_xy = np.linspace([prev_end[0], prev_end[1]], [p0[0], p0[1]], 4)[1:]
+            link_z = evaluator.drop_z(link_xy)
+            for lx, ly, lz in zip(link_xy[:, 0], link_xy[:, 1], link_z):
+                blocks.append(
+                    ToolpathBlock(
+                        motion=MotionType.LINEAR,
+                        x=round(float(lx), 3),
+                        y=round(float(ly), 3),
+                        z=round(float(lz), 3),
+                        live_tool=True,
+                    )
+                )
+        else:
+            if not first:
+                blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=round(z_safe, 3), live_tool=True))
+            blocks.append(
+                ToolpathBlock(
+                    motion=MotionType.RAPID,
+                    x=p0[0],
+                    y=p0[1],
+                    z=round(z_safe, 3),
+                    live_tool=True,
+                )
+            )
+            blocks.append(
+                ToolpathBlock(
+                    motion=MotionType.LINEAR,
+                    x=p0[0],
+                    y=p0[1],
+                    z=p0[2],
+                    feed=cond.plunge_feed_per_min,
+                    coolant=CoolantMode.FLOOD if first else None,
+                    live_tool=True,
+                )
+            )
+
+        for idx, (px, py, pz) in enumerate(chain[1:]):
+            blocks.append(
+                ToolpathBlock(
+                    motion=MotionType.LINEAR,
+                    x=px,
+                    y=py,
+                    z=pz,
+                    feed=cond.feed_per_min if (idx == 0 and not can_surface_link) else None,
+                    live_tool=True,
+                )
+            )
+        prev_end = chain[-1]
+        first = False
+
+    if not first:
+        blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=round(z_safe, 3), live_tool=True))
+    blocks.append(ToolpathBlock(motion=MotionType.SMOOTHING_OFF))
 
     tp = OperationToolpath(
         operation_id=op.id,

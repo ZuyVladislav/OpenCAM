@@ -287,7 +287,7 @@ def bind_frames_to_gcode_lines(
         if is_sinumerik and "G17 G71 G90" in s_clean:
             return False
         tokens = (
-            "G00", "G01", "G02", "G03", "G32", "G33", "G76", "G81", "G83", "G84",
+            "G00", "G01", "G02", "G03", "G32", "G33", "G76", "G81", "G83", "G84", "G85",
             "G0 ", "G1 ", "G2 ", "G3 ", "CYCLE83", "CYCLE84", "CYCLE97", " X", " Y", " Z", " C", " W",
         )
         if not is_sinumerik:

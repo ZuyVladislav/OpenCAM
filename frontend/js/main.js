@@ -71,10 +71,16 @@ function stepCollisionIssue(delta) {
   jumpToCollision(issues[next], next);
 }
 
+const DEFAULT_POST_CONFIG = {
+  arc_format: "R",
+  retract_mode: "G28",
+  use_line_numbers: false,
+  hsm_smoothing_enabled: true,
+};
+
 function syncPostConfigControls(postKey) {
   const entry = (state.postprocessors || []).find((p) => p.key === postKey);
-  if (!entry || !entry.declarative || !entry.effective_config) return;
-  const cfg = entry.effective_config;
+  const cfg = { ...DEFAULT_POST_CONFIG, ...(entry?.effective_config || {}) };
   const arcEl = document.getElementById("cfgArcFmt");
   const retEl = document.getElementById("cfgRetract");
   const lnEl = document.getElementById("cfgLineNums");
@@ -210,6 +216,7 @@ async function loadPresetPart() {
     document.getElementById("machineSelect").value = "haas_sl30";
     document.getElementById("postSelect").value = "haas";
   }
+  syncPostConfigControls(document.getElementById("postSelect").value);
   const res = await apiJson("/api/parts/generate", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -260,11 +267,14 @@ document.getElementById("machineSelect").addEventListener("change", (e) => {
     postSel.value = "heidenhain";
   } else if (mk === "mazak_integrex_i200") {
     postSel.value = "mazak";
+  } else if (mk === "okuma_multus_u3000" || mk === "okuma_mu5000v_5axis") {
+    postSel.value = "okuma";
   } else if (mk === "fanuc_0itf_turnmill") {
     postSel.value = "fanuc";
   } else {
     postSel.value = "haas";
   }
+  syncPostConfigControls(postSel.value);
   updateMaturityBadge();
   if (state.partId) {
     runSafe(() => planAndCalculate(true));
@@ -331,6 +341,7 @@ document.getElementById("fileUpload").addEventListener("change", async (e) => {
     if (res.format === "dxf") {
       document.getElementById("machineSelect").value = "haas_vf2_mill";
       document.getElementById("postSelect").value = "haas";
+      syncPostConfigControls("haas");
     }
     renderAFR();
     await planAndCalculate();
