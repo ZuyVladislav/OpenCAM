@@ -41,6 +41,15 @@ class MazakPostProcessor(PostProcessor):
     display_name = "Mazak SmoothX / Integrex (EIA/ISO Turn-Mill & 5-Axis)"
     file_extension = ".eia"
 
+    @classmethod
+    def default_config(cls) -> PostProcessorConfig:
+        return PostProcessorConfig(
+            arc_format="R",
+            retract_mode="G53",
+            use_line_numbers=False,
+            hsm_smoothing_enabled=True,
+        )
+
     def post_process(
         self,
         setup_tp: SetupToolpath,

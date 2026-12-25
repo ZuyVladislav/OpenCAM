@@ -233,6 +233,7 @@ def verify_gcode(
     xs: list[float] = []
     zs: list[float] = []
     is_sinumerik = dialect.lower() == "sinumerik"
+    is_okuma = dialect.lower() == "okuma"
     is_lathe_dialect = (machine is None) or (machine.diameter_programming)
     diamon_active = False
     plane_g = 18 if is_lathe_dialect else 17
@@ -347,7 +348,7 @@ def verify_gcode(
         if waitm:
             cycles.add("WAITM")
             sync_codes.append(int(waitm.group(1)))
-        if re.search(r'\bT="', code) or re.search(r"\bT\d{2,4}\b", code) or (
+        if re.search(r'\bT="', code) or re.search(r"\bT\d{2,6}\b", code) or (
             re.search(r"\bT\d\b", code) and re.search(r"\bM0?6\b", code)
         ):
             tool_changes += 1
@@ -397,16 +398,23 @@ def verify_gcode(
                     cycles.add(f"G{int(round(val))}")
                 elif abs(val - 40.0) < 1e-3:
                     tnrc_active = False
-                if abs(val - 112.0) < 1e-3 or abs(val - 12.1) < 1e-3:
+                if abs(val - 112.0) < 1e-3 or abs(val - 12.1) < 1e-3 or (is_okuma and abs(val - 137.0) < 1e-3):
                     polar_depth += 1
                     cycles.add(f"G{val:g}")
-                elif abs(val - 113.0) < 1e-3 or abs(val - 13.1) < 1e-3:
+                elif abs(val - 113.0) < 1e-3 or abs(val - 13.1) < 1e-3 or (is_okuma and abs(val - 136.0) < 1e-3):
                     polar_depth -= 1
-                elif abs(val - 43.4) < 1e-3 or abs(val - 234.0) < 1e-3:
+                elif abs(val - 43.4) < 1e-3 or abs(val - 234.0) < 1e-3 or (is_okuma and abs(val - 169.0) < 1e-3):
                     rtcp_active = True
                     cycles.add(f"G{val:g}")
-                elif abs(val - 49.0) < 1e-3:
+                elif abs(val - 49.0) < 1e-3 or (is_okuma and abs(val - 170.0) < 1e-3):
                     rtcp_active = False
+                elif is_okuma and abs(val - 131.0) < 1e-3:
+                    hsm_active = True
+                    cycles.add("G131")
+                elif is_okuma and abs(val - 130.0) < 1e-3:
+                    hsm_active = False
+                elif is_okuma and abs(val - 85.0) < 1e-3:
+                    cycles.add("G85")
                 elif abs(val - 68.2) < 1e-3:
                     tilted_active = True
                     cycles.add("G68.2")

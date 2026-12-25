@@ -146,6 +146,7 @@ class DetectedChamfer(BaseModel):
 
 
 class DetectedEngraving(BaseModel):
+    surface_type: str = "plane"  # "plane" | "cylinder" | "cone"
     z_surface: float
     depth: float
     center_x: float
@@ -153,6 +154,12 @@ class DetectedEngraving(BaseModel):
     bbox_xy: tuple[float, float, float, float]
     face_count: int
     polylines: list[list[tuple[float, float]]] = Field(default_factory=list)
+    radius_start: float | None = None
+    radius_end: float | None = None
+    z_start: float | None = None
+    z_end: float | None = None
+    cone_half_angle_deg: float | None = None
+    polylines_3d: list[list[tuple[float, float, float]]] = Field(default_factory=list)
 
 
 class PartAnalysis(BaseModel):
@@ -1019,6 +1026,7 @@ def _detect_engravings(shape: Any) -> list[DetectedEngraving]:
             used_floors.add(fl_lvl["z"])
             engravings.append(
                 DetectedEngraving(
+                    surface_type="plane",
                     z_surface=round(surf_lvl["z"], 3),
                     depth=round(depth, 3),
                     center_x=round(0.5 * (fx0 + fx1), 3),
@@ -1026,6 +1034,292 @@ def _detect_engravings(shape: Any) -> list[DetectedEngraving]:
                     bbox_xy=(round(fx0, 3), round(fy0, 3), round(fx1, 3), round(fy1, 3)),
                     face_count=len(fl_lvl["items"]),
                     polylines=polylines,
+                )
+            )
+
+    engravings.extend(_detect_curved_engravings(shape))
+    return engravings
+
+
+def _sample_wire_polyline_3d(wire: Any, face: Any, deflection: float = 0.08) -> list[tuple[float, float, float]]:
+    """Sample a 3D B-Rep wire into ordered (x, y, z) polyline vertices."""
+    pts: list[tuple[float, float, float]] = []
+    wexp = BRepTools_WireExplorer(wire, face)
+    while wexp.More():
+        edge = wexp.Current()
+        try:
+            ac = BRepAdaptor_Curve(edge)
+            if ac.GetType() == GeomAbs_Line:
+                p0 = ac.Value(ac.FirstParameter())
+                p1 = ac.Value(ac.LastParameter())
+                seg = [
+                    (round(float(p0.X()), 3), round(float(p0.Y()), 3), round(float(p0.Z()), 3)),
+                    (round(float(p1.X()), 3), round(float(p1.Y()), 3), round(float(p1.Z()), 3)),
+                ]
+            else:
+                disc = GCPnts_UniformDeflection(ac, deflection)
+                if disc.IsDone() and disc.NbPoints() >= 2:
+                    seg = [
+                        (
+                            round(float(disc.Value(i).X()), 3),
+                            round(float(disc.Value(i).Y()), 3),
+                            round(float(disc.Value(i).Z()), 3),
+                        )
+                        for i in range(1, disc.NbPoints() + 1)
+                    ]
+                else:
+                    p0 = ac.Value(ac.FirstParameter())
+                    p1 = ac.Value(ac.LastParameter())
+                    seg = [
+                        (round(float(p0.X()), 3), round(float(p0.Y()), 3), round(float(p0.Z()), 3)),
+                        (round(float(p1.X()), 3), round(float(p1.Y()), 3), round(float(p1.Z()), 3)),
+                    ]
+            if edge.Orientation() == TopAbs_REVERSED:
+                seg.reverse()
+            for pt in seg:
+                if (
+                    not pts
+                    or math.sqrt(
+                        (pt[0] - pts[-1][0]) ** 2 + (pt[1] - pts[-1][1]) ** 2 + (pt[2] - pts[-1][2]) ** 2
+                    )
+                    > 0.02
+                ):
+                    pts.append(pt)
+        except Exception:
+            pass
+        wexp.Next()
+    return pts
+
+
+def _detect_curved_engravings(shape: Any) -> list[DetectedEngraving]:
+    """Detect recessed 3D engraving pockets on coaxial cylindrical and conical external faces."""
+    if not HAS_OCP or shape is None:
+        return []
+
+    _as_face = getattr(TopoDS, "Face_s", None) or TopoDS.Face
+    _as_wire = getattr(TopoDS, "Wire_s", None) or TopoDS.Wire
+
+    cyl_faces: list[dict[str, Any]] = []
+    cone_faces: list[dict[str, Any]] = []
+
+    explorer = TopExp_Explorer(shape, TopAbs_FACE)
+    while explorer.More():
+        face = _as_face(explorer.Current())
+        surf = BRepAdaptor_Surface(face, True)
+        stype = surf.GetType()
+        if stype not in {GeomAbs_Cylinder, GeomAbs_Cone}:
+            explorer.Next()
+            continue
+
+        props = GProp_GProps()
+        BRepGProp.SurfaceProperties_s(face, props)
+        area = float(props.Mass())
+        if area < 0.02:
+            explorer.Next()
+            continue
+
+        fb = Bnd_Box()
+        BRepBndLib.Add_s(face, fb)
+        mn, mx = fb.CornerMin(), fb.CornerMax()
+        z0, z1 = float(mn.Z()), float(mx.Z())
+        u_span = abs(float(surf.LastUParameter()) - float(surf.FirstUParameter()))
+
+        if stype == GeomAbs_Cylinder:
+            cyl = surf.Cylinder()
+            ax_dir = cyl.Axis().Direction()
+            ax_loc = cyl.Axis().Location()
+            if abs(ax_dir.Z()) <= 0.98 or math.hypot(ax_loc.X(), ax_loc.Y()) > 0.5:
+                explorer.Next()
+                continue
+            cyl_faces.append(
+                {
+                    "face": face,
+                    "radius": float(cyl.Radius()),
+                    "z_min": z0,
+                    "z_max": z1,
+                    "area": area,
+                    "u_span": u_span,
+                    "bbox_xy": (float(mn.X()), float(mn.Y()), float(mx.X()), float(mx.Y())),
+                }
+            )
+        else:
+            cone = surf.Cone()
+            ax_dir = cone.Axis().Direction()
+            ax_loc = cone.Axis().Location()
+            if abs(ax_dir.Z()) <= 0.98 or math.hypot(ax_loc.X(), ax_loc.Y()) > 0.5:
+                explorer.Next()
+                continue
+            semi = float(cone.SemiAngle())
+            ref_r = float(cone.RefRadius())
+            loc_z = float(ax_loc.Z())
+            dir_sign = 1.0 if ax_dir.Z() >= 0.0 else -1.0
+            tan_a = math.tan(semi)
+            r_z0 = abs(ref_r + (z0 - loc_z) * dir_sign * tan_a)
+            r_z1 = abs(ref_r + (z1 - loc_z) * dir_sign * tan_a)
+            slope_dr_dz = (r_z1 - r_z0) / max(z1 - z0, 1e-6)
+            cone_faces.append(
+                {
+                    "face": face,
+                    "r_z0": r_z0,
+                    "r_z1": r_z1,
+                    "z_min": z0,
+                    "z_max": z1,
+                    "slope": slope_dr_dz,
+                    "half_angle_deg": round(abs(math.degrees(semi)), 3),
+                    "area": area,
+                    "u_span": u_span,
+                    "bbox_xy": (float(mn.X()), float(mn.Y()), float(mx.X()), float(mx.Y())),
+                }
+            )
+        explorer.Next()
+
+    engravings: list[DetectedEngraving] = []
+
+    # 1. Cylindrical recessed engravings
+    cyl_hosts = [f for f in cyl_faces if f["area"] >= 40.0]
+    used_cyl_floors: set[int] = set()
+    for host in sorted(cyl_hosts, key=lambda x: x["area"], reverse=True):
+        hr = host["radius"]
+        candidates: list[tuple[int, dict[str, Any], float]] = []
+        for idx, fl in enumerate(cyl_faces):
+            if idx in used_cyl_floors or fl["face"].IsSame(host["face"]):
+                continue
+            depth = hr - fl["radius"]
+            if not (0.05 <= depth <= 1.5):
+                continue
+            # Reject full-360 turned grooves/shoulders
+            if fl["u_span"] > 1.75 * math.pi:
+                continue
+            if fl["area"] > 0.25 * host["area"]:
+                continue
+            if fl["z_min"] < host["z_min"] - 0.5 or fl["z_max"] > host["z_max"] + 0.5:
+                continue
+            candidates.append((idx, fl, depth))
+        if not candidates:
+            continue
+        # Group candidates by depth within 0.05 mm
+        by_depth: dict[float, list[tuple[int, dict[str, Any]]]] = {}
+        for idx, fl, d in candidates:
+            key = next((k for k in by_depth if abs(k - d) <= 0.05), None)
+            if key is None:
+                by_depth[round(d, 3)] = [(idx, fl)]
+            else:
+                by_depth[key].append((idx, fl))
+        for depth, group in by_depth.items():
+            total_area = sum(fl["area"] for _, fl in group)
+            if total_area > 0.35 * host["area"]:
+                continue
+            polylines_3d: list[list[tuple[float, float, float]]] = []
+            polylines_uv: list[list[tuple[float, float]]] = []
+            for idx, fl in group:
+                used_cyl_floors.add(idx)
+                w_exp = TopExp_Explorer(fl["face"], TopAbs_WIRE)
+                while w_exp.More():
+                    p3 = _sample_wire_polyline_3d(_as_wire(w_exp.Current()), fl["face"])
+                    if len(p3) >= 2:
+                        polylines_3d.append(p3)
+                        polylines_uv.append(
+                            [(round(math.atan2(y, x) * hr, 3), round(z, 3)) for x, y, z in p3]
+                        )
+                    w_exp.Next()
+            if not polylines_3d:
+                continue
+            xs = [pt[0] for poly in polylines_3d for pt in poly]
+            ys = [pt[1] for poly in polylines_3d for pt in poly]
+            zs = [pt[2] for poly in polylines_3d for pt in poly]
+            engravings.append(
+                DetectedEngraving(
+                    surface_type="cylinder",
+                    z_surface=round(0.5 * (min(zs) + max(zs)), 3),
+                    depth=round(depth, 3),
+                    center_x=round(0.5 * (min(xs) + max(xs)), 3),
+                    center_y=round(0.5 * (min(ys) + max(ys)), 3),
+                    bbox_xy=(round(min(xs), 3), round(min(ys), 3), round(max(xs), 3), round(max(ys), 3)),
+                    face_count=len(group),
+                    polylines=polylines_uv,
+                    radius_start=round(hr, 3),
+                    radius_end=round(hr, 3),
+                    z_start=round(min(zs), 3),
+                    z_end=round(max(zs), 3),
+                    cone_half_angle_deg=0.0,
+                    polylines_3d=polylines_3d,
+                )
+            )
+
+    # 2. Conical recessed engravings
+    cone_hosts = [f for f in cone_faces if f["area"] >= 40.0]
+    used_cone_floors: set[int] = set()
+    for host in sorted(cone_hosts, key=lambda x: x["area"], reverse=True):
+        hz0, hz1 = host["z_min"], host["z_max"]
+        h_span = max(hz1 - hz0, 1e-6)
+        cos_ha = math.cos(math.radians(host["half_angle_deg"]))
+        candidates_c: list[tuple[int, dict[str, Any], float]] = []
+        for idx, fl in enumerate(cone_faces):
+            if idx in used_cone_floors or fl["face"].IsSame(host["face"]):
+                continue
+            if abs(fl["half_angle_deg"] - host["half_angle_deg"]) > 2.0:
+                continue
+            if fl["slope"] * host["slope"] < 0.0 and abs(host["slope"]) > 0.02:
+                continue
+            if fl["u_span"] > 1.75 * math.pi or fl["area"] > 0.25 * host["area"]:
+                continue
+            if fl["z_min"] < hz0 - 0.5 or fl["z_max"] > hz1 + 0.5:
+                continue
+            z_mid = 0.5 * (fl["z_min"] + fl["z_max"])
+            r_host_mid = host["r_z0"] + (host["r_z1"] - host["r_z0"]) * ((z_mid - hz0) / h_span)
+            r_fl_mid = 0.5 * (fl["r_z0"] + fl["r_z1"])
+            depth = (r_host_mid - r_fl_mid) * cos_ha
+            if not (0.05 <= depth <= 1.5):
+                continue
+            candidates_c.append((idx, fl, depth))
+        if not candidates_c:
+            continue
+        by_depth_c: dict[float, list[tuple[int, dict[str, Any]]]] = {}
+        for idx, fl, d in candidates_c:
+            key = next((k for k in by_depth_c if abs(k - d) <= 0.05), None)
+            if key is None:
+                by_depth_c[round(d, 3)] = [(idx, fl)]
+            else:
+                by_depth_c[key].append((idx, fl))
+        for depth, group in by_depth_c.items():
+            total_area = sum(fl["area"] for _, fl in group)
+            if total_area > 0.35 * host["area"]:
+                continue
+            polylines_3d_c: list[list[tuple[float, float, float]]] = []
+            polylines_uv_c: list[list[tuple[float, float]]] = []
+            r_ref = 0.5 * (host["r_z0"] + host["r_z1"])
+            for idx, fl in group:
+                used_cone_floors.add(idx)
+                w_exp = TopExp_Explorer(fl["face"], TopAbs_WIRE)
+                while w_exp.More():
+                    p3 = _sample_wire_polyline_3d(_as_wire(w_exp.Current()), fl["face"])
+                    if len(p3) >= 2:
+                        polylines_3d_c.append(p3)
+                        polylines_uv_c.append(
+                            [(round(math.atan2(y, x) * r_ref, 3), round(z, 3)) for x, y, z in p3]
+                        )
+                    w_exp.Next()
+            if not polylines_3d_c:
+                continue
+            xs = [pt[0] for poly in polylines_3d_c for pt in poly]
+            ys = [pt[1] for poly in polylines_3d_c for pt in poly]
+            zs = [pt[2] for poly in polylines_3d_c for pt in poly]
+            engravings.append(
+                DetectedEngraving(
+                    surface_type="cone",
+                    z_surface=round(0.5 * (min(zs) + max(zs)), 3),
+                    depth=round(depth, 3),
+                    center_x=round(0.5 * (min(xs) + max(xs)), 3),
+                    center_y=round(0.5 * (min(ys) + max(ys)), 3),
+                    bbox_xy=(round(min(xs), 3), round(min(ys), 3), round(max(xs), 3), round(max(ys), 3)),
+                    face_count=len(group),
+                    polylines=polylines_uv_c,
+                    radius_start=round(host["r_z0"], 3),
+                    radius_end=round(host["r_z1"], 3),
+                    z_start=round(hz0, 3),
+                    z_end=round(hz1, 3),
+                    cone_half_angle_deg=host["half_angle_deg"],
+                    polylines_3d=polylines_3d_c,
                 )
             )
 

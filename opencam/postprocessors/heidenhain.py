@@ -88,6 +88,15 @@ class HeidenhainPostProcessor(PostProcessor):
     display_name = "Heidenhain TNC 640 / iTNC 530 Klartext (3-Axis & 5-Axis)"
     file_extension = ".h"
 
+    @classmethod
+    def default_config(cls) -> PostProcessorConfig:
+        return PostProcessorConfig(
+            arc_format="IJ",
+            retract_mode="G53",
+            use_line_numbers=True,
+            hsm_smoothing_enabled=True,
+        )
+
     def post_process(
         self,
         setup_tp: SetupToolpath,

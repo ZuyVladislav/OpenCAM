@@ -24,8 +24,10 @@ from .hsm import (
 from .milling import (
     generate_2d_contour_toolpath,
     generate_2d_pocket_toolpath,
+    generate_3d_constant_scallop_toolpath,
     generate_3d_dropcutter_toolpath,
     generate_3d_waterline_toolpath,
+    generate_curved_engraving_toolpath,
     generate_engraving_toolpath,
     generate_millturn_hex_toolpath,
 )
@@ -76,7 +78,11 @@ def calculate_operation(
     if k == OperationKind.MILLTURN_HEX_C_AXIS:
         return generate_millturn_hex_toolpath(op, setup, tool, same_tool_as_prev=same_tool_as_prev)
     if k == OperationKind.MILLTURN_ENGRAVE_C_AXIS:
-        return generate_engraving_toolpath(op, setup, tool, same_tool_as_prev=same_tool_as_prev)
+        machine = machine_profile if machine_profile is not None else get_machine_profile(project.machine_key)
+        return generate_engraving_toolpath(op, setup, tool, same_tool_as_prev=same_tool_as_prev, machine=machine)
+    if k == OperationKind.MILL_CURVED_ENGRAVE:
+        machine = machine_profile if machine_profile is not None else get_machine_profile(project.machine_key)
+        return generate_curved_engraving_toolpath(op, setup, tool, machine=machine, same_tool_as_prev=same_tool_as_prev)
     if k == OperationKind.MILLTURN_RADIAL_DRILL:
         return generate_radial_drill_toolpath(op, setup, tool, same_tool_as_prev=same_tool_as_prev)
     if k == OperationKind.MILL_2D_CONTOUR:
@@ -91,6 +97,8 @@ def calculate_operation(
         return generate_3d_dropcutter_toolpath(op, setup, tool, mesh=mesh, same_tool_as_prev=same_tool_as_prev)
     if k == OperationKind.MILL_3D_WATERLINE:
         return generate_3d_waterline_toolpath(op, setup, tool, mesh=mesh, same_tool_as_prev=same_tool_as_prev)
+    if k == OperationKind.MILL_3D_CONSTANT_SCALLOP:
+        return generate_3d_constant_scallop_toolpath(op, setup, tool, mesh=mesh, same_tool_as_prev=same_tool_as_prev)
     if k == OperationKind.MILL_3PLUS2_INDEXED:
         machine = machine_profile if machine_profile is not None else get_machine_profile(project.machine_key)
         return generate_3plus2_indexed_toolpath(op, setup, tool, machine=machine, same_tool_as_prev=same_tool_as_prev)

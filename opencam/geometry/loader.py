@@ -114,16 +114,16 @@ def _suggest_ops_for_face(
             return ops
         if z_span <= 6.5:
             return ["lathe_od_groove", "lathe_od_finish", "lathe_parting"]
-        return ["lathe_od_finish", "lathe_od_thread", "lathe_od_groove"]
+        return ["lathe_od_finish", "lathe_od_thread", "lathe_od_groove", "mill_curved_engrave"]
     if stype == "plane":
         if abs(normal[2]) > 0.9:
             return ["lathe_face", "mill_hsm_adaptive", "mill_rest_machining", "mill_2d_pocket", "mill_2d_contour"]
         return ["mill_3plus2_indexed", "millturn_hex_c_axis", "millturn_engrave_c_axis"]
     if stype in {"cone", "torus"}:
-        return ["lathe_od_finish", "mill_5axis_swarf"]
+        return ["lathe_od_finish", "mill_curved_engrave", "mill_3d_constant_scallop", "mill_5axis_swarf"]
     if stype in {"bspline", "sphere"}:
-        return ["mill_5axis_surface", "mill_3d_dropcutter"]
-    return ["mill_5axis_surface", "mill_3d_dropcutter"]
+        return ["mill_3d_constant_scallop", "mill_5axis_surface", "mill_3d_dropcutter"]
+    return ["mill_3d_constant_scallop", "mill_5axis_surface", "mill_3d_dropcutter"]
 
 
 def extract_brep_face_map(

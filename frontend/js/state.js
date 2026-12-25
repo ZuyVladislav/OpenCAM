@@ -29,6 +29,7 @@ export const EXPERIMENTAL_MACHINES = new Set([
   "dmu50_5axis",
   "haas_umc750_5axis",
   "heidenhain_tnc640_5axis",
+  "okuma_mu5000v_5axis",
   "dual_turret_subspindle",
 ]);
 
@@ -47,10 +48,12 @@ export const OP_LABELS = {
   mill_rest_machining: "+ Rest Corner",
   millturn_hex_c_axis: "+ C-Axis Flat",
   millturn_engrave_c_axis: "+ Engrave",
+  mill_curved_engrave: "+ Curved Engrave",
   mill_3plus2_indexed: "+ 3+2 Indexed",
   mill_5axis_surface: "+ 5-Axis RTCP [EXP]",
   mill_5axis_swarf: "+ 5-Axis Swarf [EXP]",
   mill_3d_dropcutter: "+ 3D Surface",
+  mill_3d_constant_scallop: "+ 3D Constant-Scallop",
 };
 
 export async function apiJson(url, opts = {}) {
