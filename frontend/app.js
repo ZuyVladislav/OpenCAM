@@ -1,5 +1,6 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { WasmStockSimulator } from "/static/wasm_sim.js";
 
 const state = {
   partId: null,
@@ -9,6 +10,7 @@ const state = {
   activeSetupId: "setup_1",
   simPayload: null,
   partMeshPayload: null,
+  wasmSim: null,
   playing: false,
   frameIdx: 0,
   lastTick: 0,
@@ -142,15 +144,34 @@ function renderSceneGeometry() {
     grpPart.add(mesh);
   }
 
-  // 2. Machined Stock Mesh (computed natively by Rust opencam-sim Dexel)
-  if (sim.mesh_vertices && sim.mesh_vertices.length) {
-    const stockMat = new THREE.MeshStandardMaterial({
-      color: 0x38bdf8,
-      metalness: 0.65,
-      roughness: 0.3,
-      side: THREE.DoubleSide,
-    });
-    grpStock.add(buildIndexedMesh(sim.mesh_vertices, sim.mesh_indices, stockMat));
+  // 2. Machined Stock Mesh (initialized in Rust WASM for real-time frame-by-frame cutting!)
+  const liveCut = document.getElementById("chkLiveCut")?.checked;
+  const setup = state.project?.setups?.find((s) => s.id === state.activeSetupId);
+  if (state.wasmSim && liveCut && setup) {
+    if (sim.is_mill_3axis) {
+      const w = (setup.stock?.width || 100) / 2;
+      const d = (setup.stock?.depth || 80) / 2;
+      const h = setup.stock?.height || 22;
+      const zb = setup.wcs?.origin_z || 0;
+      state.wasmSim.initMill({ xMin: -w, xMax: w, yMin: -d, yMax: d, zMin: zb, zMax: zb + h, nx: 84, ny: 68 });
+    } else {
+      state.wasmSim.initLathe({
+        zMin: -(setup.wcs?.part_z_length || 60),
+        zMax: setup.stock?.face_allowance ?? 1.0,
+        stockRadius: (setup.stock?.diameter || 40) / 2,
+        innerRadius: (setup.stock?.inner_diameter || 0) / 2,
+        isHexBar: setup.stock?.kind === "hex_bar",
+        chuckZLimit: setup.wcs?.chuck_z_limit ?? -55,
+        nZ: 170,
+        nTheta: 54,
+      });
+    }
+    const initMesh = state.wasmSim.extractMesh();
+    if (initMesh) {
+      updateStockMesh(initMesh.vertices, initMesh.indices);
+    }
+  } else if (sim.mesh_vertices && sim.mesh_vertices.length) {
+    updateStockMesh(sim.mesh_vertices, sim.mesh_indices);
   }
 
   // 3. Chuck for turning/mill-turn
@@ -198,6 +219,18 @@ function renderSceneGeometry() {
   updatePlaybackFrame(0);
 }
 
+function updateStockMesh(vertices, indices) {
+  clearGroup(grpStock);
+  if (!vertices || !vertices.length) return;
+  const stockMat = new THREE.MeshStandardMaterial({
+    color: 0x38bdf8,
+    metalness: 0.65,
+    roughness: 0.3,
+    side: THREE.DoubleSide,
+  });
+  grpStock.add(buildIndexedMesh(vertices, indices, stockMat));
+}
+
 function updatePlaybackFrame(idx) {
   const frames = state.simPayload?.frames || [];
   const slider = document.getElementById("simSlider");
@@ -214,6 +247,14 @@ function updatePlaybackFrame(idx) {
 
   const f = frames[clamped];
   grpTool.position.set(f.x, f.y, f.z);
+
+  // Real-time Rust WebAssembly progressive material removal!
+  if (state.wasmSim && document.getElementById("chkLiveCut")?.checked) {
+    const stepMesh = state.wasmSim.stepToFrame(frames, clamped);
+    if (stepMesh) {
+      updateStockMesh(stepMesh.vertices, stepMesh.indices);
+    }
+  }
 
   document.getElementById("droX").textContent = (state.simPayload.is_mill_3axis ? f.x : f.x * 2).toFixed(3);
   document.getElementById("droY").textContent = (f.is_polar ? f.c : f.y).toFixed(3);
@@ -487,8 +528,13 @@ document.querySelectorAll(".rtab").forEach((btn) => {
 
 // Boot
 (async function init() {
+  try {
+    state.wasmSim = await WasmStockSimulator.load("/static/wasm/opencam_sim.wasm");
+  } catch (err) {
+    console.warn("WASM simulator unavailable, using static mesh:", err);
+  }
   const health = await apiJson("/api/health");
   document.getElementById("engineStatus").textContent =
-    `v${health.version} | ${health.rust_sim_enabled ? "Rust Dexel Native" : "Python Sim"} | OpenCASCADE + OpenCAMLib`;
+    `v${health.version} | ${health.rust_sim_enabled ? "Rust Dexel" : "Python"}${state.wasmSim ? " + Live WASM" : ""} | OpenCASCADE + OpenCAMLib`;
   await loadPresetPart();
 })();

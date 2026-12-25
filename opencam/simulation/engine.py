@@ -34,13 +34,18 @@ class SimulationCollision(BaseModel):
 
 
 class SimulationFrame(BaseModel):
-    """Single animation keyframe for 3D WebGL playback & DRO readout."""
+    """Single animation keyframe for 3D WebGL / WASM playback & DRO readout."""
 
     op_id: str
     op_name: str
     tool_number: int
     live_tool: bool = False
     is_polar: bool = False
+    is_internal: bool = False
+    is_ball: bool = False
+    tool_radius: float = 5.0
+    nose_radius: float = 0.4
+    tip_angle_deg: float = 118.0
     motion: str
     x: float
     y: float
@@ -277,6 +282,8 @@ def _simulate_turnmill(
                         op_id=op_tp.operation_id,
                         op_name=op_tp.operation_name,
                         tool_number=op_tp.tool_number,
+                        tool_radius=round(tool.diameter / 2.0, 3),
+                        tip_angle_deg=tool.tip_angle_deg,
                         motion="drill",
                         x=0.0,
                         y=0.0,
@@ -378,6 +385,7 @@ def _simulate_turnmill(
                         tool_number=op_tp.tool_number,
                         live_tool=True,
                         is_polar=True,
+                        tool_radius=round(max(tool.diameter / 2.0, 0.15), 3),
                         motion=b.motion.value,
                         x=nx,
                         y=nc,
@@ -406,6 +414,9 @@ def _simulate_turnmill(
                         op_name=op_tp.operation_name,
                         tool_number=op_tp.tool_number,
                         live_tool=op_tp.live_tool,
+                        is_internal=is_internal,
+                        tool_radius=round(tool.diameter / 2.0, 3),
+                        nose_radius=round(max(tool.nose_radius, 0.2), 3),
                         motion=b.motion.value,
                         x=nx,
                         y=ny,
@@ -499,6 +510,8 @@ def _simulate_mill_3axis(
                     op_name=op_tp.operation_name,
                     tool_number=op_tp.tool_number,
                     live_tool=True,
+                    is_ball=is_ball,
+                    tool_radius=round(tool.diameter / 2.0, 3),
                     motion=b.motion.value,
                     x=nx,
                     y=ny,
