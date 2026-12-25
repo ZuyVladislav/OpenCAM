@@ -32,6 +32,9 @@ pub fn parse_and_verify_gcode(gcode: &str, dialect: &str) -> FastGCodeStats {
     let mut polar_depth = 0i32;
     let mut coolant_on = false;
     let mut has_m30 = false;
+    let mut diamon_active = false;
+    let mut in_transmit = false;
+    let is_sinumerik = dialect.eq_ignore_ascii_case("sinumerik");
     let mut errors: Vec<String> = Vec::new();
     let mut first_nonempty = String::new();
     let mut last_nonempty = String::new();
@@ -60,15 +63,26 @@ pub fn parse_and_verify_gcode(gcode: &str, dialect: &str) -> FastGCodeStats {
         if upper.contains("NAN") || upper.contains("INF") {
             errors.push(format!("Line {}: NaN/Inf coordinate value", idx + 1));
         }
+        if upper.contains("DIAMON") {
+            diamon_active = true;
+        }
+        if upper.contains("DIAMOF") {
+            diamon_active = false;
+        }
         if upper.contains("TRANSMIT") {
             polar_depth += 1;
+            in_transmit = true;
             cycles.insert("TRANSMIT".into());
         }
         if upper.contains("TRAFOOF") {
             polar_depth -= 1;
+            in_transmit = false;
         }
         if upper.contains("CYCLE83") {
             cycles.insert("CYCLE83".into());
+            if upper.contains("F") && upper.find("F").unwrap_or(usize::MAX) < upper.find("CYCLE83").unwrap_or(0) {
+                errors.push(format!("Line {}: Sinumerik CYCLE83 cannot have inline F feed", idx + 1));
+            }
         }
         if upper.contains("CYCLE97") {
             cycles.insert("CYCLE97".into());
@@ -77,7 +91,13 @@ pub fn parse_and_verify_gcode(gcode: &str, dialect: &str) -> FastGCodeStats {
             tool_changes += 1;
         }
 
-        let is_machine_home = upper.contains("SUPA") || upper.contains("G28");
+        let is_machine_home = upper.contains("SUPA") || upper.contains("G28") || upper.contains("G53");
+        if in_transmit && diamon_active && upper.contains('X') && !is_machine_home {
+            errors.push(format!(
+                "Line {}: Sinumerik TRANSMIT move with DIAMON active halves radial X",
+                idx + 1
+            ));
+        }
         for (letter, val) in extract_words(&upper) {
             match letter {
                 'G' => {
@@ -88,7 +108,11 @@ pub fn parse_and_verify_gcode(gcode: &str, dialect: &str) -> FastGCodeStats {
                         polar_depth -= 1;
                     } else if [0.0, 1.0, 2.0, 3.0].iter().any(|v| (val - v).abs() < 1e-3) {
                         motion_blocks += 1;
-                    } else if [32.0, 33.0, 70.0, 71.0, 76.0, 81.0, 83.0]
+                    } else if (val - 71.0).abs() < 1e-3 {
+                        if !is_sinumerik {
+                            cycles.insert("G71".into());
+                        }
+                    } else if [32.0, 33.0, 70.0, 76.0, 81.0, 83.0]
                         .iter()
                         .any(|v| (val - v).abs() < 1e-3)
                     {

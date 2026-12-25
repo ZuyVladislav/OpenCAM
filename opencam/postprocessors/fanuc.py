@@ -103,9 +103,11 @@ class FanucPostProcessor(PostProcessor):
                 ctx.lines.append("G90")
         else:
             if cfg.retract_mode == "G53":
-                ctx.lines.append("G53 G00 X0. Z0.")
+                ctx.lines.append("G53 G00 X0.")
+                ctx.lines.append("G53 G00 Z0.")
             else:
-                ctx.lines.append("G28 U0. W0.")
+                ctx.lines.append("G28 U0.")
+                ctx.lines.append("G28 W0.")
         for ftr in cfg.program_footer_lines:
             ctx.lines.append(ftr)
         ctx.lines.append("M30")
@@ -149,7 +151,12 @@ class FanucPostProcessor(PostProcessor):
                 ctx.lines.append(f"G90 {ctx.wcs_code}")
                 ctx.lines.append(f"G43 H{toff:02d}")
             else:
-                ctx.lines.append("G53 G00 X0. Z0." if ctx.config.retract_mode == "G53" else "G28 U0. W0.")
+                if ctx.config.retract_mode == "G53":
+                    ctx.lines.append("G53 G00 X0.")
+                    ctx.lines.append("G53 G00 Z0.")
+                else:
+                    ctx.lines.append("G28 U0.")
+                    ctx.lines.append("G28 W0.")
                 ctx.lines.append(f"T{tnum:02d}{toff:02d}")
                 if b.feed_mode:
                     ctx.lines.append(b.feed_mode)
@@ -313,9 +320,15 @@ class FanucPostProcessor(PostProcessor):
             ctx.lines.append(
                 f"G71 P100 Q200 U{fmt_num(rc.allowance_x)} W{fmt_num(rc.allowance_z)} F{fmt_num(rc.feed)}"
             )
-            for idx, (pr, pz) in enumerate(rc.profile_points):
-                prefix = "N100 G00 " if idx == 0 else ("N200 G01 " if idx == len(rc.profile_points) - 1 else "G01 ")
-                ctx.lines.append(f"{prefix}X{fmt_num(pr * diam_mult)} Z{fmt_num(pz)}")
+            pts = rc.profile_points
+            for idx, (pr, pz) in enumerate(pts):
+                if idx == 0:
+                    ctx.lines.append(f"N100 G00 X{fmt_num(pr * diam_mult)}")
+                    ctx.lines.append(f"G01 Z{fmt_num(pz)}")
+                elif idx == len(pts) - 1:
+                    ctx.lines.append(f"N200 G01 X{fmt_num(pr * diam_mult)} Z{fmt_num(pz)}")
+                else:
+                    ctx.lines.append(f"G01 X{fmt_num(pr * diam_mult)} Z{fmt_num(pz)}")
             ctx.reset_motion_modals()
             return
 

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from typing import Any
+from typing import Any, Optional
 
 from opencam.models.cldata import (
     CoolantMode,
@@ -18,6 +18,82 @@ from opencam.models.cldata import (
 )
 from opencam.models.project import OperationSpec, SetupSpec
 from opencam.models.tools import CuttingConditions, ToolSpec, compute_cutting_conditions
+
+
+def _clip_profile_to_z_limit(
+    profile: list[tuple[float, float]],
+    z_min_limit: float,
+) -> list[tuple[float, float]]:
+    """Clip a turning profile (sorted descending Z) cleanly at z_min_limit with linear interpolation."""
+    if not profile:
+        return []
+    pts = sorted(profile, key=lambda p: p[1], reverse=True)
+    clipped: list[tuple[float, float]] = []
+    for i, (r, z) in enumerate(pts):
+        if z >= z_min_limit - 1e-6:
+            clipped.append((round(r, 3), round(z, 3)))
+        else:
+            if i > 0 and pts[i - 1][1] > z_min_limit + 1e-6:
+                r_prev, z_prev = pts[i - 1]
+                t = (z_prev - z_min_limit) / max(z_prev - z, 1e-9)
+                r_lim = round(r_prev + t * (r - r_prev), 3)
+                clipped.append((r_lim, round(z_min_limit, 3)))
+            break
+    if not clipped:
+        clipped.append((round(pts[0][0], 3), round(max(pts[0][1], z_min_limit), 3)))
+    return clipped
+
+
+def _monotonic_od_profile(profile: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    """Build strictly monotonic non-decreasing R(z) envelope required by Fanuc/HAAS Type I G71."""
+    if len(profile) <= 1:
+        return list(profile)
+    pts = sorted(profile, key=lambda p: p[1], reverse=True)
+    mono: list[tuple[float, float]] = [(round(pts[0][0], 3), round(pts[0][1], 3))]
+    max_r = pts[0][0]
+    for r, z in pts[1:]:
+        r_eff = max(r, max_r)
+        max_r = r_eff
+        r_rd, z_rd = round(r_eff, 3), round(z, 3)
+        if abs(r_rd - mono[-1][0]) > 0.01 or abs(z_rd - mono[-1][1]) > 0.01:
+            mono.append((r_rd, z_rd))
+    return mono
+
+
+def _filter_tnrc_micro_segments(
+    profile: list[Any],
+    min_seg_len: float,
+) -> list[Any]:
+    """Merge micro-segments shorter than min_seg_len so G41/G42 TNRC never triggers Alarm 367."""
+    if len(profile) <= 2 or min_seg_len <= 0.0:
+        return list(profile)
+
+    def _rz(item: Any) -> tuple[float, float]:
+        if isinstance(item, dict):
+            return float(item["r"]), float(item["z"])
+        return float(item[0]), float(item[1])
+
+    kept: list[Any] = [profile[0]]
+    for item in profile[1:-1]:
+        if isinstance(item, dict) and item.get("arc"):
+            kept.append(item)
+            continue
+        r_prev, z_prev = _rz(kept[-1])
+        r_cur, z_cur = _rz(item)
+        if math.hypot(r_cur - r_prev, z_cur - z_prev) >= min_seg_len:
+            kept.append(item)
+    kept.append(profile[-1])
+    return kept
+
+
+def _effective_stock_radius(setup: SetupSpec, fallback_r: Optional[float] = None) -> float:
+    """Return circumscribed outer radius of stock (for HEX_BAR, corners exceed across-flats S by 2/sqrt(3))."""
+    if fallback_r is not None:
+        return float(fallback_r)
+    base_r = setup.stock.diameter / 2.0
+    if setup.stock.kind.value == "hex_bar":
+        return round(base_r / math.cos(math.pi / 6.0), 3)
+    return round(base_r, 3)
 
 
 def _filter_no_plunge_profile(
@@ -141,15 +217,24 @@ def generate_face_toolpath(
 ) -> OperationToolpath:
     """Multi-pass CNC facing operation down to Z=0.0 with center nose-radius overtravel."""
     params = op.params
-    stock_r = float(params.get("stock_radius", setup.stock.diameter / 2.0))
+    stock_r = _effective_stock_radius(setup, params.get("stock_radius"))
     z_stock = float(params.get("z_start", setup.stock.face_allowance))
     z_target = float(params.get("z_target", 0.0))
     step_z = float(params.get("step_z", 1.2))
     x_clearance = float(params.get("x_clearance", 2.8))
     z_clearance = float(params.get("z_clearance", 3.1))
     overtravel_r = -max(0.24, tool.nose_radius * 0.6)
+    max_rpm = int(params.get("max_rpm", 3000))
+    is_interrupted = setup.stock.kind.value == "hex_bar"
 
-    cond = op.cutting or compute_cutting_conditions(tool, setup.stock.material, stock_r * 2.0)
+    cond = op.cutting or compute_cutting_conditions(
+        tool,
+        setup.stock.material,
+        stock_r * 2.0,
+        max_rpm=max_rpm,
+        vc_override=round(tool.default_vc * 0.85, 1) if is_interrupted else None,
+        feed_override=round(tool.default_feed * 0.88, 3) if is_interrupted else None,
+    )
     blocks = _turning_header_blocks(op, tool, cond, same_tool_as_prev=same_tool_as_prev)
 
     x_safe = round(stock_r + x_clearance, 3)
@@ -204,7 +289,7 @@ def generate_od_rough_toolpath(
 ) -> OperationToolpath:
     """OD longitudinal rough turning: either explicit step-down passes or canned G71 cycle."""
     params = op.params
-    stock_r = float(params.get("stock_radius", setup.stock.diameter / 2.0))
+    stock_r = _effective_stock_radius(setup, params.get("stock_radius"))
     raw_profile: list[list[float]] = params.get("profile", [])
     profile = [(float(p[0]), float(p[1])) for p in raw_profile]
     if not profile:
@@ -218,21 +303,34 @@ def generate_od_rough_toolpath(
     z_min_limit = float(params.get("z_min_limit", min(p[1] for p in profile)))
     retract = float(params.get("retract", 0.6))
     use_g71 = bool(params.get("use_g71", False))
+    max_rpm = int(params.get("max_rpm", 3000))
+    is_interrupted = setup.stock.kind.value == "hex_bar"
 
-    # Build offset roughing profile (radial + allow_r, axial + allow_z)
+    # Clip strictly to z_min_limit first so grooves/back shoulders beyond limit never leak into roughing
+    clipped_profile = _clip_profile_to_z_limit(profile, z_min_limit)
     no_plunge = bool(params.get("no_plunge", True))
     base_profile = (
-        _filter_no_plunge_profile(profile, tool.lead_angle_deg, tool.clearance_angle_deg)
+        _filter_no_plunge_profile(clipped_profile, tool.lead_angle_deg, tool.clearance_angle_deg)
         if no_plunge
-        else profile
+        else clipped_profile
     )
     offset_profile = [(round(r + allow_r, 3), round(min(0.3, z + allow_z), 3)) for r, z in base_profile]
     min_r = min(p[0] for p in offset_profile)
 
-    cond = op.cutting or compute_cutting_conditions(tool, setup.stock.material, stock_r * 2.0)
+    cond = op.cutting or compute_cutting_conditions(
+        tool,
+        setup.stock.material,
+        stock_r * 2.0,
+        max_rpm=max_rpm,
+        ap_mm=ap,
+        vc_override=round(tool.default_vc * 0.85, 1) if is_interrupted else None,
+        feed_override=round(tool.default_feed * 0.88, 3) if is_interrupted else None,
+    )
     blocks = _turning_header_blocks(op, tool, cond, same_tool_as_prev=same_tool_as_prev)
 
     if use_g71:
+        # Type I G71 requires a strictly monotonic non-decreasing R(z) profile clipped to z_min_limit
+        g71_profile = _monotonic_od_profile(base_profile)
         blocks.append(
             ToolpathBlock(
                 motion=MotionType.RAPID,
@@ -250,7 +348,7 @@ def generate_od_rough_toolpath(
                     allowance_x=allow_r * 2.0,
                     allowance_z=allow_z,
                     feed=cond.feed_per_rev,
-                    profile_points=profile,
+                    profile_points=g71_profile,
                 ),
             )
         )
@@ -343,34 +441,65 @@ def generate_od_finish_toolpath(
     z_min_limit = float(params.get("z_min_limit", -1000.0))
     use_tnrc = bool(params.get("use_tnrc", False))
     no_plunge = bool(params.get("no_plunge", True))
+    max_rpm = int(params.get("max_rpm", 3000))
+    stock_r = _effective_stock_radius(setup)
 
-    if no_plunge and raw_profile and not isinstance(raw_profile[0], dict):
-        tuples = [(float(p[0]), float(p[1])) for p in raw_profile]
-        raw_profile = [[r, z] for r, z in _filter_no_plunge_profile(tuples, tool.lead_angle_deg, tool.clearance_angle_deg)]
+    if raw_profile and not isinstance(raw_profile[0], dict):
+        tuples = _clip_profile_to_z_limit([(float(p[0]), float(p[1])) for p in raw_profile], z_min_limit)
+        if no_plunge:
+            tuples = _filter_no_plunge_profile(tuples, tool.lead_angle_deg, tool.clearance_angle_deg)
+        raw_profile = [[r, z] for r, z in tuples]
 
-    cond = op.cutting or compute_cutting_conditions(tool, setup.stock.material, setup.stock.diameter)
+    if use_tnrc:
+        # Remove micro-segments shorter than 2*Re to prevent HAAS/Fanuc Alarm 367 (TNRC interference)
+        raw_profile = _filter_tnrc_micro_segments(raw_profile, max(0.85, tool.nose_radius * 2.1))
+
+    cond = op.cutting or compute_cutting_conditions(
+        tool, setup.stock.material, stock_r * 2.0, max_rpm=max_rpm, ap_mm=0.35
+    )
     blocks = _turning_header_blocks(op, tool, cond, same_tool_as_prev=same_tool_as_prev)
 
     first_pt = raw_profile[0]
     r0 = float(first_pt["r"]) if isinstance(first_pt, dict) else float(first_pt[0])
     z0 = float(first_pt["z"]) if isinstance(first_pt, dict) else float(first_pt[1])
-    blocks.append(
-        ToolpathBlock(
-            motion=MotionType.RAPID,
-            x=round(max(0.0, r0 - 1.5), 3),
-            z=round(z0 + 2.0, 3),
+    face_start_r = float(params.get("face_start_radius", max(0.0, r0 - 1.8)))
+    if z0 >= -0.05 and face_start_r < r0 - 0.4:
+        blocks.append(
+            ToolpathBlock(
+                motion=MotionType.RAPID,
+                x=round(max(0.0, face_start_r), 3),
+                z=round(z0 + 2.0, 3),
+            )
         )
-    )
-    blocks.append(
-        ToolpathBlock(
-            motion=MotionType.LINEAR,
-            x=round(r0, 3),
-            z=round(z0, 3),
-            feed=cond.feed_per_rev,
-            coolant=CoolantMode.FLOOD,
-            comp_mode="right" if use_tnrc else None,
+        blocks.append(
+            ToolpathBlock(
+                motion=MotionType.LINEAR,
+                x=round(max(0.0, face_start_r), 3),
+                z=round(z0, 3),
+                feed=cond.feed_per_rev,
+                coolant=CoolantMode.FLOOD,
+                comp_mode="right" if use_tnrc else None,
+            )
         )
-    )
+        blocks.append(ToolpathBlock(motion=MotionType.LINEAR, x=round(r0, 3), z=round(z0, 3)))
+    else:
+        blocks.append(
+            ToolpathBlock(
+                motion=MotionType.RAPID,
+                x=round(max(0.0, r0 - 1.5), 3),
+                z=round(z0 + 2.0, 3),
+            )
+        )
+        blocks.append(
+            ToolpathBlock(
+                motion=MotionType.LINEAR,
+                x=round(r0, 3),
+                z=round(z0, 3),
+                feed=cond.feed_per_rev,
+                coolant=CoolantMode.FLOOD,
+                comp_mode="right" if use_tnrc else None,
+            )
+        )
 
     last_r, last_z = r0, z0
     for item in raw_profile[1:]:
@@ -396,12 +525,12 @@ def generate_od_finish_toolpath(
             blocks.append(ToolpathBlock(motion=MotionType.LINEAR, x=round(pr, 3), z=round(pz, 3)))
         last_r, last_z = pr, pz
 
-    # Safe angular lead-out (cancel G42/G41 with G40 when TNRC was active)
+    # Safe radial lead-out strictly away from shoulder/chuck (+X, +0.5mm in +Z; NEVER deeper in -Z!)
     blocks.append(
         ToolpathBlock(
             motion=MotionType.LINEAR,
-            x=round(last_r + 2.0, 3),
-            z=round(last_z - 1.0, 3),
+            x=round(max(last_r, stock_r) + 2.0, 3),
+            z=round(last_z + 0.5, 3),
             comp_mode="off" if use_tnrc else None,
         )
     )
@@ -505,29 +634,49 @@ def generate_od_groove_toolpath(
     params = op.params
     z_start = float(params.get("z_start", -15.8))
     z_end = float(params.get("z_end", -19.0))
+    wall_z_hi = float(params.get("wall_z_hi", max(z_start, z_end)))
+    wall_z_lo = float(params.get("wall_z_lo", min(z_start, z_end)))
     outer_r = float(params.get("outer_diameter", 27.0)) / 2.0
     bottom_r = float(params.get("bottom_diameter", 24.8)) / 2.0
-    stock_r = float(params.get("stock_radius", setup.stock.diameter / 2.0))
+    stock_r = _effective_stock_radius(setup, params.get("stock_radius"))
     ins_w = max(tool.width, 0.5)
     step_z = float(params.get("step_z", round(ins_w * 0.82, 3)))
+    max_rpm = int(params.get("max_rpm", 3000))
 
-    cond = op.cutting or compute_cutting_conditions(tool, setup.stock.material, outer_r * 2.0)
+    cond = op.cutting or compute_cutting_conditions(
+        tool, setup.stock.material, outer_r * 2.0, max_rpm=max_rpm
+    )
     blocks = _turning_header_blocks(op, tool, cond, same_tool_as_prev=same_tool_as_prev)
 
+    # Bottom flat span vs full shoulder-to-shoulder span (including fillets/tapered walls)
     z_hi = max(z_start, z_end)
     z_lo = min(z_start, z_end)
-    groove_w = z_hi - z_lo
-    safe_r = round(max(stock_r, outer_r) + 1.0, 3)
+    eff_hi = max(z_hi, wall_z_hi)
+    eff_lo = min(z_lo, wall_z_lo)
+    full_w = eff_hi - eff_lo
+    safe_r = round(max(stock_r, outer_r) + 1.2, 3)
 
-    # Plunge Z coordinates (tool reference at left/front edge of insert)
-    z_first = round(z_hi - ins_w, 3) if groove_w >= ins_w else round(z_lo, 3)
-    plunges: list[float] = [max(z_lo, z_first)]
-    cur_z = plunges[0]
-    while cur_z - step_z > z_lo + 0.05:
-        cur_z = round(cur_z - step_z, 3)
-        plunges.append(cur_z)
-    if abs(plunges[-1] - z_lo) > 0.05:
-        plunges.append(round(z_lo, 3))
+    # Tool reference at left edge of insert: right edge sits at zp + ins_w.
+    # Ensure right edge never exceeds eff_hi (prevents gouging adjacent thread/shoulder)
+    if full_w >= ins_w + 0.05:
+        z_first = round(min(z_hi, eff_hi) - ins_w, 3)
+        z_last = round(max(eff_lo, z_lo), 3)
+        # If bottom flat itself is narrower than ins_w but full_w accommodates it, center cleanly inside [eff_lo, eff_hi]
+        if z_first < z_last:
+            z_mid = round(0.5 * (eff_hi + eff_lo) - 0.5 * ins_w, 3)
+            plunges = [max(eff_lo, min(eff_hi - ins_w, z_mid))]
+        else:
+            plunges = [z_first]
+            cur_z = z_first
+            while cur_z - step_z > z_last + 0.05:
+                cur_z = round(cur_z - step_z, 3)
+                plunges.append(cur_z)
+            if abs(plunges[-1] - z_last) > 0.05:
+                plunges.append(z_last)
+    else:
+        # Narrow groove: single centered plunge without overcutting either wall
+        z_center = round(0.5 * (eff_hi + eff_lo) - 0.5 * ins_w, 3)
+        plunges = [z_center]
 
     first = True
     for zp in plunges:
@@ -543,6 +692,24 @@ def generate_od_groove_toolpath(
         blocks.append(ToolpathBlock(motion=MotionType.LINEAR, x=round(bottom_r + 0.3, 3), z=round(zp + 0.2, 3)))
         blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=safe_r))
         first = False
+
+    # Tapered wall / chamfer cleanup pass when groove walls slope outward (e.g. 60-deg tail groove)
+    has_hi_taper = (eff_hi - z_hi) > 0.25
+    has_lo_taper = (z_lo - eff_lo) > 0.25
+    if (has_hi_taper or has_lo_taper) and full_w >= ins_w + 0.2:
+        # Right/front wall taper (leading edge of insert at eff_hi - ins_w -> z_hi - ins_w)
+        if has_hi_taper:
+            blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=safe_r, z=round(eff_hi - ins_w, 3)))
+            blocks.append(ToolpathBlock(motion=MotionType.LINEAR, x=round(outer_r + 0.2, 3), z=round(eff_hi - ins_w, 3)))
+            blocks.append(ToolpathBlock(motion=MotionType.LINEAR, x=round(bottom_r, 3), z=round(max(eff_lo, z_hi - ins_w), 3)))
+            blocks.append(ToolpathBlock(motion=MotionType.LINEAR, x=round(bottom_r, 3), z=round(z_lo, 3)))
+            blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=safe_r))
+        # Left/back wall taper (left edge of insert at eff_lo -> z_lo)
+        if has_lo_taper:
+            blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=safe_r, z=round(eff_lo, 3)))
+            blocks.append(ToolpathBlock(motion=MotionType.LINEAR, x=round(outer_r + 0.2, 3), z=round(eff_lo, 3)))
+            blocks.append(ToolpathBlock(motion=MotionType.LINEAR, x=round(bottom_r, 3), z=round(z_lo, 3)))
+            blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=safe_r))
 
     tp = OperationToolpath(
         operation_id=op.id,
@@ -576,7 +743,8 @@ def generate_od_thread_toolpath(
     min_cut = float(params.get("min_cut", 0.05))
     spring_passes = int(params.get("spring_passes", 2))
     use_g76 = bool(params.get("use_g76", False))
-    retract_r = round(major_d / 2.0 + 1.8, 3)
+    stock_r = _effective_stock_radius(setup, params.get("stock_radius"))
+    retract_r = round(max(major_d / 2.0 + 1.8, stock_r + 1.0), 3)
 
     cond = op.cutting or compute_cutting_conditions(
         tool,
@@ -631,26 +799,26 @@ def generate_od_thread_toolpath(
             # Flank infeed Z offset (modified flank 29.5 deg)
             z_flank = round(z_start - (thread_depth - d_val) * 0.05, 3)
             blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=pass_r))
+            # 45-deg synchronized pull-out chamfer ending at z_end cleanly up to retract_r (never rapid through shoulder)
+            pullout_r = retract_r
+            pullout_dz = round(min(1.0, max(0.4, (major_d / 2.0 + 0.8) - pass_r) * 0.5), 3)
+            z_pull_start = round(min(z_start - 0.5, z_end + pullout_dz), 3)
             blocks.append(
                 ToolpathBlock(
                     motion=MotionType.THREAD_PASS,
-                    z=round(z_end, 3),
+                    z=z_pull_start,
                     feed=pitch,
                     coolant=CoolantMode.FLOOD if first else None,
                 )
             )
-            # 45-deg synchronized pull-out chamfer above major diameter before rapid retract
-            pullout_r = round(major_d / 2.0 + 0.8, 3)
-            pullout_dz = round(max(0.5, pullout_r - pass_r), 3)
             blocks.append(
                 ToolpathBlock(
                     motion=MotionType.THREAD_PASS,
                     x=pullout_r,
-                    z=round(z_end - pullout_dz * 0.5, 3),
+                    z=round(z_end, 3),
                     feed=pitch,
                 )
             )
-            blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=retract_r))
             blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=z_flank))
             first = False
 
