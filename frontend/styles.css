@@ -296,3 +296,35 @@ html, body {
   background: #0284c7;
   color: #fff;
 }
+
+.dev-legend {
+  position: absolute;
+  right: 12px;
+  bottom: 92px;
+  z-index: 6;
+  width: 235px;
+  background: rgba(13, 18, 24, 0.9);
+  backdrop-filter: blur(8px);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+.dev-title {
+  font-weight: 700;
+  font-size: 11px;
+  color: var(--text);
+  margin-bottom: 5px;
+}
+.dev-bar {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr;
+  gap: 4px;
+  font-size: 10px;
+  font-weight: 700;
+  text-align: center;
+  margin-bottom: 5px;
+}
+.dev-c-red { background: #dc2626; color: #fff; border-radius: 3px; padding: 2px 4px; }
+.dev-c-green { background: #16a34a; color: #fff; border-radius: 3px; padding: 2px 4px; }
+.dev-c-blue { background: #0284c7; color: #fff; border-radius: 3px; padding: 2px 4px; }
+.dev-stats { font-size: 10.5px; color: var(--muted); line-height: 1.4; }

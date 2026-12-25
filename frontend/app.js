@@ -77,11 +77,43 @@ function buildIndexedMesh(vertices, indices, material) {
   return new THREE.Mesh(geom, material);
 }
 
-function buildChuck(zFace = -58, outerDiam = 110) {
+function buildChuck(zFace = -58, outerDiam = 110, asm = null) {
   clearGroup(grpChuck);
   const bodyMat = new THREE.MeshStandardMaterial({ color: 0x334155, metalness: 0.75, roughness: 0.35 });
   const jawMat = new THREE.MeshStandardMaterial({ color: 0x64748b, metalness: 0.85, roughness: 0.25 });
+  const accentMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, metalness: 0.7, roughness: 0.4 });
 
+  // Milling / 5-Axis Vise + Optional Rotary Trunnion Cradle
+  if (asm && asm.has_vise) {
+    for (const bx of asm.fixture_boxes || []) {
+      const sx = bx.bmax[0] - bx.bmin[0];
+      const sy = bx.bmax[1] - bx.bmin[1];
+      const sz = bx.bmax[2] - bx.bmin[2];
+      const m = new THREE.Mesh(new THREE.BoxGeometry(sx, sy, sz), bx.name.includes("jaw") ? jawMat : bodyMat);
+      m.position.set(
+        0.5 * (bx.bmin[0] + bx.bmax[0]),
+        0.5 * (bx.bmin[1] + bx.bmax[1]),
+        0.5 * (bx.bmin[2] + bx.bmax[2])
+      );
+      grpChuck.add(m);
+    }
+    if (asm.has_trunnion) {
+      const platterR = (asm.trunnion_diameter || 200) / 2;
+      const platter = new THREE.Mesh(new THREE.CylinderGeometry(platterR, platterR, 14, 48), accentMat);
+      platter.rotation.x = Math.PI / 2;
+      platter.position.z = (asm.trunnion_pivot_z || -38) - 7;
+      grpChuck.add(platter);
+      // Trunnion side yokes
+      for (const side of [-1, 1]) {
+        const yoke = new THREE.Mesh(new THREE.BoxGeometry(18, 36, 62), bodyMat);
+        yoke.position.set(side * (platterR + 14), 0, (asm.trunnion_pivot_z || -38) + 8);
+        grpChuck.add(yoke);
+      }
+    }
+    return;
+  }
+
+  // Turning / Mill-Turn Chuck + Sub-spindle / Tailstock + Turret Disk
   const body = new THREE.Mesh(new THREE.CylinderGeometry(outerDiam / 2, outerDiam / 2, 34, 36), bodyMat);
   body.rotation.x = Math.PI / 2;
   body.position.z = zFace - 17;
@@ -91,32 +123,59 @@ function buildChuck(zFace = -58, outerDiam = 110) {
     const ang = (i * 2 * Math.PI) / 3;
     const jaw = new THREE.Mesh(new THREE.BoxGeometry(14, 24, 22), jawMat);
     const r = outerDiam * 0.28;
-    jaw.position.set(Math.cos(ang) * r, Math.sin(ang) * r, zFace + 6);
+    jaw.position.set(Math.cos(ang) * r, Math.sin(ang) * r, zFace + 4);
     jaw.rotation.z = ang + Math.PI / 2;
     grpChuck.add(jaw);
   }
+
+  if (asm && asm.has_sub_spindle) {
+    const sub = new THREE.Mesh(new THREE.CylinderGeometry(outerDiam * 0.42, outerDiam * 0.42, 32, 32), accentMat);
+    sub.rotation.x = Math.PI / 2;
+    sub.position.z = 115;
+    grpChuck.add(sub);
+  } else if (asm && asm.has_tailstock) {
+    const quill = new THREE.Mesh(new THREE.ConeGeometry(11, 28, 24), jawMat);
+    quill.rotation.x = -Math.PI / 2;
+    quill.position.z = (asm.tailstock_z || 125) - 18;
+    const tailBody = new THREE.Mesh(new THREE.CylinderGeometry(20, 22, 42, 24), bodyMat);
+    tailBody.rotation.x = Math.PI / 2;
+    tailBody.position.z = (asm.tailstock_z || 125) + 12;
+    grpChuck.add(quill, tailBody);
+  }
 }
 
-function buildToolVisual(isLive = false) {
+function buildToolVisual(isLive = false, asm = null) {
   clearGroup(grpTool);
   const shankMat = new THREE.MeshStandardMaterial({ color: 0x475569, metalness: 0.8, roughness: 0.25 });
+  const headMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, metalness: 0.75, roughness: 0.35 });
   const tipMat = new THREE.MeshStandardMaterial({ color: 0xf59e0b, metalness: 0.6, roughness: 0.2 });
 
   if (isLive) {
-    const cutter = new THREE.Mesh(new THREE.CylinderGeometry(3.2, 3.2, 26, 20), tipMat);
+    const flute = asm?.flute_length_mm || 24;
+    const hLen = asm?.holder_length_mm || 44;
+    const hRad = (asm?.holder_radius_mm || 15) * 0.8;
+    const cutter = new THREE.Mesh(new THREE.CylinderGeometry(3.2, 3.2, flute, 20), tipMat);
     cutter.rotation.x = Math.PI / 2;
-    cutter.position.z = 13;
-    const holder = new THREE.Mesh(new THREE.CylinderGeometry(7.5, 6.0, 22, 20), shankMat);
+    cutter.position.z = flute / 2;
+    const holder = new THREE.Mesh(new THREE.CylinderGeometry(hRad * 1.15, hRad * 0.75, hLen, 20), shankMat);
     holder.rotation.x = Math.PI / 2;
-    holder.position.z = 36;
-    grpTool.add(cutter, holder);
+    holder.position.z = flute + hLen / 2;
+    const spindleNose = new THREE.Mesh(new THREE.CylinderGeometry(28, 24, 34, 24), headMat);
+    spindleNose.rotation.x = Math.PI / 2;
+    spindleNose.position.z = flute + hLen + 17;
+    grpTool.add(cutter, holder, spindleNose);
   } else {
     const tip = new THREE.Mesh(new THREE.ConeGeometry(2.6, 8, 4), tipMat);
     tip.rotation.z = Math.PI / 2;
     tip.position.x = 4;
     const shank = new THREE.Mesh(new THREE.BoxGeometry(28, 8, 8), shankMat);
     shank.position.x = 20;
-    grpTool.add(tip, shank);
+    // 12-station turret disk attached behind lathe shank
+    const turretR = (asm?.turret_disk_radius || 90) * 0.45;
+    const turret = new THREE.Mesh(new THREE.CylinderGeometry(turretR, turretR, 22, 12), headMat);
+    turret.rotation.x = Math.PI / 2;
+    turret.position.set(34 + turretR, 0, -4);
+    grpTool.add(tip, shank, turret);
   }
 }
 
@@ -131,18 +190,34 @@ function renderSceneGeometry() {
   const sim = state.simPayload;
   if (!sim) return;
 
-  // 1. Target CAD Part (semi-transparent steel overlay)
+  // 1. Target CAD Part (semi-transparent steel overlay, or vertex-colored Gouge/Rest Deviation Map!)
+  const showGouge = Boolean(document.getElementById("chkGougeMap")?.checked);
+  const devMap = sim.deviation_map;
+  const legendEl = document.getElementById("deviationLegend");
+  if (legendEl) {
+    legendEl.style.display = showGouge && devMap ? "block" : "none";
+    if (showGouge && devMap) {
+      document.getElementById("devStats").innerHTML =
+        `Tol ±${devMap.tolerance_mm}mm | In-Tol: <b>${devMap.in_tolerance_percent}%</b><br/>Max Gouge: ${devMap.max_gouge_mm}mm | Max Rest: ${devMap.max_rest_mm}mm`;
+    }
+  }
+
   if (state.partMeshPayload && state.partMeshPayload.vertices.length) {
     const pm = state.partMeshPayload;
+    const useDevColors = showGouge && devMap && devMap.vertex_colors && devMap.vertex_colors.length === pm.vertices.length;
     const partMat = new THREE.MeshStandardMaterial({
-      color: 0x94a3b8,
-      metalness: 0.72,
-      roughness: 0.28,
-      transparent: true,
-      opacity: 0.48,
+      color: useDevColors ? 0xffffff : 0x94a3b8,
+      vertexColors: useDevColors,
+      metalness: useDevColors ? 0.25 : 0.72,
+      roughness: useDevColors ? 0.55 : 0.28,
+      transparent: !useDevColors,
+      opacity: useDevColors ? 1.0 : 0.48,
       side: THREE.DoubleSide,
     });
     const mesh = buildIndexedMesh(pm.vertices, pm.indices, partMat);
+    if (useDevColors) {
+      mesh.geometry.setAttribute("color", new THREE.Float32BufferAttribute(devMap.vertex_colors, 3));
+    }
     if (!sim.is_mill_3axis) {
       const setup = state.project?.setups?.find((s) => s.id === state.activeSetupId);
       const len = setup?.wcs?.part_z_length || 60;
@@ -156,8 +231,8 @@ function renderSceneGeometry() {
     grpPart.add(mesh);
   }
 
-  // 2. Machined Stock Mesh (initialized in Rust WASM for real-time frame-by-frame cutting!)
-  const liveCut = document.getElementById("chkLiveCut")?.checked;
+  // 2. Machined Stock Mesh (Volumetric SDF Surface Nets for 5-axis, or Rust WASM Live Dexel for 3-axis/Turn-Mill)
+  const liveCut = document.getElementById("chkLiveCut")?.checked && !sim.is_volumetric_ipw;
   const setup = state.project?.setups?.find((s) => s.id === state.activeSetupId);
   if (state.wasmSim && liveCut && setup) {
     if (sim.is_mill_3axis) {
@@ -186,12 +261,12 @@ function renderSceneGeometry() {
     updateStockMesh(sim.mesh_vertices, sim.mesh_indices);
   }
 
-  // 3. Chuck for turning/mill-turn
+  // 3. Machine Kinematic Assembly (Chuck/Tailstock/Sub-spindle or Vise/5-Axis Trunnion)
+  const asm = sim.kinematic_assembly || null;
   if (!sim.is_mill_3axis) {
-    const setup = state.project?.setups?.find((s) => s.id === state.activeSetupId);
-    buildChuck((setup?.wcs?.part_z_length || 60) * -1 - 2, 108);
+    buildChuck(asm?.chuck_z_face ?? (setup?.wcs?.part_z_length || 60) * -1 - 2, asm?.chuck_outer_diameter ?? 108, asm);
   } else {
-    clearGroup(grpChuck);
+    buildChuck(0, 100, asm);
   }
 
   // 4. Toolpath polylines (color-coded by motion type)
@@ -226,7 +301,7 @@ function renderSceneGeometry() {
     grpPaths.add(new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color: 0xc084fc })));
   }
 
-  buildToolVisual(sim.is_mill_3axis);
+  buildToolVisual(sim.is_mill_3axis, asm);
   state.frameIdx = 0;
   updatePlaybackFrame(0);
 }
@@ -259,9 +334,16 @@ function updatePlaybackFrame(idx) {
 
   const f = frames[clamped];
   grpTool.position.set(f.x, f.y, f.z);
+  // Orient 5-axis tool/holder along live 3D tool-axis vector (ax, ay, az)
+  if (state.simPayload.is_5axis && (f.ax != null || f.ay != null || f.az != null)) {
+    const tAxis = new THREE.Vector3(f.ax || 0, f.ay || 0, f.az != null ? f.az : 1).normalize();
+    grpTool.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), tAxis);
+  } else {
+    grpTool.quaternion.identity();
+  }
 
-  // Real-time Rust WebAssembly progressive material removal!
-  if (state.wasmSim && document.getElementById("chkLiveCut")?.checked) {
+  // Real-time Rust WebAssembly progressive material removal (for 3-axis/Turn-Mill)
+  if (state.wasmSim && !state.simPayload.is_volumetric_ipw && document.getElementById("chkLiveCut")?.checked) {
     const stepMesh = state.wasmSim.stepToFrame(frames, clamped);
     if (stepMesh) {
       updateStockMesh(stepMesh.vertices, stepMesh.indices);
@@ -538,6 +620,16 @@ function renderSimReport() {
         .join("")
     : `<div class="stat-card"><span class="ok-tag">PASS — 0 collisions detected</span> (Rapid-in-Stock &amp; Chuck clearance verified)</div>`;
 
+  const dev = sim.deviation_map;
+  const devHtml = dev
+    ? `<div class="stat-card">
+        <div><strong>Deviation Map (±${dev.tolerance_mm} mm):</strong></div>
+        <div><strong>In-Tolerance:</strong> <span class="ok-tag">${dev.in_tolerance_percent}%</span> (${dev.in_tolerance_count} / ${dev.vertex_count})</div>
+        <div><strong>Max Gouge:</strong> <span class="${dev.max_gouge_mm > dev.tolerance_mm ? "err-tag" : "ok-tag"}">${dev.max_gouge_mm} mm</span> (${dev.gouge_count} verts)</div>
+        <div><strong>Max Rest Stock:</strong> ${dev.max_rest_mm} mm (${dev.rest_count} verts)</div>
+      </div>`
+    : "";
+
   document.getElementById("simReportBox").innerHTML = `
     <div class="stat-card">
       <div><strong>Engine:</strong> ${sim.engine}</div>
@@ -546,6 +638,7 @@ function renderSimReport() {
       <div><strong>Final Part Volume:</strong> ${(sim.final_volume_mm3 / 1000).toFixed(2)} cm³</div>
       <div><strong>Simulation Frames:</strong> ${sim.frames.length}</div>
     </div>
+    ${devHtml}
     ${collHtml}
   `;
 }
@@ -841,6 +934,9 @@ document.getElementById("visStock").addEventListener("change", (e) => { grpStock
 document.getElementById("visChuck").addEventListener("change", (e) => { grpChuck.visible = e.target.checked; });
 document.getElementById("visPaths").addEventListener("change", (e) => { grpPaths.visible = e.target.checked; });
 document.getElementById("visTool").addEventListener("change", (e) => { grpTool.visible = e.target.checked; });
+document.getElementById("chkGougeMap")?.addEventListener("change", () => {
+  if (state.simPayload) renderSceneGeometry();
+});
 
 document.querySelectorAll(".rtab").forEach((btn) => {
   btn.addEventListener("click", () => {

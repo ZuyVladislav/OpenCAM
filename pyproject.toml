@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "opencam"
-version = "0.6.0b0"
+version = "0.7.0b0"
 description = "Open-Source Turning, Milling, Mill-Turn, 5-Axis & Multi-Channel CNC CAM Platform (OpenCASCADE + OpenCAMLib + Clipper2 + Rust + Three.js)"
 readme = "README.md"
 license = "Apache-2.0"
