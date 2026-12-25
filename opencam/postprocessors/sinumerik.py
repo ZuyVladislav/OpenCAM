@@ -299,8 +299,15 @@ class SinumerikPostProcessor(PostProcessor):
             if b.coolant == CoolantMode.FLOOD and not ctx.coolant_on:
                 ctx.lines.append("M8")
                 ctx.coolant_on = True
-            if not is_mill:
+            if not is_mill and not ctx.tilted_plane_active:
                 ctx.lines.append("G17")
+            if (is_mill or ctx.tilted_plane_active) and (b.x is not None or b.y is not None):
+                pos_words = ["G00"]
+                if b.x is not None:
+                    pos_words.append(f"X{fmt_num(b.x)}")
+                if b.y is not None:
+                    pos_words.append(f"Y{fmt_num(b.y)}")
+                ctx.lines.append(" ".join(pos_words))
             ctx.lines.append(f"F{fmt_num(dc.feed)}")
             # Sinumerik CYCLE83(RTP, RFP, SDIS, DP, DPR, FDEP, FDPR, DAM, DTB, DTS, FRF, VARI)
             # FDEP must be negative (below RFP=0) and DAM=0 when MDEP is omitted
@@ -308,7 +315,7 @@ class SinumerikPostProcessor(PostProcessor):
             ctx.lines.append(
                 f"CYCLE83({fmt_num(dc.r_plane)},0.,2.,{fmt_num(dc.z_bottom)},,{fmt_num(fdep)},,0,0,0,1,1)"
             )
-            if not is_mill:
+            if not is_mill and not ctx.tilted_plane_active:
                 ctx.lines.append("G18")
             ctx.reset_motion_modals()
             return

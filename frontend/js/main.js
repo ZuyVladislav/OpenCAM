@@ -398,6 +398,10 @@ document.getElementById("machineSelect").addEventListener("change", (e) => {
     postSel.value = "mazak";
   } else if (mk === "okuma_multus_u3000" || mk === "okuma_mu5000v_5axis") {
     postSel.value = "okuma";
+  } else if (mk === "brother_speedio_s700") {
+    postSel.value = "brother";
+  } else if (mk === "syntec_22ta_turnmill") {
+    postSel.value = "syntec";
   } else if (mk === "fanuc_0itf_turnmill") {
     postSel.value = "fanuc";
   } else {

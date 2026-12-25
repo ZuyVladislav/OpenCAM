@@ -19,8 +19,11 @@ from .five_axis import (
     generate_subspindle_transfer_toolpath,
 )
 from .hsm import (
+    generate_3d_pencil_toolpath,
     generate_hsm_adaptive_pocket_toolpath,
+    generate_plunge_roughing_toolpath,
     generate_rest_machining_toolpath,
+    generate_trochoidal_slot_toolpath,
 )
 from .milling import (
     generate_2d_contour_toolpath,
@@ -101,6 +104,12 @@ def calculate_operation(
         return generate_hsm_adaptive_pocket_toolpath(op, setup, tool, same_tool_as_prev=same_tool_as_prev)
     if k == OperationKind.MILL_REST_MACHINING:
         return generate_rest_machining_toolpath(op, setup, tool, same_tool_as_prev=same_tool_as_prev)
+    if k == OperationKind.MILL_PLUNGE_ROUGH:
+        return generate_plunge_roughing_toolpath(op, setup, tool, same_tool_as_prev=same_tool_as_prev)
+    if k == OperationKind.MILL_TROCHOIDAL_SLOT:
+        return generate_trochoidal_slot_toolpath(op, setup, tool, same_tool_as_prev=same_tool_as_prev)
+    if k == OperationKind.MILL_3D_PENCIL:
+        return generate_3d_pencil_toolpath(op, setup, tool, mesh=mesh, same_tool_as_prev=same_tool_as_prev)
     if k == OperationKind.MILL_3D_DROPCUTTER:
         return generate_3d_dropcutter_toolpath(op, setup, tool, mesh=mesh, same_tool_as_prev=same_tool_as_prev)
     if k == OperationKind.MILL_3D_WATERLINE:

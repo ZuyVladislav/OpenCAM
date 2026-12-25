@@ -266,6 +266,24 @@ POST_CONFIG_PRESETS: dict[str, PostProcessorConfig] = {
         hsm_tolerance_mm=0.008,
         hsm_mode="finish",
     ),
+    "brother_speedio_c00": PostProcessorConfig(
+        arc_format="IJ",
+        retract_mode="G53",
+        use_line_numbers=False,
+        hsm_smoothing_enabled=True,
+        hsm_tolerance_mm=0.01,
+        hsm_mode="finish",
+        emit_optional_stop_m01=True,
+    ),
+    "syntec_22ta": PostProcessorConfig(
+        arc_format="R",
+        retract_mode="G53",
+        use_line_numbers=False,
+        hsm_smoothing_enabled=True,
+        hsm_tolerance_mm=0.01,
+        hsm_mode="finish",
+        emit_optional_stop_m01=True,
+    ),
 }
 
 

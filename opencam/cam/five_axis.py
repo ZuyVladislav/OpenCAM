@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 
 from opencam.models.cldata import (
     CoolantMode,
+    CycleDrillData,
     MotionType,
     OperationToolpath,
     SetupToolpath,
@@ -1593,6 +1594,7 @@ def generate_millturn_baxis_feature_toolpath(
         holes_raw = params.get("holes", [(0.0, 0.0)])
         holes = [(float(p[0]), float(p[1])) for p in holes_raw] if holes_raw else [(0.0, 0.0)]
         plunge_feed = max(30.0, float(cond.feed_per_min if cond.feed_mode == "G98" else cond.plunge_feed_per_min))
+        use_canned_cycle = bool(params.get("use_canned_cycle", True))
 
         blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=round(clearance, 3), live_tool=True, channel=op.channel))
         for h_idx, (hx, hy) in enumerate(holes):
@@ -1606,34 +1608,28 @@ def generate_millturn_baxis_feature_toolpath(
                     channel=op.channel,
                 )
             )
-            blocks.append(
-                ToolpathBlock(
-                    motion=MotionType.RAPID,
-                    x=round(hx, 3),
-                    y=round(hy, 3),
-                    z=round(r_plane, 3),
-                    live_tool=True,
-                    channel=op.channel,
-                )
-            )
-            # Explicit peck strokes in tilted working plane (portable across Mazak/Okuma/Sinumerik/Fanuc)
-            cur_d = 0.0
-            first_cut = h_idx == 0
-            while cur_d < hole_depth - 1e-4:
-                cur_d = min(hole_depth, cur_d + peck_q)
+            if use_canned_cycle:
+                retract_mode = "chip_breaking" if peck_q < hole_depth - 0.1 else "direct"
                 blocks.append(
                     ToolpathBlock(
-                        motion=MotionType.LINEAR,
+                        motion=MotionType.DRILL_CYCLE,
                         x=round(hx, 3),
                         y=round(hy, 3),
-                        z=round(-cur_d, 3),
+                        z=round(-hole_depth, 3),
                         feed=round(plunge_feed, 1),
-                        coolant=CoolantMode.FLOOD if first_cut else None,
+                        coolant=CoolantMode.FLOOD if h_idx == 0 else None,
                         live_tool=True,
                         channel=op.channel,
+                        drill_cycle=CycleDrillData(
+                            z_bottom=round(-hole_depth, 3),
+                            r_plane=round(r_plane, 3),
+                            peck_q=round(peck_q, 3),
+                            feed=round(plunge_feed, 1),
+                            retract_mode=retract_mode,
+                        ),
                     )
                 )
-                first_cut = False
+            else:
                 blocks.append(
                     ToolpathBlock(
                         motion=MotionType.RAPID,
@@ -1644,6 +1640,34 @@ def generate_millturn_baxis_feature_toolpath(
                         channel=op.channel,
                     )
                 )
+                # Explicit peck strokes in tilted working plane
+                cur_d = 0.0
+                first_cut = h_idx == 0
+                while cur_d < hole_depth - 1e-4:
+                    cur_d = min(hole_depth, cur_d + peck_q)
+                    blocks.append(
+                        ToolpathBlock(
+                            motion=MotionType.LINEAR,
+                            x=round(hx, 3),
+                            y=round(hy, 3),
+                            z=round(-cur_d, 3),
+                            feed=round(plunge_feed, 1),
+                            coolant=CoolantMode.FLOOD if first_cut else None,
+                            live_tool=True,
+                            channel=op.channel,
+                        )
+                    )
+                    first_cut = False
+                    blocks.append(
+                        ToolpathBlock(
+                            motion=MotionType.RAPID,
+                            x=round(hx, 3),
+                            y=round(hy, 3),
+                            z=round(r_plane, 3),
+                            live_tool=True,
+                            channel=op.channel,
+                        )
+                    )
             blocks.append(
                 ToolpathBlock(
                     motion=MotionType.RAPID,
