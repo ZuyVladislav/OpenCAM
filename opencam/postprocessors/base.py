@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Literal, Optional
+
+from pydantic import BaseModel, Field
 
 from opencam.models.cldata import SetupToolpath
 from opencam.models.machines import MachineProfile
@@ -47,12 +49,100 @@ def fmt_num(value: float, decimals: int = 3) -> str:
     return s
 
 
+class PostProcessorConfig(BaseModel):
+    """Shop-customizable CNC postprocessor formatting, retract, arc & HSM smoothing options."""
+
+    arc_format: Literal["R", "IJ"] = "R"
+    retract_mode: Literal["G28", "G53", "SUPA"] = "G28"
+    use_line_numbers: bool = False
+    line_number_start: int = Field(default=10, ge=1)
+    line_number_step: int = Field(default=10, ge=1)
+    hsm_smoothing_enabled: bool = True
+    hsm_tolerance_mm: float = Field(default=0.01, gt=0.0, le=0.5)
+    hsm_mode: Literal["rough", "semi", "finish"] = "finish"
+    emit_optional_stop_m01: bool = True
+    program_header_lines: list[str] = Field(default_factory=list)
+    program_footer_lines: list[str] = Field(default_factory=list)
+
+
+POST_CONFIG_PRESETS: dict[str, PostProcessorConfig] = {
+    "standard": PostProcessorConfig(),
+    "haas_ngc_hsm": PostProcessorConfig(
+        arc_format="IJ",
+        retract_mode="G53",
+        hsm_smoothing_enabled=True,
+        hsm_tolerance_mm=0.01,
+        hsm_mode="finish",
+        emit_optional_stop_m01=True,
+    ),
+    "fanuc_31i_aicc": PostProcessorConfig(
+        arc_format="IJ",
+        retract_mode="G28",
+        use_line_numbers=True,
+        line_number_start=10,
+        line_number_step=10,
+        hsm_smoothing_enabled=True,
+        hsm_tolerance_mm=0.01,
+        hsm_mode="finish",
+    ),
+    "sinumerik_840d_mold": PostProcessorConfig(
+        arc_format="IJ",
+        retract_mode="SUPA",
+        hsm_smoothing_enabled=True,
+        hsm_tolerance_mm=0.01,
+        hsm_mode="finish",
+    ),
+    "shop_safe_g53": PostProcessorConfig(
+        arc_format="IJ",
+        retract_mode="G53",
+        use_line_numbers=True,
+        hsm_smoothing_enabled=True,
+        emit_optional_stop_m01=True,
+    ),
+}
+
+
+def get_post_config_preset(name: str) -> PostProcessorConfig:
+    k = name.lower().strip()
+    if k not in POST_CONFIG_PRESETS:
+        raise KeyError(f"Unknown postprocessor config preset '{name}'. Available: {sorted(POST_CONFIG_PRESETS)}")
+    return POST_CONFIG_PRESETS[k].model_copy(deep=True)
+
+
+def list_post_config_presets() -> dict[str, dict[str, object]]:
+    return {k: v.model_dump() for k, v in POST_CONFIG_PRESETS.items()}
+
+
+def apply_line_numbers(lines: list[str], cfg: PostProcessorConfig) -> list[str]:
+    """Prefix executable NC blocks with N-numbers while preserving %, O-program headers, comments & existing N-labels."""
+    if not cfg.use_line_numbers:
+        return lines
+    out: list[str] = []
+    n = cfg.line_number_start
+    for ln in lines:
+        s = ln.strip()
+        if (
+            not s
+            or s == "%"
+            or s.startswith("O")
+            or s.startswith(";")
+            or (s.startswith("(") and s.endswith(")"))
+            or (s.startswith("N") and len(s) > 1 and s[1].isdigit())
+        ):
+            out.append(ln)
+        else:
+            out.append(f"N{n} {ln}")
+            n += cfg.line_number_step
+    return out
+
+
 @dataclass
 class PostContext:
     """Modal state tracker for clean, non-redundant CNC G-code generation."""
 
     machine: MachineProfile
     wcs_code: str = "G54"
+    config: PostProcessorConfig = field(default_factory=PostProcessorConfig)
     modal_g: Optional[str] = None
     modal_x: Optional[float] = None
     modal_y: Optional[float] = None
@@ -69,6 +159,7 @@ class PostContext:
     polar_active: bool = False
     rtcp_active: bool = False
     tilted_plane_active: bool = False
+    smoothing_active: bool = False
     wcs_emitted: bool = False
     lines: list[str] = field(default_factory=list)
 
@@ -92,7 +183,13 @@ class PostProcessor(ABC):
     file_extension: str = ".nc"
 
     @abstractmethod
-    def post_process(self, setup_tp: SetupToolpath, machine: MachineProfile, wcs_code: str = "G54") -> str:
+    def post_process(
+        self,
+        setup_tp: SetupToolpath,
+        machine: MachineProfile,
+        wcs_code: str = "G54",
+        config: Optional[PostProcessorConfig] = None,
+    ) -> str:
         """Convert SetupToolpath CLData IR into controller-ready NC G-code."""
 
 

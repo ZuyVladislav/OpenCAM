@@ -45,7 +45,10 @@ from opencam.models import (
 )
 from opencam.postprocessors import (
     GCodeVerificationReport,
+    PostProcessorConfig,
+    get_post_config_preset,
     get_postprocessor,
+    list_post_config_presets,
     list_postprocessors,
     verify_gcode,
 )
@@ -155,6 +158,9 @@ class OpenCAMService:
 
     def list_postprocessors(self) -> list[dict[str, str]]:
         return list_postprocessors()
+
+    def list_post_config_presets(self) -> dict[str, dict[str, Any]]:
+        return list_post_config_presets()
 
     def inspect_stcp_file(self, file_path: str | Path) -> StcpInspectionReport:
         return inspect_stcp(file_path)
@@ -392,18 +398,25 @@ class OpenCAMService:
                 "top_radius": max(8.0, rad * 0.8),
             }
             op_name = f"{op_num:02d} Face#{face_id} 5-Axis {kind.value}"
-        elif kind in {OperationKind.MILL_2D_POCKET, OperationKind.MILL_2D_CONTOUR}:
+        elif kind in {
+            OperationKind.MILL_2D_POCKET,
+            OperationKind.MILL_2D_CONTOUR,
+            OperationKind.MILL_HSM_ADAPTIVE,
+            OperationKind.MILL_REST_MACHINING,
+        }:
             tool_id = _pick_tool(("endmill", "ballmill"))
-            half = max(8.0, min(20.0, math.sqrt(max(face.area, 16.0)) * 0.35))
+            half = max(12.0, min(28.0, math.sqrt(max(face.area, 64.0)) * 0.4))
             pts = [(-half, -half), (half, -half), (half, half), (-half, half)]
             params = {
-                "boundary" if kind == OperationKind.MILL_2D_POCKET else "contour": pts,
+                "contour" if kind == OperationKind.MILL_2D_CONTOUR else "boundary": pts,
                 "z_top": round(z_hi + 2.0, 3),
-                "z_bottom": z_hi,
+                "z_bottom": round(z_hi - 4.0, 3) if kind != OperationKind.MILL_2D_CONTOUR else z_hi,
                 "z_step": 2.0,
                 "z_safe": round(z_hi + 12.0, 3),
             }
-            op_name = f"{op_num:02d} Face#{face_id} 2.5D Mill Z{z_hi:g}"
+            if kind == OperationKind.MILL_REST_MACHINING:
+                params["prev_tool_diameter"] = 16.0
+            op_name = f"{op_num:02d} Face#{face_id} {kind.value} Z{z_hi:g}"
         elif kind == OperationKind.MILLTURN_HEX_C_AXIS:
             tool_id = _pick_tool(("endmill",))
             af = round(max(14.0, abs(face.center[0]) * 2.0 or abs(face.center[1]) * 2.0 or 24.0), 2)
@@ -659,6 +672,8 @@ class OpenCAMService:
         setup_id: Optional[str] = None,
         postprocessor: Optional[str] = None,
         out_dir: Optional[str | Path] = None,
+        post_config: Optional[dict[str, Any]] = None,
+        preset: Optional[str] = None,
     ) -> PostprocessResponse:
         if project_id not in self._projects:
             raise KeyError(f"Unknown project_id '{project_id}'")
@@ -670,13 +685,19 @@ class OpenCAMService:
         machine = get_machine_profile(sess.project.machine_key)
         post = get_postprocessor(post_key)
 
+        cfg = get_post_config_preset(preset) if preset else PostProcessorConfig(**(sess.project.post_config or {}))
+        if post_config:
+            merged = cfg.model_dump()
+            merged.update({k: v for k, v in post_config.items() if v is not None})
+            cfg = PostProcessorConfig(**merged)
+
         results: list[PostprocessSetupResult] = []
         all_valid = True
         for setup in sess.project.setups:
             if setup_id and setup.id != setup_id:
                 continue
             stp = sess.toolpaths[setup.id]
-            gcode = post.post_process(stp, machine, wcs_code=setup.wcs.code)
+            gcode = post.post_process(stp, machine, wcs_code=setup.wcs.code, config=cfg)
             sess.gcodes[f"{setup.id}:{post_key}"] = gcode
             rep = verify_gcode(gcode, dialect=post_key, machine=machine)
             if not rep.valid:

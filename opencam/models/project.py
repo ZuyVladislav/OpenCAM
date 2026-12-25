@@ -91,6 +91,7 @@ class ProjectSpec(BaseModel):
     part_file: Optional[str] = None
     machine_key: str = "haas_sl30"
     postprocessor: str = "haas"
+    post_config: dict[str, Any] = Field(default_factory=dict)
     units: str = "mm"
     tools: list[ToolSpec] = Field(default_factory=default_turnmill_tool_library)
     setups: list[SetupSpec] = Field(default_factory=list)

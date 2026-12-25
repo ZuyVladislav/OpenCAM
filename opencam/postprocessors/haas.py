@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Optional
+
 from opencam.models.cldata import (
     CoolantMode,
     MotionType,
@@ -11,7 +13,15 @@ from opencam.models.cldata import (
 )
 from opencam.models.machines import MachineKind, MachineProfile
 
-from .base import PostContext, PostProcessor, fmt_num, register_postprocessor, sanitize_comment
+from .base import (
+    PostContext,
+    PostProcessor,
+    PostProcessorConfig,
+    apply_line_numbers,
+    fmt_num,
+    register_postprocessor,
+    sanitize_comment,
+)
 
 
 @register_postprocessor
@@ -30,13 +40,22 @@ class HaasPostProcessor(PostProcessor):
     display_name = "HAAS SL-30 / ST / VF / UMC-750 (Turn-Mill, 3-Axis & 5-Axis)"
     file_extension = ".nc"
 
-    def post_process(self, setup_tp: SetupToolpath, machine: MachineProfile, wcs_code: str = "G54") -> str:
-        ctx = PostContext(machine=machine, wcs_code=wcs_code)
+    def post_process(
+        self,
+        setup_tp: SetupToolpath,
+        machine: MachineProfile,
+        wcs_code: str = "G54",
+        config: Optional[PostProcessorConfig] = None,
+    ) -> str:
+        cfg = config or PostProcessorConfig()
+        ctx = PostContext(machine=machine, wcs_code=wcs_code, config=cfg)
         is_mill = machine.kind in {MachineKind.MILL_3AXIS, MachineKind.MILL_5AXIS}
         diam_mult = 2.0 if machine.diameter_programming else 1.0
 
         ctx.lines.append("%")
         ctx.lines.append(f"O{setup_tp.program_number:04d}")
+        for hdr in cfg.program_header_lines:
+            ctx.lines.append(hdr)
         if is_mill:
             ctx.lines.append("G17 G40 G49 G80 G90 G21")
 
@@ -47,7 +66,7 @@ class HaasPostProcessor(PostProcessor):
                 if b.motion == MotionType.TOOL_CHANGE:
                     first_tool = False
 
-            # End of polar / RTCP / tilted-plane cleanup if left open
+            # End of polar / RTCP / tilted-plane / HSM smoothing cleanup if left open
             if ctx.polar_active:
                 ctx.lines.append("G113")
                 ctx.lines.append("G18")
@@ -58,6 +77,9 @@ class HaasPostProcessor(PostProcessor):
             if ctx.tilted_plane_active:
                 ctx.lines.append("G69")
                 ctx.tilted_plane_active = False
+            if ctx.smoothing_active:
+                ctx.lines.append("G187")
+                ctx.smoothing_active = False
 
         # Program footer
         if ctx.coolant_on:
@@ -74,14 +96,23 @@ class HaasPostProcessor(PostProcessor):
             ctx.spindle_on = False
 
         if is_mill:
-            ctx.lines.append("G91 G28 Z0.")
-            ctx.lines.append("G28 X0. Y0.")
-            ctx.lines.append("G90")
+            if cfg.retract_mode == "G53":
+                ctx.lines.append("G53 G00 Z0.")
+                ctx.lines.append("G53 G00 X0. Y0.")
+            else:
+                ctx.lines.append("G91 G28 Z0.")
+                ctx.lines.append("G28 X0. Y0.")
+                ctx.lines.append("G90")
         else:
-            ctx.lines.append("G28 U0. W0.")
+            if cfg.retract_mode == "G53":
+                ctx.lines.append("G53 G00 X0. Z0.")
+            else:
+                ctx.lines.append("G28 U0. W0.")
+        for ftr in cfg.program_footer_lines:
+            ctx.lines.append(ftr)
         ctx.lines.append("M30")
         ctx.lines.append("%")
-        return "\n".join(ctx.lines) + "\n"
+        return "\n".join(apply_line_numbers(ctx.lines, cfg)) + "\n"
 
     def _emit_block(
         self,
@@ -128,8 +159,8 @@ class HaasPostProcessor(PostProcessor):
                     ctx.c_axis_engaged = True
                 if b.comment:
                     ctx.lines.append(f"({sanitize_comment(b.comment)})")
-                ctx.lines.append("G28 U0. W0.")
-                if not is_first_tool:
+                ctx.lines.append("G53 G00 X0. Z0." if ctx.config.retract_mode == "G53" else "G28 U0. W0.")
+                if not is_first_tool and ctx.config.emit_optional_stop_m01:
                     ctx.lines.append("M01")
             ctx.reset_motion_modals()
             return
@@ -211,6 +242,21 @@ class HaasPostProcessor(PostProcessor):
         if m == MotionType.CHANNEL_SYNC:
             code = int(b.sync_code or 1)
             ctx.lines.append(f"M{200 + code}")
+            return
+
+        if m == MotionType.SMOOTHING_ON:
+            if ctx.config.hsm_smoothing_enabled and not ctx.smoothing_active:
+                mode = b.smoothing_mode or ctx.config.hsm_mode
+                p_code = {"rough": 1, "semi": 2, "finish": 3}.get(mode, 3)
+                tol = b.smoothing_tolerance if b.smoothing_tolerance is not None else ctx.config.hsm_tolerance_mm
+                ctx.lines.append(f"G187 P{p_code} E{fmt_num(tol, 4)}")
+                ctx.smoothing_active = True
+            return
+
+        if m == MotionType.SMOOTHING_OFF:
+            if ctx.smoothing_active:
+                ctx.lines.append("G187")
+                ctx.smoothing_active = False
             return
 
         if m == MotionType.POLAR_ON:
@@ -359,8 +405,15 @@ class HaasPostProcessor(PostProcessor):
                 words.append(f"W{fmt_num(wv)}")
                 ctx.modal_w = wv
 
-        if b.r is not None and m in {MotionType.ARC_CW, MotionType.ARC_CCW}:
-            words.append(f"R{fmt_num(b.r)}")
+        if m in {MotionType.ARC_CW, MotionType.ARC_CCW}:
+            if ctx.config.arc_format == "IJ" and (b.i is not None or b.j is not None):
+                words.append(f"I{fmt_num(b.i or 0.0)}")
+                words.append(f"J{fmt_num(b.j or 0.0)}")
+            elif b.r is not None:
+                words.append(f"R{fmt_num(b.r)}")
+            elif b.i is not None or b.j is not None:
+                words.append(f"I{fmt_num(b.i or 0.0)}")
+                words.append(f"J{fmt_num(b.j or 0.0)}")
 
         if b.feed is not None and m != MotionType.RAPID:
             fv = round(b.feed, 3)
