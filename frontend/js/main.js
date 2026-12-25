@@ -8,6 +8,7 @@ import { initPanels, renderAFR, renderProjectTree, renderSimReport } from "./pan
 import { EXPERIMENTAL_MACHINES, apiJson, state } from "./state.js";
 import {
   clearSelectionUI,
+  highlightCollisionPoint,
   initViewport,
   renderSceneGeometry,
   setCameraPreset,
@@ -37,6 +38,44 @@ async function runSafe(fn) {
 }
 
 window.addEventListener("opencam:error", (e) => showToast(e.detail, true));
+window.addEventListener("opencam:toast", (e) => showToast(e.detail, false));
+
+let activeIssueIdx = -1;
+
+function jumpToCollision(issue, idx = -1) {
+  if (!issue) return;
+  state.playing = false;
+  const playBtn = document.getElementById("btnPlay");
+  if (playBtn) playBtn.textContent = "Play";
+  activeIssueIdx = idx;
+  const frameIdx = Number(issue.frame_index ?? issue.block_index ?? 0);
+  updatePlaybackFrame(frameIdx);
+  highlightCollisionPoint(issue, true);
+  showToast(`${issue.code} @ frame ${frameIdx + 1}: ${issue.message}`, true);
+}
+
+function stepCollisionIssue(delta) {
+  const issues = state.simPayload?.collisions || [];
+  if (!issues.length) return;
+  const next = activeIssueIdx < 0 ? 0 : (activeIssueIdx + delta + issues.length) % issues.length;
+  jumpToCollision(issues[next], next);
+}
+
+async function refreshPostprocessorSelect(selectedKey = null) {
+  const sel = document.getElementById("postSelect");
+  if (!sel) return;
+  const prev = selectedKey || sel.value;
+  const list = await apiJson("/api/postprocessors");
+  sel.innerHTML = list
+    .map((p) => {
+      const tag = p.declarative ? "[YAML] " : "";
+      return `<option value="${p.key}">${tag}Post: ${p.name} (${p.extension})</option>`;
+    })
+    .join("");
+  if (list.some((p) => p.key === prev)) {
+    sel.value = prev;
+  }
+}
 
 function updateMaturityBadge() {
   const mk = document.getElementById("machineSelect").value;
@@ -164,6 +203,23 @@ document.getElementById("cfgArcFmt")?.addEventListener("change", () => runSafe(r
 document.getElementById("cfgRetract")?.addEventListener("change", () => runSafe(refreshGCode));
 document.getElementById("cfgLineNums")?.addEventListener("change", () => runSafe(refreshGCode));
 document.getElementById("cfgHsmSmooth")?.addEventListener("change", () => runSafe(refreshGCode));
+document.getElementById("postDefUpload")?.addEventListener("change", async (e) => {
+  const file = e.target.files?.[0];
+  if (!file) return;
+  await runSafe(async () => {
+    const content = await file.text();
+    const res = await apiJson("/api/postprocessors/definitions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ content, format: "auto" }),
+    });
+    const key = res.definition.key;
+    await refreshPostprocessorSelect(key);
+    await refreshGCode();
+    showToast(`Loaded declarative post '${res.definition.name}' (${key})`);
+  });
+  e.target.value = "";
+});
 
 document.getElementById("machineSelect").addEventListener("change", (e) => {
   const mk = e.target.value;
@@ -265,6 +321,8 @@ document.getElementById("simSlider").addEventListener("input", (e) => {
   document.getElementById("btnPlay").textContent = "Play";
   updatePlaybackFrame(Number(e.target.value));
 });
+document.getElementById("btnPrevIssue")?.addEventListener("click", () => stepCollisionIssue(-1));
+document.getElementById("btnNextIssue")?.addEventListener("click", () => stepCollisionIssue(1));
 
 document.querySelectorAll(".mini-btn").forEach((b) => {
   if (b.dataset.view) b.addEventListener("click", () => setCameraPreset(b.dataset.view));
@@ -297,12 +355,14 @@ document.querySelectorAll(".rtab").forEach((btn) => {
   initViewport({
     onFrameChanged: (frame) => highlightActiveGCodeLine(frame),
     onOperationAdded: () => selectSetup(state.activeSetupId),
+    onCollisionMarkerClick: (issue, idx) => jumpToCollision(issue, idx),
   });
   initGCodeSync((frameIdx) => updatePlaybackFrame(frameIdx));
   initPanels({
     onSelectSetup: selectSetup,
     onSaveProject: saveProjectEditsAndRecalc,
     onRecalcOperation: recalculateSingleOperation,
+    onJumpToCollision: (issue, idx) => jumpToCollision(issue, idx),
   });
 
   try {
@@ -318,6 +378,7 @@ document.querySelectorAll(".rtab").forEach((btn) => {
   ]);
   state.materials = mats;
   state.holders = holders;
+  await refreshPostprocessorSelect();
   document.getElementById("engineStatus").textContent =
     `v${health.version} | ${health.rust_sim_enabled ? "Rust Dexel/BVH" : "Python"}${state.wasmSim ? " + WASM" : ""} | OpenCASCADE + OpenCAMLib`;
 

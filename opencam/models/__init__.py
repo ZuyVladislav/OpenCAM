@@ -10,6 +10,15 @@ from .cldata import (
     SpindleMode,
     ToolpathBlock,
 )
+from .importers import (
+    HolderImportResult,
+    ImportIssue,
+    ToolImportResult,
+    export_holders_csv,
+    export_tools_csv,
+    import_holders,
+    import_tools,
+)
 from .libraries import UserLibraryStore
 from .machines import (
     AxisLimits,
@@ -50,7 +59,9 @@ __all__ = [
     "CycleRoughTurnData",
     "CycleTapData",
     "CycleThreadData",
+    "HolderImportResult",
     "HolderSpec",
+    "ImportIssue",
     "MachineKind",
     "MachineProfile",
     "MaterialSpec",
@@ -65,6 +76,7 @@ __all__ = [
     "StockKind",
     "StockSpec",
     "ToolCategory",
+    "ToolImportResult",
     "ToolSpec",
     "ToolpathBlock",
     "TurretStation",
@@ -74,8 +86,12 @@ __all__ = [
     "default_holder_library",
     "default_mill_tool_library",
     "default_turnmill_tool_library",
+    "export_holders_csv",
+    "export_tools_csv",
     "get_machine_profile",
     "get_material",
+    "import_holders",
+    "import_tools",
     "list_machine_profiles",
     "list_materials",
 ]

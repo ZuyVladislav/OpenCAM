@@ -10,10 +10,11 @@ import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { OP_LABELS, apiJson, state } from "./state.js";
 
 let scene, camera, renderer, controls, container;
-let grpPart, grpEdges, grpHighlight, grpStock, grpChuck, grpPaths, grpTool;
+let grpPart, grpEdges, grpHighlight, grpStock, grpChuck, grpPaths, grpTool, grpCollisionMarker;
 let raycaster, pointerNdc, pointerDownPos = null;
 let onFrameChangedCallback = null;
 let onOperationAddedCallback = null;
+let onCollisionMarkerClickCallback = null;
 
 function clearGroup(g) {
   while (g && g.children.length) {
@@ -53,9 +54,10 @@ function applyPartSetupTransform(obj, sim) {
   }
 }
 
-export function initViewport({ onFrameChanged, onOperationAdded }) {
+export function initViewport({ onFrameChanged, onOperationAdded, onCollisionMarkerClick }) {
   onFrameChangedCallback = onFrameChanged;
   onOperationAddedCallback = onOperationAdded;
+  onCollisionMarkerClickCallback = onCollisionMarkerClick || null;
 
   container = document.getElementById("viewport3d");
   scene = new THREE.Scene();
@@ -91,7 +93,8 @@ export function initViewport({ onFrameChanged, onOperationAdded }) {
   grpChuck = new THREE.Group();
   grpPaths = new THREE.Group();
   grpTool = new THREE.Group();
-  scene.add(grpPart, grpEdges, grpHighlight, grpStock, grpChuck, grpPaths, grpTool);
+  grpCollisionMarker = new THREE.Group();
+  scene.add(grpPart, grpEdges, grpHighlight, grpStock, grpChuck, grpPaths, grpTool, grpCollisionMarker);
 
   raycaster = new THREE.Raycaster();
   raycaster.params.Line.threshold = 1.6;
@@ -252,6 +255,83 @@ function updateStockMesh(vertices, indices) {
     side: THREE.DoubleSide,
   });
   grpStock.add(buildIndexedMesh(vertices, indices, stockMat));
+}
+
+export function highlightCollisionPoint(collision, focusCamera = true) {
+  clearGroup(grpCollisionMarker);
+  if (!collision) return;
+  const isLimit = collision.code === "ROTARY_LIMIT_EXCEEDED";
+  const color = isLimit ? 0xf59e0b : 0xef4444;
+  const cx = Number(collision.x || 0);
+  const cy = Number(collision.y || 0);
+  const cz = Number(collision.z || 0);
+
+  const sphere = new THREE.Mesh(
+    new THREE.SphereGeometry(2.6, 20, 20),
+    new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.78, depthTest: false })
+  );
+  sphere.position.set(cx, cy, cz);
+
+  const ring = new THREE.Mesh(
+    new THREE.RingGeometry(3.6, 4.8, 28),
+    new THREE.MeshBasicMaterial({ color, side: THREE.DoubleSide, transparent: true, opacity: 0.9, depthTest: false })
+  );
+  ring.position.set(cx, cy, cz);
+
+  const crossPts = [
+    new THREE.Vector3(cx - 6, cy, cz), new THREE.Vector3(cx + 6, cy, cz),
+    new THREE.Vector3(cx, cy - 6, cz), new THREE.Vector3(cx, cy + 6, cz),
+    new THREE.Vector3(cx, cy, cz - 6), new THREE.Vector3(cx, cy, cz + 6),
+  ];
+  const cross = new THREE.LineSegments(
+    new THREE.BufferGeometry().setFromPoints(crossPts),
+    new THREE.LineBasicMaterial({ color, depthTest: false })
+  );
+  grpCollisionMarker.add(sphere, ring, cross);
+
+  if (focusCamera && controls) {
+    controls.target.set(cx, cy, cz);
+    controls.update();
+  }
+}
+
+export function renderSliderCollisionMarkers() {
+  const track = document.getElementById("simCollisionTrack");
+  const prevBtn = document.getElementById("btnPrevIssue");
+  const nextBtn = document.getElementById("btnNextIssue");
+  if (!track) return;
+  track.innerHTML = "";
+  const sim = state.simPayload;
+  const frames = sim?.frames || [];
+  const collisions = sim?.collisions || [];
+  const hasIssues = collisions.length > 0 && frames.length > 0;
+  if (prevBtn) prevBtn.style.display = hasIssues ? "inline-block" : "none";
+  if (nextBtn) nextBtn.style.display = hasIssues ? "inline-block" : "none";
+  if (!hasIssues) return;
+
+  const denom = Math.max(frames.length - 1, 1);
+  collisions.forEach((c, idx) => {
+    const startIdx = Math.max(0, Math.min(denom, Number(c.frame_index ?? c.block_index ?? 0)));
+    const endIdx = Math.max(startIdx, Math.min(denom, Number(c.frame_end_index ?? startIdx)));
+    const leftPct = (100 * startIdx) / denom;
+    const widthPct = Math.max(1.2, (100 * (endIdx - startIdx + 1)) / frames.length);
+    const el = document.createElement("div");
+    const isLimit = c.code === "ROTARY_LIMIT_EXCEEDED";
+    el.className = `sim-collision-marker ${isLimit ? "marker-limit" : "marker-collision"}`;
+    el.style.left = `${Math.min(98.8, leftPct)}%`;
+    el.style.width = `${Math.min(100 - leftPct, widthPct)}%`;
+    el.dataset.issueIdx = String(idx);
+    el.title = `${c.code} (frame ${startIdx + 1}${endIdx > startIdx ? `-${endIdx + 1}` : ""}): ${c.message}`;
+    el.addEventListener("click", () => {
+      if (onCollisionMarkerClickCallback) {
+        onCollisionMarkerClickCallback(c, idx);
+      } else {
+        updatePlaybackFrame(startIdx);
+        highlightCollisionPoint(c, true);
+      }
+    });
+    track.appendChild(el);
+  });
 }
 
 export function clearSelectionUI() {
@@ -432,6 +512,7 @@ export function renderSceneGeometry() {
   clearGroup(grpHighlight);
   clearGroup(grpStock);
   clearGroup(grpPaths);
+  clearGroup(grpCollisionMarker);
   state.partMeshRef = null;
   clearSelectionUI();
 
@@ -537,6 +618,7 @@ export function renderSceneGeometry() {
   if (polarPts.length) grpPaths.add(new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(polarPts), new THREE.LineBasicMaterial({ color: 0xc084fc })));
 
   buildToolVisual(sim.is_mill_3axis, asm);
+  renderSliderCollisionMarkers();
   state.frameIdx = 0;
   updatePlaybackFrame(0);
 }
@@ -572,9 +654,45 @@ export function updatePlaybackFrame(idx) {
   document.getElementById("droX").textContent = (state.simPayload.is_mill_3axis ? f.x : f.x * 2).toFixed(3);
   document.getElementById("droY").textContent = (f.is_polar || Math.abs(f.c || 0) > 1e-4 ? f.c : f.y).toFixed(3);
   document.getElementById("droZ").textContent = f.z.toFixed(3);
-  const abVal = Math.abs(f.a || 0) > 1e-4 ? f.a : (f.b || 0);
+  const aVal = Number(f.a || 0);
+  const bVal = Number(f.b || 0);
+  const cVal = Number(f.c || 0);
   const abEl = document.getElementById("droAB");
-  if (abEl) abEl.textContent = Number(abVal || 0).toFixed(2);
+  if (abEl) {
+    if (Math.abs(aVal) > 1e-4 && Math.abs(bVal) > 1e-4) {
+      abEl.textContent = `${aVal.toFixed(1)}/${bVal.toFixed(1)}`;
+    } else {
+      const abVal = Math.abs(aVal) > 1e-4 ? aVal : bVal;
+      abEl.textContent = abVal.toFixed(2);
+    }
+    const lim = state.simPayload.axis_limits;
+    let limErr = false;
+    let limWarn = false;
+    if (lim) {
+      if (Math.abs(aVal) > 1e-4) {
+        if (aVal < lim.a_min - 1e-3 || aVal > lim.a_max + 1e-3) limErr = true;
+        else if (aVal < lim.a_min + 5 || aVal > lim.a_max - 5) limWarn = true;
+      }
+      if (Math.abs(bVal) > 1e-4) {
+        if (bVal < lim.b_min - 1e-3 || bVal > lim.b_max + 1e-3) limErr = true;
+        else if (bVal < lim.b_min + 5 || bVal > lim.b_max - 5) limWarn = true;
+      }
+      if (lim.c_continuous === false && Math.abs(cVal) > 360.0) limErr = true;
+    }
+    abEl.classList.toggle("dro-limit-err", limErr);
+    abEl.classList.toggle("dro-limit-warn", !limErr && limWarn);
+  }
+
+  const activeIssue = (state.simPayload.collisions || []).find((c) => {
+    const s = Number(c.frame_index ?? c.block_index ?? -1);
+    const e = Number(c.frame_end_index ?? s);
+    return clamped >= s && clamped <= e;
+  });
+  if (activeIssue) {
+    highlightCollisionPoint(activeIssue, false);
+  } else {
+    clearGroup(grpCollisionMarker);
+  }
   document.getElementById("droT").textContent = `T${String(f.tool_number).padStart(2, "0")}`;
   document.getElementById("droS").textContent = String(Math.round(f.spindle_rpm || 0));
   document.getElementById("droF").textContent = Number(f.feed || 0).toFixed(2);

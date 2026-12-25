@@ -354,6 +354,8 @@ def check_kinematic_bvh_collisions(
                         "code": "HOLDER_FIXTURE_COLLISION",
                         "operation_id": f.op_id,
                         "block_index": idx,
+                        "frame_index": idx,
+                        "frame_end_index": idx,
                         "x": round(cp[0], 2),
                         "y": round(cp[1], 2),
                         "z": round(cp[2], 2),
@@ -376,6 +378,8 @@ def check_kinematic_bvh_collisions(
                         "code": "HOLDER_PART_COLLISION",
                         "operation_id": f.op_id,
                         "block_index": idx,
+                        "frame_index": idx,
+                        "frame_end_index": idx,
                         "x": round(cp[0], 2),
                         "y": round(cp[1], 2),
                         "z": round(cp[2], 2),
@@ -421,6 +425,8 @@ def check_kinematic_bvh_collisions(
                         "code": "SPINDLE_HEAD_FIXTURE_COLLISION",
                         "operation_id": f.op_id,
                         "block_index": idx,
+                        "frame_index": idx,
+                        "frame_end_index": idx,
                         "x": round(head_base[0], 2),
                         "y": round(head_base[1], 2),
                         "z": round(head_base[2], 2),
@@ -438,6 +444,8 @@ def check_kinematic_bvh_collisions(
                         "code": "SPINDLE_HEAD_PART_COLLISION",
                         "operation_id": f.op_id,
                         "block_index": idx,
+                        "frame_index": idx,
+                        "frame_end_index": idx,
                         "x": round(cp[0], 2),
                         "y": round(cp[1], 2),
                         "z": round(cp[2], 2),
@@ -449,3 +457,100 @@ def check_kinematic_bvh_collisions(
                 )
 
     return collisions
+
+
+def check_rotary_and_axis_limits(
+    frames: list[Any],
+    machine: MachineProfile,
+) -> list[dict[str, Any]]:
+    """Detect rotary-axis limit excursions (A/B/C) across simulation frames and group contiguous ranges."""
+    if not frames:
+        return []
+
+    limits = machine.axis_limits
+    tol = 1e-3
+    violations: list[dict[str, Any]] = []
+    # Track contiguous violation spans keyed by (op_id, axis_name)
+    active: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def _flush(key: tuple[str, str]) -> None:
+        span = active.pop(key, None)
+        if span is None:
+            return
+        axis_name = span["axis"]
+        lo, hi = span["lo"], span["hi"]
+        peak = span["peak_val"]
+        s_idx, e_idx = span["start_idx"], span["end_idx"]
+        range_txt = f"frames {s_idx + 1}-{e_idx + 1}" if e_idx > s_idx else f"frame {s_idx + 1}"
+        violations.append(
+            {
+                "severity": "error",
+                "code": "ROTARY_LIMIT_EXCEEDED",
+                "operation_id": span["op_id"],
+                "block_index": span["peak_idx"],
+                "frame_index": s_idx,
+                "frame_end_index": e_idx,
+                "x": round(float(span["x"]), 2),
+                "y": round(float(span["y"]), 2),
+                "z": round(float(span["z"]), 2),
+                "message": (
+                    f"Rotary axis {axis_name}={peak:.2f} deg exceeds machine limit "
+                    f"[{lo:.1f}, {hi:.1f}] deg ({range_txt})"
+                ),
+            }
+        )
+
+    for idx, f in enumerate(frames):
+        checks: list[tuple[str, float, float, float]] = []
+        a_val = float(getattr(f, "a", 0.0) or 0.0)
+        b_val = float(getattr(f, "b", 0.0) or 0.0)
+        c_val = float(getattr(f, "c", 0.0) or 0.0)
+
+        if abs(a_val) > tol:
+            checks.append(("A", a_val, float(limits.a_min), float(limits.a_max)))
+        if abs(b_val) > tol:
+            checks.append(("B", b_val, float(limits.b_min), float(limits.b_max)))
+        if (not limits.c_continuous) and abs(c_val) > 360.0 + tol:
+            checks.append(("C", c_val, -360.0, 360.0))
+
+        violated_axes: set[tuple[str, str]] = set()
+        for axis_name, val, lo, hi in checks:
+            if val < lo - tol or val > hi + tol:
+                key = (f.op_id, axis_name)
+                violated_axes.add(key)
+                excursion = max(lo - val, val - hi)
+                if key not in active:
+                    active[key] = {
+                        "op_id": f.op_id,
+                        "axis": axis_name,
+                        "lo": lo,
+                        "hi": hi,
+                        "start_idx": idx,
+                        "end_idx": idx,
+                        "peak_idx": idx,
+                        "peak_val": val,
+                        "peak_exc": excursion,
+                        "x": f.x,
+                        "y": f.y,
+                        "z": f.z,
+                    }
+                else:
+                    span = active[key]
+                    span["end_idx"] = idx
+                    if excursion > span["peak_exc"]:
+                        span["peak_exc"] = excursion
+                        span["peak_val"] = val
+                        span["peak_idx"] = idx
+                        span["x"] = f.x
+                        span["y"] = f.y
+                        span["z"] = f.z
+
+        # Flush any spans that ended at the previous frame
+        for open_key in list(active.keys()):
+            if open_key not in violated_axes:
+                _flush(open_key)
+
+    for open_key in list(active.keys()):
+        _flush(open_key)
+
+    return violations

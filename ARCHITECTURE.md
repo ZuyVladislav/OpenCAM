@@ -80,7 +80,7 @@ STEP / STL / DXF
 - **`project.py`**: Versioned `.ocam.json` Pydantic v2 schema (`ProjectSpec`, `SetupSpec`, `WorkpieceCoordinateSystem`, `StockSpec`, `OperationSpec`, `OperationKind`).
 - **`cldata.py`**: Controller-neutral Cutter Location Data IR (`SetupToolpath`, `OperationToolpath`, `ToolpathBlock`, motion types, canned cycle structs, cutting-length & cycle-time estimators).
 - **`tools.py` & `materials.py`**: Unified `ToolSpec`, `HolderSpec`, 10 GOST/ISO materials (`MaterialSpec`), and Kienzle cutting force/power/torque model (`compute_cutting_conditions`).
-- **`machines.py` & `libraries.py`**: Machine kinematic profiles (`AxisLimits`, `ChuckSpec`, `TurretStation`, 5-axis kinematics types) and disk-backed `UserLibraryStore`.
+- **`machines.py`, `libraries.py` & `importers.py`**: Machine kinematic profiles (`AxisLimits`, `ChuckSpec`, `TurretStation`, 5-axis kinematics types), disk-backed `UserLibraryStore`, and validated CSV / JSON / ISO 13399 XML tool & holder import/export drivers.
 
 ### 3. CAM Toolpath Engine (`opencam/cam/`)
 - **`engine.py`**: Dispatches `calculate_operation()`, `calculate_setup()`, and `calculate_project()` across all operation kinds.
@@ -100,7 +100,8 @@ Built as a single Rust crate (`opencam_sim`) targeting both Python (`--features 
 
 ### 5. Postprocessors & Verification (`opencam/postprocessors/`)
 - **`base.py`**: Clean-room `PostProcessor` abstract interface, `@register_postprocessor` registry, `PostContext` modal tracker, `PostProcessorConfig` options & presets, and Cyrillic-safe comment transliteration.
-- **`haas.py`, `fanuc.py`, `sinumerik.py`**: Controller-specific emitters producing `.nc` / `.mpf` programs from `SetupToolpath`.
+- **`haas.py`, `fanuc.py`, `sinumerik.py`, `heidenhain.py`, `mazak.py`**: Controller-specific emitters producing `.nc` / `.mpf` / `.h` / `.eia` programs from `SetupToolpath`.
+- **`declarative.py`**: YAML/JSON declarative postprocessor loader (`DeclarativePostDefinition`, `DeclarativePostProcessor`) enabling shop-specific M-code substitutions, headers/footers, and presets without modifying Python source.
 - **`verifier.py`**: Independent static & modal verifier checking syntax, `NaN`/`Inf`, `%` delimiters, `M30`/`M02`, polar/RTCP/tilted-plane/HSM/TNRC/coolant balance, `CYCLE83` rules, safe retracts, and axis limits.
 
 ### 6. Reports, Service Layer, APIs & Frontends
