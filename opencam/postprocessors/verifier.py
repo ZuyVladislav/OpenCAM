@@ -1,0 +1,136 @@
+"""Independent CNC G-code parser, syntax checker, and axis-limit verifier."""
+
+from __future__ import annotations
+
+import re
+from typing import Optional
+
+from pydantic import BaseModel, Field
+
+from opencam.models.machines import MachineProfile
+
+_WORD_RE = re.compile(r"([A-Z])([+-]?\d+(?:\.\d*)?|\.\d+)")
+
+
+class GCodeIssue(BaseModel):
+    severity: str  # error | warning
+    line: int
+    code: str
+    message: str
+
+
+class GCodeVerificationReport(BaseModel):
+    valid: bool
+    dialect: str
+    line_count: int
+    tool_changes: int
+    cycles_detected: list[str] = Field(default_factory=list)
+    x_range: tuple[float, float] = (0.0, 0.0)
+    z_range: tuple[float, float] = (0.0, 0.0)
+    polar_balanced: bool = True
+    coolant_balanced: bool = True
+    has_program_end: bool = False
+    issues: list[GCodeIssue] = Field(default_factory=list)
+
+
+def verify_gcode(
+    gcode: str,
+    dialect: str = "haas",
+    machine: Optional[MachineProfile] = None,
+) -> GCodeVerificationReport:
+    """Verify generated G-code syntax, modal balance, and machine axis limits."""
+    lines = [ln.strip() for ln in gcode.splitlines() if ln.strip()]
+    issues: list[GCodeIssue] = []
+    cycles: set[str] = set()
+
+    polar_depth = 0
+    coolant_on = False
+    has_m30 = False
+    tool_changes = 0
+    xs: list[float] = []
+    zs: list[float] = []
+
+    for idx, raw in enumerate(lines, start=1):
+        if raw.startswith(";") or raw.startswith("%"):
+            continue
+        # Strip parenthesized comments
+        code = re.sub(r"\([^)]*\)", "", raw).strip()
+        if not code:
+            continue
+
+        if "NAN" in code.upper() or "INF" in code.upper():
+            issues.append(GCodeIssue(severity="error", line=idx, code="NAN_VALUE", message="NaN/Inf detected in NC block"))
+
+        if "TRANSMIT" in code:
+            polar_depth += 1
+            cycles.add("TRANSMIT")
+        if "TRAFOOF" in code:
+            polar_depth -= 1
+        if "CYCLE83" in code:
+            cycles.add("CYCLE83")
+        if "CYCLE97" in code:
+            cycles.add("CYCLE97")
+        if re.search(r'\bT="', code) or re.search(r"\bT\d{2,4}\b", code):
+            tool_changes += 1
+
+        # Skip Sinumerik SUPA machine-coord retracts for WCS axis checks
+        is_supa = "SUPA" in code or "G28" in code
+
+        for letter, val_str in _WORD_RE.findall(code):
+            val = float(val_str)
+            if letter == "G":
+                if abs(val - 112.0) < 1e-3 or abs(val - 12.1) < 1e-3:
+                    polar_depth += 1
+                    cycles.add(f"G{val:g}")
+                elif abs(val - 113.0) < 1e-3 or abs(val - 13.1) < 1e-3:
+                    polar_depth -= 1
+                elif val in {32.0, 33.0, 70.0, 71.0, 76.0, 81.0, 83.0}:
+                    cycles.add(f"G{int(val)}")
+            elif letter == "M":
+                mi = int(round(val))
+                if mi == 8:
+                    coolant_on = True
+                elif mi == 9:
+                    coolant_on = False
+                elif mi in {2, 30}:
+                    has_m30 = True
+            elif letter == "F" and val <= 0.0:
+                issues.append(GCodeIssue(severity="error", line=idx, code="ZERO_FEED", message="Zero or negative feedrate F"))
+            elif letter == "X" and not is_supa:
+                xs.append(val)
+                if machine and not machine.diameter_programming:
+                    if val < machine.axis_limits.x_min - 1.0 or val > machine.axis_limits.x_max + 1.0:
+                        issues.append(GCodeIssue(severity="warning", line=idx, code="X_LIMIT", message=f"X={val} outside axis limits"))
+                elif machine and machine.diameter_programming:
+                    rad = val / 2.0
+                    if rad < machine.axis_limits.x_min - 1.0 or rad > machine.axis_limits.x_max + 1.0:
+                        issues.append(GCodeIssue(severity="warning", line=idx, code="X_LIMIT", message=f"X(diam)={val} outside axis limits"))
+            elif letter == "Z" and not is_supa:
+                zs.append(val)
+                if machine:
+                    if val < machine.axis_limits.z_min - 1.0 or val > machine.axis_limits.z_max + 1.0:
+                        issues.append(GCodeIssue(severity="warning", line=idx, code="Z_LIMIT", message=f"Z={val} outside axis limits"))
+
+    if not has_m30:
+        issues.append(GCodeIssue(severity="error", line=len(lines), code="NO_M30", message="Missing M30/M02 program end"))
+    if polar_depth != 0:
+        issues.append(GCodeIssue(severity="error", line=len(lines), code="POLAR_UNBALANCED", message=f"Unbalanced polar mode (depth={polar_depth})"))
+    if coolant_on:
+        issues.append(GCodeIssue(severity="warning", line=len(lines), code="COOLANT_LEFT_ON", message="Coolant M08 not closed with M09"))
+    if dialect in {"haas", "fanuc"} and (not lines or lines[0] != "%" or lines[-1] != "%"):
+        issues.append(GCodeIssue(severity="error", line=1, code="MISSING_PERCENT", message="Missing % tape delimiters"))
+
+    has_errors = any(i.severity == "error" for i in issues)
+    return GCodeVerificationReport(
+        valid=not has_errors,
+        dialect=dialect,
+        line_count=len(lines),
+        tool_changes=tool_changes,
+        cycles_detected=sorted(cycles),
+        x_range=(round(min(xs), 3), round(max(xs), 3)) if xs else (0.0, 0.0),
+        z_range=(round(min(zs), 3), round(max(zs), 3)) if zs else (0.0, 0.0),
+        polar_balanced=(polar_depth == 0),
+        coolant_balanced=not coolant_on,
+        has_program_end=has_m30,
+        issues=issues,
+    )

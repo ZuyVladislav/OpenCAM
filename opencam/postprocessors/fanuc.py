@@ -1,0 +1,263 @@
+"""Clean-room Fanuc 0i-TF / 0i-MF / 21i-TB Turn-Mill & Milling Postprocessor."""
+
+from __future__ import annotations
+
+from opencam.models.cldata import (
+    CoolantMode,
+    MotionType,
+    SetupToolpath,
+    SpindleMode,
+    ToolpathBlock,
+)
+from opencam.models.machines import MachineKind, MachineProfile
+
+from .base import PostContext, PostProcessor, fmt_num, register_postprocessor, sanitize_comment
+
+
+@register_postprocessor
+class FanucPostProcessor(PostProcessor):
+    """Generates Fanuc 0i-TF (Turn-Mill) and Fanuc 0i-MF (3-Axis Mill) G-code.
+
+    Supports:
+    - Fanuc 2-block G71/G70 stock removal cycles
+    - Fanuc 2-block G76 threading cycle & G32 explicit threading
+    - G83 deep peck drilling
+    - Fanuc G12.1 / G13.1 polar coordinate interpolation with C-axis
+    """
+
+    key = "fanuc"
+    display_name = "Fanuc 0i-TF / 0i-MF / 21i-TB"
+    file_extension = ".nc"
+
+    def post_process(self, setup_tp: SetupToolpath, machine: MachineProfile, wcs_code: str = "G54") -> str:
+        ctx = PostContext(machine=machine, wcs_code=wcs_code)
+        is_mill3 = machine.kind == MachineKind.MILL_3AXIS
+        diam_mult = 2.0 if machine.diameter_programming else 1.0
+
+        ctx.lines.append("%")
+        ctx.lines.append(f"O{setup_tp.program_number:04d} ({sanitize_comment(setup_tp.setup_name)})")
+        if is_mill3:
+            ctx.lines.append("G17 G21 G40 G49 G80 G90")
+        else:
+            ctx.lines.append("G18 G21 G40 G80 G99")
+
+        first_tool = True
+        for op in setup_tp.operations:
+            for b in op.blocks:
+                self._emit_block(ctx, b, is_mill3=is_mill3, diam_mult=diam_mult, is_first_tool=first_tool)
+                if b.motion == MotionType.TOOL_CHANGE:
+                    first_tool = False
+            if ctx.polar_active:
+                ctx.lines.append("G13.1")
+                ctx.lines.append("G18")
+                ctx.polar_active = False
+
+        if ctx.coolant_on:
+            ctx.lines.append("M09")
+            ctx.coolant_on = False
+        if ctx.live_spindle_on:
+            ctx.lines.append("M15")
+            ctx.live_spindle_on = False
+        if ctx.c_axis_engaged:
+            ctx.lines.append("M29")
+            ctx.c_axis_engaged = False
+        if ctx.spindle_on:
+            ctx.lines.append("M05")
+            ctx.spindle_on = False
+
+        if is_mill3:
+            ctx.lines.append("G91 G28 Z0.")
+            ctx.lines.append("G28 X0. Y0.")
+            ctx.lines.append("G90")
+        else:
+            ctx.lines.append("G28 U0. W0.")
+        ctx.lines.append("M30")
+        ctx.lines.append("%")
+        return "\n".join(ctx.lines) + "\n"
+
+    def _emit_block(
+        self,
+        ctx: PostContext,
+        b: ToolpathBlock,
+        is_mill3: bool,
+        diam_mult: float,
+        is_first_tool: bool,
+    ) -> None:
+        m = b.motion
+        if m == MotionType.COMMENT and b.comment:
+            ctx.lines.append(f"({sanitize_comment(b.comment)})")
+            return
+
+        if m == MotionType.TOOL_CHANGE:
+            if not is_first_tool:
+                if ctx.coolant_on:
+                    ctx.lines.append("M09")
+                    ctx.coolant_on = False
+                if ctx.live_spindle_on:
+                    ctx.lines.append("M15")
+                    ctx.live_spindle_on = False
+                if b.live_tool and ctx.spindle_on:
+                    ctx.lines.append("M05")
+                    ctx.spindle_on = False
+                if not b.live_tool and ctx.c_axis_engaged:
+                    ctx.lines.append("M29")
+                    ctx.c_axis_engaged = False
+
+            tnum = b.tool_number or 1
+            toff = b.tool_offset or tnum
+            if is_mill3:
+                ctx.lines.append(f"T{tnum:02d} M06")
+                if b.comment:
+                    ctx.lines.append(f"({sanitize_comment(b.comment)})")
+                ctx.lines.append(f"G90 {ctx.wcs_code}")
+                ctx.lines.append(f"G43 H{toff:02d}")
+            else:
+                ctx.lines.append("G28 U0. W0.")
+                ctx.lines.append(f"T{tnum:02d}{toff:02d}")
+                if b.feed_mode:
+                    ctx.lines.append(b.feed_mode)
+                if b.live_tool and not ctx.c_axis_engaged:
+                    ctx.lines.append("M28")
+                    ctx.lines.append("G00 C0.")
+                    ctx.c_axis_engaged = True
+                if b.comment:
+                    ctx.lines.append(f"({sanitize_comment(b.comment)})")
+                if not is_first_tool:
+                    ctx.lines.append("M01")
+            ctx.reset_motion_modals()
+            return
+
+        if m == MotionType.SPINDLE:
+            if b.spindle_mode == SpindleMode.CSS:
+                if b.max_rpm:
+                    ctx.lines.append(f"G50 S{int(b.max_rpm)}")
+                mcode = "M03" if (b.spindle_dir or "CW") == "CW" else "M04"
+                ctx.lines.append(f"G96 S{int(round(b.spindle_speed or 200))} {mcode}")
+                ctx.spindle_on = True
+            elif b.spindle_mode == SpindleMode.LIVE and not is_mill3:
+                mcode = "M13" if (b.spindle_dir or "CW") == "CW" else "M14"
+                ctx.lines.append(f"G97 S{int(round(b.spindle_speed or 3000))} {mcode}")
+                ctx.live_spindle_on = True
+            elif b.spindle_mode == SpindleMode.RPM:
+                mcode = "M03" if (b.spindle_dir or "CW") == "CW" else "M04"
+                if is_mill3:
+                    ctx.lines.append(f"S{int(round(b.spindle_speed or 2000))} {mcode}")
+                else:
+                    ctx.lines.append(f"G97 S{int(round(b.spindle_speed or 1000))} {mcode}")
+                ctx.spindle_on = True
+            return
+
+        if m == MotionType.POLAR_ON:
+            if not ctx.polar_active:
+                ctx.lines.append("G12.1")
+                ctx.polar_active = True
+                ctx.reset_motion_modals()
+            return
+
+        if m == MotionType.POLAR_OFF:
+            if ctx.polar_active:
+                ctx.lines.append("G13.1")
+                ctx.lines.append("G18")
+                ctx.polar_active = False
+                ctx.reset_motion_modals()
+            return
+
+        if m == MotionType.DRILL_CYCLE and b.drill_cycle:
+            dc = b.drill_cycle
+            g_cyc = "G83" if dc.retract_mode == "chip_breaking" else "G81"
+            parts = [g_cyc, f"Z{fmt_num(dc.z_bottom)}", f"R{fmt_num(dc.r_plane)}", f"F{fmt_num(dc.feed)}"]
+            if g_cyc == "G83":
+                parts.append(f"Q{int(round(dc.peck_q * 1000))}")  # Fanuc Q in microns
+            if b.coolant == CoolantMode.FLOOD and not ctx.coolant_on:
+                parts.append("M08")
+                ctx.coolant_on = True
+            ctx.lines.append(" ".join(parts))
+            ctx.lines.append("G80")
+            ctx.reset_motion_modals()
+            return
+
+        if m == MotionType.ROUGH_CYCLE and b.rough_cycle:
+            rc = b.rough_cycle
+            ctx.lines.append(f"G71 U{fmt_num(rc.depth_of_cut)} R{fmt_num(rc.retract)}")
+            ctx.lines.append(
+                f"G71 P100 Q200 U{fmt_num(rc.allowance_x)} W{fmt_num(rc.allowance_z)} F{fmt_num(rc.feed)}"
+            )
+            for idx, (pr, pz) in enumerate(rc.profile_points):
+                prefix = "N100 G00 " if idx == 0 else ("N200 G01 " if idx == len(rc.profile_points) - 1 else "G01 ")
+                ctx.lines.append(f"{prefix}X{fmt_num(pr * diam_mult)} Z{fmt_num(pz)}")
+            ctx.reset_motion_modals()
+            return
+
+        if m == MotionType.THREAD_PASS and b.thread_cycle and b.thread_cycle.use_g76:
+            tc = b.thread_cycle
+            p_word = f"{tc.spring_passes:02d}00{int(tc.thread_angle_deg):02d}"
+            q_min = int(round(tc.min_cut * 1000))
+            p_depth = int(round(tc.depth * 1000))
+            q_first = int(round(tc.first_cut * 1000))
+            ctx.lines.append(f"G76 P{p_word} Q{q_min} R0.02")
+            ctx.lines.append(
+                f"G76 X{fmt_num(tc.minor_diameter)} Z{fmt_num(tc.z_end)} P{p_depth} Q{q_first} F{fmt_num(tc.pitch)}"
+            )
+            ctx.reset_motion_modals()
+            return
+
+        g_map = {
+            MotionType.RAPID: "G00",
+            MotionType.LINEAR: "G01",
+            MotionType.ARC_CW: "G02",
+            MotionType.ARC_CCW: "G03",
+            MotionType.THREAD_PASS: "G32",
+        }
+        g_code = g_map.get(m)
+        if not g_code:
+            return
+
+        words: list[str] = []
+        if not ctx.wcs_emitted and not is_mill3 and m == MotionType.RAPID:
+            words.append(ctx.wcs_code)
+            ctx.wcs_emitted = True
+
+        if g_code != ctx.modal_g or g_code == "G32":
+            words.append(g_code)
+            ctx.modal_g = g_code
+
+        x_scale = diam_mult if not is_mill3 else 1.0
+        if b.x is not None:
+            xv = round(b.x * x_scale, 3)
+            if ctx.modal_x is None or abs(xv - ctx.modal_x) > 1e-4:
+                words.append(f"X{fmt_num(xv)}")
+                ctx.modal_x = xv
+
+        if b.y is not None and (is_mill3 or ctx.machine.supports_y_axis):
+            yv = round(b.y, 3)
+            if ctx.modal_y is None or abs(yv - ctx.modal_y) > 1e-4:
+                words.append(f"Y{fmt_num(yv)}")
+                ctx.modal_y = yv
+
+        if b.z is not None:
+            zv = round(b.z, 3)
+            if ctx.modal_z is None or abs(zv - ctx.modal_z) > 1e-4:
+                words.append(f"Z{fmt_num(zv)}")
+                ctx.modal_z = zv
+
+        if b.c is not None and not is_mill3:
+            cv = round(b.c, 3)
+            if ctx.modal_c is None or abs(cv - ctx.modal_c) > 1e-4:
+                words.append(f"C{fmt_num(cv)}")
+                ctx.modal_c = cv
+
+        if b.r is not None and m in {MotionType.ARC_CW, MotionType.ARC_CCW}:
+            words.append(f"R{fmt_num(b.r)}")
+
+        if b.feed is not None and m != MotionType.RAPID:
+            fv = round(b.feed, 3)
+            if ctx.modal_f is None or abs(fv - ctx.modal_f) > 1e-4 or m == MotionType.THREAD_PASS:
+                words.append(f"F{fmt_num(fv)}")
+                ctx.modal_f = fv
+
+        if b.coolant == CoolantMode.FLOOD and not ctx.coolant_on:
+            words.append("M08")
+            ctx.coolant_on = True
+
+        if words:
+            ctx.lines.append(" ".join(words))
