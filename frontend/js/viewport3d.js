@@ -10,11 +10,13 @@ import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { OP_LABELS, apiJson, state } from "./state.js";
 
 let scene, camera, renderer, controls, container;
-let grpPart, grpEdges, grpHighlight, grpStock, grpChuck, grpPaths, grpTool, grpCollisionMarker;
+let grpPart, grpEdges, grpHighlight, grpStock, grpChuck, grpSubSpindle, grpPaths, grpTool, grpToolCh2, grpCollisionMarker;
 let raycaster, pointerNdc, pointerDownPos = null;
 let onFrameChangedCallback = null;
 let onOperationAddedCallback = null;
+let onBeforeMutateCallback = null;
 let onCollisionMarkerClickCallback = null;
+let _suppressGanttSync = false;
 
 function clearGroup(g) {
   while (g && g.children.length) {
@@ -54,9 +56,10 @@ function applyPartSetupTransform(obj, sim) {
   }
 }
 
-export function initViewport({ onFrameChanged, onOperationAdded, onCollisionMarkerClick }) {
+export function initViewport({ onFrameChanged, onOperationAdded, onBeforeMutate, onCollisionMarkerClick }) {
   onFrameChangedCallback = onFrameChanged;
   onOperationAddedCallback = onOperationAdded;
+  onBeforeMutateCallback = onBeforeMutate || null;
   onCollisionMarkerClickCallback = onCollisionMarkerClick || null;
 
   container = document.getElementById("viewport3d");
@@ -91,10 +94,23 @@ export function initViewport({ onFrameChanged, onOperationAdded, onCollisionMark
   grpHighlight = new THREE.Group();
   grpStock = new THREE.Group();
   grpChuck = new THREE.Group();
+  grpSubSpindle = new THREE.Group();
   grpPaths = new THREE.Group();
   grpTool = new THREE.Group();
+  grpToolCh2 = new THREE.Group();
   grpCollisionMarker = new THREE.Group();
-  scene.add(grpPart, grpEdges, grpHighlight, grpStock, grpChuck, grpPaths, grpTool, grpCollisionMarker);
+  scene.add(
+    grpPart,
+    grpEdges,
+    grpHighlight,
+    grpStock,
+    grpChuck,
+    grpSubSpindle,
+    grpPaths,
+    grpTool,
+    grpToolCh2,
+    grpCollisionMarker
+  );
 
   raycaster = new THREE.Raycaster();
   raycaster.params.Line.threshold = 1.6;
@@ -143,15 +159,27 @@ export function setCameraPreset(mode) {
 }
 
 export function setLayerVisibility(layer, visible) {
-  const map = { part: grpPart, edges: grpEdges, stock: grpStock, chuck: grpChuck, paths: grpPaths, tool: grpTool };
+  if (layer === "chuck") {
+    if (grpChuck) grpChuck.visible = visible;
+    if (grpSubSpindle) grpSubSpindle.visible = visible;
+    return;
+  }
+  if (layer === "tool") {
+    if (grpTool) grpTool.visible = visible;
+    if (grpToolCh2) grpToolCh2.visible = visible;
+    return;
+  }
+  const map = { part: grpPart, edges: grpEdges, stock: grpStock, paths: grpPaths };
   if (map[layer]) map[layer].visible = visible;
 }
 
 function buildMachineFixtures(zFace = -58, outerDiam = 110, asm = null) {
   clearGroup(grpChuck);
+  clearGroup(grpSubSpindle);
   const bodyMat = new THREE.MeshStandardMaterial({ color: 0x334155, metalness: 0.75, roughness: 0.35 });
   const jawMat = new THREE.MeshStandardMaterial({ color: 0x64748b, metalness: 0.85, roughness: 0.25 });
   const accentMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, metalness: 0.7, roughness: 0.4 });
+  const subJawMat = new THREE.MeshStandardMaterial({ color: 0x10b981, metalness: 0.65, roughness: 0.3 });
 
   if (asm && asm.has_vise) {
     for (const bx of asm.fixture_boxes || []) {
@@ -196,10 +224,24 @@ function buildMachineFixtures(zFace = -58, outerDiam = 110, asm = null) {
   }
 
   if (asm && asm.has_sub_spindle) {
-    const sub = new THREE.Mesh(new THREE.CylinderGeometry(outerDiam * 0.42, outerDiam * 0.42, 32, 32), accentMat);
-    sub.rotation.x = Math.PI / 2;
-    sub.position.z = 115;
-    grpChuck.add(sub);
+    // Sub-spindle chuck body + 3 protruding clamping jaws facing -Z toward main spindle;
+    // local z=0 sits at sub-spindle chuck face W, so grpSubSpindle.position.z = subspindle_w!
+    const subR = outerDiam * 0.42;
+    const subBody = new THREE.Mesh(new THREE.CylinderGeometry(subR, subR, 52, 32), accentMat);
+    subBody.rotation.x = Math.PI / 2;
+    subBody.position.z = 26;
+    grpSubSpindle.add(subBody);
+
+    for (let i = 0; i < 3; i++) {
+      const ang = (i * 2 * Math.PI) / 3;
+      const jaw = new THREE.Mesh(new THREE.BoxGeometry(12, 20, 14), subJawMat);
+      const jr = subR * 0.62;
+      jaw.position.set(Math.cos(ang) * jr, Math.sin(ang) * jr, -7);
+      jaw.rotation.z = ang + Math.PI / 2;
+      grpSubSpindle.add(jaw);
+    }
+    const initW = state.ganttPayload?.subspindle_home_w ?? 125;
+    grpSubSpindle.position.set(0, 0, initW);
   } else if (asm && asm.has_tailstock) {
     const quill = new THREE.Mesh(new THREE.ConeGeometry(11, 28, 24), jawMat);
     quill.rotation.x = -Math.PI / 2;
@@ -213,6 +255,7 @@ function buildMachineFixtures(zFace = -58, outerDiam = 110, asm = null) {
 
 function buildToolVisual(isLive = false, asm = null) {
   clearGroup(grpTool);
+  clearGroup(grpToolCh2);
   const shankMat = new THREE.MeshStandardMaterial({ color: 0x475569, metalness: 0.8, roughness: 0.25 });
   const headMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, metalness: 0.75, roughness: 0.35 });
   const tipMat = new THREE.MeshStandardMaterial({ color: 0xf59e0b, metalness: 0.6, roughness: 0.2 });
@@ -242,6 +285,27 @@ function buildToolVisual(isLive = false, asm = null) {
     turret.rotation.x = Math.PI / 2;
     turret.position.set(34 + turretR, 0, -4);
     grpTool.add(tip, shank, turret);
+
+    // Build CH2 opposed lower turret assembly when running a multi-channel machine
+    const gantt = state.ganttPayload || state.simPayload?.multichannel_gantt;
+    if (gantt?.is_multichannel || asm?.has_sub_spindle) {
+      const ch2TipMat = new THREE.MeshStandardMaterial({ color: 0x22d3ee, metalness: 0.6, roughness: 0.2 });
+      const ch2ShankMat = new THREE.MeshStandardMaterial({ color: 0x0f766e, metalness: 0.75, roughness: 0.3 });
+      const ch2HeadMat = new THREE.MeshStandardMaterial({ color: 0x164e63, metalness: 0.75, roughness: 0.35 });
+      const tip2 = new THREE.Mesh(new THREE.ConeGeometry(2.6, 8, 4), ch2TipMat);
+      tip2.rotation.z = Math.PI / 2;
+      tip2.position.x = 4;
+      const shank2 = new THREE.Mesh(new THREE.BoxGeometry(28, 8, 8), ch2ShankMat);
+      shank2.position.x = 20;
+      const turret2 = new THREE.Mesh(new THREE.CylinderGeometry(turretR * 0.85, turretR * 0.85, 20, 12), ch2HeadMat);
+      turret2.rotation.x = Math.PI / 2;
+      turret2.position.set(34 + turretR * 0.85, 0, -4);
+      grpToolCh2.add(tip2, shank2, turret2);
+      const azDeg = Number(gantt?.ch2_azimuth_deg ?? 180);
+      grpToolCh2.rotation.z = (azDeg * Math.PI) / 180;
+      grpToolCh2.position.set(-80, 0, 80);
+      grpToolCh2.visible = Boolean(gantt?.is_multichannel);
+    }
   }
 }
 
@@ -474,6 +538,7 @@ function highlightBRepFace(faceId) {
     btn.addEventListener("click", async () => {
       if (!state.projectId) return;
       try {
+        onBeforeMutateCallback?.(`Add ${btn.dataset.action} from face #${faceInfo.face_id}`);
         const res = await apiJson(`/api/projects/${state.projectId}/operations/from-face`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -650,6 +715,134 @@ export function renderSceneGeometry() {
   updatePlaybackFrame(0);
 }
 
+function _sampleMultichannelTimeline(gantt, tSec) {
+  const tl = gantt?.timeline_frames;
+  if (!Array.isArray(tl) || !tl.length) return null;
+  const tClamped = Math.max(0, Math.min(Number(gantt.parallel_cycle_time_sec || tl[tl.length - 1].t || 0), Number(tSec || 0)));
+  if (tClamped <= tl[0].t || tl.length === 1) return tl[0];
+  if (tClamped >= tl[tl.length - 1].t) return tl[tl.length - 1];
+
+  // Binary search for bracketing keyframes [lo, hi]
+  let lo = 0;
+  let hi = tl.length - 1;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (tl[mid].t <= tClamped) lo = mid;
+    else hi = mid;
+  }
+  const a = tl[lo];
+  const b = tl[hi];
+  const span = Math.max(b.t - a.t, 1e-6);
+  const f = Math.max(0, Math.min(1, (tClamped - a.t) / span));
+  return {
+    t: tClamped,
+    ch1_x: a.ch1_x + f * (b.ch1_x - a.ch1_x),
+    ch1_z: a.ch1_z + f * (b.ch1_z - a.ch1_z),
+    ch1_op_id: a.ch1_op_id,
+    ch1_kind: a.ch1_kind,
+    ch1_parked: a.ch1_parked && b.ch1_parked,
+    ch1_is_axial: a.ch1_is_axial,
+    ch2_x: a.ch2_x + f * (b.ch2_x - a.ch2_x),
+    ch2_z: a.ch2_z + f * (b.ch2_z - a.ch2_z),
+    ch2_op_id: a.ch2_op_id,
+    ch2_kind: a.ch2_kind,
+    ch2_parked: a.ch2_parked && b.ch2_parked,
+    ch2_is_axial: a.ch2_is_axial,
+    ch2_is_subspindle: a.ch2_is_subspindle,
+    subspindle_w: a.subspindle_w + f * (b.subspindle_w - a.subspindle_w),
+  };
+}
+
+export function updateDualTurretAtTime(tSec) {
+  const gantt = state.ganttPayload || state.simPayload?.multichannel_gantt;
+  if (!gantt || !gantt.is_multichannel || !gantt.timeline_frames?.length) return null;
+
+  const kf = _sampleMultichannelTimeline(gantt, tSec);
+  if (!kf) return null;
+  state.ganttTimeSec = kf.t;
+
+  const toolLayerVis = document.getElementById("visTool")?.checked ?? true;
+  const chuckLayerVis = document.getElementById("visChuck")?.checked ?? true;
+  const azRad = (Number(gantt.ch2_azimuth_deg ?? 180) * Math.PI) / 180;
+
+  // Position CH1 upper turret
+  if (grpTool) {
+    grpTool.position.set(kf.ch1_x, 0, kf.ch1_z);
+    grpTool.quaternion.identity();
+    grpTool.visible = toolLayerVis && !kf.ch1_parked;
+  }
+
+  // Position CH2 opposed turret (hidden while parked or while CH2 controls sub-spindle W-axis)
+  if (grpToolCh2 && grpToolCh2.children.length) {
+    grpToolCh2.position.set(kf.ch2_x * Math.cos(azRad), kf.ch2_x * Math.sin(azRad), kf.ch2_z);
+    grpToolCh2.rotation.set(0, 0, azRad);
+    grpToolCh2.visible = toolLayerVis && !kf.ch2_parked && !kf.ch2_is_subspindle;
+  }
+
+  // Animate sub-spindle + 3 clamping jaws along W-axis
+  if (grpSubSpindle && grpSubSpindle.children.length) {
+    grpSubSpindle.position.set(0, 0, kf.subspindle_w);
+    grpSubSpindle.visible = chuckLayerVis;
+  }
+
+  // Update Gantt playhead markers & readout in Sim tab
+  const totalT = Math.max(Number(gantt.parallel_cycle_time_sec || 0), 1e-6);
+  const pct = Math.max(0, Math.min(100, (kf.t / totalT) * 100));
+  document.querySelectorAll(".gantt-playhead").forEach((el) => {
+    el.style.left = `${pct.toFixed(2)}%`;
+  });
+  const rdEl = document.getElementById("ganttTimeReadout");
+  if (rdEl) {
+    rdEl.textContent =
+      `t=${kf.t.toFixed(2)}s | CH1: X${(kf.ch1_x * 2).toFixed(1)} Z${kf.ch1_z.toFixed(1)} (${kf.ch1_kind}) | ` +
+      `CH2: ${kf.ch2_is_subspindle ? `W${kf.subspindle_w.toFixed(1)} (sub)` : `X${(kf.ch2_x * 2).toFixed(1)} Z${kf.ch2_z.toFixed(1)} (${kf.ch2_kind})`}`;
+  }
+  return kf;
+}
+
+export function jumpToGanttTime(tSec, segMeta = null) {
+  const gantt = state.ganttPayload || state.simPayload?.multichannel_gantt;
+  if (!gantt || !gantt.is_multichannel) return null;
+
+  state.playing = false;
+  const playBtn = document.getElementById("btnPlay");
+  if (playBtn) playBtn.textContent = "Play";
+
+  const frames = state.simPayload?.frames || [];
+  const totalT = Math.max(Number(gantt.parallel_cycle_time_sec || 0), 1e-6);
+  const tClamped = Math.max(0, Math.min(totalT, Number(tSec || 0)));
+
+  if (frames.length) {
+    let targetIdx = Math.round((tClamped / totalT) * (frames.length - 1));
+    if (segMeta?.opId) {
+      const opIndices = [];
+      for (let i = 0; i < frames.length; i++) {
+        if (frames[i].op_id === segMeta.opId) opIndices.push(i);
+      }
+      if (opIndices.length) {
+        const segDur = Math.max(Number(segMeta.tEnd || 0) - Number(segMeta.tStart || 0), 1e-6);
+        const rel = Math.max(0, Math.min(1, (tClamped - Number(segMeta.tStart || 0)) / segDur));
+        targetIdx = opIndices[Math.min(opIndices.length - 1, Math.round(rel * (opIndices.length - 1)))];
+      }
+    }
+    _suppressGanttSync = true;
+    try {
+      updatePlaybackFrame(targetIdx);
+    } finally {
+      _suppressGanttSync = false;
+    }
+  }
+
+  const kf = updateDualTurretAtTime(tClamped);
+  if (kf) {
+    document.getElementById("droX").textContent = (kf.ch1_x * 2).toFixed(3);
+    document.getElementById("droZ").textContent = kf.ch1_z.toFixed(3);
+    const droY = document.getElementById("droY");
+    if (droY) droY.textContent = kf.ch2_is_subspindle ? `W${kf.subspindle_w.toFixed(1)}` : (kf.ch2_x * 2).toFixed(3);
+  }
+  return kf;
+}
+
 export function updatePlaybackFrame(idx) {
   const frames = state.simPayload?.frames || [];
   const slider = document.getElementById("simSlider");
@@ -665,12 +858,21 @@ export function updatePlaybackFrame(idx) {
   lbl.textContent = `${clamped + 1} / ${frames.length}`;
 
   const f = frames[clamped];
-  grpTool.position.set(f.x, f.y, f.z);
-  if (state.simPayload.is_5axis && (f.ax != null || f.ay != null || f.az != null)) {
-    const tAxis = new THREE.Vector3(f.ax || 0, f.ay || 0, f.az != null ? f.az : 1).normalize();
-    grpTool.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), tAxis);
-  } else {
-    grpTool.quaternion.identity();
+  const gantt = state.ganttPayload || state.simPayload?.multichannel_gantt;
+  const hasDualTimeline = Boolean(gantt?.is_multichannel && gantt?.timeline_frames?.length);
+
+  if (hasDualTimeline && !_suppressGanttSync) {
+    const totalT = Number(gantt.parallel_cycle_time_sec || 0);
+    const tSec = frames.length > 1 ? (clamped / (frames.length - 1)) * totalT : 0;
+    updateDualTurretAtTime(tSec);
+  } else if (!hasDualTimeline) {
+    grpTool.position.set(f.x, f.y, f.z);
+    if (state.simPayload.is_5axis && (f.ax != null || f.ay != null || f.az != null)) {
+      const tAxis = new THREE.Vector3(f.ax || 0, f.ay || 0, f.az != null ? f.az : 1).normalize();
+      grpTool.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), tAxis);
+    } else {
+      grpTool.quaternion.identity();
+    }
   }
 
   if (state.wasmSim && !state.simPayload.is_volumetric_ipw && document.getElementById("chkLiveCut")?.checked) {

@@ -5,11 +5,19 @@
 import { WasmStockSimulator } from "/static/wasm_sim.js";
 import { buildGCodeQueryParams, highlightActiveGCodeLine, initGCodeSync, refreshGCode } from "./gcode_sync.js";
 import { initPanels, renderAFR, renderProjectTree, renderSimReport } from "./panels.js";
-import { EXPERIMENTAL_MACHINES, apiJson, state } from "./state.js";
+import {
+  EXPERIMENTAL_MACHINES,
+  apiJson,
+  clearHistory,
+  cloneProjectSnapshot,
+  pushUndoSnapshot,
+  state,
+} from "./state.js";
 import {
   clearSelectionUI,
   highlightCollisionPoint,
   initViewport,
+  jumpToGanttTime,
   renderSceneGeometry,
   setCameraPreset,
   setLayerVisibility,
@@ -41,6 +49,89 @@ window.addEventListener("opencam:error", (e) => showToast(e.detail, true));
 window.addEventListener("opencam:toast", (e) => showToast(e.detail, false));
 
 let activeIssueIdx = -1;
+let _historyBusy = false;
+
+function updateUndoRedoButtons() {
+  const btnUndo = document.getElementById("btnUndo");
+  const btnRedo = document.getElementById("btnRedo");
+  if (btnUndo) {
+    btnUndo.disabled = _historyBusy || state.undoStack.length === 0;
+    const top = state.undoStack[state.undoStack.length - 1];
+    btnUndo.title = top ? `Undo: ${top.label} (Ctrl+Z)` : "Undo (Ctrl+Z)";
+  }
+  if (btnRedo) {
+    btnRedo.disabled = _historyBusy || state.redoStack.length === 0;
+    const top = state.redoStack[state.redoStack.length - 1];
+    btnRedo.title = top ? `Redo: ${top.label} (Ctrl+Y)` : "Redo (Ctrl+Y)";
+  }
+}
+
+function recordUndoPoint(label) {
+  if (!state.project) return;
+  pushUndoSnapshot(label);
+  updateUndoRedoButtons();
+}
+
+async function applyHistorySnapshot(snap, direction) {
+  if (!snap || !state.projectId) return;
+  _historyBusy = true;
+  updateUndoRedoButtons();
+  try {
+    const updated = await apiJson(`/api/projects/${state.projectId}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(snap.project),
+    });
+    state.project = updated.project;
+    state.selectedOpId = snap.selectedOpId ?? null;
+    const targetSetup = snap.activeSetupId || state.activeSetupId;
+    await selectSetup(targetSetup);
+    showToast(`${direction}: ${snap.label}`);
+  } finally {
+    _historyBusy = false;
+    updateUndoRedoButtons();
+  }
+}
+
+async function performUndo() {
+  if (_historyBusy || !state.undoStack.length || !state.projectId || !state.project) return;
+  const snap = state.undoStack.pop();
+  const currentSnap = {
+    label: snap.label,
+    activeSetupId: state.activeSetupId,
+    selectedOpId: state.selectedOpId,
+    project: cloneProjectSnapshot(state.project),
+  };
+  state.redoStack.push(currentSnap);
+  try {
+    await applyHistorySnapshot(snap, "Undone");
+  } catch (err) {
+    state.redoStack.pop();
+    state.undoStack.push(snap);
+    updateUndoRedoButtons();
+    throw err;
+  }
+}
+
+async function performRedo() {
+  if (_historyBusy || !state.redoStack.length || !state.projectId || !state.project) return;
+  const snap = state.redoStack.pop();
+  const currentSnap = {
+    label: snap.label,
+    activeSetupId: state.activeSetupId,
+    selectedOpId: state.selectedOpId,
+    project: cloneProjectSnapshot(state.project),
+  };
+  state.undoStack.push(currentSnap);
+  try {
+    await applyHistorySnapshot(snap, "Redone");
+  } catch (err) {
+    state.undoStack.pop();
+    state.redoStack.push(snap);
+    updateUndoRedoButtons();
+    throw err;
+  }
+}
 
 function setActiveIssueHighlight(idx) {
   document.querySelectorAll(".issue-card").forEach((el) => {
@@ -202,6 +293,8 @@ async function planAndCalculate(preserveSetupPrefs = false) {
   state.project = plan.project;
   state.selectedOpId = null;
   state.activeSetupId = plan.project.setups[0]?.id || "setup_1";
+  clearHistory();
+  updateUndoRedoButtons();
 
   // Preserve user's WCS & Material choice across machine switches when requested
   if (preserveSetupPrefs && (prevWcs || prevMat) && state.activeSetupId) {
@@ -243,6 +336,21 @@ async function loadPresetPart() {
 // ---- Wire Controls ----
 document.getElementById("btnGenerate").addEventListener("click", () => runSafe(loadPresetPart));
 document.getElementById("btnRecalc").addEventListener("click", () => runSafe(() => planAndCalculate(true)));
+document.getElementById("btnUndo")?.addEventListener("click", () => runSafe(performUndo));
+document.getElementById("btnRedo")?.addEventListener("click", () => runSafe(performRedo));
+window.addEventListener("keydown", (e) => {
+  if (!(e.ctrlKey || e.metaKey)) return;
+  const tag = (document.activeElement?.tagName || "").toUpperCase();
+  if (tag === "INPUT" || tag === "TEXTAREA" || document.activeElement?.isContentEditable) return;
+  const k = e.key.toLowerCase();
+  if (k === "z" && !e.shiftKey) {
+    e.preventDefault();
+    runSafe(performUndo);
+  } else if (k === "y" || (k === "z" && e.shiftKey)) {
+    e.preventDefault();
+    runSafe(performRedo);
+  }
+});
 document.getElementById("postSelect").addEventListener("change", (e) => {
   syncPostConfigControls(e.target.value);
   runSafe(refreshGCode);
@@ -336,6 +444,8 @@ document.getElementById("projUpload").addEventListener("change", async (e) => {
     state.project = imported.project;
     state.selectedOpId = null;
     state.activeSetupId = imported.project.setups[0]?.id || "setup_1";
+    clearHistory();
+    updateUndoRedoButtons();
     await selectSetup(state.activeSetupId);
   });
 });
@@ -413,6 +523,7 @@ document.querySelectorAll(".rtab").forEach((btn) => {
   initViewport({
     onFrameChanged: (frame) => highlightActiveGCodeLine(frame),
     onOperationAdded: () => selectSetup(state.activeSetupId),
+    onBeforeMutate: (label) => recordUndoPoint(label),
     onCollisionMarkerClick: (issue, idx) => jumpToCollision(issue, idx),
   });
   initGCodeSync((frameIdx) => updatePlaybackFrame(frameIdx));
@@ -421,7 +532,10 @@ document.querySelectorAll(".rtab").forEach((btn) => {
     onSaveProject: saveProjectEditsAndRecalc,
     onRecalcOperation: recalculateSingleOperation,
     onJumpToCollision: (issue, idx) => jumpToCollision(issue, idx),
+    onJumpToGanttTime: (tSec, segMeta) => jumpToGanttTime(tSec, segMeta),
+    onBeforeMutate: (label) => recordUndoPoint(label),
   });
+  updateUndoRedoButtons();
 
   try {
     state.wasmSim = await WasmStockSimulator.load("/static/wasm/opencam_sim.wasm");

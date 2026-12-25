@@ -493,7 +493,7 @@ impl TriangleBvh {
 
     /// Test whether a 3D capsule (segment p0..p1 with radius) collides with this mesh.
     pub fn check_capsule_collision(&self, p0: Vec3, p1: Vec3, radius: f64) -> CapsuleHit {
-        if self.nodes.is_empty() {
+        if self.nodes.is_empty() || radius <= 0.0 {
             return CapsuleHit {
                 hit: false,
                 distance_mm: f64::INFINITY,
@@ -511,6 +511,15 @@ impl TriangleBvh {
             penetration_mm: if hit { (radius - best_dist).max(0.0) } else { 0.0 },
             contact_point: contact,
         }
+    }
+
+    /// Batch-check multiple 3D capsules against this BVH in a single native call (no per-capsule serialization).
+    pub fn check_capsules_batch(&self, capsules: &[(Vec3, Vec3, f64)]) -> Vec<CapsuleHit> {
+        let mut out = Vec::with_capacity(capsules.len());
+        for &(p0, p1, radius) in capsules {
+            out.push(self.check_capsule_collision(p0, p1, radius));
+        }
+        out
     }
 
     #[allow(clippy::too_many_arguments)]

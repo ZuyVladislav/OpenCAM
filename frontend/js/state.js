@@ -9,11 +9,13 @@ export const state = {
   analysis: null,
   activeSetupId: "setup_1",
   selectedOpId: null,
+  selectedToolIdx: 0,
   selectedFaceId: null,
   selectedEdgeId: null,
   partMeshRef: null,
   simPayload: null,
   ganttPayload: null,
+  ganttTimeSec: 0,
   partMeshPayload: null,
   materials: [],
   holders: [],
@@ -24,7 +26,35 @@ export const state = {
   lastTick: 0,
   gcodeText: "",
   lineToFrame: new Map(),
+  undoStack: [],
+  redoStack: [],
+  maxHistory: 50,
 };
+
+export function cloneProjectSnapshot(project) {
+  if (!project) return null;
+  return JSON.parse(JSON.stringify(project));
+}
+
+export function pushUndoSnapshot(label = "Edit") {
+  if (!state.project) return;
+  const snap = {
+    label,
+    activeSetupId: state.activeSetupId,
+    selectedOpId: state.selectedOpId,
+    project: cloneProjectSnapshot(state.project),
+  };
+  state.undoStack.push(snap);
+  if (state.undoStack.length > state.maxHistory) {
+    state.undoStack.shift();
+  }
+  state.redoStack = [];
+}
+
+export function clearHistory() {
+  state.undoStack = [];
+  state.redoStack = [];
+}
 
 export const EXPERIMENTAL_MACHINES = new Set([
   "dmu50_5axis",
@@ -50,6 +80,7 @@ export const OP_LABELS = {
   millturn_hex_c_axis: "+ C-Axis Flat",
   millturn_engrave_c_axis: "+ Engrave",
   mill_curved_engrave: "+ Curved Engrave",
+  millturn_baxis_feature: "+ Live B-Axis Feature",
   mill_3plus2_indexed: "+ 3+2 Indexed",
   mill_5axis_surface: "+ 5-Axis RTCP [EXP]",
   mill_5axis_swarf: "+ 5-Axis Swarf [EXP]",

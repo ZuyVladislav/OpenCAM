@@ -554,15 +554,43 @@ def _simulate_turnmill(
     frames: list[SimulationFrame] = []
     block_to_frame: dict[tuple[str, int], int] = {}
     cur_x, cur_y, cur_z, cur_c = stock_r + 10.0, 0.0, 15.0, 0.0
+    cur_b = 0.0
     cur_feed, cur_rpm = 0.0, 0.0
+
+    def _tilted_plane_basis(
+        axis_vec: tuple[float, float, float],
+    ) -> tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float]]:
+        alen = math.sqrt(axis_vec[0] ** 2 + axis_vec[1] ** 2 + axis_vec[2] ** 2)
+        n = (axis_vec[0] / alen, axis_vec[1] / alen, axis_vec[2] / alen) if alen > 1e-9 else (0.0, 0.0, 1.0)
+        ref = (0.0, 0.0, 1.0) if abs(n[2]) < 0.9 else (1.0, 0.0, 0.0)
+        ux = ref[1] * n[2] - ref[2] * n[1]
+        uy = ref[2] * n[0] - ref[0] * n[2]
+        uz = ref[0] * n[1] - ref[1] * n[0]
+        ul = math.sqrt(ux * ux + uy * uy + uz * uz) or 1.0
+        u = (ux / ul, uy / ul, uz / ul)
+        v = (
+            n[1] * u[2] - n[2] * u[1],
+            n[2] * u[0] - n[0] * u[2],
+            n[0] * u[1] - n[1] * u[0],
+        )
+        return u, v, n
 
     for op_tp in setup_tp.operations:
         tool = project.get_tool(op_tp.tool_id)
         is_internal = op_tp.operation_kind == "lathe_id_bore"
+        is_ball = tool.category.value == "ballmill"
         in_polar = False
+        in_tilted = False
+        tilt_origin = (0.0, 0.0, 0.0)
+        tilt_u = (1.0, 0.0, 0.0)
+        tilt_v = (0.0, 1.0, 0.0)
+        tilt_n = (0.0, 0.0, 1.0)
+        loc_x, loc_y, loc_z = 0.0, 0.0, 15.0
+        prev_tilt_world: Optional[tuple[float, float, float]] = None
         cur_x = stock_r + 10.0
         cur_y = 0.0
         cur_z = 15.0
+        cur_b = 0.0
         cur_c = 0.0
 
         for b_idx, b in enumerate(op_tp.blocks):
@@ -575,6 +603,29 @@ def _simulate_turnmill(
                 continue
             if b.motion == MotionType.POLAR_OFF:
                 in_polar = False
+                continue
+            if b.motion == MotionType.TILTED_PLANE_ON:
+                in_tilted = True
+                cur_b = 0.0 if b.b is None else float(b.b)
+                cur_c = cur_c if b.c is None else float(b.c)
+                tilt_origin = (
+                    0.0 if b.x is None else float(b.x),
+                    0.0 if b.y is None else float(b.y),
+                    0.0 if b.z is None else float(b.z),
+                )
+                ax_raw = (
+                    b.tool_axis
+                    if b.tool_axis is not None
+                    else forward_tool_axis(0.0, cur_b, cur_c, machine.five_axis_kinematics)
+                )
+                tilt_u, tilt_v, tilt_n = _tilted_plane_basis(ax_raw)
+                loc_x, loc_y, loc_z = 0.0, 0.0, 15.0
+                prev_tilt_world = None
+                continue
+            if b.motion == MotionType.TILTED_PLANE_OFF:
+                in_tilted = False
+                cur_b = 0.0
+                prev_tilt_world = None
                 continue
 
             if b.motion == MotionType.DRILL_CYCLE and b.drill_cycle:
@@ -663,11 +714,58 @@ def _simulate_turnmill(
             }:
                 continue
 
+            is_rapid = b.motion == MotionType.RAPID
+            if in_tilted:
+                nlx = loc_x if b.x is None else float(b.x)
+                nly = loc_y if b.y is None else float(b.y)
+                nlz = loc_z if b.z is None else float(b.z)
+                wx = tilt_origin[0] + nlx * tilt_u[0] + nly * tilt_v[0] + nlz * tilt_n[0]
+                wy = tilt_origin[1] + nlx * tilt_u[1] + nly * tilt_v[1] + nlz * tilt_n[1]
+                wz = tilt_origin[2] + nlx * tilt_u[2] + nly * tilt_v[2] + nlz * tilt_n[2]
+                if is_voxel and prev_tilt_world is not None and hasattr(stock, "apply_5axis_sweep"):
+                    stock.apply_5axis_sweep(
+                        prev_tilt_world,
+                        tilt_n,
+                        (wx, wy, wz),
+                        tilt_n,
+                        max(tool.diameter / 2.0, 0.2),
+                        max(tool.flute_length, 16.0),
+                        is_ball,
+                        is_rapid,
+                        op_tp.operation_id,
+                        b_idx,
+                    )
+                block_to_frame.setdefault((op_tp.operation_id, b_idx), len(frames))
+                frames.append(
+                    SimulationFrame(
+                        op_id=op_tp.operation_id,
+                        op_name=op_tp.operation_name,
+                        tool_number=op_tp.tool_number,
+                        live_tool=True,
+                        is_ball=is_ball,
+                        tool_radius=round(max(tool.diameter / 2.0, 0.2), 3),
+                        motion=b.motion.value,
+                        x=round(wx, 3),
+                        y=round(wy, 3),
+                        z=round(wz, 3),
+                        b=round(cur_b, 3),
+                        c=round(cur_c, 3),
+                        ax=round(tilt_n[0], 5),
+                        ay=round(tilt_n[1], 5),
+                        az=round(tilt_n[2], 5),
+                        feed=cur_feed,
+                        spindle_rpm=cur_rpm,
+                    )
+                )
+                loc_x, loc_y, loc_z = nlx, nly, nlz
+                prev_tilt_world = (wx, wy, wz)
+                cur_x, cur_y, cur_z = wx, wy, wz
+                continue
+
             nx = cur_x if b.x is None else b.x
             ny = cur_y if b.y is None else b.y
             nz = cur_z if b.z is None else b.z
             nc = cur_c if b.c is None else b.c
-            is_rapid = b.motion == MotionType.RAPID
 
             if in_polar or b.is_polar_coords:
                 # Virtual Cartesian (X, C) for C-axis polar milling
@@ -802,7 +900,7 @@ def _simulate_turnmill(
         setup_id=setup.id,
         engine=engine_name,
         is_mill_3axis=False,
-        is_5axis=False,
+        is_5axis=any(op.is_5axis for op in setup_tp.operations),
         is_volumetric_ipw=is_voxel,
         initial_volume_mm3=init_v,
         removed_volume_mm3=rem_v,

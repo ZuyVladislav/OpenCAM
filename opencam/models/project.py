@@ -56,6 +56,7 @@ class OperationKind(str, Enum):
     MILLTURN_ENGRAVE_C_AXIS = "millturn_engrave_c_axis"
     MILL_CURVED_ENGRAVE = "mill_curved_engrave"
     MILLTURN_RADIAL_DRILL = "millturn_radial_drill"
+    MILLTURN_BAXIS_FEATURE = "millturn_baxis_feature"
     MILL_3D_DROPCUTTER = "mill_3d_dropcutter"
     MILL_3D_WATERLINE = "mill_3d_waterline"
     MILL_3D_CONSTANT_SCALLOP = "mill_3d_constant_scallop"

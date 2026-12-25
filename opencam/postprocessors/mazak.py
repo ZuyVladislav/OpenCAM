@@ -234,6 +234,8 @@ class MazakPostProcessor(PostProcessor):
             ia = b.a if b.a is not None else 0.0
             jb = b.b if b.b is not None else 0.0
             kc = b.c if b.c is not None else 0.0
+            if not is_mill:
+                ctx.lines.append("G17")
             ctx.lines.append(
                 f"G68.2 X{fmt_num(ox)} Y{fmt_num(oy)} Z{fmt_num(oz)} I{fmt_num(ia)} J{fmt_num(jb)} K{fmt_num(kc)}"
             )
@@ -245,6 +247,8 @@ class MazakPostProcessor(PostProcessor):
         if m == MotionType.TILTED_PLANE_OFF:
             if ctx.tilted_plane_active:
                 ctx.lines.append("G69")
+                if not is_mill:
+                    ctx.lines.append("G18")
                 ctx.tilted_plane_active = False
                 ctx.reset_motion_modals()
             return
@@ -394,7 +398,7 @@ class MazakPostProcessor(PostProcessor):
             words.append("G40")
             ctx.tnrc_active = False
 
-        x_scale = diam_mult if not is_mill else 1.0
+        x_scale = 1.0 if (is_mill or ctx.tilted_plane_active) else diam_mult
         if b.x is not None:
             xv = round(b.x * x_scale, 3)
             if ctx.modal_x is None or abs(xv - ctx.modal_x) > 1e-4:
