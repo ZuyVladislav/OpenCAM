@@ -1,0 +1,59 @@
+name: Bug Report
+description: Report a defect in CAM toolpaths, simulation, postprocessing, API, or Studio UI.
+title: "[bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue. Please do **not** attach proprietary customer CAD files or machine credentials.
+  - type: dropdown
+    id: subsystem
+    attributes:
+      label: Subsystem
+      options:
+        - CAD / AFR (opencam/geometry)
+        - CAM Toolpaths (opencam/cam)
+        - Rust / WASM Simulation (crates/opencam-sim)
+        - Postprocessor / Verifier (opencam/postprocessors)
+        - Setup Sheet / Reports (opencam/reports)
+        - REST API / MCP / CLI
+        - Studio UI (frontend)
+        - Desktop Launcher / Packaging
+    validations:
+      required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and why it is unexpected.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction steps
+      description: Minimal command, API request, or parametric part setup (fitting, shaft, flange, pocket_plate) to reproduce.
+      placeholder: |
+        1. Run `opencam demo --machine haas_sl30 --post haas`
+        2. Open ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      description: OS, Python version, Rust/opencam_sim wheel status, OpenCAM version or commit.
+      placeholder: "Ubuntu 24.04 / Windows 11, Python 3.11, Rust wheel enabled, v1.0.0"
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or G-code snippet
+      render: text

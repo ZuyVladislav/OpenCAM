@@ -1,0 +1,47 @@
+name: Postprocessor Request
+description: Request or contribute a clean-room CNC controller postprocessor (e.g. Heidenhain, Mazak, Okuma).
+title: "[post]: "
+labels: ["postprocessor", "help wanted"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        All OpenCAM postprocessors must be **clean-room implementations** based strictly on public controller manuals. Do not paste proprietary vendor postprocessor code.
+  - type: input
+    id: controller
+    attributes:
+      label: Controller / CNC family
+      placeholder: "e.g. Heidenhain TNC 640, Mazak SmoothG, Okuma OSP-P300"
+    validations:
+      required: true
+  - type: dropdown
+    id: machine_kind
+    attributes:
+      label: Machine kinematics
+      options:
+        - 2-axis Lathe
+        - Turn-Mill (C-axis / Polar)
+        - 3-axis Vertical/Horizontal Mill
+        - 5-axis (3+2 / RTCP)
+        - Multi-Channel / Sub-Spindle
+    validations:
+      required: true
+  - type: input
+    id: extension
+    attributes:
+      label: Output file extension
+      placeholder: ".nc, .mpf, .h, .eia"
+  - type: textarea
+    id: dialects
+    attributes:
+      label: Required dialect rules & canned cycles
+      description: Summarize arcs (R / IJK / CR=), safe retracts (G28/G53/SUPA), drilling/threading cycles, polar/RTCP syntax, and public manual links.
+    validations:
+      required: true
+  - type: checkboxes
+    id: clean_room
+    attributes:
+      label: Clean-room confirmation
+      options:
+        - label: All references are from public controller manuals or ISO 6983 standards (no proprietary post templates).
+          required: true

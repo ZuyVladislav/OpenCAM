@@ -19,11 +19,11 @@
 See [PRODUCTION_MATRIX.md](PRODUCTION_MATRIX.md) for the complete verification matrix.
 
 - **Production 1.0 (Verified by 20-Part Industrial Safety Gate, 0 Collisions):**
-  - **Turning:** facing, roughing (`G71`/explicit), finishing (`G01`/`G02`/`G03`, balanced TNRC `G41`/`G42`/`G40`, `no_plunge`), ID boring, grooving, parting, threading (`G32`/`G76`), peck drilling & rigid tapping (`G81`–`G84` / `CYCLE83`–`CYCLE84`).
+  - **Turning:** facing, roughing (`G71`/explicit), finishing (analytical B-Rep profiles with real `G02`/`G03` fillet arcs, balanced TNRC `G41`/`G42`/`G40`, `no_plunge`), ID boring, grooving, parting, threading (`G32`/`G76`), peck drilling & rigid tapping (`G81`–`G84` / `CYCLE83`–`CYCLE84`).
   - **C-Axis Mill-Turn:** polar interpolation (`G112`/`G12.1`/`TRANSMIT`), radial C-index cross-drilling, Latin/Cyrillic face engraving.
   - **2.5D/3D Milling + HSM:** Clipper2 contours/pockets, constant-engagement HSM adaptive clearing (`MILL_HSM_ADAPTIVE`) with helical ramp entry, geometric Rest Machining (`MILL_REST_MACHINING`), OpenCAMLib 3D DropCutter/Waterline, XY `G02`/`G03` arc fitting (`R` & `I/J`), controller smoothing (`G187` / `G05.1` / `CYCLE832`), safe retracts (`G53`/`G28`/`SUPA`), and `PostProcessorConfig` SDK.
   - **3+2 Indexed Positioning & Volumetric Verification:** `G68.2`/`G53.1`/`CYCLE800`, Rust 3D SDF/Voxel IPW (undercuts + Surface Nets), Rust `TriangleBvh` holder/fixture collision detection, Gouge/In-Tolerance/Rest deviation colormap.
-  - **Technology Database & Modular Studio:** 10 GOST/ISO materials (`Steel 45`, `40X`, `12X18H10T`, `D16T`, `LS59-1`, `VT6`, etc.), Kienzle cutting force & spindle power overload control, persistent user tool/holder/machine libraries, B-Rep face & edge picking, Setup/WCS (`G54`–`G59`), bidirectional `G-code line <-> 3D tool + WASM stock` sync player, and standalone Windows sidecar release (`OpenCAM-Studio-win64.zip`).
+  - **Technology Database & Modular Studio:** 10 GOST/ISO materials (`Steel 45`, `40X`, `12X18H10T`, `D16T`, `LS59-1`, `VT6`, etc.), Kienzle cutting force & spindle power overload control, persistent user tool/holder/machine libraries, B-Rep face & edge picking, Setup/WCS (`G54`–`G59`), single-operation recalculation with sibling CLData caching, printable B&W Setup Sheet (HTML/PDF & JSON), bidirectional `G-code line <-> 3D tool + WASM stock` sync player, and standalone Windows sidecar release (`OpenCAM-Studio-win64.zip`).
 - **Experimental / Preview (`[EXP]` in UI):**
   - **Simultaneous 5-Axis RTCP / Swarf:** kinematic IK + `TRAORI`/`G43.4`/`G234` + volumetric IPW work, but automatic 3D obstacle-avoidance tilting on arbitrary STEP assemblies is not yet complete.
   - **Multi-Channel (2-Turret + Sub-Spindle):** `WAITM`/`M200+N` and `COUPON`/`G114.1`/`M199` per-channel G-code splitting work, but time-synchronized dual-turret Gantt interference simulation is planned for `v1.1`.
@@ -211,6 +211,17 @@ pytest -v
 cargo test --manifest-path crates/opencam-sim/Cargo.toml
 cargo clippy --manifest-path crates/opencam-sim/Cargo.toml --all-targets -- -D warnings
 ```
+
+---
+
+## Documentation & Contributing
+
+- **[ARCHITECTURE.md](ARCHITECTURE.md)** — layer map, data flow, Rust PyO3/WASM boundaries, and license separation.
+- **[ROADMAP.md](ROADMAP.md)** — Production 1.0 vs Experimental matrix, milestones (`v1.1`–`v2.0`), and modular Good First Issues / Help Wanted tasks.
+- **[CONTRIBUTING.md](CONTRIBUTING.md)** — Python + Rust + WASM setup, verification commands, clean-room rules, and PR checklist.
+- **[PRODUCTION_MATRIX.md](PRODUCTION_MATRIX.md)** — detailed Safety Gate capability matrix.
+
+Issues and pull requests are welcome! Use the templates under `.github/ISSUE_TEMPLATE/` for bugs, feature requests, and clean-room postprocessor proposals.
 
 ---
 
