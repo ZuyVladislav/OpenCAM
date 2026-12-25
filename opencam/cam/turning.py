@@ -60,6 +60,122 @@ def _monotonic_od_profile(profile: list[tuple[float, float]]) -> list[tuple[floa
     return mono
 
 
+def _pt_rz(item: Any) -> tuple[float, float]:
+    if isinstance(item, dict):
+        return float(item["r"]), float(item["z"])
+    return float(item[0]), float(item[1])
+
+
+def _arc_dir_zx(z0: float, r0: float, z1: float, r1: float, zc: float, rc: float) -> str:
+    cross = (z0 - zc) * (r1 - rc) - (r0 - rc) * (z1 - zc)
+    return "cw" if cross < 0.0 else "ccw"
+
+
+def _eval_arc_r_at_z(z_q: float, zc: float, rc: float, arc_r: float, r_ref: float) -> float:
+    dz = z_q - zc
+    dr = math.sqrt(max(0.0, arc_r * arc_r - dz * dz))
+    cand_a = rc + dr
+    cand_b = rc - dr
+    return cand_a if abs(cand_a - r_ref) <= abs(cand_b - r_ref) else cand_b
+
+
+def _clip_profile_items_to_z_limit(
+    profile: list[Any],
+    z_min_limit: float,
+) -> list[Any]:
+    """Clip a mixed [r, z] / arc-dict profile cleanly at z_min_limit while preserving arc segments."""
+    if not profile:
+        return []
+    clipped: list[Any] = []
+    for i, item in enumerate(profile):
+        r, z = _pt_rz(item)
+        if z >= z_min_limit - 1e-6:
+            if isinstance(item, dict):
+                clipped.append({**item, "r": round(r, 3), "z": round(z, 3)})
+            else:
+                clipped.append([round(r, 3), round(z, 3)])
+        else:
+            if i > 0:
+                r_prev, z_prev = _pt_rz(profile[i - 1])
+                if z_prev > z_min_limit + 1e-6:
+                    t = (z_prev - z_min_limit) / max(z_prev - z, 1e-9)
+                    r_lin = r_prev + t * (r - r_prev)
+                    if (
+                        isinstance(item, dict)
+                        and item.get("arc") in {"cw", "ccw"}
+                        and item.get("arc_r")
+                        and item.get("arc_zc") is not None
+                        and item.get("arc_rc") is not None
+                    ):
+                        zc = float(item["arc_zc"])
+                        rc = float(item["arc_rc"])
+                        arc_r = float(item["arc_r"])
+                        r_lim = round(_eval_arc_r_at_z(z_min_limit, zc, rc, arc_r, r_lin), 3)
+                        z_lim = round(z_min_limit, 3)
+                        arc_dir = _arc_dir_zx(z_prev, r_prev, z_lim, r_lim, zc, rc)
+                        clipped.append({**item, "r": r_lim, "z": z_lim, "arc": arc_dir})
+                    else:
+                        clipped.append([round(r_lin, 3), round(z_min_limit, 3)])
+            break
+    if not clipped:
+        r0, z0 = _pt_rz(profile[0])
+        clipped.append([round(r0, 3), round(max(z0, z_min_limit), 3)])
+    return clipped
+
+
+def _filter_no_plunge_profile_items(
+    profile: list[Any],
+    lead_angle_deg: float = 95.0,
+    clearance_angle_deg: float = 5.0,
+    max_accessible_drop_deg: Optional[float] = None,
+) -> list[Any]:
+    """Prevent turning insert back-edge gouging on mixed linear/arc profiles."""
+    if len(profile) <= 2:
+        return list(profile)
+    # Allow finish inserts (e.g. VNMG 35-deg) to follow 45-deg relief groove entries while bridging vertical drops
+    drop_limit_deg = max(clearance_angle_deg, 2.0)
+    if max_accessible_drop_deg is not None:
+        drop_limit_deg = max(drop_limit_deg, max_accessible_drop_deg)
+    max_back_slope = math.tan(math.radians(drop_limit_deg))
+
+    first_r, first_z = _pt_rz(profile[0])
+    filtered: list[Any] = [[round(first_r, 3), round(first_z, 3)]]
+    running_max_r = first_r
+    prev_r, prev_z = first_r, first_z
+    bridging = False
+
+    for item in profile[1:]:
+        r, z = _pt_rz(item)
+        dz = abs(prev_z - z)
+        is_arc = isinstance(item, dict) and item.get("arc") in {"cw", "ccw"} and bool(item.get("arc_r"))
+        if r >= running_max_r - 1e-4:
+            filtered.append({**item, "r": round(r, 3), "z": round(z, 3)} if is_arc and not bridging else [round(r, 3), round(z, 3)])
+            running_max_r = r
+            prev_r, prev_z = r, z
+            bridging = False
+        elif max_accessible_drop_deg is not None:
+            # Check local descent slope from previous kept point
+            if r >= prev_r - 1e-4 or (dz > 1e-6 and (prev_r - r) / dz <= max_back_slope + 1e-3):
+                # Keep arc only when not distorted by prior bridging
+                if is_arc and not bridging:
+                    filtered.append({**item, "r": round(r, 3), "z": round(z, 3)})
+                else:
+                    filtered.append([round(r, 3), round(z, 3)])
+                prev_r, prev_z = r, z
+                bridging = False
+            else:
+                clamped_r = max(r, prev_r - dz * math.tan(math.radians(max(clearance_angle_deg, 2.0))))
+                filtered.append([round(clamped_r, 3), round(z, 3)])
+                prev_r, prev_z = clamped_r, z
+                bridging = True
+        else:
+            clamped_r = max(r, running_max_r - dz * max_back_slope)
+            filtered.append([round(clamped_r, 3), round(z, 3)])
+            prev_r, prev_z = clamped_r, z
+            bridging = True
+    return filtered
+
+
 def _filter_tnrc_micro_segments(
     profile: list[Any],
     min_seg_len: float,
@@ -290,8 +406,8 @@ def generate_od_rough_toolpath(
     """OD longitudinal rough turning: either explicit step-down passes or canned G71 cycle."""
     params = op.params
     stock_r = _effective_stock_radius(setup, params.get("stock_radius"))
-    raw_profile: list[list[float]] = params.get("profile", [])
-    profile = [(float(p[0]), float(p[1])) for p in raw_profile]
+    raw_profile: list[Any] = params.get("profile", [])
+    profile = [_pt_rz(p) for p in raw_profile]
     if not profile:
         # Fallback simple step profile
         profile = [(13.5, 0.0), (13.5, -19.0), (18.5, -19.0), (18.5, -27.0)]
@@ -444,15 +560,25 @@ def generate_od_finish_toolpath(
     max_rpm = int(params.get("max_rpm", 3000))
     stock_r = _effective_stock_radius(setup)
 
-    if raw_profile and not isinstance(raw_profile[0], dict):
-        tuples = _clip_profile_to_z_limit([(float(p[0]), float(p[1])) for p in raw_profile], z_min_limit)
-        if no_plunge:
-            tuples = _filter_no_plunge_profile(tuples, tool.lead_angle_deg, tool.clearance_angle_deg)
-        raw_profile = [[r, z] for r, z in tuples]
+    raw_profile = _clip_profile_items_to_z_limit(raw_profile, z_min_limit)
+    if no_plunge:
+        # Finish turning inserts (35-deg VNMG etc.) cleanly machine 45-deg relief entries while bridging steeper drops
+        max_drop_deg = 46.0 if tool.category.value == "turning_finish" else None
+        raw_profile = _filter_no_plunge_profile_items(
+            raw_profile, tool.lead_angle_deg, tool.clearance_angle_deg, max_accessible_drop_deg=max_drop_deg
+        )
 
     if use_tnrc:
+        # Convert fillets smaller than insert nose radius to linear moves to prevent TNRC Alarm 367
+        sanitized: list[Any] = []
+        for item in raw_profile:
+            if isinstance(item, dict) and item.get("arc") in {"cw", "ccw"} and item.get("arc_r"):
+                if float(item["arc_r"]) <= tool.nose_radius + 0.01:
+                    sanitized.append([round(float(item["r"]), 3), round(float(item["z"]), 3)])
+                    continue
+            sanitized.append(item)
         # Remove micro-segments shorter than 2*Re to prevent HAAS/Fanuc Alarm 367 (TNRC interference)
-        raw_profile = _filter_tnrc_micro_segments(raw_profile, max(0.85, tool.nose_radius * 2.1))
+        raw_profile = _filter_tnrc_micro_segments(sanitized, max(0.85, tool.nose_radius * 2.1))
 
     cond = op.cutting or compute_cutting_conditions(
         tool, setup.stock.material, stock_r * 2.0, max_rpm=max_rpm, ap_mm=0.35
@@ -509,12 +635,16 @@ def generate_od_finish_toolpath(
             arc = item.get("arc")
             arc_r = item.get("arc_r")
             if arc in {"cw", "ccw"} and arc_r:
+                k_val = None
+                if item.get("arc_zc") is not None:
+                    k_val = round(float(item["arc_zc"]) - last_z, 3)
                 blocks.append(
                     ToolpathBlock(
                         motion=MotionType.ARC_CW if arc == "cw" else MotionType.ARC_CCW,
                         x=round(pr, 3),
                         z=round(pz, 3),
                         r=round(float(arc_r), 3),
+                        k=k_val,
                     )
                 )
             else:
