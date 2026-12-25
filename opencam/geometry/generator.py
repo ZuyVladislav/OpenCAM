@@ -98,6 +98,29 @@ class PocketPlateParams(BaseModel):
     hole_diameter: float = Field(default=8.0, gt=2.0)
 
 
+class BushingParams(BaseModel):
+    """Parametric turned bushing with stepped OD, groove, and stepped internal bore."""
+
+    outer_diameter: float = Field(default=42.0, gt=16.0)
+    step_diameter: float = Field(default=32.0, gt=12.0)
+    bore_diameter: float = Field(default=18.0, gt=6.0)
+    total_length: float = Field(default=48.0, gt=15.0)
+    step_length: float = Field(default=20.0, gt=5.0)
+    groove_width: float = Field(default=3.0, gt=1.0)
+    groove_depth: float = Field(default=2.0, gt=0.5)
+    chamfer: float = Field(default=1.2, ge=0.0)
+
+
+class TiltedBlockParams(BaseModel):
+    """Parametric 3+2 indexed machining block with angled face and blind bore."""
+
+    width: float = Field(default=80.0, gt=30.0)
+    depth: float = Field(default=70.0, gt=30.0)
+    height: float = Field(default=36.0, gt=14.0)
+    tilt_angle_deg: float = Field(default=30.0, gt=5.0, lt=60.0)
+    bore_diameter: float = Field(default=14.0, gt=4.0)
+
+
 def _write_step(shape: Any, out_path: str | Path) -> Path:
     if not HAS_OCP:
         raise RuntimeError("cadquery-ocp (OCP) is required to generate STEP files.")
@@ -321,4 +344,59 @@ def generate_pocket_plate_step(
             hole = BRepPrimAPI_MakeCylinder(hax, p.hole_diameter / 2.0, p.height + 2.0).Shape()
             solid = BRepAlgoAPI_Cut(solid, hole).Shape()
 
+    return _write_step(solid, out_path)
+
+
+def generate_bushing_step(out_path: str | Path, params: BushingParams | None = None) -> Path:
+    """Generate a parametric stepped turning bushing with internal bore and relief groove."""
+    if not HAS_OCP:
+        raise RuntimeError("cadquery-ocp (OCP) is required to generate STEP files.")
+    p = params or BushingParams()
+    r_od = p.outer_diameter / 2.0
+    r_st = p.step_diameter / 2.0
+    r_gr = max(r_st - p.groove_depth, p.bore_diameter / 2.0 + 2.0)
+    z_st = p.total_length - p.step_length
+    g0 = z_st
+    g1 = min(p.total_length - p.chamfer - 1.0, z_st + p.groove_width)
+
+    pts = [
+        (0.0, 0.0),
+        (r_od - p.chamfer, 0.0),
+        (r_od, p.chamfer),
+        (r_od, z_st),
+        (r_gr, g0),
+        (r_gr, g1),
+        (r_st, g1),
+        (r_st, p.total_length - p.chamfer),
+        (r_st - p.chamfer, p.total_length),
+        (0.0, p.total_length),
+    ]
+    solid = _make_revolved_solid(pts)
+    ax = gp_Ax2(gp_Pnt(0.0, 0.0, -1.0), gp_Dir(0.0, 0.0, 1.0))
+    bore = BRepPrimAPI_MakeCylinder(ax, p.bore_diameter / 2.0, p.total_length + 2.0).Shape()
+    solid = BRepAlgoAPI_Cut(solid, bore).Shape()
+    return _write_step(solid, out_path)
+
+
+def generate_tilted_block_step(out_path: str | Path, params: TiltedBlockParams | None = None) -> Path:
+    """Generate a 3+2 indexed benchmark block with an angled top face and centered pocket bore."""
+    if not HAS_OCP:
+        raise RuntimeError("cadquery-ocp (OCP) is required to generate STEP files.")
+    p = params or TiltedBlockParams()
+    hx, hy = p.width / 2.0, p.depth / 2.0
+    drop = min(p.height * 0.45, p.depth * math.tan(math.radians(p.tilt_angle_deg)) * 0.5)
+    # Build trapezoidal prism in YZ extruded along X
+    poly = BRepBuilderAPI_MakePolygon()
+    poly.Add(gp_Pnt(-hx, -hy, 0.0))
+    poly.Add(gp_Pnt(-hx, hy, 0.0))
+    poly.Add(gp_Pnt(-hx, hy, p.height - drop))
+    poly.Add(gp_Pnt(-hx, -hy, p.height))
+    poly.Close()
+    face = BRepBuilderAPI_MakeFace(poly.Wire()).Face()
+    solid = BRepPrimAPI_MakePrism(face, gp_Vec(p.width, 0.0, 0.0)).Shape()
+
+    # Vertical through-hole
+    hax = gp_Ax2(gp_Pnt(0.0, 0.0, -1.0), gp_Dir(0.0, 0.0, 1.0))
+    hole = BRepPrimAPI_MakeCylinder(hax, p.bore_diameter / 2.0, p.height + 2.0).Shape()
+    solid = BRepAlgoAPI_Cut(solid, hole).Shape()
     return _write_step(solid, out_path)

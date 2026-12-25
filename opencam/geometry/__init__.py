@@ -11,14 +11,18 @@ from .analyzer import (
     analyze_part,
 )
 from .generator import (
+    BushingParams,
     FittingParams,
     FlangeParams,
     PocketPlateParams,
     ShaftParams,
+    TiltedBlockParams,
+    generate_bushing_step,
     generate_fitting_step,
     generate_flange_step,
     generate_pocket_plate_step,
     generate_shaft_step,
+    generate_tilted_block_step,
 )
 from .loader import (
     BRepFaceInfo,
@@ -31,6 +35,7 @@ from .loader import (
 
 __all__ = [
     "BRepFaceInfo",
+    "BushingParams",
     "DetectedCone",
     "DetectedCylinder",
     "DetectedFillet",
@@ -45,12 +50,15 @@ __all__ = [
     "PocketPlateParams",
     "ProfilePoint",
     "ShaftParams",
+    "TiltedBlockParams",
     "analyze_part",
     "extract_brep_face_map",
+    "generate_bushing_step",
     "generate_fitting_step",
     "generate_flange_step",
     "generate_pocket_plate_step",
     "generate_shaft_step",
+    "generate_tilted_block_step",
     "load_dxf_contours",
     "load_part",
     "shape_to_trimesh",
