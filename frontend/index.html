@@ -165,6 +165,19 @@
       </div>
 
       <div id="tab-gcode" class="tab-pane active">
+        <div class="post-cfg-bar">
+          <select id="cfgArcFmt" title="Arc Format">
+            <option value="R">Arcs: R</option>
+            <option value="IJ">Arcs: I/J</option>
+          </select>
+          <select id="cfgRetract" title="Safe Retract Mode">
+            <option value="G28">Retract: G28</option>
+            <option value="G53">Retract: G53</option>
+            <option value="SUPA">Retract: SUPA</option>
+          </select>
+          <label class="chk"><input type="checkbox" id="cfgLineNums" /> N10</label>
+          <label class="chk"><input type="checkbox" id="cfgHsmSmooth" checked /> HSM</label>
+        </div>
         <div class="gcode-meta" id="gcodeMeta"></div>
         <pre id="gcodeView" class="gcode-view mono"></pre>
       </div>

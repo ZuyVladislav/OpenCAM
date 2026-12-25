@@ -1,6 +1,6 @@
 {
   "name": "opencam-studio-web",
-  "version": "0.7.0-beta.0",
+  "version": "0.8.0-beta.0",
   "private": true,
   "description": "Interactive Three.js WebGL 3D Studio frontend for OpenCAM",
   "license": "Apache-2.0",
