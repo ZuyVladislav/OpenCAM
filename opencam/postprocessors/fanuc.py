@@ -26,17 +26,17 @@ class FanucPostProcessor(PostProcessor):
     """
 
     key = "fanuc"
-    display_name = "Fanuc 0i-TF / 0i-MF / 21i-TB"
+    display_name = "Fanuc 0i-TF / 0i-MF / 30i-B (Turn-Mill & 5-Axis)"
     file_extension = ".nc"
 
     def post_process(self, setup_tp: SetupToolpath, machine: MachineProfile, wcs_code: str = "G54") -> str:
         ctx = PostContext(machine=machine, wcs_code=wcs_code)
-        is_mill3 = machine.kind == MachineKind.MILL_3AXIS
+        is_mill = machine.kind in {MachineKind.MILL_3AXIS, MachineKind.MILL_5AXIS}
         diam_mult = 2.0 if machine.diameter_programming else 1.0
 
         ctx.lines.append("%")
         ctx.lines.append(f"O{setup_tp.program_number:04d} ({sanitize_comment(setup_tp.setup_name)})")
-        if is_mill3:
+        if is_mill:
             ctx.lines.append("G17 G21 G40 G49 G80 G90")
         else:
             ctx.lines.append("G18 G21 G40 G80 G99")
@@ -44,13 +44,19 @@ class FanucPostProcessor(PostProcessor):
         first_tool = True
         for op in setup_tp.operations:
             for b in op.blocks:
-                self._emit_block(ctx, b, is_mill3=is_mill3, diam_mult=diam_mult, is_first_tool=first_tool)
+                self._emit_block(ctx, b, is_mill=is_mill, diam_mult=diam_mult, is_first_tool=first_tool)
                 if b.motion == MotionType.TOOL_CHANGE:
                     first_tool = False
             if ctx.polar_active:
                 ctx.lines.append("G13.1")
                 ctx.lines.append("G18")
                 ctx.polar_active = False
+            if ctx.rtcp_active:
+                ctx.lines.append("G49")
+                ctx.rtcp_active = False
+            if ctx.tilted_plane_active:
+                ctx.lines.append("G69")
+                ctx.tilted_plane_active = False
 
         if ctx.coolant_on:
             ctx.lines.append("M09")
@@ -65,7 +71,7 @@ class FanucPostProcessor(PostProcessor):
             ctx.lines.append("M05")
             ctx.spindle_on = False
 
-        if is_mill3:
+        if is_mill:
             ctx.lines.append("G91 G28 Z0.")
             ctx.lines.append("G28 X0. Y0.")
             ctx.lines.append("G90")
@@ -79,7 +85,7 @@ class FanucPostProcessor(PostProcessor):
         self,
         ctx: PostContext,
         b: ToolpathBlock,
-        is_mill3: bool,
+        is_mill: bool,
         diam_mult: float,
         is_first_tool: bool,
     ) -> None:
@@ -105,7 +111,7 @@ class FanucPostProcessor(PostProcessor):
 
             tnum = b.tool_number or 1
             toff = b.tool_offset or tnum
-            if is_mill3:
+            if is_mill:
                 ctx.lines.append(f"T{tnum:02d} M06")
                 if b.comment:
                     ctx.lines.append(f"({sanitize_comment(b.comment)})")
@@ -134,17 +140,74 @@ class FanucPostProcessor(PostProcessor):
                 mcode = "M03" if (b.spindle_dir or "CW") == "CW" else "M04"
                 ctx.lines.append(f"G96 S{int(round(b.spindle_speed or 200))} {mcode}")
                 ctx.spindle_on = True
-            elif b.spindle_mode == SpindleMode.LIVE and not is_mill3:
+            elif b.spindle_mode == SpindleMode.LIVE and not is_mill:
                 mcode = "M13" if (b.spindle_dir or "CW") == "CW" else "M14"
                 ctx.lines.append(f"G97 S{int(round(b.spindle_speed or 3000))} {mcode}")
                 ctx.live_spindle_on = True
             elif b.spindle_mode == SpindleMode.RPM:
                 mcode = "M03" if (b.spindle_dir or "CW") == "CW" else "M04"
-                if is_mill3:
+                if is_mill:
                     ctx.lines.append(f"S{int(round(b.spindle_speed or 2000))} {mcode}")
                 else:
                     ctx.lines.append(f"G97 S{int(round(b.spindle_speed or 1000))} {mcode}")
                 ctx.spindle_on = True
+            return
+
+        if m == MotionType.RTCP_ON:
+            if not ctx.rtcp_active:
+                toff = b.tool_offset or 1
+                ctx.lines.append(f"G43.4 H{toff:02d}")
+                ctx.rtcp_active = True
+                ctx.reset_motion_modals()
+            return
+
+        if m == MotionType.RTCP_OFF:
+            if ctx.rtcp_active:
+                ctx.lines.append("G49")
+                ctx.rtcp_active = False
+                ctx.reset_motion_modals()
+            return
+
+        if m == MotionType.TILTED_PLANE_ON:
+            ox = b.x if b.x is not None else 0.0
+            oy = b.y if b.y is not None else 0.0
+            oz = b.z if b.z is not None else 0.0
+            ia = b.a if b.a is not None else 0.0
+            jb = b.b if b.b is not None else 0.0
+            kc = b.c if b.c is not None else 0.0
+            ctx.lines.append(
+                f"G68.2 X{fmt_num(ox)} Y{fmt_num(oy)} Z{fmt_num(oz)} I{fmt_num(ia)} J{fmt_num(jb)} K{fmt_num(kc)}"
+            )
+            ctx.lines.append("G53.1")
+            ctx.tilted_plane_active = True
+            ctx.reset_motion_modals()
+            return
+
+        if m == MotionType.TILTED_PLANE_OFF:
+            if ctx.tilted_plane_active:
+                ctx.lines.append("G69")
+                ctx.tilted_plane_active = False
+                ctx.reset_motion_modals()
+            return
+
+        if m == MotionType.SUBSPINDLE_SYNC:
+            act = b.subspindle_action or ""
+            if act == "sync_on":
+                rpm = int(round(b.spindle_speed or 800))
+                ctx.lines.append(f"G97 S{rpm} M03")
+                ctx.lines.append("G114.1 H1 D-2")
+            elif act == "clamp":
+                ctx.lines.append("M110")
+            elif act == "unclamp_main":
+                ctx.lines.append("M11")
+            elif act == "sync_off":
+                ctx.lines.append("G114.0")
+            ctx.reset_motion_modals()
+            return
+
+        if m == MotionType.CHANNEL_SYNC:
+            code = int(b.sync_code or 1)
+            ctx.lines.append(f"M{200 + code}")
             return
 
         if m == MotionType.POLAR_ON:
@@ -236,7 +299,7 @@ class FanucPostProcessor(PostProcessor):
             return
 
         words: list[str] = []
-        if not ctx.wcs_emitted and not is_mill3 and m == MotionType.RAPID:
+        if not ctx.wcs_emitted and not is_mill and m == MotionType.RAPID:
             words.append(ctx.wcs_code)
             ctx.wcs_emitted = True
 
@@ -251,14 +314,14 @@ class FanucPostProcessor(PostProcessor):
         elif b.comp_mode == "off":
             words.append("G40")
 
-        x_scale = diam_mult if not is_mill3 else 1.0
+        x_scale = diam_mult if not is_mill else 1.0
         if b.x is not None:
             xv = round(b.x * x_scale, 3)
             if ctx.modal_x is None or abs(xv - ctx.modal_x) > 1e-4:
                 words.append(f"X{fmt_num(xv)}")
                 ctx.modal_x = xv
 
-        if b.y is not None and (is_mill3 or ctx.machine.supports_y_axis):
+        if b.y is not None and (is_mill or ctx.machine.supports_y_axis):
             yv = round(b.y, 3)
             if ctx.modal_y is None or abs(yv - ctx.modal_y) > 1e-4:
                 words.append(f"Y{fmt_num(yv)}")
@@ -270,11 +333,29 @@ class FanucPostProcessor(PostProcessor):
                 words.append(f"Z{fmt_num(zv)}")
                 ctx.modal_z = zv
 
-        if b.c is not None and not is_mill3:
+        if b.a is not None:
+            av = round(b.a, 3)
+            if ctx.modal_a is None or abs(av - ctx.modal_a) > 1e-4:
+                words.append(f"A{fmt_num(av)}")
+                ctx.modal_a = av
+
+        if b.b is not None:
+            bv = round(b.b, 3)
+            if ctx.modal_b is None or abs(bv - ctx.modal_b) > 1e-4:
+                words.append(f"B{fmt_num(bv)}")
+                ctx.modal_b = bv
+
+        if b.c is not None and (not is_mill or ctx.machine.supports_5axis_rtcp or ctx.machine.supports_c_axis):
             cv = round(b.c, 3)
             if ctx.modal_c is None or abs(cv - ctx.modal_c) > 1e-4:
                 words.append(f"C{fmt_num(cv)}")
                 ctx.modal_c = cv
+
+        if b.w is not None:
+            wv = round(b.w, 3)
+            if ctx.modal_w is None or abs(wv - ctx.modal_w) > 1e-4:
+                words.append(f"W{fmt_num(wv)}")
+                ctx.modal_w = wv
 
         if b.r is not None and m in {MotionType.ARC_CW, MotionType.ARC_CCW}:
             words.append(f"R{fmt_num(b.r)}")

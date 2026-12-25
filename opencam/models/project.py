@@ -54,6 +54,11 @@ class OperationKind(str, Enum):
     MILLTURN_RADIAL_DRILL = "millturn_radial_drill"
     MILL_3D_DROPCUTTER = "mill_3d_dropcutter"
     MILL_3D_WATERLINE = "mill_3d_waterline"
+    MILL_3PLUS2_INDEXED = "mill_3plus2_indexed"
+    MILL_5AXIS_SURFACE = "mill_5axis_surface"
+    MILL_5AXIS_SWARF = "mill_5axis_swarf"
+    LATHE_SUBSPINDLE_TRANSFER = "lathe_subspindle_transfer"
+    MULTICHANNEL_PINCH_TURN = "multichannel_pinch_turn"
 
 
 class OperationSpec(BaseModel):
@@ -62,6 +67,7 @@ class OperationSpec(BaseModel):
     kind: OperationKind
     enabled: bool = True
     tool_id: str
+    channel: int = Field(default=1, ge=1, le=2)
     cutting: Optional[CuttingConditions] = None
     params: dict[str, Any] = Field(default_factory=dict)
 

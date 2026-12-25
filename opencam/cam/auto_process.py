@@ -77,6 +77,9 @@ def build_auto_project(
     machine = get_machine_profile(machine_key)
     post = postprocessor or machine.default_postprocessor
 
+    if machine.kind == MachineKind.MILL_5AXIS:
+        return _build_5axis_mill_project(analysis, part_file, machine_key, post, program_base)
+
     if not analysis.is_rotational or machine.kind == MachineKind.MILL_3AXIS:
         return _build_3axis_mill_project(analysis, part_file, machine_key, post, program_base)
 
@@ -461,6 +464,85 @@ def _build_3axis_mill_project(
     )
     return ProjectSpec(
         name=f"OpenCAM 3-Axis — {analysis.part_name}",
+        part_file=part_file,
+        machine_key=machine_key,
+        postprocessor=postprocessor,
+        tools=tools,
+        setups=[setup],
+    )
+
+
+def _build_5axis_mill_project(
+    analysis: PartAnalysis,
+    part_file: Optional[str],
+    machine_key: str,
+    postprocessor: str,
+    program_base: int,
+) -> ProjectSpec:
+    tools = default_mill_tool_library()
+    w = round(max(60.0, analysis.max_outer_diameter * 1.15), 1)
+    d = round(max(60.0, w), 1)
+    h = round(max(25.0, analysis.total_length), 1)
+    z_top = round(analysis.max_z, 3)
+    z_safe = round(z_top + 25.0, 3)
+
+    ops = [
+        OperationSpec(
+            id="m5_op01_3plus2",
+            name="01 3+2 Indexed Tilted Plane Pocket",
+            kind=OperationKind.MILL_3PLUS2_INDEXED,
+            tool_id="M02_ENDMILL_12",
+            params={
+                "plane_normal": [0.0, 0.5, 0.866025],
+                "plane_origin": [0.0, 0.0, round(h * 0.65, 2)],
+                "contour": [(-12.0, -12.0), (12.0, -12.0), (12.0, 12.0), (-12.0, 12.0)],
+                "z_top": 0.0,
+                "z_bottom": -4.0,
+                "z_step": 2.0,
+                "z_safe": 18.0,
+            },
+        ),
+        OperationSpec(
+            id="m5_op02_surface_rtcp",
+            name="02 5-Axis Simultaneous RTCP Surface Finish",
+            kind=OperationKind.MILL_5AXIS_SURFACE,
+            tool_id="M03_BALL_6",
+            params={
+                "lead_deg": 10.0,
+                "tilt_deg": 3.0,
+                "u_steps": 14,
+                "v_steps": 8,
+                "dome_radius": round(min(w, d) * 0.35, 2),
+                "dome_height": round(min(12.0, h * 0.35), 2),
+                "z_base": round(z_top - min(12.0, h * 0.35), 2),
+                "z_safe": z_safe,
+            },
+        ),
+        OperationSpec(
+            id="m5_op03_swarf",
+            name="03 5-Axis Swarf Flank Milling",
+            kind=OperationKind.MILL_5AXIS_SWARF,
+            tool_id="M02_ENDMILL_12",
+            params={
+                "steps": 24,
+                "bottom_radius": round(min(w, d) * 0.34, 2),
+                "top_radius": round(min(w, d) * 0.25, 2),
+                "z_bottom": round(analysis.min_z + 4.0, 2),
+                "z_top": round(z_top - 2.0, 2),
+                "z_safe": z_safe,
+            },
+        ),
+    ]
+    setup = SetupSpec(
+        id="setup_1",
+        name="Setup 1 (5-Axis Simultaneous RTCP)",
+        program_number=program_base,
+        wcs=WorkpieceCoordinateSystem(code="G54", origin_z=analysis.min_z, part_z_length=h),
+        stock=StockSpec(kind=StockKind.BOX, width=w + 6.0, depth=d + 6.0, height=h),
+        operations=ops,
+    )
+    return ProjectSpec(
+        name=f"OpenCAM 5-Axis — {analysis.part_name}",
         part_file=part_file,
         machine_key=machine_key,
         postprocessor=postprocessor,

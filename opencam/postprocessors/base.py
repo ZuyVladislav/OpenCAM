@@ -57,13 +57,18 @@ class PostContext:
     modal_x: Optional[float] = None
     modal_y: Optional[float] = None
     modal_z: Optional[float] = None
+    modal_a: Optional[float] = None
+    modal_b: Optional[float] = None
     modal_c: Optional[float] = None
+    modal_w: Optional[float] = None
     modal_f: Optional[float] = None
     coolant_on: bool = False
     spindle_on: bool = False
     live_spindle_on: bool = False
     c_axis_engaged: bool = False
     polar_active: bool = False
+    rtcp_active: bool = False
+    tilted_plane_active: bool = False
     wcs_emitted: bool = False
     lines: list[str] = field(default_factory=list)
 
@@ -72,7 +77,10 @@ class PostContext:
         self.modal_x = None
         self.modal_y = None
         self.modal_z = None
+        self.modal_a = None
+        self.modal_b = None
         self.modal_c = None
+        self.modal_w = None
         self.modal_f = None
 
 
