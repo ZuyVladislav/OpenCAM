@@ -10,6 +10,7 @@ from .cldata import (
     SpindleMode,
     ToolpathBlock,
 )
+from .libraries import UserLibraryStore
 from .machines import (
     AxisLimits,
     ChuckSpec,
@@ -19,6 +20,7 @@ from .machines import (
     get_machine_profile,
     list_machine_profiles,
 )
+from .materials import MaterialSpec, get_material, list_materials
 from .project import (
     OperationKind,
     OperationSpec,
@@ -30,9 +32,11 @@ from .project import (
 )
 from .tools import (
     CuttingConditions,
+    HolderSpec,
     ToolCategory,
     ToolSpec,
     compute_cutting_conditions,
+    default_holder_library,
     default_mill_tool_library,
     default_turnmill_tool_library,
 )
@@ -46,8 +50,10 @@ __all__ = [
     "CycleRoughTurnData",
     "CycleTapData",
     "CycleThreadData",
+    "HolderSpec",
     "MachineKind",
     "MachineProfile",
+    "MaterialSpec",
     "MotionType",
     "OperationKind",
     "OperationSpec",
@@ -62,10 +68,14 @@ __all__ = [
     "ToolSpec",
     "ToolpathBlock",
     "TurretStation",
+    "UserLibraryStore",
     "WorkpieceCoordinateSystem",
     "compute_cutting_conditions",
+    "default_holder_library",
     "default_mill_tool_library",
     "default_turnmill_tool_library",
     "get_machine_profile",
+    "get_material",
     "list_machine_profiles",
+    "list_materials",
 ]

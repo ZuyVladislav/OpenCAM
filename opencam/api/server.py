@@ -15,7 +15,7 @@ from pydantic import BaseModel
 
 from opencam import __version__
 from opencam.mcp import OpenCAMMCPServer, create_mcp_router
-from opencam.models import ProjectSpec
+from opencam.models import HolderSpec, MachineProfile, MaterialSpec, ProjectSpec, ToolSpec
 from opencam.service import OpenCAMService
 
 _FRONTEND_DIR = Path(__file__).resolve().parent.parent.parent / "frontend"
@@ -42,6 +42,17 @@ class FaceOperationRequest(BaseModel):
     setup_id: str = "setup_1"
     face_id: int
     action: Optional[str] = None
+
+
+class CuttingCalcRequest(BaseModel):
+    tool: ToolSpec
+    material: str = "steel_45"
+    machine_key: str = "haas_sl30"
+    diameter_mm: Optional[float] = None
+    ap_mm: float = 2.0
+    ae_mm: Optional[float] = None
+    vc_override: Optional[float] = None
+    feed_override: Optional[float] = None
 
 
 class BatchRequest(BaseModel):
@@ -86,6 +97,59 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
     @app.get("/api/machines")
     def api_machines() -> list[dict[str, Any]]:
         return svc.list_machines()
+
+    @app.get("/api/materials")
+    def api_materials() -> list[dict[str, Any]]:
+        return svc.list_materials()
+
+    @app.post("/api/materials")
+    def api_upsert_material(mat: MaterialSpec) -> list[dict[str, Any]]:
+        return svc.upsert_library_material(mat)
+
+    @app.post("/api/cutting-calc")
+    def api_cutting_calc(req: CuttingCalcRequest) -> dict[str, Any]:
+        return svc.calculate_cutting_regime(
+            tool=req.tool,
+            material=req.material,
+            machine_key=req.machine_key,
+            diameter_mm=req.diameter_mm,
+            ap_mm=req.ap_mm,
+            ae_mm=req.ae_mm,
+            vc_override=req.vc_override,
+            feed_override=req.feed_override,
+        )
+
+    @app.get("/api/libraries/tools")
+    def api_lib_tools() -> list[dict[str, Any]]:
+        return [t.model_dump() for t in svc.libraries.list_tools()]
+
+    @app.post("/api/libraries/tools")
+    def api_lib_upsert_tool(tool: ToolSpec) -> list[dict[str, Any]]:
+        return svc.upsert_library_tool(tool)
+
+    @app.delete("/api/libraries/tools/{tool_id}")
+    def api_lib_delete_tool(tool_id: str) -> list[dict[str, Any]]:
+        return svc.delete_library_tool(tool_id)
+
+    @app.get("/api/libraries/holders")
+    def api_lib_holders() -> list[dict[str, Any]]:
+        return [h.model_dump() for h in svc.libraries.list_holders()]
+
+    @app.post("/api/libraries/holders")
+    def api_lib_upsert_holder(holder: HolderSpec) -> list[dict[str, Any]]:
+        return svc.upsert_library_holder(holder)
+
+    @app.delete("/api/libraries/holders/{holder_id}")
+    def api_lib_delete_holder(holder_id: str) -> list[dict[str, Any]]:
+        return svc.delete_library_holder(holder_id)
+
+    @app.get("/api/libraries/machines")
+    def api_lib_machines() -> list[dict[str, Any]]:
+        return svc.list_machines()
+
+    @app.post("/api/libraries/machines")
+    def api_lib_upsert_machine(machine: MachineProfile) -> list[dict[str, Any]]:
+        return svc.upsert_library_machine(machine)
 
     @app.get("/api/postprocessors")
     def api_postprocessors() -> list[dict[str, str]]:
