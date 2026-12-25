@@ -128,6 +128,36 @@ mod py_bindings {
             self.inner.current_volume_mm3()
         }
 
+        #[allow(clippy::too_many_arguments)]
+        #[pyo3(signature = (tip_r, tip_z, holder_width=25.0, holder_setback_r=4.0, chuck_z_face=-55.0, jaw_outer_r=120.0, op_id="", block_index=0))]
+        fn check_holder_clearance(
+            &mut self,
+            tip_r: f64,
+            tip_z: f64,
+            holder_width: f64,
+            holder_setback_r: f64,
+            chuck_z_face: f64,
+            jaw_outer_r: f64,
+            op_id: &str,
+            block_index: usize,
+        ) {
+            self.inner.check_holder_clearance(
+                tip_r,
+                tip_z,
+                holder_width,
+                holder_setback_r,
+                chuck_z_face,
+                jaw_outer_r,
+                op_id,
+                block_index,
+            );
+        }
+
+        #[pyo3(signature = (target_profile, tol_mm=0.15))]
+        fn check_part_gouge(&mut self, target_profile: Vec<(f64, f64)>, tol_mm: f64) -> f64 {
+            self.inner.check_part_gouge(&target_profile, tol_mm)
+        }
+
         fn radial_profile(&self) -> Vec<(f64, f64, f64)> {
             self.inner.radial_profile()
         }

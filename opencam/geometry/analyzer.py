@@ -77,6 +77,17 @@ class DetectedCone(BaseModel):
     is_internal: bool = False
 
 
+class DetectedFillet(BaseModel):
+    radius: float
+    z_center: float
+    r_center: float
+    z_start: float
+    z_end: float
+    r_start: float
+    r_end: float
+    is_concave: bool = True
+
+
 class DetectedGroove(BaseModel):
     z_start: float
     z_end: float
@@ -131,6 +142,7 @@ class PartAnalysis(BaseModel):
     recommended_stock_length: float = 80.0
     cylinders: list[DetectedCylinder] = Field(default_factory=list)
     cones: list[DetectedCone] = Field(default_factory=list)
+    fillets: list[DetectedFillet] = Field(default_factory=list)
     grooves: list[DetectedGroove] = Field(default_factory=list)
     threads: list[DetectedThread] = Field(default_factory=list)
     hex_features: list[DetectedHex] = Field(default_factory=list)
@@ -218,12 +230,14 @@ def _analyze_brep_faces(
 ) -> tuple[
     list[DetectedCylinder],
     list[DetectedCone],
+    list[DetectedFillet],
     list[DetectedHex],
     list[DetectedHole],
 ]:
     """Inspect OpenCASCADE B-Rep analytical surfaces directly for exact CAD dimensions."""
     cylinders: list[DetectedCylinder] = []
     cones: list[DetectedCone] = []
+    fillets: list[DetectedFillet] = []
     axial_planes: list[tuple[float, float, float, float, float]] = []  # (nx, ny, dist, z0, z1)
 
     _as_face = getattr(TopoDS, "Face_s", None) or TopoDS.Face
@@ -319,7 +333,28 @@ def _analyze_brep_faces(
                     axial_planes.append((n.X(), n.Y(), dist, fz0, fz1))
 
         elif stype == GeomAbs_Torus:
-            pass
+            tor = surf.Torus()
+            ax = tor.Axis()
+            d = ax.Direction()
+            if abs(d.Z()) > 0.98:
+                loc = ax.Location()
+                minor_r = float(tor.MinorRadius())
+                major_r = float(tor.MajorRadius())
+                if 0.1 <= minor_r <= 25.0:
+                    p0 = surf.Value(0.5 * (u0 + u1), v0)
+                    p1 = surf.Value(0.5 * (u0 + u1), v1)
+                    fillets.append(
+                        DetectedFillet(
+                            radius=round(minor_r, 3),
+                            z_center=round(float(loc.Z()), 3),
+                            r_center=round(major_r, 3),
+                            z_start=round(min(float(p0.Z()), float(p1.Z())), 3),
+                            z_end=round(max(float(p0.Z()), float(p1.Z())), 3),
+                            r_start=round(min(math.hypot(p0.X(), p0.Y()), math.hypot(p1.X(), p1.Y())), 3),
+                            r_end=round(max(math.hypot(p0.X(), p0.Y()), math.hypot(p1.X(), p1.Y())), 3),
+                            is_concave=True,
+                        )
+                    )
 
         explorer.Next()
 
@@ -371,7 +406,7 @@ def _analyze_brep_faces(
                 )
             )
 
-    return merged_cyls, cones, hex_features, holes
+    return merged_cyls, cones, fillets, hex_features, holes
 
 
 def _merge_cylinders(cyls: list[DetectedCylinder]) -> list[DetectedCylinder]:
@@ -467,11 +502,12 @@ def analyze_part(loaded: LoadedPart) -> PartAnalysis:
 
     cylinders: list[DetectedCylinder] = []
     cones: list[DetectedCone] = []
+    fillets: list[DetectedFillet] = []
     hex_features: list[DetectedHex] = []
     holes: list[DetectedHole] = []
 
     if loaded.shape is not None and HAS_OCP:
-        cylinders, cones, hex_features, holes = _analyze_brep_faces(loaded.shape, z_min, z_max)
+        cylinders, cones, fillets, hex_features, holes = _analyze_brep_faces(loaded.shape, z_min, z_max)
         if cylinders:
             ext_max = max((c.diameter for c in cylinders if not c.is_internal), default=0.0)
             hex_max = max((h.circumscribed_diameter for h in hex_features), default=0.0)
@@ -512,6 +548,7 @@ def analyze_part(loaded: LoadedPart) -> PartAnalysis:
         recommended_stock_length=rec_stock_len,
         cylinders=cylinders,
         cones=cones,
+        fillets=fillets,
         grooves=grooves,
         threads=threads,
         hex_features=hex_features,

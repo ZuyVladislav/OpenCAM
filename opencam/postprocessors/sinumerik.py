@@ -156,6 +156,24 @@ class SinumerikPostProcessor(PostProcessor):
             ctx.reset_motion_modals()
             return
 
+        if m == MotionType.TAP_CYCLE and b.tap_cycle:
+            tc = b.tap_cycle
+            if b.coolant == CoolantMode.FLOOD and not ctx.coolant_on:
+                ctx.lines.append("M8")
+                ctx.coolant_on = True
+            dir_code = 3 if tc.right_hand else 4
+            ctx.lines.append(
+                f"CYCLE84({fmt_num(tc.r_plane)},0.,2.,{fmt_num(tc.z_bottom)},,0,{dir_code},,{fmt_num(tc.pitch)},0,{tc.rpm},{tc.rpm})"
+            )
+            ctx.reset_motion_modals()
+            return
+
+        if m == MotionType.C_INDEX:
+            if b.c is not None:
+                ctx.lines.append(f"SPOS={fmt_num(b.c)}")
+                ctx.modal_c = b.c
+            return
+
         if m == MotionType.ROUGH_CYCLE and b.rough_cycle:
             rc = b.rough_cycle
             ctx.lines.append(f"; Rough contour ap={fmt_num(rc.depth_of_cut)} F={fmt_num(rc.feed)}")
@@ -191,6 +209,13 @@ class SinumerikPostProcessor(PostProcessor):
         if g_code != ctx.modal_g or g_code == "G33":
             words.append(g_code)
             ctx.modal_g = g_code
+
+        if b.comp_mode == "left":
+            words.append("G41")
+        elif b.comp_mode == "right":
+            words.append("G42")
+        elif b.comp_mode == "off":
+            words.append("G40")
 
         # In TRANSMIT mode Sinumerik uses Cartesian X/Y directly
         if ctx.polar_active:

@@ -13,9 +13,11 @@ class ToolCategory(str, Enum):
     TURNING_ROUGH = "turning_rough"
     TURNING_FINISH = "turning_finish"
     GROOVING = "grooving"
+    PARTING = "parting"
     THREADING = "threading"
     BORING = "boring"
     DRILL = "drill"
+    TAP = "tap"
     ENDMILL = "endmill"
     BALLMILL = "ballmill"
     ENGRAVER = "engraver"
@@ -96,6 +98,7 @@ def compute_cutting_conditions(
         ToolCategory.TURNING_ROUGH,
         ToolCategory.TURNING_FINISH,
         ToolCategory.GROOVING,
+        ToolCategory.PARTING,
         ToolCategory.BORING,
     }:
         feed = feed_override if feed_override is not None else tool.default_feed
@@ -112,7 +115,7 @@ def compute_cutting_conditions(
             plunge_feed_per_min=round(est_rpm * feed * 0.5, 1),
         )
 
-    if tool.category == ToolCategory.THREADING:
+    if tool.category in {ToolCategory.THREADING, ToolCategory.TAP}:
         rpm = rpm_override or min(1000, max_rpm)
         pitch = feed_override if feed_override is not None else 1.5
         return CuttingConditions(
@@ -313,6 +316,32 @@ def default_turnmill_tool_library() -> list[ToolSpec]:
             default_vc=110.0,
             default_feed=0.04,
             comment="6mm Ballnose Endmill",
+        ),
+        ToolSpec(
+            id="T11_PARTING_3",
+            number=11,
+            offset=11,
+            turret_station=11,
+            name="Parting Blade W3.0 Re0.2",
+            category=ToolCategory.PARTING,
+            width=3.0,
+            nose_radius=0.2,
+            holder_size=25.0,
+            default_vc=120.0,
+            default_feed=0.08,
+            comment="W3.0 Parting Cutoff",
+        ),
+        ToolSpec(
+            id="T12_TAP_M8",
+            number=12,
+            offset=12,
+            turret_station=12,
+            name="Rigid Tap M8x1.25",
+            category=ToolCategory.TAP,
+            diameter=8.0,
+            default_vc=18.0,
+            default_feed=1.25,
+            comment="M8x1.25 Rigid Tap",
         ),
     ]
 
