@@ -1,0 +1,37 @@
+name: Feature Request
+description: Propose a new CAM capability, simulation feature, library format, or Studio UX improvement.
+title: "[feat]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or manufacturing use case
+      description: What machining workflow or engineering gap does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the API, UI, or CLData changes you have in mind.
+    validations:
+      required: true
+  - type: dropdown
+    id: maturity
+    attributes:
+      label: Target scope
+      options:
+        - Production 1.0 enhancement
+        - Experimental / Preview feature
+        - Good First Issue / Help Wanted
+        - Documentation / Benchmark corpus
+  - type: checkboxes
+    id: license_check
+    attributes:
+      label: Licensing & scope check
+      options:
+        - label: Proposed solution uses permissive / compatible dependencies (no GPL/AGPL code).
+          required: true
+        - label: I checked ROADMAP.md to avoid duplicating an existing planned task.
+          required: false

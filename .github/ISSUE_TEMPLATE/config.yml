@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: OpenCAM Architecture & Data Flow
+    url: https://github.com/ZuyVladislav/OpenCAM/blob/main/ARCHITECTURE.md
+    about: Module boundaries, CLData IR, Rust simulation crate, and license rules.
+  - name: OpenCAM Roadmap & Help Wanted Tasks
+    url: https://github.com/ZuyVladislav/OpenCAM/blob/main/ROADMAP.md
+    about: Production 1.0 vs Experimental scope and modular contributor tasks.
+  - name: Contributing Guide
+    url: https://github.com/ZuyVladislav/OpenCAM/blob/main/CONTRIBUTING.md
+    about: Local Python + Rust + WASM setup and pull request checklist.
