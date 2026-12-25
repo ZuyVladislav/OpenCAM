@@ -82,7 +82,9 @@ def calculate_operation(
         return generate_engraving_toolpath(op, setup, tool, same_tool_as_prev=same_tool_as_prev, machine=machine)
     if k == OperationKind.MILL_CURVED_ENGRAVE:
         machine = machine_profile if machine_profile is not None else get_machine_profile(project.machine_key)
-        return generate_curved_engraving_toolpath(op, setup, tool, machine=machine, same_tool_as_prev=same_tool_as_prev)
+        return generate_curved_engraving_toolpath(
+            op, setup, tool, machine=machine, mesh=mesh, same_tool_as_prev=same_tool_as_prev
+        )
     if k == OperationKind.MILLTURN_RADIAL_DRILL:
         return generate_radial_drill_toolpath(op, setup, tool, same_tool_as_prev=same_tool_as_prev)
     if k == OperationKind.MILL_2D_CONTOUR:
@@ -107,7 +109,9 @@ def calculate_operation(
         return generate_5axis_surface_toolpath(op, setup, tool, machine=machine, mesh=mesh, same_tool_as_prev=same_tool_as_prev)
     if k == OperationKind.MILL_5AXIS_SWARF:
         machine = machine_profile if machine_profile is not None else get_machine_profile(project.machine_key)
-        return generate_5axis_swarf_toolpath(op, setup, tool, machine=machine, same_tool_as_prev=same_tool_as_prev)
+        return generate_5axis_swarf_toolpath(
+            op, setup, tool, machine=machine, mesh=mesh, same_tool_as_prev=same_tool_as_prev
+        )
     if k == OperationKind.LATHE_SUBSPINDLE_TRANSFER:
         return generate_subspindle_transfer_toolpath(op, setup, tool)
     if k == OperationKind.MULTICHANNEL_PINCH_TURN:

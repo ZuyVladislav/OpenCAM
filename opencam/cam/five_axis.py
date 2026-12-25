@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import math
-from typing import Optional
+from typing import Any, Optional
 
 import numpy as np
 import trimesh
+from pydantic import BaseModel, Field
 
 from opencam.models.cldata import (
     CoolantMode,
@@ -18,7 +19,16 @@ from opencam.models.cldata import (
 )
 from opencam.models.machines import MachineProfile
 from opencam.models.project import OperationSpec, SetupSpec
-from opencam.models.tools import ToolSpec, compute_cutting_conditions
+from opencam.models.tools import HolderSpec, ToolSpec, compute_cutting_conditions
+from opencam.simulation.kinematics import (
+    HAS_RUST_BVH,
+    BoxFixture,
+    _rust_sim,
+    boxes_to_mesh,
+    build_machine_assembly,
+    evaluate_tool_assembly_clearance,
+    forward_tool_axis,
+)
 
 
 def _unwrap_angle(target_deg: float, prev_deg: float) -> float:
@@ -70,6 +80,575 @@ def solve_5axis_ik(
     b_deg = round(math.degrees(math.atan2(vx, vz)), 3)
     c_deg = _unwrap_angle(math.degrees(math.atan2(vy, max(abs(vx), 1e-4))), prev_c) if abs(vy) > 1e-4 else round(prev_c, 3)
     return None, b_deg, c_deg
+
+
+class ToolAxisOptimizationConfig(BaseModel):
+    """Parameters controlling automatic 5-axis collision-free tool-axis tilt optimization."""
+
+    max_tilt_change_deg: float = Field(default=60.0, ge=1.0, le=135.0)
+    max_step_deg: float = Field(default=12.0, ge=0.5, le=90.0)
+    safety_margin_mm: float = Field(default=0.75, ge=0.0, le=15.0)
+    smoothing_passes: int = Field(default=3, ge=0, le=10)
+    check_part_collisions: bool = True
+    check_fixture_collisions: bool = True
+    check_spindle_head: bool = True
+    enforce_axis_limits: bool = True
+
+
+class ToolAxisOptimizationReport(BaseModel):
+    """Diagnostic summary returned by `optimize_5axis_tool_axes`."""
+
+    blocks_checked: int = 0
+    blocks_adjusted: int = 0
+    collision_fixes: int = 0
+    limit_fixes: int = 0
+    smoothed_blocks: int = 0
+    max_tilt_change_deg: float = 0.0
+    max_angular_step_deg: float = 0.0
+    remaining_collisions: int = 0
+    remaining_limit_violations: int = 0
+    warnings: list[str] = Field(default_factory=list)
+
+
+def _normalize_vec3(v: tuple[float, float, float]) -> tuple[float, float, float]:
+    norm = math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+    if norm < 1e-9:
+        return (0.0, 0.0, 1.0)
+    return (v[0] / norm, v[1] / norm, v[2] / norm)
+
+
+def _angle_between_deg(u: tuple[float, float, float], v: tuple[float, float, float]) -> float:
+    dot = max(-1.0, min(1.0, u[0] * v[0] + u[1] * v[1] + u[2] * v[2]))
+    return math.degrees(math.acos(dot))
+
+
+def _is_rotary_within_limits(
+    a_deg: Optional[float],
+    b_deg: Optional[float],
+    c_deg: float,
+    machine: MachineProfile,
+    tol: float = 1e-3,
+) -> bool:
+    lim = machine.axis_limits
+    if a_deg is not None and (a_deg < lim.a_min - tol or a_deg > lim.a_max + tol):
+        return False
+    if b_deg is not None and (b_deg < lim.b_min - tol or b_deg > lim.b_max + tol):
+        return False
+    if (not lim.c_continuous) and abs(c_deg) > 360.0 + tol:
+        return False
+    return True
+
+
+def _c_candidates(raw_c: float, prev_c: float, c_continuous: bool) -> list[float]:
+    unwrapped = _unwrap_angle(raw_c, prev_c)
+    if c_continuous:
+        return [unwrapped]
+    cands = [unwrapped]
+    for shift in (-360.0, 360.0):
+        cand = round(unwrapped + shift, 3)
+        if abs(cand) <= 360.0 + 1e-3:
+            cands.append(cand)
+    norm_c = ((raw_c + 180.0) % 360.0) - 180.0
+    cands.append(round(norm_c, 3))
+    return cands
+
+
+def solve_5axis_ik_within_limits(
+    tool_axis: tuple[float, float, float],
+    machine: MachineProfile,
+    prev_a: float = 0.0,
+    prev_b: float = 0.0,
+    prev_c: float = 0.0,
+) -> tuple[Optional[float], Optional[float], float, bool]:
+    """Solve 5-axis IK considering both equivalent kinematic branches (+tilt, C) and (-tilt, C+180).
+
+    Selects the in-limit branch with minimal angular travel from (prev_a, prev_b, prev_c).
+    Returns (a_deg, b_deg, c_deg, within_limits).
+    """
+    vx, vy, vz = _normalize_vec3(tool_axis)
+    vz_c = max(-1.0, min(1.0, vz))
+    tilt_deg = round(math.degrees(math.acos(vz_c)), 3)
+    horiz = math.hypot(vx, vy)
+    kin = machine.five_axis_kinematics
+    c_cont = machine.axis_limits.c_continuous
+
+    candidates: list[tuple[Optional[float], Optional[float], float]] = []
+    if kin == "AC_TABLE":
+        if horiz < 1e-4:
+            candidates.append((0.0, None, round(prev_c, 3)))
+        else:
+            raw_c = math.degrees(math.atan2(vx, -vy))
+            for c_val in _c_candidates(raw_c, prev_c, c_cont):
+                candidates.append((tilt_deg, None, c_val))
+            for c_val in _c_candidates(raw_c + 180.0, prev_c, c_cont):
+                candidates.append((-tilt_deg, None, c_val))
+    elif kin in {"BC_TABLE", "BC_HEAD_TABLE"}:
+        if horiz < 1e-4:
+            candidates.append((None, 0.0, round(prev_c, 3)))
+        else:
+            raw_c = math.degrees(math.atan2(vy, vx))
+            for c_val in _c_candidates(raw_c, prev_c, c_cont):
+                candidates.append((None, tilt_deg, c_val))
+            for c_val in _c_candidates(raw_c + 180.0, prev_c, c_cont):
+                candidates.append((None, -tilt_deg, c_val))
+    else:
+        # B_HEAD_TURNMILL
+        a_def, b_def, c_def = solve_5axis_ik((vx, vy, vz), kin, prev_a, prev_b, prev_c)
+        candidates.append((a_def, b_def, c_def))
+        if b_def is not None and b_def < 0.0 and machine.axis_limits.b_max >= 180.0:
+            candidates.append((None, round(b_def + 360.0, 3), c_def))
+
+    valid = [c for c in candidates if _is_rotary_within_limits(c[0], c[1], c[2], machine)]
+    if valid:
+        best = min(
+            valid,
+            key=lambda cand: (
+                abs((cand[0] if cand[0] is not None else 0.0) - prev_a)
+                + abs((cand[1] if cand[1] is not None else 0.0) - prev_b)
+                + 0.35 * abs(cand[2] - prev_c)
+            ),
+        )
+        return best[0], best[1], best[2], True
+
+    # Fall back to primary IK branch and report out-of-limit
+    a0, b0, c0 = solve_5axis_ik((vx, vy, vz), kin, prev_a, prev_b, prev_c)
+    return a0, b0, c0, False
+
+
+def _clamp_axis_to_machine_cone(
+    axis: tuple[float, float, float],
+    machine: MachineProfile,
+) -> tuple[float, float, float]:
+    """Project an out-of-limit tool axis (e.g. steep/inverted cone) back into the machine's reachable tilt cone."""
+    vx, vy, vz = _normalize_vec3(axis)
+    kin = machine.five_axis_kinematics
+    lim = machine.axis_limits
+    if kin == "AC_TABLE":
+        max_tilt = max(abs(lim.a_min), abs(lim.a_max))
+    elif kin in {"BC_TABLE", "BC_HEAD_TABLE"}:
+        max_tilt = max(abs(lim.b_min), abs(lim.b_max))
+    else:
+        max_tilt = max(abs(lim.b_min), abs(lim.b_max))
+
+    max_tilt = min(179.0, max(1.0, max_tilt - 0.5))
+    cur_tilt = math.degrees(math.acos(max(-1.0, min(1.0, vz))))
+    if cur_tilt <= max_tilt:
+        return (vx, vy, vz)
+    horiz = math.hypot(vx, vy)
+    if horiz < 1e-6:
+        hx, hy = 1.0, 0.0
+    else:
+        hx, hy = vx / horiz, vy / horiz
+    tr = math.radians(max_tilt)
+    return _normalize_vec3((math.sin(tr) * hx, math.sin(tr) * hy, math.cos(tr)))
+
+
+def _generate_candidate_axes(
+    orig_axis: tuple[float, float, float],
+    prev_axis: Optional[tuple[float, float, float]],
+    machine: MachineProfile,
+    max_tilt_change_deg: float,
+) -> list[tuple[float, float, float]]:
+    """Build concentric angular search candidates around orig_axis, machine-cone clamp, and +Z escape."""
+    orig = _normalize_vec3(orig_axis)
+    clamped = _clamp_axis_to_machine_cone(orig, machine)
+    cands: list[tuple[float, float, float]] = [clamped]
+    if prev_axis is not None:
+        cands.append(_clamp_axis_to_machine_cone(prev_axis, machine))
+
+    # Build orthonormal frame (u, v, n) around base direction
+    base = clamped
+    ref = (1.0, 0.0, 0.0) if abs(base[0]) < 0.85 else (0.0, 1.0, 0.0)
+    ux = base[1] * ref[2] - base[2] * ref[1]
+    uy = base[2] * ref[0] - base[0] * ref[2]
+    uz = base[0] * ref[1] - base[1] * ref[0]
+    u = _normalize_vec3((ux, uy, uz))
+    v = (
+        base[1] * u[2] - base[2] * u[1],
+        base[2] * u[0] - base[0] * u[2],
+        base[0] * u[1] - base[1] * u[0],
+    )
+
+    ring_angles = [a for a in (4.0, 8.0, 12.0, 18.0, 24.0, 32.0, 42.0, 52.0, 62.0, 75.0) if a <= max_tilt_change_deg + 1e-3]
+    if max_tilt_change_deg not in ring_angles and max_tilt_change_deg > 1.0:
+        ring_angles.append(float(max_tilt_change_deg))
+
+    n_az = 24
+    for deg in ring_angles:
+        rad = math.radians(deg)
+        ca, sa = math.cos(rad), math.sin(rad)
+        for k in range(n_az):
+            phi = 2.0 * math.pi * k / n_az
+            cp, sp = math.cos(phi), math.sin(phi)
+            cand = (
+                base[0] * ca + (u[0] * cp + v[0] * sp) * sa,
+                base[1] * ca + (u[1] * cp + v[1] * sp) * sa,
+                base[2] * ca + (u[2] * cp + v[2] * sp) * sa,
+            )
+            cands.append(_normalize_vec3(cand))
+
+    # Add interpolation steps toward +Z (vertical escape) and concentric rings around +Z
+    z_up = (0.0, 0.0, 1.0)
+    cands.append(z_up)
+    ang_to_z = _angle_between_deg(orig, z_up)
+    if ang_to_z > 1.0:
+        for frac in (0.25, 0.5, 0.75, 1.0):
+            if frac * ang_to_z <= max_tilt_change_deg + 15.0:
+                blend = (
+                    (1.0 - frac) * orig[0],
+                    (1.0 - frac) * orig[1],
+                    (1.0 - frac) * orig[2] + frac,
+                )
+                cands.append(_normalize_vec3(blend))
+
+    for deg in (8.0, 16.0, 24.0, 34.0, 44.0, 54.0, 64.0, 74.0):
+        if deg > max_tilt_change_deg + 15.0:
+            break
+        rad = math.radians(deg)
+        ca, sa = math.cos(rad), math.sin(rad)
+        for k in range(n_az):
+            phi = 2.0 * math.pi * k / n_az
+            cand = (sa * math.cos(phi), sa * math.sin(phi), ca)
+            if _angle_between_deg(cand, base) <= max_tilt_change_deg + 1e-3:
+                cands.append(cand)
+
+    return cands
+
+
+def optimize_5axis_tool_axes(
+    op_tp: OperationToolpath,
+    setup: SetupSpec,
+    tool: ToolSpec,
+    machine: MachineProfile,
+    *,
+    part_mesh: Optional[tuple[list[float], list[int]] | trimesh.Trimesh] = None,
+    extra_fixture_boxes: Optional[list[BoxFixture]] = None,
+    holder: Optional[HolderSpec] = None,
+    config: Optional[ToolAxisOptimizationConfig] = None,
+) -> tuple[OperationToolpath, ToolAxisOptimizationReport]:
+    """Automatically tilt & smooth 5-axis tool-axis vectors to eliminate BVH collisions and rotary-limit excursions.
+
+    Performs three deterministic stages:
+      1. Collision & rotary-limit detection on every 5-axis block using exact Rust `TriangleBvh`
+         (fixtures + custom obstacles + target part mesh) and machine `AxisLimits`.
+      2. Concentric angular tilt search choosing the minimum-deviation, smooth, collision-free
+         in-limit orientation vector.
+      3. Collision-verified spherical Laplacian smoothing + slew-rate clamping and continuous IK unwrap.
+    """
+    cfg = config or ToolAxisOptimizationConfig()
+    optimized = op_tp.model_copy(deep=True)
+    report = ToolAxisOptimizationReport()
+
+    if not optimized.blocks:
+        return optimized, report
+
+    # Build BVH obstacles matching simulation/kinematics.py 1-to-1
+    assembly = build_machine_assembly(machine, setup)
+    all_boxes = list(assembly.fixture_boxes)
+    if extra_fixture_boxes:
+        all_boxes.extend(extra_fixture_boxes)
+
+    fix_bvh = None
+    part_bvh = None
+    if HAS_RUST_BVH:
+        if cfg.check_fixture_collisions and all_boxes:
+            fv, fi = boxes_to_mesh(all_boxes)
+            if fi:
+                fix_bvh = _rust_sim.TriangleBvh(fv, fi)
+        if cfg.check_part_collisions and part_mesh is not None:
+            if isinstance(part_mesh, trimesh.Trimesh):
+                pv = np.asarray(part_mesh.vertices, dtype=np.float64).ravel().tolist()
+                pi = np.asarray(part_mesh.faces, dtype=np.int64).ravel().tolist()
+            else:
+                pv, pi = part_mesh
+            if pv and pi:
+                part_bvh = _rust_sim.TriangleBvh(pv, pi)
+
+    if holder is not None:
+        flute_len = float(tool.flute_length) if tool.flute_length > 0 else assembly.flute_length_mm
+        h_len = float(holder.gauge_length_mm)
+        h_rad = 0.5 * max(float(holder.body_diameter_mm), float(holder.collet_diameter_mm))
+        collet_r: Optional[float] = 0.5 * float(holder.collet_diameter_mm)
+    else:
+        flute_len = assembly.flute_length_mm
+        h_len = assembly.holder_length_mm
+        h_rad = assembly.holder_radius_mm
+        collet_r = None
+    head_r = assembly.spindle_head_radius_mm
+    head_h = assembly.spindle_head_height_mm
+
+    def _eval_clearance(
+        tip: tuple[float, float, float],
+        axis: tuple[float, float, float],
+        margin: float,
+    ) -> tuple[bool, float, str]:
+        if fix_bvh is None and part_bvh is None:
+            return (False, 0.0, "")
+        return evaluate_tool_assembly_clearance(
+            tip,
+            axis,
+            fix_bvh=fix_bvh,
+            part_bvh=part_bvh,
+            flute_length_mm=flute_len,
+            holder_length_mm=h_len,
+            holder_radius_mm=h_rad,
+            collet_radius_mm=collet_r,
+            spindle_head_radius_mm=head_r,
+            spindle_head_height_mm=head_h,
+            safety_margin_mm=margin,
+            check_part_holder=cfg.check_part_collisions,
+            check_spindle_head=cfg.check_spindle_head,
+        )
+
+    # Track modal position and collect 5-axis motion entries
+    z_top = setup.wcs.origin_z + max(setup.stock.height, setup.stock.length, 20.0)
+    cur_x, cur_y, cur_z = 0.0, 0.0, z_top + 22.0
+    cur_a, cur_b, cur_c = 0.0, 0.0, 0.0
+    cur_ax = (0.0, 0.0, 1.0)
+    in_rtcp = False
+
+    entries: list[dict[str, Any]] = []
+    for b_idx, b in enumerate(optimized.blocks):
+        if b.motion == MotionType.RTCP_ON:
+            in_rtcp = True
+            continue
+        if b.motion == MotionType.RTCP_OFF:
+            in_rtcp = False
+            continue
+        if b.motion == MotionType.TOOL_CHANGE:
+            cur_z = z_top + 22.0
+            cur_ax = (0.0, 0.0, 1.0)
+            continue
+        if b.motion not in {MotionType.RAPID, MotionType.LINEAR, MotionType.ARC_CW, MotionType.ARC_CCW}:
+            continue
+
+        nx = cur_x if b.x is None else float(b.x)
+        ny = cur_y if b.y is None else float(b.y)
+        nz = cur_z if b.z is None else float(b.z)
+        na = cur_a if b.a is None else float(b.a)
+        nb = cur_b if b.b is None else float(b.b)
+        nc = cur_c if b.c is None else float(b.c)
+
+        has_5ax_info = (
+            b.tool_axis is not None
+            or b.a is not None
+            or b.b is not None
+            or (in_rtcp and optimized.is_5axis)
+        )
+        if b.tool_axis is not None:
+            nax = _normalize_vec3(b.tool_axis)
+        elif has_5ax_info:
+            nax = _normalize_vec3(forward_tool_axis(na, nb, nc, machine.five_axis_kinematics))
+        else:
+            nax = cur_ax
+
+        if has_5ax_info:
+            entries.append(
+                {
+                    "b_idx": b_idx,
+                    "is_cut": b.motion != MotionType.RAPID,
+                    "tip": (nx, ny, nz),
+                    "orig_axis": nax,
+                    "axis": nax,
+                    "adjusted": False,
+                }
+            )
+
+        cur_x, cur_y, cur_z = nx, ny, nz
+        cur_a, cur_b, cur_c = na, nb, nc
+        cur_ax = nax
+
+    report.blocks_checked = len(entries)
+    if not entries:
+        return optimized, report
+
+    # Stage 1 & 2: Per-frame collision & rotary-limit optimization
+    prev_a, prev_b, prev_c = 0.0, 0.0, 0.0
+    prev_axis: Optional[tuple[float, float, float]] = None
+
+    for ent in entries:
+        tip = ent["tip"]
+        orig_axis = ent["orig_axis"]
+        a_try, b_try, c_try, in_lim = solve_5axis_ik_within_limits(orig_axis, machine, prev_a, prev_b, prev_c)
+        lim_bad = cfg.enforce_axis_limits and (not in_lim)
+        coll_bad, _, _ = _eval_clearance(tip, orig_axis, margin=0.0)
+
+        if not lim_bad and not coll_bad:
+            ent["axis"] = orig_axis
+            if a_try is not None:
+                prev_a = a_try
+            if b_try is not None:
+                prev_b = b_try
+            prev_c = c_try
+            prev_axis = orig_axis
+            continue
+
+        # Search candidates: first strict safety_margin_mm, then relaxed margin=0.0
+        # Non-cutting RAPID moves may tilt more freely to clear overhead clamps/fixtures.
+        eff_max_tilt = cfg.max_tilt_change_deg if ent["is_cut"] else min(85.0, cfg.max_tilt_change_deg + 25.0)
+        cands = _generate_candidate_axes(orig_axis, prev_axis, machine, eff_max_tilt)
+        best_axis: Optional[tuple[float, float, float]] = None
+        best_ik: Optional[tuple[Optional[float], Optional[float], float]] = None
+        best_score = float("inf")
+
+        for margin in ([cfg.safety_margin_mm, 0.0] if cfg.safety_margin_mm > 0.0 else [0.0]):
+            for cand in cands:
+                ac, bc, cc, ok_lim = solve_5axis_ik_within_limits(cand, machine, prev_a, prev_b, prev_c)
+                if cfg.enforce_axis_limits and not ok_lim:
+                    continue
+                hit, _, _ = _eval_clearance(tip, cand, margin=margin)
+                if hit:
+                    continue
+                dev_orig = _angle_between_deg(cand, orig_axis)
+                dev_prev = _angle_between_deg(cand, prev_axis) if prev_axis is not None else 0.0
+                rot_step = (
+                    abs((ac if ac is not None else 0.0) - prev_a)
+                    + abs((bc if bc is not None else 0.0) - prev_b)
+                    + 0.25 * abs(cc - prev_c)
+                )
+                score = dev_orig + 0.65 * dev_prev + 0.15 * rot_step
+                if score < best_score:
+                    best_score = score
+                    best_axis = cand
+                    best_ik = (ac, bc, cc)
+            if best_axis is not None:
+                break
+
+        if best_axis is None:
+            # Fallback: pick minimum-penetration in-limit candidate
+            min_pen = float("inf")
+            for cand in cands:
+                ac, bc, cc, ok_lim = solve_5axis_ik_within_limits(cand, machine, prev_a, prev_b, prev_c)
+                if cfg.enforce_axis_limits and not ok_lim:
+                    continue
+                _, pen, _ = _eval_clearance(tip, cand, margin=0.0)
+                if pen < min_pen:
+                    min_pen = pen
+                    best_axis = cand
+                    best_ik = (ac, bc, cc)
+            if best_axis is None:
+                best_axis = _clamp_axis_to_machine_cone(orig_axis, machine)
+                ac, bc, cc, _ = solve_5axis_ik_within_limits(best_axis, machine, prev_a, prev_b, prev_c)
+                best_ik = (ac, bc, cc)
+
+        ent["axis"] = best_axis
+        ent["adjusted"] = True
+        report.blocks_adjusted += 1
+        if coll_bad:
+            report.collision_fixes += 1
+        if lim_bad:
+            report.limit_fixes += 1
+
+        if best_ik is not None:
+            if best_ik[0] is not None:
+                prev_a = best_ik[0]
+            if best_ik[1] is not None:
+                prev_b = best_ik[1]
+            prev_c = best_ik[2]
+        prev_axis = best_axis
+
+    # Stage 3: Collision-verified spherical Laplacian smoothing over contiguous cutting segments
+    if cfg.smoothing_passes > 0 and len(entries) >= 3:
+        for _ in range(cfg.smoothing_passes):
+            proposed = [e["axis"] for e in entries]
+            for i in range(1, len(entries) - 1):
+                if not (entries[i - 1]["is_cut"] and entries[i]["is_cut"] and entries[i + 1]["is_cut"]):
+                    continue
+                v_prev = entries[i - 1]["axis"]
+                v_cur = entries[i]["axis"]
+                v_next = entries[i + 1]["axis"]
+                avg = _normalize_vec3(
+                    (
+                        0.25 * v_prev[0] + 0.5 * v_cur[0] + 0.25 * v_next[0],
+                        0.25 * v_prev[1] + 0.5 * v_cur[1] + 0.25 * v_next[1],
+                        0.25 * v_prev[2] + 0.5 * v_cur[2] + 0.25 * v_next[2],
+                    )
+                )
+                if _angle_between_deg(avg, entries[i]["orig_axis"]) > cfg.max_tilt_change_deg + 1e-3:
+                    continue
+                _, _, _, ok_lim = solve_5axis_ik_within_limits(avg, machine)
+                if cfg.enforce_axis_limits and not ok_lim:
+                    continue
+                hit, _, _ = _eval_clearance(entries[i]["tip"], avg, margin=0.0)
+                if not hit:
+                    if _angle_between_deg(avg, v_cur) > 0.05:
+                        report.smoothed_blocks += 1
+                    proposed[i] = avg
+            for i, vec in enumerate(proposed):
+                entries[i]["axis"] = vec
+
+    # Stage 4: Slew-rate clamping between adjacent cutting frames (when safe)
+    if len(entries) >= 2 and cfg.max_step_deg > 0.0:
+        for i in range(1, len(entries)):
+            if not (entries[i - 1]["is_cut"] and entries[i]["is_cut"]):
+                continue
+            v_prev = entries[i - 1]["axis"]
+            v_cur = entries[i]["axis"]
+            ang = _angle_between_deg(v_prev, v_cur)
+            if ang > cfg.max_step_deg:
+                # Try moving partially toward v_prev so step <= max_step_deg while staying collision-free
+                frac = cfg.max_step_deg / max(ang, 1e-6)
+                cand = _normalize_vec3(
+                    (
+                        (1.0 - frac) * v_prev[0] + frac * v_cur[0],
+                        (1.0 - frac) * v_prev[1] + frac * v_cur[1],
+                        (1.0 - frac) * v_prev[2] + frac * v_cur[2],
+                    )
+                )
+                _, _, _, ok_lim = solve_5axis_ik_within_limits(cand, machine)
+                hit, _, _ = _eval_clearance(entries[i]["tip"], cand, margin=0.0)
+                if (not cfg.enforce_axis_limits or ok_lim) and not hit:
+                    entries[i]["axis"] = cand
+
+    # Final continuous IK solve, write-back, and post-verification metrics
+    prev_a, prev_b, prev_c = 0.0, 0.0, 0.0
+    prev_final_axis: Optional[tuple[float, float, float]] = None
+    max_tilt_chg = 0.0
+    max_step = 0.0
+
+    for ent in entries:
+        vec = _normalize_vec3(ent["axis"])
+        af, bf, cf, ok_lim = solve_5axis_ik_within_limits(vec, machine, prev_a, prev_b, prev_c)
+        hit, pen, code = _eval_clearance(ent["tip"], vec, margin=0.0)
+        if hit:
+            report.remaining_collisions += 1
+        if cfg.enforce_axis_limits and not ok_lim:
+            report.remaining_limit_violations += 1
+
+        blk = optimized.blocks[ent["b_idx"]]
+        blk.tool_axis = (round(vec[0], 6), round(vec[1], 6), round(vec[2], 6))
+        blk.a = af
+        blk.b = bf
+        blk.c = cf
+
+        tilt_chg = _angle_between_deg(vec, ent["orig_axis"])
+        if tilt_chg > max_tilt_chg:
+            max_tilt_chg = tilt_chg
+        if prev_final_axis is not None and ent["is_cut"]:
+            step_ang = _angle_between_deg(vec, prev_final_axis)
+            if step_ang > max_step:
+                max_step = step_ang
+
+        if af is not None:
+            prev_a = af
+        if bf is not None:
+            prev_b = bf
+        prev_c = cf
+        prev_final_axis = vec
+
+    report.max_tilt_change_deg = round(max_tilt_chg, 3)
+    report.max_angular_step_deg = round(max_step, 3)
+    if report.remaining_collisions > 0:
+        msg = f"5-axis tilt optimizer left {report.remaining_collisions} collision block(s) within max_tilt_change_deg={cfg.max_tilt_change_deg}."
+        report.warnings.append(msg)
+        optimized.warnings.append(msg)
+    if report.remaining_limit_violations > 0:
+        msg = f"5-axis tilt optimizer left {report.remaining_limit_violations} rotary-limit violation(s)."
+        report.warnings.append(msg)
+        optimized.warnings.append(msg)
+
+    optimized.recompute_metrics()
+    return optimized, report
 
 
 def _apply_lead_tilt(
@@ -250,6 +829,7 @@ def generate_5axis_surface_toolpath(
     blocks.append(ToolpathBlock(motion=MotionType.RTCP_ON, tool_offset=tool.offset))
 
     prev_a, prev_b, prev_c = 0.0, 0.0, 0.0
+    last_cut: Optional[tuple[float, float, float, Optional[float], Optional[float], float, tuple[float, float, float]]] = None
     first_pt = True
 
     # Generate zig-zag simultaneous 5-axis passes over sculpted dome / freeform mesh surface
@@ -324,7 +904,26 @@ def generate_5axis_surface_toolpath(
                         live_tool=True,
                     )
                 )
+            last_cut = (x, y, z, a_deg, b_deg, c_deg, axis_vec)
 
+    if last_cut is not None:
+        lx, ly, lz, la, lb, lc, lax = last_cut
+        # Safe feed-rate retract out of stock along tool axis before rapid Z clearance
+        retract_len = max(12.0, (z_base + height + 6.0 - lz) / max(lax[2], 0.35))
+        blocks.append(
+            ToolpathBlock(
+                motion=MotionType.LINEAR,
+                x=round(lx + lax[0] * retract_len, 3),
+                y=round(ly + lax[1] * retract_len, 3),
+                z=round(min(z_safe, lz + lax[2] * retract_len), 3),
+                a=la,
+                b=lb,
+                c=lc,
+                tool_axis=lax,
+                feed=cond.feed_per_min,
+                live_tool=True,
+            )
+        )
     blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=round(z_safe, 3), live_tool=True))
     blocks.append(ToolpathBlock(motion=MotionType.RTCP_OFF))
 
@@ -342,6 +941,16 @@ def generate_5axis_surface_toolpath(
         blocks=blocks,
     )
     tp.recompute_metrics()
+    if bool(params.get("auto_tilt_optimize", False)):
+        opt_cfg = ToolAxisOptimizationConfig(
+            max_tilt_change_deg=float(params.get("max_tilt_change_deg", 60.0)),
+            max_step_deg=float(params.get("max_step_deg", 12.0)),
+            safety_margin_mm=float(params.get("tilt_safety_margin_mm", 0.75)),
+            smoothing_passes=int(params.get("tilt_smoothing_passes", 3)),
+            check_part_collisions=bool(params.get("tilt_check_part", True)),
+            check_fixture_collisions=bool(params.get("tilt_check_fixtures", True)),
+        )
+        tp, _ = optimize_5axis_tool_axes(tp, setup, tool, machine, part_mesh=mesh, config=opt_cfg)
     return tp
 
 
@@ -350,6 +959,7 @@ def generate_5axis_swarf_toolpath(
     setup: SetupSpec,
     tool: ToolSpec,
     machine: MachineProfile,
+    mesh: Optional[trimesh.Trimesh] = None,
     same_tool_as_prev: bool = False,
 ) -> OperationToolpath:
     """Simultaneous 5-axis Swarf flank milling between lower and upper ruled-surface guide rails."""
@@ -465,6 +1075,16 @@ def generate_5axis_swarf_toolpath(
         blocks=blocks,
     )
     tp.recompute_metrics()
+    if bool(params.get("auto_tilt_optimize", False)):
+        opt_cfg = ToolAxisOptimizationConfig(
+            max_tilt_change_deg=float(params.get("max_tilt_change_deg", 60.0)),
+            max_step_deg=float(params.get("max_step_deg", 12.0)),
+            safety_margin_mm=float(params.get("tilt_safety_margin_mm", 0.75)),
+            smoothing_passes=int(params.get("tilt_smoothing_passes", 3)),
+            check_part_collisions=bool(params.get("tilt_check_part", True)),
+            check_fixture_collisions=bool(params.get("tilt_check_fixtures", True)),
+        )
+        tp, _ = optimize_5axis_tool_axes(tp, setup, tool, machine, part_mesh=mesh, config=opt_cfg)
     return tp
 
 

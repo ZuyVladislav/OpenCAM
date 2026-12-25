@@ -21,6 +21,7 @@ from .kinematics import (
     check_rotary_and_axis_limits,
     forward_tool_axis,
 )
+from .multichannel import simulate_dual_turret_gantt
 
 try:
     import opencam_sim as _rust_sim
@@ -114,6 +115,7 @@ class SimulationResult(BaseModel):
     kinematic_assembly: Optional[dict[str, Any]] = None
     axis_limits: Optional[dict[str, Any]] = None
     deviation_map: Optional[DeviationMapSummary] = None
+    multichannel_gantt: Optional[dict[str, Any]] = None
     carried_ipw: Optional[Any] = Field(default=None, exclude=True)
     ipw_carried_over: bool = False
 
@@ -752,6 +754,24 @@ def _simulate_turnmill(
         )
     )
     raw_colls.extend(check_rotary_and_axis_limits(frames, machine))
+    channels_used = {b.channel for op_tp in setup_tp.operations for b in op_tp.blocks}
+    mc_gantt_payload: Optional[dict[str, Any]] = None
+    if len(channels_used) >= 2 or machine.channels >= 2:
+        gantt_res = simulate_dual_turret_gantt(setup_tp, machine=machine, setup=setup)
+        mc_gantt_payload = gantt_res.model_dump()
+        for hit in gantt_res.interferences:
+            raw_colls.append(
+                {
+                    "severity": hit.severity,
+                    "code": hit.code,
+                    "operation_id": hit.operation_id,
+                    "block_index": 0,
+                    "x": hit.x,
+                    "y": hit.y,
+                    "z": hit.z,
+                    "message": hit.message,
+                }
+            )
     collisions = [
         SimulationCollision(**c)
         for c in _attach_collision_frame_indices(raw_colls, frames, block_to_frame=block_to_frame, is_lathe=True)
@@ -797,6 +817,7 @@ def _simulate_turnmill(
         kinematic_assembly=assembly.model_dump(),
         axis_limits=machine.axis_limits.model_dump(),
         deviation_map=dev_map,
+        multichannel_gantt=mc_gantt_payload,
         carried_ipw=carried_handle,
         ipw_carried_over=carried_over,
     )

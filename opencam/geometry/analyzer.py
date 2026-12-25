@@ -8,7 +8,7 @@ from typing import Any
 import numpy as np
 from pydantic import BaseModel, Field
 
-from .loader import LoadedPart
+from .loader import LoadedPart, PartPmiData
 
 try:
     from OCP.Bnd import Bnd_Box
@@ -188,6 +188,7 @@ class PartAnalysis(BaseModel):
     engravings: list[DetectedEngraving] = Field(default_factory=list)
     outer_profile: list[ProfilePoint] = Field(default_factory=list)
     inner_profile: list[ProfilePoint] = Field(default_factory=list)
+    pmi: PartPmiData = Field(default_factory=PartPmiData)
 
 
 def _round_stock_diameter(max_d: float) -> float:
@@ -1491,4 +1492,5 @@ def analyze_part(loaded: LoadedPart) -> PartAnalysis:
         engravings=engravings,
         outer_profile=outer_profile,
         inner_profile=inner_profile,
+        pmi=loaded.pmi,
     )

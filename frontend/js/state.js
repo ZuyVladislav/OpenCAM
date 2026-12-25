@@ -13,6 +13,7 @@ export const state = {
   selectedEdgeId: null,
   partMeshRef: null,
   simPayload: null,
+  ganttPayload: null,
   partMeshPayload: null,
   materials: [],
   holders: [],

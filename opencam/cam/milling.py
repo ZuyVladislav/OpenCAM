@@ -20,7 +20,12 @@ from opencam.models.machines import MachineKind, MachineProfile
 from opencam.models.project import OperationSpec, SetupSpec
 from opencam.models.tools import CuttingConditions, ToolSpec, compute_cutting_conditions
 
-from .five_axis import _unwrap_angle, solve_5axis_ik
+from .five_axis import (
+    ToolAxisOptimizationConfig,
+    _unwrap_angle,
+    optimize_5axis_tool_axes,
+    solve_5axis_ik,
+)
 
 try:
     from opencamlib import ocl
@@ -935,6 +940,7 @@ def generate_curved_engraving_toolpath(
     setup: SetupSpec,
     tool: ToolSpec,
     machine: Optional[MachineProfile] = None,
+    mesh: Optional[trimesh.Trimesh] = None,
     same_tool_as_prev: bool = False,
 ) -> OperationToolpath:
     """3D single-stroke text/polyline engraving projected onto cylindrical or conical surfaces.
@@ -1191,6 +1197,16 @@ def generate_curved_engraving_toolpath(
             blocks=blocks,
         )
         tp.recompute_metrics()
+        if bool(params.get("auto_tilt_optimize", False)) and machine is not None:
+            opt_cfg = ToolAxisOptimizationConfig(
+                max_tilt_change_deg=float(params.get("max_tilt_change_deg", 65.0)),
+                max_step_deg=float(params.get("max_step_deg", 12.0)),
+                safety_margin_mm=float(params.get("tilt_safety_margin_mm", 0.75)),
+                smoothing_passes=int(params.get("tilt_smoothing_passes", 3)),
+                check_part_collisions=bool(params.get("tilt_check_part", True)),
+                check_fixture_collisions=bool(params.get("tilt_check_fixtures", True)),
+            )
+            tp, _ = optimize_5axis_tool_axes(tp, setup, tool, machine, part_mesh=mesh, config=opt_cfg)
         return tp
 
     # 4-axis Mill-Turn C-axis wrap mode (X=radius, Z=axial, C=continuous unwrapped degrees)

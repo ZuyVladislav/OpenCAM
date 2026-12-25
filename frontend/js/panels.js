@@ -44,7 +44,14 @@ export function renderAFR() {
     ["Grooves", a.grooves.map((g) => `D${g.bottom_diameter}x${g.width}`).join(", ") || "None"],
     ["Holes", a.holes.map((h) => `D${h.diameter}`).join(", ") || "None"],
   ];
-  box.innerHTML = rows.map(([k, v]) => `<div class="afr-row"><span>${k}</span><span>${v}</span></div>`).join("");
+  if (a.pmi && a.pmi.has_pmi) {
+    const pmiParts = [];
+    if (a.pmi.tightest_tolerance_mm != null) pmiParts.push(`Tol ${a.pmi.tightest_tolerance_mm}mm`);
+    if (a.pmi.finest_ra_um != null) pmiParts.push(`Ra ${a.pmi.finest_ra_um}um`);
+    if (a.pmi.datums?.length) pmiParts.push(`Datum ${a.pmi.datums.map((d) => d.label).join(",")}`);
+    rows.push(["PMI (AP242)", pmiParts.join(" | ") || a.pmi.schema_protocol || "Detected"]);
+  }
+  box.innerHTML = rows.map(([k, v]) => `<div class="afr-row"><span>${escAttr(k)}</span><span>${escAttr(v)}</span></div>`).join("");
 }
 
 export function renderProjectTree(tpSummary) {
@@ -511,6 +518,78 @@ function _renderRotaryAxisBar(label, minVal, maxVal, limMin, limMax) {
   `;
 }
 
+function _renderMultichannelGantt(gantt) {
+  if (!gantt || !gantt.is_multichannel) return "";
+  const totalT = Math.max(Number(gantt.parallel_cycle_time_sec || 0), 0.1);
+  const segs = gantt.segments || [];
+  const barriers = gantt.sync_barriers || [];
+  const hits = gantt.interferences || [];
+
+  const renderLane = (chNum, title) => {
+    const chSegs = segs.filter((s) => Number(s.channel) === chNum);
+    const bars = chSegs
+      .map((s) => {
+        const leftPct = Math.max(0, Math.min(100, (Number(s.t_start) / totalT) * 100));
+        const widthPct = Math.max(0.8, Math.min(100 - leftPct, (Number(s.duration_sec) / totalT) * 100));
+        const tip = `${title} ${s.kind}: ${s.label || s.op_name} (${Number(s.t_start).toFixed(2)}s - ${Number(s.t_end).toFixed(2)}s)`;
+        return `<div class="gantt-seg gantt-${escAttr(s.kind)}" style="left:${leftPct.toFixed(2)}%;width:${widthPct.toFixed(2)}%" title="${escAttr(tip)}"></div>`;
+      })
+      .join("");
+    const bLines = barriers
+      .map((b) => {
+        const xPct = Math.max(0, Math.min(100, (Number(b.t_release) / totalT) * 100));
+        return `<div class="gantt-barrier ${b.matched ? "" : "unmatched"}" style="left:${xPct.toFixed(2)}%" title="SYNC ${escAttr(b.sync_code)} @ ${Number(b.t_release).toFixed(2)}s"></div>`;
+      })
+      .join("");
+    const hitMarks = hits
+      .map((h) => {
+        const lPct = Math.max(0, Math.min(100, (Number(h.t_sec) / totalT) * 100));
+        const wPct = Math.max(1.5, Math.min(100 - lPct, ((Number(h.t_end_sec) - Number(h.t_sec)) / totalT) * 100));
+        return `<div class="gantt-hit" style="left:${lPct.toFixed(2)}%;width:${wPct.toFixed(2)}%" title="${escAttr(h.message)}"></div>`;
+      })
+      .join("");
+    return `
+      <div class="gantt-lane">
+        <div class="gantt-lane-lbl mono">${escAttr(title)}</div>
+        <div class="gantt-track">${bars}${bLines}${hitMarks}</div>
+      </div>
+    `;
+  };
+
+  const statusCls = gantt.interference_free ? "ok-tag" : "err-tag";
+  const statusTxt = gantt.interference_free
+    ? "0 turret interferences"
+    : `${hits.length} TURRET_TO_TURRET_COLLISION`;
+
+  return `
+    <div id="multichannelGanttCard" class="stat-card gantt-card">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+        <strong>Dual-Turret Gantt (CH1 / CH2)</strong>
+        <span class="pill mono">${Number(gantt.speedup_ratio || 1).toFixed(2)}x speedup</span>
+      </div>
+      <div class="mono" style="font-size:11px;margin-bottom:6px">
+        <div>Parallel: <strong>${Number(gantt.parallel_cycle_time_sec).toFixed(2)} s</strong> | Serial: ${Number(gantt.serial_cycle_time_sec).toFixed(2)} s (saved ${Number(gantt.time_saved_sec).toFixed(2)} s)</div>
+        <div>CH1 util: ${Number(gantt.ch1_utilization_pct).toFixed(0)}% (wait ${Number(gantt.ch1_wait_sec).toFixed(2)}s) | CH2 util: ${Number(gantt.ch2_utilization_pct).toFixed(0)}% (wait ${Number(gantt.ch2_wait_sec).toFixed(2)}s)</div>
+        <div>Barriers: ${barriers.length} | <span class="${statusCls}">${escAttr(statusTxt)}</span></div>
+      </div>
+      ${renderLane(1, "CH1")}
+      ${renderLane(2, "CH2")}
+      <div class="gantt-axis mono">
+        <span>0.0s</span>
+        <span>${(totalT * 0.5).toFixed(1)}s</span>
+        <span>${totalT.toFixed(1)}s</span>
+      </div>
+      <div class="gantt-legend mono">
+        <span><i class="gantt-dot gantt-cut"></i>Cut</span>
+        <span><i class="gantt-dot gantt-rapid"></i>Rapid</span>
+        <span><i class="gantt-dot gantt-wait"></i>WAITM</span>
+        <span><i class="gantt-dot gantt-subspindle"></i>Sub-Spindle</span>
+        <span><i class="gantt-dot gantt-hit"></i>Collision</span>
+      </div>
+    </div>
+  `;
+}
+
 export function renderSimReport() {
   const sim = state.simPayload;
   if (!sim) return;
@@ -590,6 +669,7 @@ export function renderSimReport() {
       </div>`
     : "";
 
+  const ganttHtml = _renderMultichannelGantt(state.ganttPayload || sim.multichannel_gantt);
   const box = document.getElementById("simReportBox");
   box.innerHTML = `
     <div class="stat-card">
@@ -599,6 +679,7 @@ export function renderSimReport() {
       <div><strong>Final Part Volume:</strong> ${(sim.final_volume_mm3 / 1000).toFixed(2)} cm³</div>
       <div><strong>Simulation Frames:</strong> ${frames.length}</div>
     </div>
+    ${ganttHtml}
     ${rotaryHtml}
     ${devHtml}
     ${collHtml}

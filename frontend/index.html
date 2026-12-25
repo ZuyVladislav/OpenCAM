@@ -75,6 +75,14 @@
       <label class="chk"><input type="checkbox" id="chkTnrc" /> G42</label>
 
       <button id="btnRecalc" class="btn btn-accent">Calculate &amp; Sim</button>
+      <select id="sheetLangSelect" title="Setup Sheet Language">
+        <option value="en" selected>Sheet: EN</option>
+        <option value="ru">Sheet: RU</option>
+      </select>
+      <select id="sheetPaperSelect" title="Setup Sheet Paper Size">
+        <option value="a4_landscape" selected>A4 Land.</option>
+        <option value="a4_portrait">A4 Port.</option>
+      </select>
       <button id="btnSetupSheet" class="btn btn-ghost" title="Open printable CNC setup sheet (PDF-ready)">Setup Sheet</button>
       <button id="btnDownload" class="btn btn-ghost">Download NC</button>
       <button id="btnSaveProj" class="btn btn-ghost" title="Export .ocam.json">Save Project</button>
@@ -234,6 +242,8 @@
             <li>POST /api/projects/plan</li>
             <li>POST /api/projects/{id}/calculate</li>
             <li>POST /api/projects/{id}/simulate</li>
+            <li>GET  /api/projects/{id}/multichannel/{setup_id}/gantt</li>
+            <li>GET  /api/projects/{id}/setup-sheet?lang=en|ru&amp;paper=a4_portrait|a4_landscape</li>
             <li>GET  /api/projects/{id}/gcode</li>
             <li>POST /api/batch</li>
           </ul>
