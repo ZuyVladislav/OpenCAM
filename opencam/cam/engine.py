@@ -7,8 +7,16 @@ from typing import Optional
 import trimesh
 
 from opencam.models.cldata import OperationToolpath, SetupToolpath
+from opencam.models.machines import get_machine_profile
 from opencam.models.project import OperationKind, OperationSpec, ProjectSpec, SetupSpec
 
+from .five_axis import (
+    generate_3plus2_indexed_toolpath,
+    generate_5axis_surface_toolpath,
+    generate_5axis_swarf_toolpath,
+    generate_multichannel_pinch_turn_toolpath,
+    generate_subspindle_transfer_toolpath,
+)
 from .milling import (
     generate_2d_contour_toolpath,
     generate_2d_pocket_toolpath,
@@ -74,6 +82,19 @@ def calculate_operation(
         return generate_3d_dropcutter_toolpath(op, setup, tool, mesh=mesh, same_tool_as_prev=same_tool_as_prev)
     if k == OperationKind.MILL_3D_WATERLINE:
         return generate_3d_waterline_toolpath(op, setup, tool, mesh=mesh, same_tool_as_prev=same_tool_as_prev)
+    if k == OperationKind.MILL_3PLUS2_INDEXED:
+        machine = get_machine_profile(project.machine_key)
+        return generate_3plus2_indexed_toolpath(op, setup, tool, machine=machine, same_tool_as_prev=same_tool_as_prev)
+    if k == OperationKind.MILL_5AXIS_SURFACE:
+        machine = get_machine_profile(project.machine_key)
+        return generate_5axis_surface_toolpath(op, setup, tool, machine=machine, mesh=mesh, same_tool_as_prev=same_tool_as_prev)
+    if k == OperationKind.MILL_5AXIS_SWARF:
+        machine = get_machine_profile(project.machine_key)
+        return generate_5axis_swarf_toolpath(op, setup, tool, machine=machine, same_tool_as_prev=same_tool_as_prev)
+    if k == OperationKind.LATHE_SUBSPINDLE_TRANSFER:
+        return generate_subspindle_transfer_toolpath(op, setup, tool)
+    if k == OperationKind.MULTICHANNEL_PINCH_TURN:
+        return generate_multichannel_pinch_turn_toolpath(op, setup, tool, same_tool_as_prev=same_tool_as_prev)
 
     raise ValueError(f"Unsupported operation kind: {k}")
 

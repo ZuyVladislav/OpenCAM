@@ -50,6 +50,8 @@ class SimulationFrame(BaseModel):
     x: float
     y: float
     z: float
+    a: float = 0.0
+    b: float = 0.0
     c: float = 0.0
     feed: float = 0.0
     spindle_rpm: float = 0.0
@@ -212,10 +214,10 @@ def simulate_setup(
     n_theta: int = 72,
 ) -> SimulationResult:
     """Execute 3D Dexel material removal & collision detection for an entire CNC setup."""
-    is_mill3 = machine.kind == MachineKind.MILL_3AXIS
+    is_mill = machine.kind in {MachineKind.MILL_3AXIS, MachineKind.MILL_5AXIS}
 
-    if is_mill3:
-        return _simulate_mill_3axis(setup, setup_tp, project, include_mesh=include_mesh)
+    if is_mill:
+        return _simulate_mill_3axis(setup, setup_tp, project, include_mesh=include_mesh, is_5axis=(machine.kind == MachineKind.MILL_5AXIS))
     return _simulate_turnmill(
         setup,
         setup_tp,
@@ -459,6 +461,7 @@ def _simulate_mill_3axis(
     setup_tp: SetupToolpath,
     project: ProjectSpec,
     include_mesh: bool = True,
+    is_5axis: bool = False,
 ) -> SimulationResult:
     w = setup.stock.width / 2.0
     d = setup.stock.depth / 2.0
@@ -468,29 +471,43 @@ def _simulate_mill_3axis(
 
     if HAS_RUST_SIM:
         stock: Any = _rust_sim.MillDexelStock(-w, w, -d, d, z_bot, z_top, 110, 90)
-        engine_name = "Rust opencam-sim (Mill Z-Dexel 3D)"
+        engine_name = "Rust opencam-sim (5-Axis RTCP / Mill Z-Dexel 3D)" if is_5axis else "Rust opencam-sim (Mill Z-Dexel 3D)"
     else:
         stock = None
         engine_name = "Python Kinematic Playback"
 
     frames: list[SimulationFrame] = []
     cur_x, cur_y, cur_z = 0.0, 0.0, z_top + 15.0
+    cur_a, cur_b, cur_c = 0.0, 0.0, 0.0
     cur_feed, cur_rpm = 0.0, 0.0
 
     for op_tp in setup_tp.operations:
         tool = project.get_tool(op_tp.tool_id)
         is_ball = tool.category.value == "ballmill"
+        in_tilted = False
         for b_idx, b in enumerate(op_tp.blocks):
             if b.spindle_speed is not None:
                 cur_rpm = b.spindle_speed
             if b.feed is not None:
                 cur_feed = b.feed
+            if b.motion == MotionType.TILTED_PLANE_ON:
+                in_tilted = True
+                cur_a = cur_a if b.a is None else b.a
+                cur_b = cur_b if b.b is None else b.b
+                cur_c = cur_c if b.c is None else b.c
+                continue
+            if b.motion == MotionType.TILTED_PLANE_OFF:
+                in_tilted = False
+                continue
             if b.motion not in {MotionType.RAPID, MotionType.LINEAR, MotionType.ARC_CW, MotionType.ARC_CCW}:
                 continue
             nx = cur_x if b.x is None else b.x
             ny = cur_y if b.y is None else b.y
             nz = cur_z if b.z is None else b.z
-            if stock is not None:
+            na = cur_a if b.a is None else b.a
+            nb = cur_b if b.b is None else b.b
+            nc = cur_c if b.c is None else b.c
+            if stock is not None and not in_tilted:
                 stock.apply_mill_segment(
                     cur_x,
                     cur_y,
@@ -516,11 +533,15 @@ def _simulate_mill_3axis(
                     x=nx,
                     y=ny,
                     z=nz,
+                    a=na,
+                    b=nb,
+                    c=nc,
                     feed=cur_feed,
                     spindle_rpm=cur_rpm,
                 )
             )
             cur_x, cur_y, cur_z = nx, ny, nz
+            cur_a, cur_b, cur_c = na, nb, nc
 
     if stock is not None:
         init_v = round(float(stock.initial_volume_mm3()), 2)

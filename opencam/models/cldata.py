@@ -21,6 +21,12 @@ class MotionType(str, Enum):
     POLAR_ON = "polar_on"
     POLAR_OFF = "polar_off"
     C_INDEX = "c_index"
+    RTCP_ON = "rtcp_on"
+    RTCP_OFF = "rtcp_off"
+    TILTED_PLANE_ON = "tilted_plane_on"
+    TILTED_PLANE_OFF = "tilted_plane_off"
+    SUBSPINDLE_SYNC = "subspindle_sync"
+    CHANNEL_SYNC = "channel_sync"
     SPINDLE = "spindle"
     COOLANT = "coolant"
     TOOL_CHANGE = "tool_change"
@@ -87,7 +93,14 @@ class ToolpathBlock(BaseModel):
     x: Optional[float] = Field(default=None, description="X radial coordinate (mm) for lathe, or Cartesian X (mm) for mill/polar")
     y: Optional[float] = None
     z: Optional[float] = None
+    a: Optional[float] = Field(default=None, description="A rotary axis (deg) for 5-axis trunnion")
+    b: Optional[float] = Field(default=None, description="B rotary axis (deg) for 5-axis head/table")
     c: Optional[float] = Field(default=None, description="C rotary axis (deg) or virtual polar Y coordinate (mm) in G112/G12.1")
+    w: Optional[float] = Field(default=None, description="W sub-spindle linear Z axis (mm)")
+    tool_axis: Optional[tuple[float, float, float]] = Field(default=None, description="Unit tool orientation vector (I,J,K) for 5-axis")
+    channel: int = Field(default=1, ge=1, le=2, description="Machine channel (1=Upper/Main, 2=Lower/Sub-spindle)")
+    sync_code: Optional[int] = Field(default=None, description="Multi-channel synchronization barrier ID (WAITM / M200+N)")
+    subspindle_action: Optional[str] = Field(default=None, description="sync_on | clamp | unclamp_main | retract | sync_off")
     r: Optional[float] = Field(default=None, description="Arc radius (mm)")
     i: Optional[float] = None
     j: Optional[float] = None
@@ -124,6 +137,8 @@ class OperationToolpath(BaseModel):
     tool_comment: str = ""
     live_tool: bool = False
     is_polar: bool = False
+    is_5axis: bool = False
+    channel: int = 1
     blocks: list[ToolpathBlock] = Field(default_factory=list)
     cutting_length_mm: float = 0.0
     rapid_length_mm: float = 0.0

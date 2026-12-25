@@ -11,7 +11,9 @@ from pydantic import BaseModel, Field
 class MachineKind(str, Enum):
     LATHE = "lathe"
     MILL_TURN = "mill_turn"
+    MILL_TURN_MULTICHANNEL = "mill_turn_multichannel"
     MILL_3AXIS = "mill_3axis"
+    MILL_5AXIS = "mill_5axis"
 
 
 class AxisLimits(BaseModel):
@@ -21,6 +23,12 @@ class AxisLimits(BaseModel):
     y_max: float = 60.0
     z_min: float = -450.0
     z_max: float = 200.0
+    a_min: float = -120.0
+    a_max: float = 120.0
+    b_min: float = -120.0
+    b_max: float = 120.0
+    w_min: float = -400.0
+    w_max: float = 300.0
     c_continuous: bool = True
 
 
@@ -55,6 +63,10 @@ class MachineProfile(BaseModel):
     supports_c_axis: bool = True
     supports_polar_interpolation: bool = True
     supports_y_axis: bool = False
+    supports_5axis_rtcp: bool = False
+    five_axis_kinematics: str = "AC_TABLE"  # AC_TABLE | BC_HEAD_TABLE | B_HEAD_TURNMILL
+    has_sub_spindle: bool = False
+    channels: int = 1
     turret_positions: int = 12
     rapid_rate_mm_min: float = 24000.0
     tool_change_pos: tuple[float, float, float] = (260.0, 0.0, 150.0)
@@ -149,6 +161,77 @@ _BUILTIN_MACHINES: dict[str, MachineProfile] = {
         tool_change_pos=(0.0, 0.0, 200.0),
         axis_limits=AxisLimits(x_min=-380.0, x_max=380.0, y_min=-200.0, y_max=200.0, z_min=-250.0, z_max=250.0, c_continuous=False),
         chuck=None,
+    ),
+    "dmu50_5axis": MachineProfile(
+        key="dmu50_5axis",
+        name="5-Axis Universal Mill (AC Trunnion, RTCP / TRAORI)",
+        manufacturer="Generic 5-Axis",
+        kind=MachineKind.MILL_5AXIS,
+        default_postprocessor="sinumerik",
+        spindle_max_rpm=18000,
+        live_tool_max_rpm=18000,
+        diameter_programming=False,
+        supports_c_axis=True,
+        supports_polar_interpolation=False,
+        supports_y_axis=True,
+        supports_5axis_rtcp=True,
+        five_axis_kinematics="AC_TABLE",
+        turret_positions=30,
+        rapid_rate_mm_min=36000.0,
+        tool_change_pos=(0.0, 0.0, 300.0),
+        axis_limits=AxisLimits(
+            x_min=-250.0, x_max=250.0, y_min=-225.0, y_max=225.0, z_min=-200.0, z_max=300.0,
+            a_min=-110.0, a_max=110.0, c_continuous=True,
+        ),
+        chuck=None,
+    ),
+    "haas_umc750_5axis": MachineProfile(
+        key="haas_umc750_5axis",
+        name="5-Axis Trunnion Mill (HAAS UMC-750 / Fanuc G43.4)",
+        manufacturer="HAAS",
+        kind=MachineKind.MILL_5AXIS,
+        default_postprocessor="haas",
+        spindle_max_rpm=12000,
+        live_tool_max_rpm=12000,
+        diameter_programming=False,
+        supports_c_axis=True,
+        supports_polar_interpolation=False,
+        supports_y_axis=True,
+        supports_5axis_rtcp=True,
+        five_axis_kinematics="BC_TABLE",
+        turret_positions=40,
+        rapid_rate_mm_min=30500.0,
+        tool_change_pos=(0.0, 0.0, 280.0),
+        axis_limits=AxisLimits(
+            x_min=-380.0, x_max=380.0, y_min=-250.0, y_max=250.0, z_min=-250.0, z_max=280.0,
+            b_min=-35.0, b_max=120.0, c_continuous=True,
+        ),
+        chuck=None,
+    ),
+    "dual_turret_subspindle": MachineProfile(
+        key="dual_turret_subspindle",
+        name="Multi-Channel Turn-Mill (2 Turrets + Sub-Spindle + B/Y-Axis)",
+        manufacturer="Generic Multi-Channel",
+        kind=MachineKind.MILL_TURN_MULTICHANNEL,
+        default_postprocessor="sinumerik",
+        spindle_max_rpm=4500,
+        live_tool_max_rpm=6000,
+        diameter_programming=True,
+        supports_c_axis=True,
+        supports_polar_interpolation=True,
+        supports_y_axis=True,
+        supports_5axis_rtcp=True,
+        five_axis_kinematics="B_HEAD_TURNMILL",
+        has_sub_spindle=True,
+        channels=2,
+        turret_positions=24,
+        rapid_rate_mm_min=30000.0,
+        tool_change_pos=(250.0, 0.0, 180.0),
+        axis_limits=AxisLimits(
+            x_min=-50.0, x_max=280.0, y_min=-55.0, y_max=55.0, z_min=-600.0, z_max=240.0,
+            b_min=-110.0, b_max=110.0, w_min=-550.0, w_max=250.0, c_continuous=True,
+        ),
+        chuck=ChuckSpec(outer_diameter=210.0, jaw_length=38.0, jaw_height=34.0, z_face=-60.0),
     ),
 }
 

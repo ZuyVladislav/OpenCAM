@@ -26,17 +26,17 @@ class SinumerikPostProcessor(PostProcessor):
     """
 
     key = "sinumerik"
-    display_name = "Siemens Sinumerik 840D sl (Turn-Mill)"
+    display_name = "Siemens Sinumerik 840D sl (Turn-Mill, 5-Axis & Multi-Channel)"
     file_extension = ".mpf"
 
     def post_process(self, setup_tp: SetupToolpath, machine: MachineProfile, wcs_code: str = "G54") -> str:
         ctx = PostContext(machine=machine, wcs_code=wcs_code)
-        is_mill3 = machine.kind == MachineKind.MILL_3AXIS
+        is_mill = machine.kind in {MachineKind.MILL_3AXIS, MachineKind.MILL_5AXIS}
         diam_mult = 2.0 if machine.diameter_programming else 1.0
 
         ctx.lines.append(f";_N_P{setup_tp.program_number:04d}_MPF")
         ctx.lines.append(f"; {sanitize_comment(setup_tp.setup_name)}")
-        if is_mill3:
+        if is_mill:
             ctx.lines.append(f"G17 G71 G90 G94 {wcs_code}")
         else:
             ctx.lines.append(f"G18 G71 G90 G95 DIAMON {wcs_code}")
@@ -44,13 +44,19 @@ class SinumerikPostProcessor(PostProcessor):
         first_tool = True
         for op in setup_tp.operations:
             for b in op.blocks:
-                self._emit_block(ctx, b, is_mill3=is_mill3, diam_mult=diam_mult, is_first_tool=first_tool)
+                self._emit_block(ctx, b, is_mill=is_mill, diam_mult=diam_mult, is_first_tool=first_tool)
                 if b.motion == MotionType.TOOL_CHANGE:
                     first_tool = False
             if ctx.polar_active:
                 ctx.lines.append("TRAFOOF")
                 ctx.lines.append("G18")
                 ctx.polar_active = False
+            if ctx.rtcp_active:
+                ctx.lines.append("TRAFOOF")
+                ctx.rtcp_active = False
+            if ctx.tilted_plane_active:
+                ctx.lines.append("CYCLE800()")
+                ctx.tilted_plane_active = False
 
         if ctx.coolant_on:
             ctx.lines.append("M9")
@@ -71,7 +77,7 @@ class SinumerikPostProcessor(PostProcessor):
         self,
         ctx: PostContext,
         b: ToolpathBlock,
-        is_mill3: bool,
+        is_mill: bool,
         diam_mult: float,
         is_first_tool: bool,
     ) -> None:
@@ -95,7 +101,7 @@ class SinumerikPostProcessor(PostProcessor):
 
             tnum = b.tool_number or 1
             toff = b.tool_offset or 1
-            if not is_mill3:
+            if not is_mill:
                 ctx.lines.append("SUPA G0 X240. Z180.")
             ctx.lines.append(f'T="T{tnum:02d}" D{toff}')
             ctx.lines.append("M6")
@@ -105,7 +111,7 @@ class SinumerikPostProcessor(PostProcessor):
                 ctx.lines.append("G94")
             elif b.feed_mode == "G99":
                 ctx.lines.append("G95")
-            if b.live_tool and not is_mill3:
+            if b.live_tool and not is_mill:
                 ctx.lines.append("SPOS=0")
                 ctx.lines.append("SETMS(2)")
                 ctx.c_axis_engaged = True
@@ -119,7 +125,7 @@ class SinumerikPostProcessor(PostProcessor):
                 mcode = "M3" if (b.spindle_dir or "CW") == "CW" else "M4"
                 ctx.lines.append(f"G96 S{int(round(b.spindle_speed or 200))} {mcode}")
                 ctx.spindle_on = True
-            elif b.spindle_mode == SpindleMode.LIVE and not is_mill3:
+            elif b.spindle_mode == SpindleMode.LIVE and not is_mill:
                 mcode = "M3" if (b.spindle_dir or "CW") == "CW" else "M4"
                 ctx.lines.append(f"G97 S{int(round(b.spindle_speed or 3000))} {mcode}")
                 ctx.live_spindle_on = True
@@ -127,6 +133,65 @@ class SinumerikPostProcessor(PostProcessor):
                 mcode = "M3" if (b.spindle_dir or "CW") == "CW" else "M4"
                 ctx.lines.append(f"G97 S{int(round(b.spindle_speed or 1000))} {mcode}")
                 ctx.spindle_on = True
+            return
+
+        if m == MotionType.RTCP_ON:
+            if not ctx.rtcp_active:
+                ctx.lines.append("TRAORI")
+                ctx.lines.append("ORIWKS")
+                ctx.lines.append("ORIVECT")
+                ctx.rtcp_active = True
+                ctx.reset_motion_modals()
+            return
+
+        if m == MotionType.RTCP_OFF:
+            if ctx.rtcp_active:
+                ctx.lines.append("TRAFOOF")
+                ctx.rtcp_active = False
+                ctx.reset_motion_modals()
+            return
+
+        if m == MotionType.TILTED_PLANE_ON:
+            ox = b.x if b.x is not None else 0.0
+            oy = b.y if b.y is not None else 0.0
+            oz = b.z if b.z is not None else 0.0
+            ia = b.a if b.a is not None else 0.0
+            jb = b.b if b.b is not None else 0.0
+            kc = b.c if b.c is not None else 0.0
+            ctx.lines.append(
+                f'CYCLE800(1,"TABLE",100000,57,{fmt_num(ox)},{fmt_num(oy)},{fmt_num(oz)},'
+                f'{fmt_num(ia)},{fmt_num(jb)},{fmt_num(kc)},0,0,0,1,100,1)'
+            )
+            ctx.tilted_plane_active = True
+            ctx.reset_motion_modals()
+            return
+
+        if m == MotionType.TILTED_PLANE_OFF:
+            if ctx.tilted_plane_active:
+                ctx.lines.append("CYCLE800()")
+                ctx.tilted_plane_active = False
+                ctx.reset_motion_modals()
+            return
+
+        if m == MotionType.SUBSPINDLE_SYNC:
+            act = b.subspindle_action or ""
+            if act == "sync_on":
+                rpm = int(round(b.spindle_speed or 800))
+                ctx.lines.append('COUPDEF(S2,S1,1,1,"NOC","DV")')
+                ctx.lines.append("COUPON(S2,S1,0)")
+                ctx.lines.append(f"S1={rpm} M1=3")
+            elif act == "clamp":
+                ctx.lines.append("M110")
+            elif act == "unclamp_main":
+                ctx.lines.append("M11")
+            elif act == "sync_off":
+                ctx.lines.append("COUPOF(S2,S1)")
+            ctx.reset_motion_modals()
+            return
+
+        if m == MotionType.CHANNEL_SYNC:
+            code = int(b.sync_code or 1)
+            ctx.lines.append(f"WAITM({code},1,2)")
             return
 
         if m == MotionType.POLAR_ON:
@@ -230,13 +295,13 @@ class SinumerikPostProcessor(PostProcessor):
                     words.append(f"Y{fmt_num(yv)}")
                     ctx.modal_y = yv
         else:
-            x_scale = diam_mult if not is_mill3 else 1.0
+            x_scale = diam_mult if not is_mill else 1.0
             if b.x is not None:
                 xv = round(b.x * x_scale, 3)
                 if ctx.modal_x is None or abs(xv - ctx.modal_x) > 1e-4:
                     words.append(f"X{fmt_num(xv)}")
                     ctx.modal_x = xv
-            if b.y is not None and (is_mill3 or ctx.machine.supports_y_axis):
+            if b.y is not None and (is_mill or ctx.machine.supports_y_axis):
                 yv = round(b.y, 3)
                 if ctx.modal_y is None or abs(yv - ctx.modal_y) > 1e-4:
                     words.append(f"Y{fmt_num(yv)}")
@@ -247,6 +312,28 @@ class SinumerikPostProcessor(PostProcessor):
             if ctx.modal_z is None or abs(zv - ctx.modal_z) > 1e-4:
                 words.append(f"Z{fmt_num(zv)}")
                 ctx.modal_z = zv
+
+        if not ctx.polar_active:
+            if b.a is not None:
+                av = round(b.a, 3)
+                if ctx.modal_a is None or abs(av - ctx.modal_a) > 1e-4:
+                    words.append(f"A{fmt_num(av)}")
+                    ctx.modal_a = av
+            if b.b is not None:
+                bv = round(b.b, 3)
+                if ctx.modal_b is None or abs(bv - ctx.modal_b) > 1e-4:
+                    words.append(f"B{fmt_num(bv)}")
+                    ctx.modal_b = bv
+            if b.c is not None and (not is_mill or ctx.machine.supports_5axis_rtcp or ctx.machine.supports_c_axis):
+                cv = round(b.c, 3)
+                if ctx.modal_c is None or abs(cv - ctx.modal_c) > 1e-4:
+                    words.append(f"C{fmt_num(cv)}")
+                    ctx.modal_c = cv
+            if b.w is not None:
+                wv = round(b.w, 3)
+                if ctx.modal_w is None or abs(wv - ctx.modal_w) > 1e-4:
+                    words.append(f"W{fmt_num(wv)}")
+                    ctx.modal_w = wv
 
         if b.r is not None and m in {MotionType.ARC_CW, MotionType.ARC_CCW}:
             words.append(f"CR={fmt_num(b.r)}")
