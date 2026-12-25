@@ -34,6 +34,7 @@ class PlanProjectRequest(BaseModel):
     engraving_text: str = "OC-2026"
     use_g71: bool = False
     use_g76: bool = False
+    use_tnrc: bool = False
     program_base: int = 2021
 
 
@@ -124,10 +125,22 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
                 engraving_text=req.engraving_text,
                 use_g71=req.use_g71,
                 use_g76=req.use_g76,
+                use_tnrc=req.use_tnrc,
                 program_base=req.program_base,
             ).model_dump()
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/projects/{project_id}")
+    def api_get_project(project_id: str) -> dict[str, Any]:
+        try:
+            return svc.get_project(project_id).model_dump()
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/projects/import")
+    def api_import_project(project: ProjectSpec) -> dict[str, Any]:
+        return svc.register_project(project).model_dump()
 
     @app.put("/api/projects/{project_id}")
     def api_update_project(project_id: str, project: ProjectSpec) -> dict[str, Any]:

@@ -239,6 +239,7 @@ class OpenCAMService:
         engraving_text: str = "OC-2026",
         use_g71: bool = False,
         use_g76: bool = False,
+        use_tnrc: bool = False,
         program_base: int = 2021,
     ) -> PlanOperationsResponse:
         if part_id not in self._parts:
@@ -253,11 +254,17 @@ class OpenCAMService:
             engraving_text=engraving_text,
             use_g71=use_g71,
             use_g76=use_g76,
+            use_tnrc=use_tnrc,
             program_base=program_base,
         )
         proj_id = f"proj_{uuid.uuid4().hex[:10]}"
         self._projects[proj_id] = _ProjectSession(project_id=proj_id, project=proj, part_id=part_id)
         return PlanOperationsResponse(project_id=proj_id, part_id=part_id, project=proj)
+
+    def register_project(self, project: ProjectSpec) -> PlanOperationsResponse:
+        proj_id = f"proj_{uuid.uuid4().hex[:10]}"
+        self._projects[proj_id] = _ProjectSession(project_id=proj_id, project=project)
+        return PlanOperationsResponse(project_id=proj_id, project=project)
 
     def update_project(self, project_id: str, project: ProjectSpec) -> PlanOperationsResponse:
         if project_id not in self._projects:

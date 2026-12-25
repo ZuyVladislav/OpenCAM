@@ -74,7 +74,22 @@ def test_studio_rest_api_and_frontend_end_to_end(tmp_path: Path) -> None:
     assert mcp_h.status_code == 200
     assert "cam_import_step" in mcp_h.json()["tools"]
 
-    # 5. Batch endpoint
+    # 5. Live project edit + .ocam.json export/import roundtrip
+    got_proj = client.get(f"/api/projects/{project_id}").json()
+    assert len(got_proj["setups"]) == 2
+    # Toggle an operation parameter and re-apply via PUT
+    got_proj["setups"][0]["operations"][2]["params"]["use_tnrc"] = True
+    put_res = client.put(f"/api/projects/{project_id}", json=got_proj)
+    assert put_res.status_code == 200
+    gc_tnrc = client.get(f"/api/projects/{project_id}/gcode?setup_id=setup_1&postprocessor=haas").json()
+    assert "G42" in gc_tnrc["setups"][0]["gcode"]
+
+    imp_res = client.post("/api/projects/import", json=got_proj)
+    assert imp_res.status_code == 200
+    imp_pid = imp_res.json()["project_id"]
+    assert client.post(f"/api/projects/{imp_pid}/calculate").status_code == 200
+
+    # 6. Batch endpoint
     batch = client.post("/api/batch", json={"count": 2, "render_snapshots": False})
     assert batch.status_code == 200
     assert batch.json()["succeeded"] == 2

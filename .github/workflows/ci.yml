@@ -44,8 +44,11 @@ jobs:
           cargo clippy --manifest-path crates/opencam-sim/Cargo.toml --all-targets -- -D warnings
           cargo clippy --manifest-path crates/opencam-sim/Cargo.toml --target wasm32-unknown-unknown --features wasm -- -D warnings
 
-      - name: Build WebAssembly 3D Dexel module
-        run: cargo build --manifest-path crates/opencam-sim/Cargo.toml --target wasm32-unknown-unknown --release --features wasm
+      - name: Build WebAssembly 3D Dexel module & desktop launcher
+        run: |
+          cargo build --manifest-path crates/opencam-sim/Cargo.toml --target wasm32-unknown-unknown --release --features wasm
+          cargo clippy --manifest-path desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
+          cargo build --manifest-path desktop/src-tauri/Cargo.toml --release
 
   lint-and-test:
     runs-on: ubuntu-latest

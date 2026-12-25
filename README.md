@@ -56,15 +56,15 @@ Generated directly by OpenCAM's Rust `opencam-sim` 3D Dexel engine and headless 
 ### 2. Multi-Process CAM Engine
 | Domain | Operations & Cycles | Underlying OSS Engine |
 |---|---|---|
-| **Turning** | Facing, OD Roughing (explicit step-down & canned `G71`), OD Finishing (`G01`/`G02`/`G03`), ID Boring, Multi-plunge OD Grooving, Constant-chip-area Threading (`G32` & `G76`), Deep Peck Drilling (`G83`/`CYCLE83`) | OpenCASCADE B-Rep + Shapely + Clean-Room Turning Core |
-| **Mill-Turn (C-Axis)** | Polar interpolation (`G112`/`G113`, `G12.1`/`G13.1`, `TRANSMIT`/`TRAFOOF`) hex/polygon milling from round bar, single-stroke Latin/Cyrillic face engraving | Clipper2 (`pyclipr`) + Built-in Stroke Font |
-| **2.5D & 3D Milling** | Outside/Inside 2.5D Contours, Concentric Pocket Clearing, 3D Surface Raster Finishing (`PathDropCutter`), 3D Z-Level `Waterline` | Clipper2 (`pyclipr`) + **OpenCAMLib (`ocl`)** |
-| **Auto-CAM Planner** | One-click conversion of AFR results into multi-setup `.ocam.json` projects with automatic tool & cutting speed/feed selection | OpenCAM Auto-Process Engine |
+| **Turning** | Facing, OD Roughing (explicit & `G71`), OD Finishing (`G01`/`G02`/`G03`, TNRC `G41`/`G42`/`G40`, `no_plunge` insert guard), ID Boring, Multi-plunge Grooving, Parting Cutoff, Threading (`G32` & `G76`), Deep Peck Drilling (`G83`/`CYCLE83`), Rigid Tapping (`G84`/`CYCLE84`) | OpenCASCADE B-Rep + Shapely + Clean-Room Turning Core |
+| **Mill-Turn (C-Axis)** | Polar interpolation (`G112`/`G113`, `G12.1`/`G13.1`, `TRANSMIT`/`TRAFOOF`) hex/polygon milling from round bar, radial live-tool cross-drilling with C-indexing & spindle brake (`M14/M15`, `M68/M69`, `SPOS`), single-stroke Latin/Cyrillic face engraving | Clipper2 (`pyclipr`) + Built-in Stroke Font |
+| **2.5D & 3D Milling** | Outside/Inside 2.5D Contours, Concentric Pocket Clearing (safe vertical retract), 3D Surface Raster Finishing (`PathDropCutter`), 3D Z-Level `Waterline` | Clipper2 (`pyclipr`) + **OpenCAMLib (`ocl`)** |
+| **Auto-CAM Planner** | Orientation-invariant conversion of B-Rep AFR results into multi-setup `.ocam.json` projects with automatic tool & cutting speed/feed selection | OpenCAM Auto-Process Engine |
 
-### 3. Native Rust 3D Simulation & Collision Detection (`crates/opencam-sim`)
-- **`LatheDexelStock`**: Polar-radial 3D Dexel grid (`n_z × n_theta`) tracking outer geometry (including round/hex bar stock, turned steps, grooves, C-axis milled hex flats) and inner bore geometry (including drill point cones). Exports watertight triangle meshes for Three.js.
-- **`MillDexelStock`**: 3-axis Z-Dexel heightmap simulation for flat and ballnose cutters.
-- **Real-Time Collision Detection**: Detects `RAPID_IN_STOCK` (`G00` crashes inside uncut material) and `CHUCK_COLLISION` (tool penetration past jaw safety limits).
+### 3. Native Rust 3D Simulation, WASM Live Cutting & Collision Detection (`crates/opencam-sim`)
+- **`LatheDexelStock` & `MillDexelStock`**: Polar-radial 3D Dexel (`n_z × n_theta`) and 3-axis Z-Dexel heightmap simulation exporting watertight 3D triangle meshes.
+- **WebAssembly Real-Time Cutting (`frontend/wasm/opencam_sim.wasm`, ~82 KB)**: Compiled directly from Rust (`wasm32-unknown-unknown`) for zero-dependency frame-by-frame progressive 3D material removal inside Three.js at interactive frame rates.
+- **Industrial Collision & Gouge Detection**: `RAPID_IN_STOCK` (`G00` crash), `CHUCK_COLLISION`, `HOLDER_COLLISION` (3D holder vs chuck jaws), and `PART_GOUGE` (Dexel vs target CAD tolerance audit).
 - **Fast Rust G-Code Verifier**: Streaming parser checking syntax, tape delimiters, `M30`, modal polar balance (`G112`/`G113`, `G12.1`/`G13.1`, `TRANSMIT`/`TRAFOOF`), coolant balance (`M08`/`M09`), and axis limits.
 
 ### 4. Clean-Room CNC Postprocessors
@@ -123,12 +123,13 @@ opencam batch --count 25 --out out/batch25
 opencam serve --host 127.0.0.1 --port 8760
 ```
 
-### 2. Interactive 3D Web Studio & Tauri Desktop
+### 2. Interactive 3D Web Studio & Native Desktop Launcher
 
 Start the backend (`opencam serve --port 8760`) and open **`http://127.0.0.1:8760`** in any modern browser:
-- Interactive **Three.js WebGL** viewport with CAD overlay, Rust-computed machined stock mesh, 3-jaw chuck, color-coded toolpaths, animated tool, and live CNC DRO readout.
-- Live postprocessor switching (`HAAS` / `Fanuc` / `Sinumerik`) with instant syntax verification and `.nc`/`.mpf` download.
-- A ready-to-bundle **Tauri 2** desktop configuration is included in [`desktop/src-tauri/tauri.conf.json`](desktop/src-tauri/tauri.conf.json) for packaging OpenCAM Studio as a lightweight native desktop executable.
+- Interactive **Three.js WebGL** viewport with CAD overlay, **live frame-by-frame Rust WebAssembly (`opencam_sim.wasm`) material removal**, 3-jaw chuck, color-coded toolpaths, animated tool, and live CNC DRO readout.
+- **Interactive Operation & Tool Library Editor**: click any operation in the technology tree to toggle/edit parameters (`ap`, allowances, TNRC `G42`, `G71`/`G76`, engraving text, tool assignment) or modify tool dimensions/speeds & recalculate live.
+- **Project Persistence**: one-click **Save `.ocam.json`** and **Open `.ocam.json`**, plus live postprocessor switching (`HAAS` / `Fanuc` / `Sinumerik`) with `.nc`/`.mpf` download.
+- **Native Rust Desktop Launcher (`desktop/src-tauri/`)**: compiles to a lightweight native binary (`cargo build --manifest-path desktop/src-tauri/Cargo.toml --release`) with built-in offline Rust G-code verification (`opencam-desktop --verify part.nc haas`) and Tauri 2 configuration.
 
 ### 3. Model Context Protocol (MCP) Server (`opencam-mcp`)
 
