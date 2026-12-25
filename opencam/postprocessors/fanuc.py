@@ -66,6 +66,9 @@ class FanucPostProcessor(PostProcessor):
                 self._emit_block(ctx, b, is_mill=is_mill, diam_mult=diam_mult, is_first_tool=first_tool)
                 if b.motion == MotionType.TOOL_CHANGE:
                     first_tool = False
+            if ctx.tnrc_active:
+                ctx.lines.append("G40")
+                ctx.tnrc_active = False
             if ctx.polar_active:
                 ctx.lines.append("G13.1")
                 ctx.lines.append("G18")
@@ -129,6 +132,9 @@ class FanucPostProcessor(PostProcessor):
 
         if m == MotionType.TOOL_CHANGE:
             if not is_first_tool:
+                if ctx.tnrc_active:
+                    ctx.lines.append("G40")
+                    ctx.tnrc_active = False
                 if ctx.coolant_on:
                     ctx.lines.append("M09")
                     ctx.coolant_on = False
@@ -270,6 +276,9 @@ class FanucPostProcessor(PostProcessor):
             return
 
         if m == MotionType.POLAR_OFF:
+            if ctx.tnrc_active:
+                ctx.lines.append("G40")
+                ctx.tnrc_active = False
             if ctx.polar_active:
                 ctx.lines.append("G13.1")
                 ctx.lines.append("G18")
@@ -367,10 +376,13 @@ class FanucPostProcessor(PostProcessor):
 
         if b.comp_mode == "left":
             words.append("G41")
+            ctx.tnrc_active = True
         elif b.comp_mode == "right":
             words.append("G42")
+            ctx.tnrc_active = True
         elif b.comp_mode == "off":
             words.append("G40")
+            ctx.tnrc_active = False
 
         x_scale = diam_mult if not is_mill else 1.0
         if b.x is not None:

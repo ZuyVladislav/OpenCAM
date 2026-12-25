@@ -99,6 +99,71 @@ POST_CONFIG_PRESETS: dict[str, PostProcessorConfig] = {
         hsm_smoothing_enabled=True,
         emit_optional_stop_m01=True,
     ),
+    "fanuc_0itf": PostProcessorConfig(
+        arc_format="R",
+        retract_mode="G28",
+        use_line_numbers=False,
+        hsm_smoothing_enabled=False,
+        emit_optional_stop_m01=True,
+    ),
+    "fanuc_31i_5axis": PostProcessorConfig(
+        arc_format="IJ",
+        retract_mode="G53",
+        use_line_numbers=True,
+        line_number_start=10,
+        line_number_step=10,
+        hsm_smoothing_enabled=True,
+        hsm_tolerance_mm=0.008,
+        hsm_mode="finish",
+    ),
+    "haas_ngc_lathe": PostProcessorConfig(
+        arc_format="R",
+        retract_mode="G53",
+        use_line_numbers=False,
+        hsm_smoothing_enabled=False,
+        emit_optional_stop_m01=True,
+    ),
+    "haas_ngc_vf": PostProcessorConfig(
+        arc_format="IJ",
+        retract_mode="G53",
+        use_line_numbers=False,
+        hsm_smoothing_enabled=True,
+        hsm_tolerance_mm=0.01,
+        hsm_mode="finish",
+    ),
+    "sinumerik_840d": PostProcessorConfig(
+        arc_format="R",
+        retract_mode="SUPA",
+        use_line_numbers=False,
+        hsm_smoothing_enabled=True,
+        hsm_tolerance_mm=0.01,
+        hsm_mode="finish",
+    ),
+    "sinumerik_one_5axis": PostProcessorConfig(
+        arc_format="IJ",
+        retract_mode="SUPA",
+        use_line_numbers=False,
+        hsm_smoothing_enabled=True,
+        hsm_tolerance_mm=0.005,
+        hsm_mode="finish",
+    ),
+    "heidenhain_tnc640": PostProcessorConfig(
+        arc_format="IJ",
+        retract_mode="G53",
+        use_line_numbers=True,
+        hsm_smoothing_enabled=True,
+        hsm_tolerance_mm=0.01,
+        hsm_mode="finish",
+    ),
+    "mazak_smoothx_integrex": PostProcessorConfig(
+        arc_format="R",
+        retract_mode="G53",
+        use_line_numbers=False,
+        hsm_smoothing_enabled=True,
+        hsm_tolerance_mm=0.01,
+        hsm_mode="finish",
+        emit_optional_stop_m01=True,
+    ),
 }
 
 
@@ -160,6 +225,7 @@ class PostContext:
     rtcp_active: bool = False
     tilted_plane_active: bool = False
     smoothing_active: bool = False
+    tnrc_active: bool = False
     wcs_emitted: bool = False
     lines: list[str] = field(default_factory=list)
 

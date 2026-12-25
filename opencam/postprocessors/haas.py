@@ -66,7 +66,10 @@ class HaasPostProcessor(PostProcessor):
                 if b.motion == MotionType.TOOL_CHANGE:
                     first_tool = False
 
-            # End of polar / RTCP / tilted-plane / HSM smoothing cleanup if left open
+            # End of TNRC / polar / RTCP / tilted-plane / HSM smoothing cleanup if left open
+            if ctx.tnrc_active:
+                ctx.lines.append("G40")
+                ctx.tnrc_active = False
             if ctx.polar_active:
                 ctx.lines.append("G113")
                 ctx.lines.append("G18")
@@ -131,6 +134,9 @@ class HaasPostProcessor(PostProcessor):
 
         if m == MotionType.TOOL_CHANGE:
             if not is_first_tool:
+                if ctx.tnrc_active:
+                    ctx.lines.append("G40")
+                    ctx.tnrc_active = False
                 if ctx.coolant_on:
                     ctx.lines.append("G00 M09")
                     ctx.coolant_on = False
@@ -369,10 +375,13 @@ class HaasPostProcessor(PostProcessor):
 
         if b.comp_mode == "left":
             words.append("G41")
+            ctx.tnrc_active = True
         elif b.comp_mode == "right":
             words.append("G42")
+            ctx.tnrc_active = True
         elif b.comp_mode == "off":
             words.append("G40")
+            ctx.tnrc_active = False
 
         # HAAS G112 polar mode uses radial (1x) X coordinates; standard lathe turning uses diameter (2x)
         x_scale = 1.0 if (is_mill or ctx.polar_active) else diam_mult

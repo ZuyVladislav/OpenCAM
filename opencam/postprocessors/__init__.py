@@ -10,6 +10,8 @@ from .base import (
 )
 from .fanuc import FanucPostProcessor
 from .haas import HaasPostProcessor
+from .heidenhain import HeidenhainPostProcessor
+from .mazak import MazakPostProcessor
 from .sinumerik import SinumerikPostProcessor
 from .verifier import GCodeIssue, GCodeVerificationReport, verify_gcode
 
@@ -18,6 +20,8 @@ __all__ = [
     "GCodeIssue",
     "GCodeVerificationReport",
     "HaasPostProcessor",
+    "HeidenhainPostProcessor",
+    "MazakPostProcessor",
     "POST_CONFIG_PRESETS",
     "PostContext",
     "PostProcessor",
