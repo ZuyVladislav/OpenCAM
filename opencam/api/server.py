@@ -91,6 +91,10 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
     def api_postprocessors() -> list[dict[str, str]]:
         return svc.list_postprocessors()
 
+    @app.get("/api/postprocessors/presets")
+    def api_postprocessor_presets() -> dict[str, dict[str, Any]]:
+        return svc.list_post_config_presets()
+
     @app.post("/api/parts/upload")
     async def api_upload_part(file: UploadFile = File(...)) -> dict[str, Any]:
         suffix = Path(file.filename or "part.step").suffix.lower()
@@ -275,9 +279,27 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
         project_id: str,
         setup_id: Optional[str] = None,
         postprocessor: Optional[str] = None,
+        preset: Optional[str] = None,
+        arc_format: Optional[str] = None,
+        retract_mode: Optional[str] = None,
+        use_line_numbers: Optional[bool] = None,
+        hsm_smoothing_enabled: Optional[bool] = None,
     ) -> dict[str, Any]:
         try:
-            return svc.postprocess(project_id, setup_id=setup_id, postprocessor=postprocessor).model_dump()
+            overrides = {
+                "arc_format": arc_format,
+                "retract_mode": retract_mode,
+                "use_line_numbers": use_line_numbers,
+                "hsm_smoothing_enabled": hsm_smoothing_enabled,
+            }
+            p_cfg = {k: v for k, v in overrides.items() if v is not None}
+            return svc.postprocess(
+                project_id,
+                setup_id=setup_id,
+                postprocessor=postprocessor,
+                post_config=p_cfg or None,
+                preset=preset,
+            ).model_dump()
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -286,9 +308,27 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
         project_id: str,
         setup_id: str,
         postprocessor: Optional[str] = None,
+        preset: Optional[str] = None,
+        arc_format: Optional[str] = None,
+        retract_mode: Optional[str] = None,
+        use_line_numbers: Optional[bool] = None,
+        hsm_smoothing_enabled: Optional[bool] = None,
     ) -> PlainTextResponse:
         try:
-            res = svc.postprocess(project_id, setup_id=setup_id, postprocessor=postprocessor)
+            overrides = {
+                "arc_format": arc_format,
+                "retract_mode": retract_mode,
+                "use_line_numbers": use_line_numbers,
+                "hsm_smoothing_enabled": hsm_smoothing_enabled,
+            }
+            p_cfg = {k: v for k, v in overrides.items() if v is not None}
+            res = svc.postprocess(
+                project_id,
+                setup_id=setup_id,
+                postprocessor=postprocessor,
+                post_config=p_cfg or None,
+                preset=preset,
+            )
             if not res.setups:
                 raise HTTPException(status_code=404, detail=f"Setup '{setup_id}' not found")
             s = res.setups[0]

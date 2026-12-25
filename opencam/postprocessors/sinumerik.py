@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Optional
+
 from opencam.models.cldata import (
     CoolantMode,
     MotionType,
@@ -11,7 +13,15 @@ from opencam.models.cldata import (
 )
 from opencam.models.machines import MachineKind, MachineProfile
 
-from .base import PostContext, PostProcessor, fmt_num, register_postprocessor, sanitize_comment
+from .base import (
+    PostContext,
+    PostProcessor,
+    PostProcessorConfig,
+    apply_line_numbers,
+    fmt_num,
+    register_postprocessor,
+    sanitize_comment,
+)
 
 
 @register_postprocessor
@@ -29,13 +39,22 @@ class SinumerikPostProcessor(PostProcessor):
     display_name = "Siemens Sinumerik 840D sl (Turn-Mill, 5-Axis & Multi-Channel)"
     file_extension = ".mpf"
 
-    def post_process(self, setup_tp: SetupToolpath, machine: MachineProfile, wcs_code: str = "G54") -> str:
-        ctx = PostContext(machine=machine, wcs_code=wcs_code)
+    def post_process(
+        self,
+        setup_tp: SetupToolpath,
+        machine: MachineProfile,
+        wcs_code: str = "G54",
+        config: Optional[PostProcessorConfig] = None,
+    ) -> str:
+        cfg = config or PostProcessorConfig()
+        ctx = PostContext(machine=machine, wcs_code=wcs_code, config=cfg)
         is_mill = machine.kind in {MachineKind.MILL_3AXIS, MachineKind.MILL_5AXIS}
         diam_mult = 2.0 if machine.diameter_programming else 1.0
 
         ctx.lines.append(f";_N_P{setup_tp.program_number:04d}_MPF")
         ctx.lines.append(f"; {sanitize_comment(setup_tp.setup_name)}")
+        for hdr in cfg.program_header_lines:
+            ctx.lines.append(hdr)
         if is_mill:
             ctx.lines.append(f"G17 G71 G90 G94 {wcs_code}")
         else:
@@ -57,6 +76,9 @@ class SinumerikPostProcessor(PostProcessor):
             if ctx.tilted_plane_active:
                 ctx.lines.append("CYCLE800()")
                 ctx.tilted_plane_active = False
+            if ctx.smoothing_active:
+                ctx.lines.append("CYCLE832()")
+                ctx.smoothing_active = False
 
         if ctx.coolant_on:
             ctx.lines.append("M9")
@@ -69,9 +91,11 @@ class SinumerikPostProcessor(PostProcessor):
             ctx.lines.append("M5")
             ctx.spindle_on = False
 
-        ctx.lines.append("SUPA G0 Z200.")
+        ctx.lines.append("G53 G0 Z0." if cfg.retract_mode == "G53" else "SUPA G0 Z200.")
+        for ftr in cfg.program_footer_lines:
+            ctx.lines.append(ftr)
         ctx.lines.append("M30")
-        return "\n".join(ctx.lines) + "\n"
+        return "\n".join(apply_line_numbers(ctx.lines, cfg)) + "\n"
 
     def _emit_block(
         self,
@@ -192,6 +216,21 @@ class SinumerikPostProcessor(PostProcessor):
         if m == MotionType.CHANNEL_SYNC:
             code = int(b.sync_code or 1)
             ctx.lines.append(f"WAITM({code},1,2)")
+            return
+
+        if m == MotionType.SMOOTHING_ON:
+            if ctx.config.hsm_smoothing_enabled and not ctx.smoothing_active:
+                mode = b.smoothing_mode or ctx.config.hsm_mode
+                m_code = {"rough": 112003, "semi": 112002, "finish": 112001}.get(mode, 112001)
+                tol = b.smoothing_tolerance if b.smoothing_tolerance is not None else ctx.config.hsm_tolerance_mm
+                ctx.lines.append(f"CYCLE832({fmt_num(tol, 4)}, {m_code}, 1)")
+                ctx.smoothing_active = True
+            return
+
+        if m == MotionType.SMOOTHING_OFF:
+            if ctx.smoothing_active:
+                ctx.lines.append("CYCLE832()")
+                ctx.smoothing_active = False
             return
 
         if m == MotionType.POLAR_ON:
@@ -335,8 +374,15 @@ class SinumerikPostProcessor(PostProcessor):
                     words.append(f"W{fmt_num(wv)}")
                     ctx.modal_w = wv
 
-        if b.r is not None and m in {MotionType.ARC_CW, MotionType.ARC_CCW}:
-            words.append(f"CR={fmt_num(b.r)}")
+        if m in {MotionType.ARC_CW, MotionType.ARC_CCW}:
+            if ctx.config.arc_format == "IJ" and (b.i is not None or b.j is not None):
+                words.append(f"I={fmt_num(b.i or 0.0)}")
+                words.append(f"J={fmt_num(b.j or 0.0)}")
+            elif b.r is not None:
+                words.append(f"CR={fmt_num(b.r)}")
+            elif b.i is not None or b.j is not None:
+                words.append(f"I={fmt_num(b.i or 0.0)}")
+                words.append(f"J={fmt_num(b.j or 0.0)}")
 
         if m == MotionType.THREAD_PASS and b.feed is not None:
             words.append(f"K{fmt_num(b.feed)}")

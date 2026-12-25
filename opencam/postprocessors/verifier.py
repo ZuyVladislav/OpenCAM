@@ -30,8 +30,10 @@ class GCodeVerificationReport(BaseModel):
     polar_balanced: bool = True
     rtcp_balanced: bool = True
     tilted_plane_balanced: bool = True
+    hsm_balanced: bool = True
     coolant_balanced: bool = True
     has_program_end: bool = False
+    arcs_count: int = 0
     sync_codes: list[int] = Field(default_factory=list)
     issues: list[GCodeIssue] = Field(default_factory=list)
 
@@ -50,9 +52,11 @@ def verify_gcode(
     polar_depth = 0
     rtcp_active = False
     tilted_active = False
+    hsm_active = False
     coolant_on = False
     has_m30 = False
     tool_changes = 0
+    arcs_count = 0
     xs: list[float] = []
     zs: list[float] = []
 
@@ -83,6 +87,23 @@ def verify_gcode(
         elif "CYCLE800(" in raw:
             tilted_active = True
             cycles.add("CYCLE800")
+        if "CYCLE832()" in raw:
+            hsm_active = False
+        elif "CYCLE832(" in raw:
+            hsm_active = True
+            cycles.add("CYCLE832")
+        if "G05.1" in code:
+            if re.search(r"Q1\b", code):
+                hsm_active = True
+                cycles.add("G05.1")
+            elif re.search(r"Q0\b", code):
+                hsm_active = False
+        if re.search(r"\bG187\b", code):
+            if re.search(r"\b[PE]\d", code):
+                hsm_active = True
+                cycles.add("G187")
+            else:
+                hsm_active = False
         if "CYCLE83" in code:
             cycles.add("CYCLE83")
         if "CYCLE84" in code:
@@ -100,12 +121,14 @@ def verify_gcode(
         if re.search(r'\bT="', code) or re.search(r"\bT\d{2,4}\b", code):
             tool_changes += 1
 
-        # Skip Sinumerik SUPA machine-coord retracts for WCS axis checks
-        is_supa = "SUPA" in code or "G28" in code
+        # Skip machine-coordinate retracts (SUPA, G28, G53) for WCS axis checks
+        is_supa = "SUPA" in code or "G28" in code or "G53" in code
 
         for letter, val_str in _WORD_RE.findall(code):
             val = float(val_str)
             if letter == "G":
+                if abs(val - 2.0) < 1e-3 or abs(val - 3.0) < 1e-3:
+                    arcs_count += 1
                 if abs(val - 112.0) < 1e-3 or abs(val - 12.1) < 1e-3:
                     polar_depth += 1
                     cycles.add(f"G{val:g}")
@@ -165,6 +188,8 @@ def verify_gcode(
         issues.append(GCodeIssue(severity="error", line=len(lines), code="RTCP_UNBALANCED", message="RTCP / TRAORI not cancelled before M30"))
     if tilted_active:
         issues.append(GCodeIssue(severity="error", line=len(lines), code="TILTED_PLANE_UNBALANCED", message="Tilted plane G68.2/CYCLE800 not cancelled before M30"))
+    if hsm_active:
+        issues.append(GCodeIssue(severity="error", line=len(lines), code="HSM_SMOOTHING_UNBALANCED", message="HSM smoothing G05.1/G187/CYCLE832 not cancelled before M30"))
     if coolant_on:
         issues.append(GCodeIssue(severity="warning", line=len(lines), code="COOLANT_LEFT_ON", message="Coolant M08 not closed with M09"))
     if dialect in {"haas", "fanuc"} and (not lines or lines[0] != "%" or lines[-1] != "%"):
@@ -182,8 +207,10 @@ def verify_gcode(
         polar_balanced=(polar_depth == 0),
         rtcp_balanced=not rtcp_active,
         tilted_plane_balanced=not tilted_active,
+        hsm_balanced=not hsm_active,
         coolant_balanced=not coolant_on,
         has_program_end=has_m30,
+        arcs_count=arcs_count,
         sync_codes=sync_codes,
         issues=issues,
     )
