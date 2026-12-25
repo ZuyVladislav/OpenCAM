@@ -1,14 +1,18 @@
 //! OpenCAM Studio Desktop Launcher (Apache-2.0)
 //!
-//! Lightweight native Rust desktop wrapper (no Electron bloat):
-//! - Links directly against `opencam-sim` for sub-millisecond offline G-code verification
-//! - Launches the local OpenCAM FastAPI + Three.js + Rust WASM Studio and opens a frameless native app window.
+//! Standalone native Rust desktop wrapper (zero Electron bloat, zero manual Python/venv required):
+//! - Links directly against `opencam-sim` for sub-millisecond offline G-code verification (`--verify`)
+//! - Auto-discovers bundled standalone `opencam-server` sidecar binary beside the executable
+//! - Supports end-to-end automated `--smoke-test` verifying live HTTP health + CAD part generation
+//! - Launches the local OpenCAM FastAPI + Three.js + Rust WASM Studio in a frameless native app window.
 
 use opencam_sim::verify_gcode_json;
 use std::env;
 use std::fs;
-use std::net::TcpStream;
-use std::process::{Command, Stdio};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
@@ -20,6 +24,149 @@ fn wait_for_port(port: u16, attempts: usize) -> bool {
         thread::sleep(Duration::from_millis(250));
     }
     false
+}
+
+fn find_free_port(preferred: u16) -> u16 {
+    if TcpListener::bind(("127.0.0.1", preferred)).is_ok() {
+        return preferred;
+    }
+    if let Ok(listener) = TcpListener::bind(("127.0.0.1", 0)) {
+        if let Ok(addr) = listener.local_addr() {
+            return addr.port();
+        }
+    }
+    preferred
+}
+
+fn find_bundled_sidecar() -> Option<PathBuf> {
+    let exe = env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    #[cfg(target_os = "windows")]
+    let names = [
+        dir.join("opencam-server").join("opencam-server.exe"),
+        dir.join("sidecar").join("opencam-server.exe"),
+        dir.join("opencam-server.exe"),
+    ];
+    #[cfg(not(target_os = "windows"))]
+    let names = [
+        dir.join("opencam-server").join("opencam-server"),
+        dir.join("sidecar").join("opencam-server"),
+        dir.join("opencam-server"),
+    ];
+    names.into_iter().find(|p| p.exists())
+}
+
+fn spawn_backend(port: u16) -> Result<(Child, String), String> {
+    if let Some(sidecar) = find_bundled_sidecar() {
+        let mut cmd = Command::new(&sidecar);
+        cmd.args(["--host", "127.0.0.1", "--port", &port.to_string()])
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit());
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to spawn bundled sidecar '{}': {e}", sidecar.display()))?;
+        return Ok((child, format!("bundled-sidecar ({})", sidecar.display())));
+    }
+
+    let py = env::var("OPENCAM_PYTHON").unwrap_or_else(|_| "python".to_string());
+    let child = Command::new(&py)
+        .args([
+            "-m",
+            "opencam.cli",
+            "serve",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port.to_string(),
+        ])
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .map_err(|e| format!("Could not spawn OpenCAM backend via '{py}': {e}"))?;
+    Ok((child, format!("python-dev ({py})")))
+}
+
+fn http_request(port: u16, method: &str, path: &str, body: Option<&str>) -> Result<String, String> {
+    let mut stream =
+        TcpStream::connect(("127.0.0.1", port)).map_err(|e| format!("connect failed: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+    let payload = body.unwrap_or("");
+    let req = if body.is_some() {
+        format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        )
+    } else {
+        format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n")
+    };
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("write failed: {e}"))?;
+    let mut resp = String::new();
+    stream
+        .read_to_string(&mut resp)
+        .map_err(|e| format!("read failed: {e}"))?;
+    Ok(resp)
+}
+
+fn run_smoke_test() -> i32 {
+    let port = find_free_port(18760);
+    println!("[SMOKE] Starting OpenCAM backend on 127.0.0.1:{port} ...");
+    let (mut child, mode) = match spawn_backend(port) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("[SMOKE FAIL] {e}");
+            return 1;
+        }
+    };
+    println!("[SMOKE] Backend mode: {mode}");
+
+    let mut exit_code = 0;
+    if !wait_for_port(port, 80) {
+        eprintln!("[SMOKE FAIL] Backend did not listen on port {port} within 20s");
+        exit_code = 1;
+    } else {
+        match http_request(port, "GET", "/api/health", None) {
+            Ok(resp) if resp.contains("\"status\":\"ok\"") => {
+                println!("[SMOKE] GET /api/health -> OK");
+            }
+            Ok(resp) => {
+                eprintln!("[SMOKE FAIL] Unexpected /api/health response: {resp}");
+                exit_code = 1;
+            }
+            Err(e) => {
+                eprintln!("[SMOKE FAIL] /api/health error: {e}");
+                exit_code = 1;
+            }
+        }
+        if exit_code == 0 {
+            match http_request(
+                port,
+                "POST",
+                "/api/parts/generate",
+                Some(r#"{"family":"fitting"}"#),
+            ) {
+                Ok(resp) if resp.contains("\"part_id\"") => {
+                    println!("[SMOKE] POST /api/parts/generate (OpenCASCADE STEP) -> OK");
+                }
+                Ok(resp) => {
+                    eprintln!("[SMOKE FAIL] Unexpected /api/parts/generate response: {resp}");
+                    exit_code = 1;
+                }
+                Err(e) => {
+                    eprintln!("[SMOKE FAIL] /api/parts/generate error: {e}");
+                    exit_code = 1;
+                }
+            }
+        }
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+    if exit_code == 0 {
+        println!("[SMOKE PASS] Standalone OpenCAM Studio verified end-to-end.");
+    }
+    exit_code
 }
 
 fn open_app_window(url: &str) {
@@ -52,7 +199,7 @@ fn open_app_window(url: &str) {
 fn main() {
     let args: Vec<String> = env::args().collect();
 
-    // Fast offline Rust G-code verification CLI mode: `opencam-desktop --verify file.nc [haas|fanuc|sinumerik]`
+    // Offline Rust G-code verification CLI mode: `opencam-desktop --verify file.nc [haas|fanuc|sinumerik]`
     if args.len() >= 3 && args[1] == "--verify" {
         let dialect = args.get(3).map(String::as_str).unwrap_or("haas");
         match fs::read_to_string(&args[2]) {
@@ -67,29 +214,35 @@ fn main() {
         }
     }
 
+    if args.len() >= 2 && args[1] == "--smoke-test" {
+        std::process::exit(run_smoke_test());
+    }
+
     if args.len() >= 2 && (args[1] == "--version" || args[1] == "-V") {
-        println!("OpenCAM Studio Desktop v0.8.0-beta.0 (Apache-2.0)");
+        println!("OpenCAM Studio Desktop v1.0.0 (Apache-2.0)");
         return;
     }
 
-    let port: u16 = env::var("OPENCAM_PORT")
+    let preferred_port: u16 = env::var("OPENCAM_PORT")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(8760);
+    let port = if wait_for_port(preferred_port, 1) {
+        preferred_port
+    } else {
+        find_free_port(preferred_port)
+    };
     let url = format!("http://127.0.0.1:{port}");
 
-    println!("Starting OpenCAM Studio Desktop on {url} ...");
+    println!("Starting OpenCAM Studio Desktop v1.0.0 on {url} ...");
     let mut server_child = if !wait_for_port(port, 1) {
-        let py = env::var("OPENCAM_PYTHON").unwrap_or_else(|_| "python".to_string());
-        match Command::new(&py)
-            .args(["-m", "opencam.cli", "serve", "--host", "127.0.0.1", "--port", &port.to_string()])
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .spawn()
-        {
-            Ok(child) => Some(child),
+        match spawn_backend(port) {
+            Ok((child, mode)) => {
+                println!("Launched backend via {mode}");
+                Some(child)
+            }
             Err(err) => {
-                eprintln!("Could not spawn OpenCAM backend via '{py}': {err}");
+                eprintln!("{err}");
                 None
             }
         }
@@ -97,7 +250,7 @@ fn main() {
         None
     };
 
-    if wait_for_port(port, 40) {
+    if wait_for_port(port, 60) {
         open_app_window(&url);
     } else {
         eprintln!("Backend did not respond on {url}; open manually once running.");

@@ -14,7 +14,7 @@ permissions:
   contents: write
 
 jobs:
-  build-and-release:
+  build-linux:
     runs-on: ubuntu-latest
     timeout-minutes: 25
 
@@ -41,7 +41,7 @@ jobs:
             crates/opencam-sim
             desktop/src-tauri
 
-      - name: Build Python sdist/wheel, Rust PyO3 wheel, WASM & Desktop binary
+      - name: Build Python sdist/wheel, Rust PyO3 wheel, WASM & Linux Desktop binary
         run: |
           python -m pip install --upgrade pip build maturin
           cargo build --manifest-path crates/opencam-sim/Cargo.toml --target wasm32-unknown-unknown --release --features wasm
@@ -51,16 +51,81 @@ jobs:
           cargo build --manifest-path desktop/src-tauri/Cargo.toml --release
           cp desktop/src-tauri/target/release/opencam-desktop dist/opencam-desktop-linux-x86_64
 
-      - name: Upload Release Artifacts
+      - name: Upload Linux Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: opencam-dist
+          name: opencam-dist-linux
           path: dist/*
 
+  build-windows-standalone:
+    runs-on: windows-latest
+    timeout-minutes: 35
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Set up Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            crates/opencam-sim
+            desktop/src-tauri
+
+      - name: Build Standalone Windows Studio (Rust Launcher + PyInstaller Sidecar) & Smoke Test
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip maturin pyinstaller
+          python -m pip install -e ".[full]"
+          maturin build --release --features python --manifest-path crates/opencam-sim/Cargo.toml --out dist-wheels
+          $whl = Get-ChildItem dist-wheels\opencam_sim-*.whl | Select-Object -First 1
+          python -m pip install --force-reinstall --no-deps $whl.FullName
+          cargo build --manifest-path desktop/src-tauri/Cargo.toml --release
+          python desktop/sidecar/build_sidecar.py --out dist/OpenCAM-Studio-win64 --work build/sidecar --desktop-bin desktop/src-tauri/target/release/opencam-desktop.exe
+          dist/OpenCAM-Studio-win64/opencam-desktop.exe --version
+          dist/OpenCAM-Studio-win64/opencam-desktop.exe --smoke-test
+          New-Item -ItemType Directory -Force -Path dist-win-zip | Out-Null
+          Compress-Archive -Path dist/OpenCAM-Studio-win64/* -DestinationPath dist-win-zip/OpenCAM-Studio-win64.zip -Force
+          Copy-Item $whl.FullName dist-win-zip/
+
+      - name: Upload Windows Standalone Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: opencam-dist-windows
+          path: dist-win-zip/*
+
+  publish-release:
+    needs: [build-linux, build-windows-standalone]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Download Linux Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: opencam-dist-linux
+          path: release-assets
+
+      - name: Download Windows Standalone Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: opencam-dist-windows
+          path: release-assets
+
       - name: Create GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/*
+          files: release-assets/*
           prerelease: ${{ contains(github.ref, '-') }}
           generate_release_notes: true
