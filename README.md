@@ -3,13 +3,32 @@
 **Open-Source Turning, Milling, Mill-Turn (C-Axis), 5-Axis RTCP & Multi-Channel CNC CAM Platform**
 
 [![CI](https://github.com/ZuyVladislav/OpenCAM/actions/workflows/ci.yml/badge.svg)](https://github.com/ZuyVladislav/OpenCAM/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/ZuyVladislav/OpenCAM)](https://github.com/ZuyVladislav/OpenCAM/releases)
+[![Release](https://img.shields.io/github/v/release/ZuyVladislav/OpenCAM?include_prereleases)](https://github.com/ZuyVladislav/OpenCAM/releases)
+[![Status](https://img.shields.io/badge/Status-v0.6.0--beta-f59e0b.svg)](#current-limitations--safety-notice)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](pyproject.toml)
 [![Rust](https://img.shields.io/badge/Rust-opencam--sim-DEA584.svg)](crates/opencam-sim/Cargo.toml)
 [![MCP](https://img.shields.io/badge/MCP-stdio%20%26%20HTTP-10b981.svg)](opencam/mcp/server.py)
 
-**OpenCAM** is a modular, production-grade open-source CAM system for **CNC turning, 2.5D/3D milling, C-axis mill-turn, 3+2 / simultaneous 5-axis RTCP machining, and multi-channel 2-turret + sub-spindle lathes**. It combines battle-tested open-source C++ CAD/CAM kernels (**OpenCASCADE**, **OpenCAMLib**, **Clipper2**) with a native **Rust + WebAssembly 3D Dexel simulation & collision engine (`opencam-sim`)**, an interactive **Three.js 3D Studio with OpenCASCADE B-Rep face picking**, a **25-variant parametric batch pipeline**, clean-room **HAAS / Fanuc / Sinumerik** postprocessors, and a built-in **Model Context Protocol (MCP)** server.
+**OpenCAM** is a modular open-source (**Beta**) CAM platform for **CNC turning, 2.5D/3D milling, C-axis mill-turn, plus experimental 3+2 / 5-axis RTCP and multi-channel modules**. It combines open-source C++ CAD/CAM kernels (**OpenCASCADE**, **OpenCAMLib**, **Clipper2**) with a native **Rust + WebAssembly 3D Dexel simulation engine (`opencam-sim`)**, an interactive **Three.js 3D Studio with OpenCASCADE B-Rep face picking**, a **25-variant parametric batch pipeline**, clean-room **HAAS / Fanuc / Sinumerik** postprocessors, and a built-in **Model Context Protocol (MCP)** server.
+
+---
+
+## Current Limitations & Safety Notice
+
+> **Beta Software Warning:** OpenCAM `v0.6.0-beta` is under active development and has **not yet been validated in live metal cutting on shop-floor CNC machines**. Always verify generated G-code in a controller-certified simulator (e.g., SinuTrain, Fanuc NCGuide, CIMCO, Vericut) and perform a dry run / single-block check before machining.
+
+- **Turning & C-Axis Mill-Turn (most mature):** core multi-pass turning, grooving, threading (`G32`/`G76`), peck drilling, tapping, TNRC (`G41`/`G42`), and C-axis polar milling/engraving are geometry-verified against reference programs, but still lack full machine-room fixture modeling (tailstock, steady rest, turret indexing envelope).
+- **5-Axis & Multi-Channel (experimental prototype):** inverse kinematics (`AC_TABLE`/`BC_TABLE`/`B_HEAD_TURNMILL`), `G68.2`/`CYCLE800`, `G43.4`/`G234`/`TRAORI`, and `WAITM`/`M200+N` channel splitting work at the CLData/G-code level, but do **not yet** perform full 3D spindle-head/holder collision avoidance or time-synchronized dual-turret interference simulation.
+- **Dexel Simulation Limits:** the Rust polar-radial & Z-heightmap Dexel engine handles turning and 3-axis milling well, but does **not** represent true 5-axis undercuts (requires volumetric SDF/Octree or tri-dexel kernel) or full articulated 3D machine kinematics.
+- **Missing Shop-Floor CAM Strategies:** adaptive/trochoidal HSM clearing, true 3D rest machining (IPW carry-over across arbitrary setups), NURBS/G05.1/CYCLE832 path smoothing, and controller-specific custom postprocessor scripting are planned for future milestones.
+
+### Roadmap Toward v1.0 (Shop-Floor Grade)
+
+1. **`v0.7.0` — Volumetric Simulation & True 3D Machine Kinematics:** replace 2.5D Z-heightmap with tri-dexel / SDF voxel engine (undercuts + 3D IPW rest machining) and full kinematic 3D machine assemblies (turret, chuck, tailstock, vises, rotary trunnion) with exact BVH collision checks.
+2. **`v0.8.0` — High-Speed Milling (HSM) & Rest Machining:** constant-engagement trochoidal/adaptive clearing, automatic rest roughing from live IPW stock, helical/ramp entry guards, and spline/arc fitting (`G02`/`G03`, `G05.1`/`CYCLE832`).
+3. **`v0.9.0` — Real 5-Axis Collision Avoidance & Multi-Channel Gantt Sync:** 3D tool+holder+head tilting away from obstacles on arbitrary STEP meshes, plus time-based multi-channel Gantt scheduler & dual-turret collision verification.
+4. **`v1.0.0` — Controller & Shop-Floor Validation:** benchmark test suite verified on SinuTrain / NCGuide / HAAS NGC simulators and documented live test cuts on real CNC hardware, plus customizable postprocessor config/scripting SDK.
 
 ---
 
