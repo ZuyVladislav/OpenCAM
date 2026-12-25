@@ -27,6 +27,8 @@ class MotionType(str, Enum):
     TILTED_PLANE_OFF = "tilted_plane_off"
     SUBSPINDLE_SYNC = "subspindle_sync"
     CHANNEL_SYNC = "channel_sync"
+    SMOOTHING_ON = "smoothing_on"
+    SMOOTHING_OFF = "smoothing_off"
     SPINDLE = "spindle"
     COOLANT = "coolant"
     TOOL_CHANGE = "tool_change"
@@ -118,6 +120,8 @@ class ToolpathBlock(BaseModel):
     is_polar_coords: bool = False
     comp_mode: Optional[str] = Field(default=None, description="Cutter/TNRC compensation: 'left' (G41), 'right' (G42), 'off' (G40)")
     brake_clamp: Optional[bool] = Field(default=None, description="Spindle C-axis brake clamp state")
+    smoothing_tolerance: Optional[float] = Field(default=None, description="HSM path smoothing tolerance (mm) for G05.1/G187/CYCLE832")
+    smoothing_mode: Optional[str] = Field(default=None, description="HSM smoothing mode: rough | semi | finish")
     comment: Optional[str] = None
     drill_cycle: Optional[CycleDrillData] = None
     tap_cycle: Optional[CycleTapData] = None
