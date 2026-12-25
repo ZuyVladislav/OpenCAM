@@ -17,6 +17,10 @@ from .five_axis import (
     generate_multichannel_pinch_turn_toolpath,
     generate_subspindle_transfer_toolpath,
 )
+from .hsm import (
+    generate_hsm_adaptive_pocket_toolpath,
+    generate_rest_machining_toolpath,
+)
 from .milling import (
     generate_2d_contour_toolpath,
     generate_2d_pocket_toolpath,
@@ -78,6 +82,10 @@ def calculate_operation(
         return generate_2d_contour_toolpath(op, setup, tool, same_tool_as_prev=same_tool_as_prev)
     if k == OperationKind.MILL_2D_POCKET:
         return generate_2d_pocket_toolpath(op, setup, tool, same_tool_as_prev=same_tool_as_prev)
+    if k == OperationKind.MILL_HSM_ADAPTIVE:
+        return generate_hsm_adaptive_pocket_toolpath(op, setup, tool, same_tool_as_prev=same_tool_as_prev)
+    if k == OperationKind.MILL_REST_MACHINING:
+        return generate_rest_machining_toolpath(op, setup, tool, same_tool_as_prev=same_tool_as_prev)
     if k == OperationKind.MILL_3D_DROPCUTTER:
         return generate_3d_dropcutter_toolpath(op, setup, tool, mesh=mesh, same_tool_as_prev=same_tool_as_prev)
     if k == OperationKind.MILL_3D_WATERLINE:
