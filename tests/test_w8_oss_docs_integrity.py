@@ -113,3 +113,17 @@ def test_docs_content_and_privacy_clean() -> None:
         text = (_REPO_ROOT / rel).read_text(encoding="utf-8")
         assert _ABS_PATH_RE.search(text) is None, f"Absolute local path found in {rel}"
         assert _PRIVATE_MARKER_RE.search(text) is None, f"Unexpected marker found in {rel}"
+
+
+def test_studio_ui_lists_all_five_postprocessors() -> None:
+    index_html = (_REPO_ROOT / "frontend/index.html").read_text(encoding="utf-8")
+    state_js = (_REPO_ROOT / "frontend/js/state.js").read_text(encoding="utf-8")
+    main_js = (_REPO_ROOT / "frontend/js/main.js").read_text(encoding="utf-8")
+
+    for opt in ('value="haas"', 'value="fanuc"', 'value="sinumerik"', 'value="heidenhain"', 'value="mazak"'):
+        assert opt in index_html, f"Missing postprocessor option {opt} in index.html"
+    assert 'value="heidenhain_tnc640_5axis"' in index_html
+    assert 'value="mazak_integrex_i200"' in index_html
+    assert '"heidenhain_tnc640_5axis"' in state_js
+    assert 'postSel.value = "heidenhain"' in main_js
+    assert 'postSel.value = "mazak"' in main_js

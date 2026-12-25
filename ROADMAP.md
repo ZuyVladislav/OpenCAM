@@ -1,6 +1,6 @@
 # OpenCAM Roadmap
 
-OpenCAM evolves through verified engineering milestones with an explicit boundary between **Production 1.0** capabilities (covered by the 20-part Safety Gate and automated tests), **Experimental / Preview** features, and **Future / Help Wanted** roadmap items.
+OpenCAM evolves through verified engineering milestones with an explicit boundary between **Production 1.0** capabilities (covered by the 20-part Safety Gate, 20-part parametric STEP corpus, and automated tests), **Experimental / Preview** features, and **Future / Help Wanted** roadmap items.
 
 See [PRODUCTION_MATRIX.md](PRODUCTION_MATRIX.md) for current release verification details and [ARCHITECTURE.md](ARCHITECTURE.md) for module boundaries.
 
@@ -10,29 +10,39 @@ See [PRODUCTION_MATRIX.md](PRODUCTION_MATRIX.md) for current release verificatio
 
 | Area | Production 1.0 (Verified) | Experimental / Preview (`[EXP]`) | Planned (v1.1 - v2.0 / Help Wanted) |
 |---|---|---|---|
-| **CAD & AFR** | STEP AP203/AP214 (OpenCASCADE OCP), analytical B-Rep turning profile (`Cylinder`/`Cone`/`Torus`/`Plane` + Hex envelope), STL/OBJ/PLY (Trimesh), DXF (ezdxf), B-Rep face & edge picking | `.stcp` read-only container inspector & migrator | STEP AP242 PMI / GD&T annotations, native 3D engraving AFR on curved walls, thread callout extraction from PMI |
-| **Turning & Mill-Turn** | Facing, OD roughing (`G71` / explicit), OD finishing with analytical `G02`/`G03` fillet arcs and balanced TNRC (`G41`/`G42`/`G40`), ID boring, grooving, parting, threading (`G32`/`G76`), peck drilling & rigid tapping, C-axis polar (`G112`/`G12.1`/`TRANSMIT`), radial drilling, face engraving | Multi-channel 2-turret pinch turning & sub-spindle transfer (`WAITM`/`M200+N`, `COUPON`/`G114.1`) | Time-synchronized dual-turret Gantt interference simulation, automatic multi-setup part flip optimization, live B-axis turn-mill toolpaths |
-| **Milling (2.5D / 3D / 5-Axis)** | Clipper2 2.5D contours/pockets, constant-engagement HSM adaptive clearing, geometric rest machining, OpenCAMLib 3D DropCutter/Waterline, XY arc fitting (`R` & `I/J`), 3+2 indexed positioning (`G68.2`/`G53.1`/`CYCLE800`) | Simultaneous 5-axis RTCP (`G43.4`/`G234`/`TRAORI`) & Swarf flank milling | Automatic 3D collision-avoidance tool-axis tilting, geodesic/scallop 3D finishing, adaptive plunge roughing |
-| **Simulation & Verification** | Rust `LatheDexelStock` & `MillDexelStock` (PyO3 + WebAssembly), 3D SDF `VoxelIpwStock`, `TriangleBvh` holder/fixture collision detection, Gouge/In-Tolerance/Rest deviation colormap, static/modal G-code verifier | Live dual-turret & 5-axis kinematics preview | Multi-setup IPW carryover across Setup 1 -> Setup 2, volumetric Voxel turning for internal undercuts, holder/spindle-head swept-volume checks |
-| **Postprocessors** | Clean-room HAAS NGC, Fanuc 0i-TF/0i-MF, Sinumerik 840D sl, `PostProcessorConfig` presets (`R`/`I/J`, `G28`/`G53`/`SUPA`, `N`-numbers, HSM smoothing) | Multi-channel splitting presets (`CH1`/`CH2`) | Heidenhain TNC 640 (Klartext), Mazak Mazatrol ISO / SmoothG, Okuma OSP-P300, postprocessor plugin loader |
-| **Studio UX & Shop Floor** | Modular offline ES + vendored Three.js UI, Kienzle spindle power meter, persistent tool/holder/machine/material libraries, bidirectional G-code <-> 3D sync, single-operation recalculation, printable B&W Setup Sheet (HTML/PDF + JSON), standalone Windows sidecar bundle | macOS/Linux desktop packaging recipes | 5-axis collision inspector UI, tool assembly 3D preview, custom Setup Sheet templates, undo/redo history stack |
+| **CAD & AFR** | STEP AP203/AP214 (OpenCASCADE OCP), analytical B-Rep turning profile (`Cylinder`/`Cone`/`Torus`/`Plane` + Hex envelope), 3D face engraving contour extraction, internal micro-chamfer detection, hex cone deduplication, STL/OBJ/PLY (Trimesh), DXF (ezdxf), B-Rep face & edge picking, 20-part parametric STEP corpus | `.stcp` read-only container inspector & migrator | STEP AP242 PMI / GD&T annotations, 3D engraving AFR projected onto curved cylindrical/conical walls, automatic hex phase alignment |
+| **Turning & Mill-Turn** | Facing, OD roughing (`G71` / explicit), OD finishing with analytical `G02`/`G03` fillet arcs and balanced TNRC (`G41`/`G42`/`G40`), ID boring & internal micro-chamfer passes, grooving, parting, threading (`G32`/`G76`), peck drilling & rigid tapping, C-axis polar (`G112`/`G12.1`/`TRANSMIT`), radial drilling, B-Rep & stroke face engraving | Multi-channel 2-turret pinch turning & sub-spindle transfer (`WAITM`/`M200+N`, `COUPON`/`G114.1`) | Time-synchronized dual-turret Gantt interference simulation, automatic multi-setup part flip optimization, live B-axis turn-mill toolpaths |
+| **Milling (2.5D / 3D / 5-Axis)** | Clipper2 2.5D contours/pockets, constant-engagement HSM adaptive clearing, geometric rest machining, OpenCAMLib 3D DropCutter/Waterline, XY arc fitting (`R` & `I/J`), 3+2 indexed positioning (`G68.2`/`G53.1`/`CYCLE800`, `PLANE SPATIAL`) | Simultaneous 5-axis RTCP (`G43.4`/`G234`/`TRAORI`/`FUNCTION TCPM`) & Swarf flank milling | Automatic 3D collision-avoidance tool-axis tilting, geodesic/scallop 3D finishing, adaptive plunge roughing |
+| **Simulation & Verification** | Rust `LatheDexelStock` & `MillDexelStock` (PyO3 + WebAssembly), Setup 1 -> Setup 2 IPW carry-over, volumetric 3D SDF `VoxelIpwStock` (turning, boring, drilling, polar C-axis, hex bar), `TriangleBvh` holder/fixture collision detection, Gouge/In-Tolerance/Rest deviation colormap, static/modal verifier for all 5 dialects | Live dual-turret & 5-axis kinematics preview | Full 3-jaw chuck / tool-holder `HolderSpec` / spindle-head swept-volume collision UI, dynamic turret-to-turret interference |
+| **Postprocessors** | Clean-room **HAAS NGC** (`.nc`), **Fanuc 0i-TF/0i-MF/31i** (`.nc`), **Sinumerik 840D sl / ONE** (`.mpf`), **Heidenhain TNC 640** (`.h`), **Mazak SmoothX / Integrex** (`.eia`), 13 named `PostProcessorConfig` presets, modal arc & TNRC hardening | Multi-channel splitting presets (`CH1`/`CH2`) | Okuma OSP-P300, YAML/JSON declarative postprocessor loader, controller-certified simulator CI parity checks |
+| **Studio UX & Shop Floor** | Modular offline ES + vendored Three.js UI (all 5 postprocessors + Mazak/Heidenhain machine selectors), Kienzle spindle power meter, persistent tool/holder/machine/material libraries, bidirectional G-code <-> 3D sync, single-operation recalculation, printable B&W Setup Sheet (HTML/PDF + JSON), standalone Windows sidecar bundle | macOS/Linux desktop packaging recipes | 5-axis collision inspector UI, tool assembly 3D preview, custom/localized Setup Sheet templates, undo/redo history stack |
 
 ---
 
-## Release Milestones
+## Completed Milestones (Merged into `main`)
 
-### v1.1 — Turning Precision & Multi-Setup Continuity
-- [x] Analytical B-Rep turning profile extraction & real `G02`/`G03` fillet arcs across HAAS/Fanuc/Sinumerik (`#29`).
-- [x] Single-operation CLData recalculation with cached sibling reuse & printable B&W Setup Sheet HTML/PDF (`#28`).
-- [ ] Multi-setup IPW carryover (pass residual stock from Setup 1 directly into Setup 2).
-- [ ] Volumetric Voxel turning mode for complex internal grooves and undercut verification.
-- [ ] Expanded 20-part+ industrial benchmark corpus with automated regression baselines.
+- [x] **W1 (`#29`)** — Analytical B-Rep turning profile extraction (`Cylinder`/`Cone`/`Torus`/`Plane` + Hex envelope) and real `G02`/`G03` fillet arcs across HAAS, Fanuc, and Sinumerik.
+- [x] **W2–W3 (`#32`)** — Multi-setup IPW carry-over (`Setup 1 -> Setup 2` flip in Rust Dexel + WASM + Voxel SDF) and full `VoxelIpwStock` turning, boring, drilling, polar C-axis, and hex-bar support.
+- [x] **W4 (`#31`)** — 3D STEP engraving contour extraction (`DetectedEngraving`), coaxial hex cone deduplication, and internal micro-chamfer detection/machining (`DetectedChamfer`).
+- [x] **W5 (`#34`)** — 10 new parametric OpenCASCADE STEP part families and automated 20-part STEP corpus benchmark (`opencam/benchmarks/step_corpus.py`).
+- [x] **W6 (`#33`)** — Clean-room **Heidenhain TNC 640** (`.h`) and **Mazak SmoothX / Integrex** (`.eia`) postprocessors, 8 new named presets, automatic TNRC `G40` cancel hardening, and upgraded G-code verifier.
+- [x] **W7 (`#28`)** — Single-operation CLData recalculation with cached sibling reuse and offline printable B&W Setup Sheet (HTML/PDF + JSON).
+- [x] **W8 (`#30`)** — Open-source community documentation (`ROADMAP.md`, `ARCHITECTURE.md`, `CONTRIBUTING.md`) and GitHub issue/PR templates.
+
+---
+
+## Next / v1.1 - v2.0 Milestones
+
+### v1.1 — Collision Precision & Shop-Floor Polish
+- [ ] Full 3D 3-jaw chuck, per-tool `HolderSpec`, and spindle-head collision checks plus automatic hex `phase_angle_deg` alignment.
+- [ ] 5-axis collision & rotary-limit inspector UI in Studio playback slider.
+- [ ] Configurable postprocessor YAML/JSON machine definitions without modifying Python source.
+- [ ] Tool & holder library import drivers (CSV / JSON / ISO 13399).
 
 ### v1.2 — Postprocessor Ecosystem & Milling Depth
-- [ ] Clean-room **Heidenhain TNC 640** (Klartext) postprocessor & verifier rules.
-- [ ] Clean-room **Mazak SmoothG / ISO** postprocessor & canned-cycle mappings.
+- [ ] Clean-room **Okuma OSP-P300** postprocessor & verifier rules.
 - [ ] 3D engraving AFR projecting single-stroke text onto cylindrical and conical faces.
-- [ ] Configurable postprocessor YAML/JSON machine definitions without modifying Python source.
+- [ ] Geodesic / constant-scallop 3D surface finishing strategies.
 
 ### v2.0 — Full 5-Axis & Multi-Channel Maturity
 - [ ] Automatic 5-axis collision-free tool-axis tilt optimization around arbitrary STEP fixtures.
@@ -46,7 +56,7 @@ See [PRODUCTION_MATRIX.md](PRODUCTION_MATRIX.md) for current release verificatio
 
 Pick a self-contained task below and open an issue or PR referencing the scope. See [CONTRIBUTING.md](CONTRIBUTING.md) for setup and verification commands.
 
-### 1. New Clean-Room Postprocessor (e.g. Heidenhain TNC 640, Mazak ISO, Okuma OSP)
+### 1. New Clean-Room Postprocessor (e.g. Okuma OSP-P300, Brother Speedio, Syntec)
 - **Files:** `opencam/postprocessors/<dialect>.py`, `opencam/postprocessors/__init__.py`, `opencam/postprocessors/verifier.py`, `tests/test_<dialect>_post.py`
 - **Interface:** Subclass `PostProcessor` in `opencam/postprocessors/base.py`, decorate with `@register_postprocessor`, honor `PostProcessorConfig` (`arc_format`, `retract_mode`, `use_line_numbers`, `hsm_smoothing_enabled`), and add modal verification rules in `verify_gcode()`.
 - **Acceptance criteria:** Clean-room implementation from public controller manuals only, balanced modal states (arcs, coolant, TNRC, canned cycles), safe retracts, `pytest` coverage across turning/milling/drilling demos.

@@ -170,6 +170,10 @@ document.getElementById("machineSelect").addEventListener("change", (e) => {
   const postSel = document.getElementById("postSelect");
   if (mk === "dmu50_5axis" || mk === "sinumerik_840d_turnmill" || mk === "dual_turret_subspindle") {
     postSel.value = "sinumerik";
+  } else if (mk === "heidenhain_tnc640_5axis") {
+    postSel.value = "heidenhain";
+  } else if (mk === "mazak_integrex_i200") {
+    postSel.value = "mazak";
   } else if (mk === "fanuc_0itf_turnmill") {
     postSel.value = "fanuc";
   } else {

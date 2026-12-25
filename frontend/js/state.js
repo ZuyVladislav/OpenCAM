@@ -27,6 +27,7 @@ export const state = {
 export const EXPERIMENTAL_MACHINES = new Set([
   "dmu50_5axis",
   "haas_umc750_5axis",
+  "heidenhain_tnc640_5axis",
   "dual_turret_subspindle",
 ]);
 

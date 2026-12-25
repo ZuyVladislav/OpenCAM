@@ -10,7 +10,7 @@
 [![Rust](https://img.shields.io/badge/Rust-opencam--sim-DEA584.svg)](crates/opencam-sim/Cargo.toml)
 [![MCP](https://img.shields.io/badge/MCP-stdio%20%26%20HTTP-10b981.svg)](opencam/mcp/server.py)
 
-**OpenCAM v1.0.0** is a modular open-source CNC CAM platform combining **OpenCASCADE**, **OpenCAMLib**, **Clipper2**, a native **Rust + WebAssembly 3D Dexel / Volumetric SDF IPW / BVH collision engine (`opencam-sim`)**, a **modular Three.js 3D Studio**, a **GOST/ISO material & Kienzle spindle-power database**, clean-room **HAAS / Fanuc / Sinumerik** postprocessors, a **20-part Safety Gate**, and a **standalone Windows desktop bundle** (zero manual Python setup).
+**OpenCAM v1.0.0** is a modular open-source CNC CAM platform combining **OpenCASCADE**, **OpenCAMLib**, **Clipper2**, a native **Rust + WebAssembly 3D Dexel / Volumetric SDF IPW / BVH collision engine (`opencam-sim`)**, a **modular offline Three.js 3D Studio**, a **GOST/ISO material & Kienzle spindle-power database**, 5 clean-room postprocessors (**HAAS / Fanuc / Sinumerik / Heidenhain TNC 640 / Mazak SmoothX**), a **20-part Safety Gate & 20-part STEP corpus**, and a **standalone Windows desktop bundle** (zero manual Python setup).
 
 ---
 
@@ -19,10 +19,10 @@
 See [PRODUCTION_MATRIX.md](PRODUCTION_MATRIX.md) for the complete verification matrix.
 
 - **Production 1.0 (Verified by 20-Part Industrial Safety Gate, 0 Collisions):**
-  - **Turning:** facing, roughing (`G71`/explicit), finishing (analytical B-Rep profiles with real `G02`/`G03` fillet arcs, balanced TNRC `G41`/`G42`/`G40`, `no_plunge`), ID boring, grooving, parting, threading (`G32`/`G76`), peck drilling & rigid tapping (`G81`–`G84` / `CYCLE83`–`CYCLE84`).
-  - **C-Axis Mill-Turn:** polar interpolation (`G112`/`G12.1`/`TRANSMIT`), radial C-index cross-drilling, Latin/Cyrillic face engraving.
-  - **2.5D/3D Milling + HSM:** Clipper2 contours/pockets, constant-engagement HSM adaptive clearing (`MILL_HSM_ADAPTIVE`) with helical ramp entry, geometric Rest Machining (`MILL_REST_MACHINING`), OpenCAMLib 3D DropCutter/Waterline, XY `G02`/`G03` arc fitting (`R` & `I/J`), controller smoothing (`G187` / `G05.1` / `CYCLE832`), safe retracts (`G53`/`G28`/`SUPA`), and `PostProcessorConfig` SDK.
-  - **3+2 Indexed Positioning & Volumetric Verification:** `G68.2`/`G53.1`/`CYCLE800`, Rust 3D SDF/Voxel IPW (undercuts + Surface Nets), Rust `TriangleBvh` holder/fixture collision detection, Gouge/In-Tolerance/Rest deviation colormap.
+  - **Turning:** facing, roughing (`G71`/explicit), finishing (analytical B-Rep profiles with real `G02`/`G03` fillet arcs, balanced TNRC `G41`/`G42`/`G40`, `no_plunge`), ID boring & internal micro-chamfer passes, grooving, parting, threading (`G32`/`G76`), peck drilling & rigid tapping (`G81`–`G84` / `CYCLE83`–`CYCLE84`).
+  - **C-Axis Mill-Turn:** polar interpolation (`G112`/`G12.1`/`TRANSMIT`), radial C-index cross-drilling, B-Rep 3D STEP & stroke face engraving.
+  - **2.5D/3D Milling + HSM:** Clipper2 contours/pockets, constant-engagement HSM adaptive clearing (`MILL_HSM_ADAPTIVE`) with helical ramp entry, geometric Rest Machining (`MILL_REST_MACHINING`), OpenCAMLib 3D DropCutter/Waterline, XY `G02`/`G03` arc fitting (`R` & `I/J`), controller smoothing (`G187` / `G05.1` / `G05 P2` / `CYCLE832` / `M120`/`CYCL DEF 32`), safe retracts (`G53`/`G28`/`SUPA`/`M91`), and 5 clean-room postprocessors (**HAAS**, **Fanuc**, **Sinumerik 840D sl**, **Heidenhain TNC 640**, **Mazak SmoothX/Integrex**) with 13 `PostProcessorConfig` presets.
+  - **3+2 Indexed Positioning & Volumetric Verification:** `G68.2`/`G53.1`/`CYCLE800`/`PLANE SPATIAL`, Setup 1 -> Setup 2 IPW carry-over (Dexel + WASM + Voxel SDF), Rust 3D SDF `VoxelIpwStock` (turning, boring, drilling, polar, hex bar & undercuts), Rust `TriangleBvh` holder/fixture collision detection, Gouge/In-Tolerance/Rest deviation colormap, and 20-part parametric STEP corpus benchmark.
   - **Technology Database & Modular Studio:** 10 GOST/ISO materials (`Steel 45`, `40X`, `12X18H10T`, `D16T`, `LS59-1`, `VT6`, etc.), Kienzle cutting force & spindle power overload control, persistent user tool/holder/machine libraries, B-Rep face & edge picking, Setup/WCS (`G54`–`G59`), single-operation recalculation with sibling CLData caching, printable B&W Setup Sheet (HTML/PDF & JSON), bidirectional `G-code line <-> 3D tool + WASM stock` sync player, and standalone Windows sidecar release (`OpenCAM-Studio-win64.zip`).
 - **Experimental / Preview (`[EXP]` in UI):**
   - **Simultaneous 5-Axis RTCP / Swarf:** kinematic IK + `TRAORI`/`G43.4`/`G234` + volumetric IPW work, but automatic 3D obstacle-avoidance tilting on arbitrary STEP assemblies is not yet complete.
@@ -39,7 +39,7 @@ flowchart TD
     CAD["CAD / Mesh / 2D Input<br/>STEP (OpenCASCADE OCP) · STL/OBJ (Trimesh) · DXF (ezdxf) · .stcp Inspector"] --> AFR
     AFR["Automatic Feature Recognition (AFR)<br/>Cylinders · Cones · Grooves · ISO Threads · Hex Flats · Holes"] --> CAM
     CAM["CAM Toolpath Engine (CLData IR)<br/>Turning · Threading · Drilling · C-Axis Polar · Clipper2 2.5D · OpenCAMLib 3D"] --> SIM
-    CAM --> POST["Clean-Room Postprocessors<br/>HAAS SL-30/VF · Fanuc 0i-TF/MF · Sinumerik 840D sl"]
+    CAM --> POST["Clean-Room Postprocessors<br/>HAAS · Fanuc · Sinumerik · Heidenhain TNC 640 · Mazak SmoothX"]
     SIM["Rust Native Engine (crates/opencam-sim, PyO3)<br/>Polar-Radial & Z-Dexel 3D Material Removal · Collision Detector · Fast G-Code Verifier"] --> SVC
     POST --> SVC
     SVC["Unified OpenCAMService Layer<br/>Stable JSON Contracts (.ocam.json)"] --> CLI["CLI & 25-Variant Batch Pipeline<br/>opencam demo | process | batch"]
