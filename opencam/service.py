@@ -8,6 +8,7 @@ Shared without duplication by:
 
 from __future__ import annotations
 
+import math
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -34,6 +35,9 @@ from opencam.geometry import (
     load_part,
 )
 from opencam.models import (
+    MachineKind,
+    OperationKind,
+    OperationSpec,
     ProjectSpec,
     SetupToolpath,
     get_machine_profile,
@@ -221,13 +225,223 @@ class OpenCAMService:
 
     def get_part_mesh_payload(self, part_id: str) -> dict[str, Any]:
         sess = self._parts[part_id]
-        mesh = sess.loaded.mesh
+        loaded = sess.loaded
+        if loaded.render_vertices and loaded.render_indices and loaded.triangle_face_ids:
+            verts = loaded.render_vertices
+            idxs = loaded.render_indices
+            tri_fids = loaded.triangle_face_ids
+            faces = [f.model_dump() for f in loaded.face_catalog]
+        else:
+            verts = loaded.mesh.vertices.astype(float).ravel().tolist()
+            idxs = loaded.mesh.faces.astype(int).ravel().tolist()
+            tri_fids = []
+            faces = []
         return {
             "part_id": part_id,
-            "vertices": mesh.vertices.astype(float).ravel().tolist(),
-            "indices": mesh.faces.astype(int).ravel().tolist(),
-            "bbox_min": list(sess.loaded.bbox_min),
-            "bbox_max": list(sess.loaded.bbox_max),
+            "vertices": verts,
+            "indices": idxs,
+            "triangle_face_ids": tri_fids,
+            "faces": faces,
+            "bbox_min": list(loaded.bbox_min),
+            "bbox_max": list(loaded.bbox_max),
+        }
+
+    def add_operation_from_face(
+        self,
+        project_id: str,
+        setup_id: str,
+        face_id: int,
+        action: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Create a CAD-associative CAM operation directly from a picked OpenCASCADE B-Rep face."""
+        if project_id not in self._projects:
+            raise KeyError(f"Unknown project_id '{project_id}'")
+        sess = self._projects[project_id]
+        if not sess.part_id or sess.part_id not in self._parts:
+            raise ValueError("Project has no attached B-Rep CAD part for face picking.")
+        ps = self._parts[sess.part_id]
+        face = next((f for f in ps.loaded.face_catalog if f.face_id == face_id), None)
+        if face is None:
+            raise KeyError(f"B-Rep face_id {face_id} not found in part '{sess.part_id}'")
+
+        setup = next((s for s in sess.project.setups if s.id == setup_id), None)
+        if setup is None:
+            raise KeyError(f"Setup '{setup_id}' not found in project '{project_id}'")
+
+        machine = get_machine_profile(sess.project.machine_key)
+        is_mill = machine.kind in {MachineKind.MILL_3AXIS, MachineKind.MILL_5AXIS}
+        kind_str = (action or (face.suggested_ops[0] if face.suggested_ops else "lathe_od_finish")).lower().strip()
+        kind = OperationKind(kind_str)
+
+        # Map face global Z range into setup-local Z
+        min_z, max_z = ps.loaded.bbox_min[2], ps.loaded.bbox_max[2]
+        if is_mill:
+            z_hi, z_lo = round(face.z_max, 3), round(face.z_min, 3)
+        else:
+            origin_is_max = abs(setup.wcs.origin_z - max_z) <= abs(setup.wcs.origin_z - min_z)
+            za = round(face.z_max - max_z, 3) if origin_is_max else round(min_z - face.z_max, 3)
+            zb = round(face.z_min - max_z, 3) if origin_is_max else round(min_z - face.z_min, 3)
+            z_hi, z_lo = max(za, zb), min(za, zb)
+
+        def _pick_tool(preferred_cats: tuple[str, ...]) -> str:
+            for t in sess.project.tools:
+                if t.category.value in preferred_cats:
+                    return t.id
+            return sess.project.tools[0].id
+
+        rad = float(face.radius if face.radius is not None else max(6.0, ps.analysis.max_outer_diameter / 2.0))
+        diam = round(rad * 2.0, 3)
+        op_num = len(setup.operations) + 1
+        op_id = f"{setup.id}_face{face_id}_{op_num:02d}"
+        params: dict[str, Any] = {}
+
+        if kind == OperationKind.LATHE_OD_FINISH:
+            tool_id = _pick_tool(("turning_od_finish", "turning_od_rough"))
+            params = {
+                "profile": [[rad, z_hi], [rad, z_lo]],
+                "z_min_limit": round(z_lo - 0.5, 3),
+                "no_plunge": True,
+            }
+            op_name = f"{op_num:02d} Face#{face_id} OD Finish D{diam:g}"
+        elif kind == OperationKind.LATHE_OD_GROOVE:
+            tool_id = _pick_tool(("grooving", "turning_od_finish"))
+            params = {
+                "stock_radius": setup.stock.diameter / 2.0,
+                "bottom_radius": rad,
+                "z_start": z_hi,
+                "z_end": z_lo,
+                "width": max(2.0, round(abs(z_hi - z_lo), 3)),
+            }
+            op_name = f"{op_num:02d} Face#{face_id} OD Groove D{diam:g}"
+        elif kind == OperationKind.LATHE_OD_THREAD:
+            tool_id = _pick_tool(("threading", "turning_od_finish"))
+            pitch = 1.5 if diam >= 16.0 else 1.0
+            params = {
+                "major_diameter": diam,
+                "pitch": pitch,
+                "z_start": round(z_hi + 2.0, 3),
+                "z_end": z_lo,
+            }
+            op_name = f"{op_num:02d} Face#{face_id} Thread M{diam:g}x{pitch:g}"
+        elif kind == OperationKind.LATHE_ID_BORE:
+            tool_id = _pick_tool(("turning_id_bore", "drill"))
+            params = {
+                "start_radius": max(2.0, round(rad - 2.0, 3)),
+                "target_radius": rad,
+                "z_start": round(min(1.0, z_hi + 1.0), 3),
+                "z_end": z_lo,
+            }
+            op_name = f"{op_num:02d} Face#{face_id} ID Bore D{diam:g}"
+        elif kind == OperationKind.LATHE_DRILL:
+            tool_id = _pick_tool(("drill",))
+            params = {
+                "diameter": diam,
+                "z_start": 2.0,
+                "z_bottom": z_lo,
+            }
+            op_name = f"{op_num:02d} Face#{face_id} Drill D{diam:g}"
+        elif kind == OperationKind.LATHE_TAP:
+            tool_id = _pick_tool(("drill", "turning_id_bore"))
+            params = {
+                "diameter": diam,
+                "pitch": 1.25 if diam <= 12.0 else 1.5,
+                "z_start": 2.0,
+                "z_bottom": z_lo,
+            }
+            op_name = f"{op_num:02d} Face#{face_id} Tap M{diam:g}"
+        elif kind == OperationKind.LATHE_FACE:
+            tool_id = _pick_tool(("turning_od_rough", "turning_od_finish"))
+            params = {
+                "stock_radius": setup.stock.diameter / 2.0,
+                "z_start": round(z_hi + 1.0, 3),
+                "z_target": z_hi,
+                "step_z": 1.0,
+            }
+            op_name = f"{op_num:02d} Face#{face_id} Facing Z{z_hi:g}"
+        elif kind == OperationKind.LATHE_PARTING:
+            tool_id = _pick_tool(("grooving", "turning_od_finish"))
+            params = {
+                "stock_radius": setup.stock.diameter / 2.0,
+                "z_cut": z_lo,
+            }
+            op_name = f"{op_num:02d} Face#{face_id} Parting Z{z_lo:g}"
+        elif kind == OperationKind.MILL_3PLUS2_INDEXED:
+            tool_id = _pick_tool(("endmill", "ballmill"))
+            params = {
+                "plane_normal": list(face.normal),
+                "plane_origin": list(face.center),
+                "contour": [(-8.0, -8.0), (8.0, -8.0), (8.0, 8.0), (-8.0, 8.0)],
+                "z_top": 0.0,
+                "z_bottom": -2.5,
+                "z_step": 1.25,
+            }
+            op_name = f"{op_num:02d} Face#{face_id} 3+2 Indexed Plane"
+        elif kind in {OperationKind.MILL_5AXIS_SURFACE, OperationKind.MILL_5AXIS_SWARF}:
+            tool_id = _pick_tool(("ballmill", "endmill"))
+            params = {
+                "z_base": z_lo,
+                "z_bottom": z_lo,
+                "z_top": max(z_hi, z_lo + 8.0),
+                "dome_radius": max(10.0, rad),
+                "bottom_radius": max(10.0, rad),
+                "top_radius": max(8.0, rad * 0.8),
+            }
+            op_name = f"{op_num:02d} Face#{face_id} 5-Axis {kind.value}"
+        elif kind in {OperationKind.MILL_2D_POCKET, OperationKind.MILL_2D_CONTOUR}:
+            tool_id = _pick_tool(("endmill", "ballmill"))
+            half = max(8.0, min(20.0, math.sqrt(max(face.area, 16.0)) * 0.35))
+            pts = [(-half, -half), (half, -half), (half, half), (-half, half)]
+            params = {
+                "boundary" if kind == OperationKind.MILL_2D_POCKET else "contour": pts,
+                "z_top": round(z_hi + 2.0, 3),
+                "z_bottom": z_hi,
+                "z_step": 2.0,
+                "z_safe": round(z_hi + 12.0, 3),
+            }
+            op_name = f"{op_num:02d} Face#{face_id} 2.5D Mill Z{z_hi:g}"
+        elif kind == OperationKind.MILLTURN_HEX_C_AXIS:
+            tool_id = _pick_tool(("endmill",))
+            af = round(max(14.0, abs(face.center[0]) * 2.0 or abs(face.center[1]) * 2.0 or 24.0), 2)
+            params = {
+                "across_flats": af,
+                "z_start": z_hi,
+                "z_end": z_lo,
+                "use_polar": machine.supports_polar_interpolation,
+            }
+            op_name = f"{op_num:02d} Face#{face_id} C-Axis Flat S{af:g}"
+        elif kind == OperationKind.MILLTURN_ENGRAVE_C_AXIS:
+            tool_id = _pick_tool(("engraver", "endmill"))
+            params = {
+                "text": "OC-1.0",
+                "z_surface": z_hi,
+                "depth": 0.25,
+                "use_polar": machine.supports_polar_interpolation,
+            }
+            op_name = f"{op_num:02d} Face#{face_id} C-Axis Engrave"
+        else:
+            tool_id = _pick_tool(("ballmill", "endmill"))
+            params = {"stepover": 4.0, "sampling": 1.0, "z_safe": round(z_hi + 12.0, 3)}
+            op_name = f"{op_num:02d} Face#{face_id} {kind.value}"
+
+        new_op = OperationSpec(
+            id=op_id,
+            name=op_name,
+            kind=kind,
+            tool_id=tool_id,
+            params=params,
+        )
+        setup.operations.append(new_op)
+        sess.toolpaths.clear()
+        sess.simulations.clear()
+        sess.gcodes.clear()
+        tp_resp = self.generate_toolpath(project_id, setup_id=setup_id)
+        return {
+            "project_id": project_id,
+            "setup_id": setup_id,
+            "face": face.model_dump(),
+            "added_operation": new_op.model_dump(),
+            "project": sess.project.model_dump(),
+            "toolpath": tp_resp.model_dump(),
         }
 
     def plan_operations(

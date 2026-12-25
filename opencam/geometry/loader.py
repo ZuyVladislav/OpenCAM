@@ -10,12 +10,24 @@ from typing import Any, Optional
 import ezdxf
 import numpy as np
 import trimesh
+from pydantic import BaseModel, Field
 
 try:
     from OCP.Bnd import Bnd_Box
     from OCP.BRep import BRep_Tool
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
     from OCP.BRepBndLib import BRepBndLib
+    from OCP.BRepGProp import BRepGProp
     from OCP.BRepMesh import BRepMesh_IncrementalMesh
+    from OCP.GeomAbs import (
+        GeomAbs_BSplineSurface,
+        GeomAbs_Cone,
+        GeomAbs_Cylinder,
+        GeomAbs_Plane,
+        GeomAbs_Sphere,
+        GeomAbs_Torus,
+    )
+    from OCP.GProp import GProp_GProps
     from OCP.IFSelect import IFSelect_RetDone
     from OCP.STEPControl import STEPControl_Reader
     from OCP.TopAbs import TopAbs_FACE, TopAbs_REVERSED
@@ -28,9 +40,26 @@ except Exception:  # pragma: no cover - optional dependency fallback
     HAS_OCP = False
 
 
+class BRepFaceInfo(BaseModel):
+    """Analytical OpenCASCADE B-Rep face metadata mapped 1-to-1 to viewport triangles."""
+
+    face_id: int
+    surface_type: str  # cylinder | plane | cone | torus | sphere | bspline | other
+    diameter: Optional[float] = None
+    radius: Optional[float] = None
+    z_min: float = 0.0
+    z_max: float = 0.0
+    center: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    normal: tuple[float, float, float] = (0.0, 0.0, 1.0)
+    is_internal: bool = False
+    area: float = 0.0
+    triangle_count: int = 0
+    suggested_ops: list[str] = Field(default_factory=list)
+
+
 @dataclass
 class LoadedPart:
-    """Loaded 3D CAD part with optional B-Rep shape and triangulated mesh."""
+    """Loaded 3D CAD part with optional B-Rep shape, triangulated mesh, and per-face picking map."""
 
     path: Path
     format: str
@@ -40,6 +69,10 @@ class LoadedPart:
     bbox_max: tuple[float, float, float] = (0.0, 0.0, 0.0)
     volume_mm3: float = 0.0
     metadata: dict[str, Any] = field(default_factory=dict)
+    render_vertices: list[float] = field(default_factory=list)
+    render_indices: list[int] = field(default_factory=list)
+    triangle_face_ids: list[int] = field(default_factory=list)
+    face_catalog: list[BRepFaceInfo] = field(default_factory=list)
 
     @property
     def size(self) -> tuple[float, float, float]:
@@ -50,54 +83,196 @@ class LoadedPart:
         )
 
 
+def _suggest_ops_for_face(
+    stype: str,
+    is_internal: bool,
+    diameter: Optional[float],
+    z_span: float,
+    normal: tuple[float, float, float],
+) -> list[str]:
+    if stype == "cylinder":
+        if is_internal:
+            ops = ["lathe_id_bore", "lathe_drill"]
+            if diameter is not None and diameter <= 24.0:
+                ops.append("lathe_tap")
+            return ops
+        if z_span <= 6.5:
+            return ["lathe_od_groove", "lathe_od_finish", "lathe_parting"]
+        return ["lathe_od_finish", "lathe_od_thread", "lathe_od_groove"]
+    if stype == "plane":
+        if abs(normal[2]) > 0.9:
+            return ["lathe_face", "mill_2d_pocket", "mill_2d_contour"]
+        return ["mill_3plus2_indexed", "millturn_hex_c_axis", "millturn_engrave_c_axis"]
+    if stype in {"cone", "torus"}:
+        return ["lathe_od_finish", "mill_5axis_swarf"]
+    if stype in {"bspline", "sphere"}:
+        return ["mill_5axis_surface", "mill_3d_dropcutter"]
+    return ["mill_5axis_surface", "mill_3d_dropcutter"]
+
+
+def extract_brep_face_map(
+    shape: Any,
+    linear_deflection: float = 0.08,
+    angular_deflection: float = 0.25,
+) -> tuple[list[float], list[int], list[int], list[BRepFaceInfo]]:
+    """Tessellate an OpenCASCADE TopoDS_Shape preserving exact 1-to-1 triangle -> B-Rep face_id mapping."""
+    if not HAS_OCP:
+        raise RuntimeError("cadquery-ocp (OCP) is required to extract B-Rep face maps.")
+
+    BRepMesh_IncrementalMesh(shape, linear_deflection, False, angular_deflection, True)
+
+    vertices: list[float] = []
+    indices: list[int] = []
+    triangle_face_ids: list[int] = []
+    face_catalog: list[BRepFaceInfo] = []
+
+    offset = 0
+    face_id = 0
+    _as_face = getattr(TopoDS, "Face_s", None) or TopoDS.Face
+    explorer = TopExp_Explorer(shape, TopAbs_FACE)
+
+    while explorer.More():
+        face = _as_face(explorer.Current())
+        loc = TopLoc_Location()
+        tri = BRep_Tool.Triangulation_s(face, loc)
+        if tri is not None and tri.NbTriangles() > 0:
+            trsf = loc.Transformation()
+            n_nodes = tri.NbNodes()
+            face_verts: list[tuple[float, float, float]] = []
+            for i in range(1, n_nodes + 1):
+                pt = tri.Node(i).Transformed(trsf)
+                vx, vy, vz = float(pt.X()), float(pt.Y()), float(pt.Z())
+                face_verts.append((vx, vy, vz))
+                vertices.extend([vx, vy, vz])
+
+            is_rev = face.Orientation() == TopAbs_REVERSED
+            n_tris = tri.NbTriangles()
+            radial_dots: list[float] = []
+            tri_normals: list[np.ndarray] = []
+
+            for j in range(1, n_tris + 1):
+                t = tri.Triangle(j)
+                i1, i2, i3 = t.Get()
+                if is_rev:
+                    a, b, c = i1 - 1, i3 - 1, i2 - 1
+                else:
+                    a, b, c = i1 - 1, i2 - 1, i3 - 1
+                indices.extend([offset + a, offset + b, offset + c])
+                triangle_face_ids.append(face_id)
+
+                p0 = np.asarray(face_verts[a], dtype=np.float64)
+                p1 = np.asarray(face_verts[b], dtype=np.float64)
+                p2 = np.asarray(face_verts[c], dtype=np.float64)
+                nvec = np.cross(p1 - p0, p2 - p0)
+                nlen = float(np.linalg.norm(nvec))
+                if nlen > 1e-9:
+                    nu = nvec / nlen
+                    tri_normals.append(nu)
+                    mid = (p0 + p1 + p2) / 3.0
+                    radial_dots.append(float(nu[0] * mid[0] + nu[1] * mid[1]))
+
+            # Analytical B-Rep properties
+            fbox = Bnd_Box()
+            BRepBndLib.Add_s(face, fbox)
+            fcmin = fbox.CornerMin()
+            fcmax = fbox.CornerMax()
+            z_min, z_max = round(float(fcmin.Z()), 3), round(float(fcmax.Z()), 3)
+
+            props = GProp_GProps()
+            BRepGProp.SurfaceProperties_s(face, props)
+            area = round(abs(float(props.Mass())), 3)
+            com = props.CentreOfMass()
+            center = (round(float(com.X()), 3), round(float(com.Y()), 3), round(float(com.Z()), 3))
+
+            adaptor = BRepAdaptor_Surface(face)
+            gtype = adaptor.GetType()
+            stype = "other"
+            radius: Optional[float] = None
+            diameter: Optional[float] = None
+            is_internal = False
+            normal = (0.0, 0.0, 1.0)
+
+            if tri_normals:
+                avg_n = np.mean(tri_normals, axis=0)
+                an_len = float(np.linalg.norm(avg_n))
+                if an_len > 1e-9:
+                    avg_n = avg_n / an_len
+                    normal = (round(float(avg_n[0]), 4), round(float(avg_n[1]), 4), round(float(avg_n[2]), 4))
+
+            if gtype == GeomAbs_Cylinder:
+                stype = "cylinder"
+                cyl = adaptor.Cylinder()
+                radius = round(float(cyl.Radius()), 3)
+                diameter = round(radius * 2.0, 3)
+                is_internal = bool(radial_dots and (sum(radial_dots) / len(radial_dots)) < 0.0)
+            elif gtype == GeomAbs_Plane:
+                stype = "plane"
+                pln = adaptor.Plane()
+                ax = pln.Axis().Direction()
+                sign = -1.0 if is_rev else 1.0
+                normal = (round(float(ax.X()) * sign, 4), round(float(ax.Y()) * sign, 4), round(float(ax.Z()) * sign, 4))
+            elif gtype == GeomAbs_Cone:
+                stype = "cone"
+                cone = adaptor.Cone()
+                radius = round(float(cone.RefRadius()), 3)
+                diameter = round(radius * 2.0, 3)
+                is_internal = bool(radial_dots and (sum(radial_dots) / len(radial_dots)) < 0.0)
+            elif gtype == GeomAbs_Torus:
+                stype = "torus"
+                tor = adaptor.Torus()
+                radius = round(float(tor.MinorRadius()), 3)
+                diameter = round(float(tor.MajorRadius()) * 2.0, 3)
+            elif gtype == GeomAbs_Sphere:
+                stype = "sphere"
+                sph = adaptor.Sphere()
+                radius = round(float(sph.Radius()), 3)
+                diameter = round(radius * 2.0, 3)
+            elif gtype == GeomAbs_BSplineSurface:
+                stype = "bspline"
+
+            face_catalog.append(
+                BRepFaceInfo(
+                    face_id=face_id,
+                    surface_type=stype,
+                    diameter=diameter,
+                    radius=radius,
+                    z_min=z_min,
+                    z_max=z_max,
+                    center=center,
+                    normal=normal,
+                    is_internal=is_internal,
+                    area=area,
+                    triangle_count=int(n_tris),
+                    suggested_ops=_suggest_ops_for_face(stype, is_internal, diameter, abs(z_max - z_min), normal),
+                )
+            )
+            offset += n_nodes
+            face_id += 1
+
+        explorer.Next()
+
+    return vertices, indices, triangle_face_ids, face_catalog
+
+
 def shape_to_trimesh(
     shape: Any,
     linear_deflection: float = 0.08,
     angular_deflection: float = 0.25,
 ) -> trimesh.Trimesh:
     """Triangulate an OpenCASCADE TopoDS_Shape into a clean Trimesh."""
-    if not HAS_OCP:
-        raise RuntimeError("cadquery-ocp (OCP) is required to tessellate STEP shapes.")
-
-    BRepMesh_IncrementalMesh(shape, linear_deflection, False, angular_deflection, True)
-
-    vertices: list[tuple[float, float, float]] = []
-    faces: list[tuple[int, int, int]] = []
-    offset = 0
-
-    _as_face = getattr(TopoDS, "Face_s", None) or TopoDS.Face
-    explorer = TopExp_Explorer(shape, TopAbs_FACE)
-    while explorer.More():
-        face = _as_face(explorer.Current())
-        loc = TopLoc_Location()
-        tri = BRep_Tool.Triangulation_s(face, loc)
-        if tri is not None:
-            trsf = loc.Transformation()
-            n_nodes = tri.NbNodes()
-            for i in range(1, n_nodes + 1):
-                pt = tri.Node(i).Transformed(trsf)
-                vertices.append((pt.X(), pt.Y(), pt.Z()))
-            is_rev = face.Orientation() == TopAbs_REVERSED
-            n_tris = tri.NbTriangles()
-            for j in range(1, n_tris + 1):
-                t = tri.Triangle(j)
-                i1, i2, i3 = t.Get()
-                if is_rev:
-                    faces.append((offset + i1 - 1, offset + i3 - 1, offset + i2 - 1))
-                else:
-                    faces.append((offset + i1 - 1, offset + i2 - 1, offset + i3 - 1))
-            offset += n_nodes
-        explorer.Next()
-
-    if not vertices or not faces:
+    verts, idxs, _, _ = extract_brep_face_map(
+        shape,
+        linear_deflection=linear_deflection,
+        angular_deflection=angular_deflection,
+    )
+    if not verts or not idxs:
         raise ValueError("OpenCASCADE shape produced empty triangulation.")
 
-    mesh = trimesh.Trimesh(
-        vertices=np.asarray(vertices, dtype=np.float64),
-        faces=np.asarray(faces, dtype=np.int64),
+    return trimesh.Trimesh(
+        vertices=np.asarray(verts, dtype=np.float64).reshape(-1, 3),
+        faces=np.asarray(idxs, dtype=np.int64).reshape(-1, 3),
         process=True,
     )
-    return mesh
 
 
 def load_step(path: str | Path, linear_deflection: float = 0.08) -> LoadedPart:
@@ -124,7 +299,16 @@ def load_step(path: str | Path, linear_deflection: float = 0.08) -> LoadedPart:
     xmin, ymin, zmin = float(cmin.X()), float(cmin.Y()), float(cmin.Z())
     xmax, ymax, zmax = float(cmax.X()), float(cmax.Y()), float(cmax.Z())
 
-    mesh = shape_to_trimesh(shape, linear_deflection=linear_deflection)
+    r_verts, r_idxs, tri_face_ids, face_catalog = extract_brep_face_map(
+        shape, linear_deflection=linear_deflection
+    )
+    if not r_verts or not r_idxs:
+        raise ValueError("OpenCASCADE shape produced empty triangulation.")
+    mesh = trimesh.Trimesh(
+        vertices=np.asarray(r_verts, dtype=np.float64).reshape(-1, 3),
+        faces=np.asarray(r_idxs, dtype=np.int64).reshape(-1, 3),
+        process=True,
+    )
     vol = abs(float(mesh.volume)) if mesh.is_volume else 0.0
 
     return LoadedPart(
@@ -135,7 +319,15 @@ def load_step(path: str | Path, linear_deflection: float = 0.08) -> LoadedPart:
         bbox_min=(float(xmin), float(ymin), float(zmin)),
         bbox_max=(float(xmax), float(ymax), float(zmax)),
         volume_mm3=round(vol, 3),
-        metadata={"engine": "OpenCASCADE (OCP)", "faces": int(len(mesh.faces))},
+        metadata={
+            "engine": "OpenCASCADE (OCP)",
+            "faces": int(len(mesh.faces)),
+            "brep_faces": len(face_catalog),
+        },
+        render_vertices=r_verts,
+        render_indices=r_idxs,
+        triangle_face_ids=tri_face_ids,
+        face_catalog=face_catalog,
     )
 
 

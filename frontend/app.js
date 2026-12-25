@@ -9,6 +9,8 @@ const state = {
   analysis: null,
   activeSetupId: "setup_1",
   selectedOpId: null,
+  selectedFaceId: null,
+  partMeshRef: null,
   simPayload: null,
   partMeshPayload: null,
   wasmSim: null,
@@ -47,11 +49,16 @@ scene.add(gridHelper);
 scene.add(new THREE.AxesHelper(35));
 
 const grpPart = new THREE.Group();
+const grpHighlight = new THREE.Group();
 const grpStock = new THREE.Group();
 const grpChuck = new THREE.Group();
 const grpPaths = new THREE.Group();
 const grpTool = new THREE.Group();
-scene.add(grpPart, grpStock, grpChuck, grpPaths, grpTool);
+scene.add(grpPart, grpHighlight, grpStock, grpChuck, grpPaths, grpTool);
+
+const raycaster = new THREE.Raycaster();
+const pointerNdc = new THREE.Vector2();
+let pointerDownPos = null;
 
 function clearGroup(g) {
   while (g.children.length) {
@@ -115,8 +122,11 @@ function buildToolVisual(isLive = false) {
 
 function renderSceneGeometry() {
   clearGroup(grpPart);
+  clearGroup(grpHighlight);
   clearGroup(grpStock);
   clearGroup(grpPaths);
+  state.partMeshRef = null;
+  clearFaceSelectionUI();
 
   const sim = state.simPayload;
   if (!sim) return;
@@ -129,7 +139,7 @@ function renderSceneGeometry() {
       metalness: 0.72,
       roughness: 0.28,
       transparent: true,
-      opacity: 0.42,
+      opacity: 0.48,
       side: THREE.DoubleSide,
     });
     const mesh = buildIndexedMesh(pm.vertices, pm.indices, partMat);
@@ -142,6 +152,7 @@ function renderSceneGeometry() {
         mesh.rotation.y = Math.PI;
       }
     }
+    state.partMeshRef = mesh;
     grpPart.add(mesh);
   }
 
@@ -258,8 +269,11 @@ function updatePlaybackFrame(idx) {
   }
 
   document.getElementById("droX").textContent = (state.simPayload.is_mill_3axis ? f.x : f.x * 2).toFixed(3);
-  document.getElementById("droY").textContent = (f.is_polar ? f.c : f.y).toFixed(3);
+  document.getElementById("droY").textContent = (f.is_polar || Math.abs(f.c || 0) > 1e-4 ? f.c : f.y).toFixed(3);
   document.getElementById("droZ").textContent = f.z.toFixed(3);
+  const abVal = Math.abs(f.a || 0) > 1e-4 ? f.a : (f.b || 0);
+  const abEl = document.getElementById("droAB");
+  if (abEl) abEl.textContent = Number(abVal || 0).toFixed(2);
   document.getElementById("droT").textContent = `T${String(f.tool_number).padStart(2, "0")}`;
   document.getElementById("droS").textContent = String(Math.round(f.spindle_rpm || 0));
   document.getElementById("droF").textContent = Number(f.feed || 0).toFixed(2);
@@ -591,6 +605,166 @@ async function loadPresetPart() {
   renderAFR();
   await planAndCalculate();
 }
+
+// ---- Interactive 3D B-Rep Face Picking ----
+const OP_LABELS = {
+  lathe_od_finish: "+ OD Finish",
+  lathe_od_groove: "+ Groove",
+  lathe_od_thread: "+ Thread",
+  lathe_id_bore: "+ ID Bore",
+  lathe_drill: "+ Drill",
+  lathe_tap: "+ Tap",
+  lathe_face: "+ Facing",
+  lathe_parting: "+ Parting",
+  mill_2d_pocket: "+ 2.5D Pocket",
+  mill_2d_contour: "+ 2.5D Contour",
+  millturn_hex_c_axis: "+ C-Axis Flat",
+  millturn_engrave_c_axis: "+ Engrave",
+  mill_3plus2_indexed: "+ 3+2 Indexed",
+  mill_5axis_surface: "+ 5-Axis RTCP",
+  mill_5axis_swarf: "+ 5-Axis Swarf",
+  mill_3d_dropcutter: "+ 3D Surface",
+};
+
+function clearFaceSelectionUI() {
+  state.selectedFaceId = null;
+  clearGroup(grpHighlight);
+  const box = document.getElementById("faceInspector");
+  if (!box) return;
+  box.classList.remove("picked");
+  document.getElementById("faceTitle").textContent = "B-Rep Face Picker";
+  document.getElementById("faceDetails").innerHTML =
+    "Click any CAD face in 3D to inspect geometry &amp; add CAM operation";
+  document.getElementById("faceActions").innerHTML = "";
+}
+
+function highlightBRepFace(faceId) {
+  clearGroup(grpHighlight);
+  const pm = state.partMeshPayload;
+  if (!pm || !pm.triangle_face_ids?.length || !state.partMeshRef) return;
+
+  const faceInfo = (pm.faces || []).find((f) => f.face_id === faceId);
+  if (!faceInfo) return;
+  state.selectedFaceId = faceId;
+
+  const hiVerts = [];
+  const hiIdxs = [];
+  const verts = pm.vertices;
+  const idxs = pm.indices;
+  const tfids = pm.triangle_face_ids;
+  let vCount = 0;
+
+  for (let t = 0; t < tfids.length; t++) {
+    if (tfids[t] !== faceId) continue;
+    const i0 = idxs[t * 3] * 3;
+    const i1 = idxs[t * 3 + 1] * 3;
+    const i2 = idxs[t * 3 + 2] * 3;
+    hiVerts.push(
+      verts[i0], verts[i0 + 1], verts[i0 + 2],
+      verts[i1], verts[i1 + 1], verts[i1 + 2],
+      verts[i2], verts[i2 + 1], verts[i2 + 2]
+    );
+    hiIdxs.push(vCount, vCount + 1, vCount + 2);
+    vCount += 3;
+  }
+
+  if (hiVerts.length) {
+    const hiMat = new THREE.MeshStandardMaterial({
+      color: 0xfacc15,
+      emissive: 0xca8a04,
+      emissiveIntensity: 0.45,
+      roughness: 0.25,
+      metalness: 0.35,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+    });
+    const hiMesh = buildIndexedMesh(hiVerts, hiIdxs, hiMat);
+    hiMesh.position.copy(state.partMeshRef.position);
+    hiMesh.rotation.copy(state.partMeshRef.rotation);
+    grpHighlight.add(hiMesh);
+  }
+
+  const box = document.getElementById("faceInspector");
+  box.classList.add("picked");
+  const sideTag = faceInfo.surface_type === "cylinder" ? (faceInfo.is_internal ? "Internal" : "External") : "";
+  document.getElementById("faceTitle").textContent =
+    `Face #${faceInfo.face_id} — ${faceInfo.surface_type.toUpperCase()} ${sideTag}`.trim();
+  const dimLine = faceInfo.diameter != null ? `D${faceInfo.diameter} mm (R${faceInfo.radius})` : `Area ${faceInfo.area} mm²`;
+  document.getElementById("faceDetails").innerHTML = `
+    <div class="face-grid mono">
+      <span>${dimLine}</span>
+      <span>Z [${faceInfo.z_min} .. ${faceInfo.z_max}]</span>
+      <span>N (${faceInfo.normal.map((n) => n.toFixed(2)).join(", ")})</span>
+      <span>${faceInfo.triangle_count} tris</span>
+    </div>
+  `;
+  const actionsEl = document.getElementById("faceActions");
+  actionsEl.innerHTML = (faceInfo.suggested_ops || [])
+    .map(
+      (opKey) =>
+        `<button class="face-op-btn" data-action="${opKey}">${OP_LABELS[opKey] || `+ ${opKey}`}</button>`
+    )
+    .join("");
+
+  actionsEl.querySelectorAll(".face-op-btn").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (!state.projectId) return;
+      const res = await apiJson(`/api/projects/${state.projectId}/operations/from-face`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          setup_id: state.activeSetupId,
+          face_id: faceInfo.face_id,
+          action: btn.dataset.action,
+        }),
+      });
+      state.project = res.project;
+      state.selectedOpId = res.added_operation.id;
+      await selectSetup(state.activeSetupId);
+    });
+  });
+}
+
+renderer.domElement.addEventListener("pointerdown", (e) => {
+  pointerDownPos = { x: e.clientX, y: e.clientY };
+});
+
+renderer.domElement.addEventListener("pointerup", (e) => {
+  if (!pointerDownPos) return;
+  const dist = Math.hypot(e.clientX - pointerDownPos.x, e.clientY - pointerDownPos.y);
+  pointerDownPos = null;
+  if (dist > 5 || !grpPart.visible || !state.partMeshPayload?.triangle_face_ids?.length) return;
+
+  const rect = renderer.domElement.getBoundingClientRect();
+  pointerNdc.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+  pointerNdc.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+  raycaster.setFromCamera(pointerNdc, camera);
+  const hits = raycaster.intersectObjects(grpPart.children, false);
+  if (!hits.length || hits[0].faceIndex == null) {
+    clearFaceSelectionUI();
+    return;
+  }
+  const fid = state.partMeshPayload.triangle_face_ids[hits[0].faceIndex];
+  if (fid != null) {
+    highlightBRepFace(fid);
+  }
+});
+
+document.getElementById("btnClearFace")?.addEventListener("click", clearFaceSelectionUI);
+
+document.getElementById("machineSelect").addEventListener("change", (e) => {
+  const mk = e.target.value;
+  const postSel = document.getElementById("postSelect");
+  if (mk === "dmu50_5axis" || mk === "sinumerik_840d_turnmill" || mk === "dual_turret_subspindle") {
+    postSel.value = "sinumerik";
+  } else if (mk === "fanuc_0itf_turnmill") {
+    postSel.value = "fanuc";
+  } else {
+    postSel.value = "haas";
+  }
+});
 
 // ---- Wire Controls ----
 document.getElementById("btnGenerate").addEventListener("click", loadPresetPart);

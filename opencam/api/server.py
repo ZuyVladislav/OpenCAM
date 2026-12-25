@@ -38,6 +38,12 @@ class PlanProjectRequest(BaseModel):
     program_base: int = 2021
 
 
+class FaceOperationRequest(BaseModel):
+    setup_id: str = "setup_1"
+    face_id: int
+    action: Optional[str] = None
+
+
 class BatchRequest(BaseModel):
     count: int = 5
     render_snapshots: bool = False
@@ -148,6 +154,20 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
             return svc.update_project(project_id, project).model_dump()
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/projects/{project_id}/operations/from-face")
+    def api_add_operation_from_face(project_id: str, req: FaceOperationRequest) -> dict[str, Any]:
+        try:
+            return svc.add_operation_from_face(
+                project_id=project_id,
+                setup_id=req.setup_id,
+                face_id=req.face_id,
+                action=req.action,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/projects/{project_id}/calculate")
     def api_calculate(project_id: str, setup_id: Optional[str] = None) -> dict[str, Any]:
