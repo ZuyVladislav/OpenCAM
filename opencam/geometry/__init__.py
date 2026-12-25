@@ -21,13 +21,16 @@ from .generator import (
     generate_shaft_step,
 )
 from .loader import (
+    BRepFaceInfo,
     LoadedPart,
+    extract_brep_face_map,
     load_dxf_contours,
     load_part,
     shape_to_trimesh,
 )
 
 __all__ = [
+    "BRepFaceInfo",
     "DetectedCone",
     "DetectedCylinder",
     "DetectedFillet",
@@ -43,6 +46,7 @@ __all__ = [
     "ProfilePoint",
     "ShaftParams",
     "analyze_part",
+    "extract_brep_face_map",
     "generate_fitting_step",
     "generate_flange_step",
     "generate_pocket_plate_step",

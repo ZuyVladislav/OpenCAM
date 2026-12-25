@@ -44,6 +44,9 @@
         <option value="fanuc_0itf_turnmill">Fanuc 0i-TF Turn-Mill</option>
         <option value="sinumerik_840d_turnmill">Sinumerik 840D sl</option>
         <option value="haas_vf2_mill">HAAS VF-2 (3-Axis Mill)</option>
+        <option value="dmu50_5axis">DMG MORI DMU 50 (5-Axis RTCP)</option>
+        <option value="haas_umc750_5axis">HAAS UMC-750 (5-Axis RTCP)</option>
+        <option value="dual_turret_subspindle">Dual-Turret Sub-Spindle (2-CH)</option>
       </select>
 
       <select id="postSelect" title="Postprocessor">
@@ -105,6 +108,15 @@
 
       <div id="viewport3d" class="viewport-3d"></div>
 
+      <div id="faceInspector" class="face-inspector">
+        <div class="face-header">
+          <span id="faceTitle">B-Rep Face Picker</span>
+          <button id="btnClearFace" class="mini-btn" title="Clear selection">x</button>
+        </div>
+        <div id="faceDetails" class="face-hint">Click any CAD face in 3D to inspect geometry &amp; add CAM operation</div>
+        <div id="faceActions" class="face-actions"></div>
+      </div>
+
       <div class="sim-bar">
         <div class="sim-controls">
           <button id="btnPlay" class="btn btn-primary">Play</button>
@@ -122,6 +134,7 @@
           <div><span class="dro-k">X</span><span id="droX">0.000</span></div>
           <div><span class="dro-k">Y/C</span><span id="droY">0.000</span></div>
           <div><span class="dro-k">Z</span><span id="droZ">0.000</span></div>
+          <div><span class="dro-k">A/B</span><span id="droAB">0.000</span></div>
           <div><span class="dro-k">TOOL</span><span id="droT">T01</span></div>
           <div><span class="dro-k">RPM</span><span id="droS">0</span></div>
           <div><span class="dro-k">FEED</span><span id="droF">0.00</span></div>

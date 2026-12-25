@@ -175,7 +175,7 @@ html, body {
 }
 
 .dro-grid {
-  display: grid; grid-template-columns: repeat(7, 1fr); gap: 6px;
+  display: grid; grid-template-columns: repeat(8, 1fr); gap: 6px;
 }
 .dro-grid > div {
   background: #0a0f14; border: 1px solid var(--border); border-radius: 5px;
@@ -238,4 +238,61 @@ html, body {
 .tool-fields input {
   width: 100%; background: #0a0f14; color: var(--text); border: 1px solid var(--border);
   border-radius: 4px; padding: 3px 6px; font-size: 11.5px;
+}
+
+.face-inspector {
+  position: absolute;
+  left: 12px;
+  bottom: 92px;
+  z-index: 6;
+  width: 285px;
+  background: rgba(13, 18, 24, 0.9);
+  backdrop-filter: blur(8px);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+.face-inspector.picked {
+  border-color: #facc15;
+}
+.face-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-weight: 700;
+  font-size: 11.5px;
+  color: #facc15;
+  margin-bottom: 5px;
+}
+.face-hint {
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.45;
+}
+.face-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 3px 8px;
+  font-size: 11px;
+  margin-bottom: 7px;
+}
+.face-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.face-op-btn {
+  background: #0c4a6e;
+  border: 1px solid var(--accent);
+  color: #e0f2fe;
+  border-radius: 5px;
+  padding: 4px 7px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.face-op-btn:hover {
+  background: #0284c7;
+  color: #fff;
 }
