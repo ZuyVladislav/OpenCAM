@@ -50,6 +50,8 @@ class BRepFaceInfo(BaseModel):
     surface_type: str  # cylinder | plane | cone | torus | sphere | bspline | other
     diameter: Optional[float] = None
     radius: Optional[float] = None
+    radius_start: Optional[float] = None
+    radius_end: Optional[float] = None
     z_min: float = 0.0
     z_max: float = 0.0
     center: tuple[float, float, float] = (0.0, 0.0, 0.0)
@@ -204,6 +206,8 @@ def extract_brep_face_map(
             gtype = adaptor.GetType()
             stype = "other"
             radius: Optional[float] = None
+            radius_start: Optional[float] = None
+            radius_end: Optional[float] = None
             diameter: Optional[float] = None
             is_internal = False
             normal = (0.0, 0.0, 1.0)
@@ -230,7 +234,22 @@ def extract_brep_face_map(
             elif gtype == GeomAbs_Cone:
                 stype = "cone"
                 cone = adaptor.Cone()
-                radius = round(float(cone.RefRadius()), 3)
+                ax_dir = cone.Axis().Direction()
+                ax_loc = cone.Axis().Location()
+                ref_r = float(cone.RefRadius())
+                if abs(ax_dir.Z()) > 0.95:
+                    dir_sign = 1.0 if ax_dir.Z() >= 0.0 else -1.0
+                    tan_a = math.tan(float(cone.SemiAngle()))
+                    loc_z = float(ax_loc.Z())
+                    vz_min = min(v[2] for v in face_verts) if face_verts else z_min
+                    vz_max = max(v[2] for v in face_verts) if face_verts else z_max
+                    r_z0 = abs(ref_r + (vz_min - loc_z) * dir_sign * tan_a)
+                    r_z1 = abs(ref_r + (vz_max - loc_z) * dir_sign * tan_a)
+                    radius_start = round(r_z0, 3)
+                    radius_end = round(r_z1, 3)
+                    radius = round(0.5 * (r_z0 + r_z1), 3)
+                else:
+                    radius = round(ref_r, 3)
                 diameter = round(radius * 2.0, 3)
                 is_internal = bool(radial_dots and (sum(radial_dots) / len(radial_dots)) < 0.0)
             elif gtype == GeomAbs_Torus:
@@ -252,6 +271,8 @@ def extract_brep_face_map(
                     surface_type=stype,
                     diameter=diameter,
                     radius=radius,
+                    radius_start=radius_start,
+                    radius_end=radius_end,
                     z_min=z_min,
                     z_max=z_max,
                     center=center,

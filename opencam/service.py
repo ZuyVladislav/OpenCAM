@@ -607,10 +607,12 @@ class OpenCAMService:
 
         # Map face global Z range into setup-local Z
         min_z, max_z = ps.loaded.bbox_min[2], ps.loaded.bbox_max[2]
+        z_flipped = False
         if is_mill:
             z_hi, z_lo = round(face.z_max, 3), round(face.z_min, 3)
         else:
             origin_is_max = abs(setup.wcs.origin_z - max_z) <= abs(setup.wcs.origin_z - min_z)
+            z_flipped = not origin_is_max
             za = round(face.z_max - max_z, 3) if origin_is_max else round(min_z - face.z_max, 3)
             zb = round(face.z_min - max_z, 3) if origin_is_max else round(min_z - face.z_min, 3)
             z_hi, z_lo = max(za, zb), min(za, zb)
@@ -763,11 +765,19 @@ class OpenCAMService:
         elif kind == OperationKind.MILL_CURVED_ENGRAVE:
             tool_id = _pick_tool(("engraver", "ballmill", "endmill"))
             stype = "cone" if face.surface_type == "cone" else "cylinder"
+            r_start = face.radius_start if face.radius_start is not None else rad
+            r_end = (
+                face.radius_end
+                if face.radius_end is not None
+                else (round(rad * 0.85, 3) if stype == "cone" else rad)
+            )
+            if z_flipped:
+                r_start, r_end = r_end, r_start
             params = {
                 "text": "OC-2026",
                 "surface_type": stype,
-                "radius_start": rad,
-                "radius_end": round(rad * 0.85, 3) if stype == "cone" else rad,
+                "radius_start": r_start,
+                "radius_end": r_end,
                 "z_start": z_lo,
                 "z_end": z_hi,
                 "depth": 0.25,
