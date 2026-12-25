@@ -15,6 +15,29 @@ import {
   updatePlaybackFrame,
 } from "./viewport3d.js";
 
+let toastTimer = null;
+function showToast(msg, isError = false) {
+  const el = document.getElementById("toastBar");
+  if (!el) return;
+  el.textContent = String(msg);
+  el.className = `toast-bar ${isError ? "toast-err" : "toast-ok"}`;
+  el.style.display = "block";
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.style.display = "none"; }, isError ? 5000 : 2500);
+}
+
+async function runSafe(fn) {
+  try {
+    return await fn();
+  } catch (err) {
+    console.error("OpenCAM Studio error:", err);
+    showToast(err?.message || String(err), true);
+    return null;
+  }
+}
+
+window.addEventListener("opencam:error", (e) => showToast(e.detail, true));
+
 function updateMaturityBadge() {
   const mk = document.getElementById("machineSelect").value;
   const badge = document.getElementById("maturityBadge");
@@ -49,9 +72,11 @@ async function saveProjectEditsAndRecalc() {
   await selectSetup(state.activeSetupId);
 }
 
-async function planAndCalculate() {
+async function planAndCalculate(preserveSetupPrefs = false) {
   if (!state.partId) return;
   updateMaturityBadge();
+  const prevWcs = preserveSetupPrefs ? state.project?.setups?.[0]?.wcs?.code : null;
+  const prevMat = preserveSetupPrefs ? state.project?.setups?.[0]?.stock?.material : null;
   const machineKey = document.getElementById("machineSelect").value;
   const postKey = document.getElementById("postSelect").value;
   const plan = await apiJson("/api/projects/plan", {
@@ -72,6 +97,19 @@ async function planAndCalculate() {
   state.project = plan.project;
   state.selectedOpId = null;
   state.activeSetupId = plan.project.setups[0]?.id || "setup_1";
+
+  // Preserve user's WCS & Material choice across machine switches when requested
+  if (preserveSetupPrefs && (prevWcs || prevMat) && state.activeSetupId) {
+    const upd = await apiJson(`/api/projects/${state.projectId}/setups/${state.activeSetupId}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        wcs_code: prevWcs || undefined,
+        material: prevMat || undefined,
+      }),
+    });
+    state.project = upd.project;
+  }
   await selectSetup(state.activeSetupId);
 }
 
@@ -97,13 +135,13 @@ async function loadPresetPart() {
 }
 
 // ---- Wire Controls ----
-document.getElementById("btnGenerate").addEventListener("click", loadPresetPart);
-document.getElementById("btnRecalc").addEventListener("click", planAndCalculate);
-document.getElementById("postSelect").addEventListener("change", refreshGCode);
-document.getElementById("cfgArcFmt")?.addEventListener("change", refreshGCode);
-document.getElementById("cfgRetract")?.addEventListener("change", refreshGCode);
-document.getElementById("cfgLineNums")?.addEventListener("change", refreshGCode);
-document.getElementById("cfgHsmSmooth")?.addEventListener("change", refreshGCode);
+document.getElementById("btnGenerate").addEventListener("click", () => runSafe(loadPresetPart));
+document.getElementById("btnRecalc").addEventListener("click", () => runSafe(() => planAndCalculate(true)));
+document.getElementById("postSelect").addEventListener("change", () => runSafe(refreshGCode));
+document.getElementById("cfgArcFmt")?.addEventListener("change", () => runSafe(refreshGCode));
+document.getElementById("cfgRetract")?.addEventListener("change", () => runSafe(refreshGCode));
+document.getElementById("cfgLineNums")?.addEventListener("change", () => runSafe(refreshGCode));
+document.getElementById("cfgHsmSmooth")?.addEventListener("change", () => runSafe(refreshGCode));
 
 document.getElementById("machineSelect").addEventListener("change", (e) => {
   const mk = e.target.value;
@@ -116,6 +154,9 @@ document.getElementById("machineSelect").addEventListener("change", (e) => {
     postSel.value = "haas";
   }
   updateMaturityBadge();
+  if (state.partId) {
+    runSafe(() => planAndCalculate(true));
+  }
 });
 
 document.getElementById("btnDownload").addEventListener("click", () => {
@@ -135,36 +176,48 @@ document.getElementById("btnSaveProj").addEventListener("click", () => {
 document.getElementById("projUpload").addEventListener("change", async (e) => {
   const file = e.target.files?.[0];
   if (!file) return;
-  const parsed = JSON.parse(await file.text());
-  const imported = await apiJson("/api/projects/import", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(parsed),
+  await runSafe(async () => {
+    const parsed = JSON.parse(await file.text());
+    const imported = await apiJson("/api/projects/import", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(parsed),
+    });
+    state.partId = null;
+    state.analysis = null;
+    state.partMeshPayload = null;
+    const afrBox = document.getElementById("afrBox");
+    if (afrBox) afrBox.innerHTML = `<div class="afr-row"><span>Project</span><span>${imported.project.name}</span></div>`;
+    state.projectId = imported.project_id;
+    state.project = imported.project;
+    state.selectedOpId = null;
+    state.activeSetupId = imported.project.setups[0]?.id || "setup_1";
+    await selectSetup(state.activeSetupId);
   });
-  state.projectId = imported.project_id;
-  state.project = imported.project;
-  state.selectedOpId = null;
-  state.activeSetupId = imported.project.setups[0]?.id || "setup_1";
-  await selectSetup(state.activeSetupId);
 });
 
 document.getElementById("fileUpload").addEventListener("change", async (e) => {
   const file = e.target.files?.[0];
   if (!file) return;
-  const fd = new FormData();
-  fd.append("file", file);
-  const res = await apiJson("/api/parts/upload", { method: "POST", body: fd });
-  if (res.kind === "stcp") {
-    alert(`Inspected .stcp: Machine=${res.inspection.detected_machine}, Ops=${res.inspection.operations.length}`);
-    return;
-  }
-  state.partId = res.part_id;
-  state.analysis = res.analysis;
-  if (res.format !== "dxf") {
+  await runSafe(async () => {
+    const fd = new FormData();
+    fd.append("file", file);
+    const res = await apiJson("/api/parts/upload", { method: "POST", body: fd });
+    if (res.kind === "stcp") {
+      showToast(`Inspected .stcp: Machine=${res.inspection.detected_machine}, Ops=${res.inspection.operations.length}`);
+      return;
+    }
+    state.partId = res.part_id;
+    state.analysis = res.analysis;
+    state.partMeshPayload = null;
     state.partMeshPayload = await apiJson(`/api/parts/${res.part_id}/mesh`);
-  }
-  renderAFR();
-  await planAndCalculate();
+    if (res.format === "dxf") {
+      document.getElementById("machineSelect").value = "haas_vf2_mill";
+      document.getElementById("postSelect").value = "haas";
+    }
+    renderAFR();
+    await planAndCalculate();
+  });
 });
 
 document.getElementById("btnPlay").addEventListener("click", () => {
@@ -193,6 +246,9 @@ document.getElementById("visChuck")?.addEventListener("change", (e) => setLayerV
 document.getElementById("visPaths")?.addEventListener("change", (e) => setLayerVisibility("paths", e.target.checked));
 document.getElementById("visTool")?.addEventListener("change", (e) => setLayerVisibility("tool", e.target.checked));
 document.getElementById("chkGougeMap")?.addEventListener("change", () => {
+  if (state.simPayload) renderSceneGeometry();
+});
+document.getElementById("chkLiveCut")?.addEventListener("change", () => {
   if (state.simPayload) renderSceneGeometry();
 });
 

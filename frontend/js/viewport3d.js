@@ -26,8 +26,18 @@ function clearGroup(g) {
 
 function buildIndexedMesh(vertices, indices, material) {
   const geom = new THREE.BufferGeometry();
-  geom.setAttribute("position", new THREE.Float32BufferAttribute(vertices, 3));
-  geom.setIndex(indices);
+  const posAttr =
+    vertices instanceof Float32Array
+      ? new THREE.Float32BufferAttribute(vertices, 3)
+      : new THREE.Float32BufferAttribute(Float32Array.from(vertices), 3);
+  geom.setAttribute("position", posAttr);
+  if (indices instanceof Uint32Array) {
+    geom.setIndex(new THREE.Uint32BufferAttribute(indices, 1));
+  } else if (indices instanceof Uint16Array) {
+    geom.setIndex(new THREE.Uint16BufferAttribute(indices, 1));
+  } else if (Array.isArray(indices)) {
+    geom.setIndex(indices);
+  }
   geom.computeVertexNormals();
   return new THREE.Mesh(geom, material);
 }
@@ -356,18 +366,22 @@ function highlightBRepFace(faceId) {
   actionsEl.querySelectorAll(".face-op-btn").forEach((btn) => {
     btn.addEventListener("click", async () => {
       if (!state.projectId) return;
-      const res = await apiJson(`/api/projects/${state.projectId}/operations/from-face`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          setup_id: state.activeSetupId,
-          face_id: faceInfo.face_id,
-          action: btn.dataset.action,
-        }),
-      });
-      state.project = res.project;
-      state.selectedOpId = res.added_operation.id;
-      if (onOperationAddedCallback) await onOperationAddedCallback();
+      try {
+        const res = await apiJson(`/api/projects/${state.projectId}/operations/from-face`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            setup_id: state.activeSetupId,
+            face_id: faceInfo.face_id,
+            action: btn.dataset.action,
+          }),
+        });
+        state.project = res.project;
+        state.selectedOpId = res.added_operation.id;
+        if (onOperationAddedCallback) await onOperationAddedCallback();
+      } catch (err) {
+        window.dispatchEvent(new CustomEvent("opencam:error", { detail: err?.message || String(err) }));
+      }
     });
   });
 }

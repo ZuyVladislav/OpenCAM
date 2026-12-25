@@ -65,7 +65,7 @@ export function renderProjectTree(tpSummary) {
       const isPolar = m ? m.is_polar : false;
       const isExp = op.kind.includes("5axis") || op.kind.includes("multichannel") || op.kind.includes("subspindle");
       return `
-      <div class="op-card ${op.enabled ? "" : "disabled-op"} ${state.selectedOpId === op.id ? "active-op" : ""}" data-op-id="${op.id}">
+      <div class="op-card ${op.enabled ? "" : "disabled-op"} ${state.selectedOpId === op.id ? "selected-op" : ""}" data-op-id="${op.id}">
         <div class="op-top">
           <span class="op-name">${op.name}</span>
           <span>
@@ -85,12 +85,18 @@ export function renderProjectTree(tpSummary) {
   list.querySelectorAll(".op-card").forEach((card) => {
     card.addEventListener("click", () => {
       state.selectedOpId = card.dataset.opId;
+      list.querySelectorAll(".op-card").forEach((el) => {
+        el.classList.toggle("selected-op", el.dataset.opId === state.selectedOpId);
+      });
       renderOperationEditor();
       document.querySelector('.rtab[data-tab="opedit"]')?.click();
     });
   });
 
-  if (!state.selectedOpId && specOps.length) state.selectedOpId = specOps[0].id;
+  if (!state.selectedOpId && specOps.length) {
+    state.selectedOpId = specOps[0].id;
+    list.querySelector(`.op-card[data-op-id="${state.selectedOpId}"]`)?.classList.add("selected-op");
+  }
   renderSetupConfigPanel();
   renderOperationEditor();
   renderToolTable();
@@ -113,7 +119,24 @@ export function renderSetupConfigPanel() {
     .map((k) => `<option value="${k}" ${setup.stock.kind === k ? "selected" : ""}>${k}</option>`)
     .join("");
 
-  const isBox = setup.stock.kind === "box";
+  const renderStockFields = (kindVal) => {
+    const dimsEl = document.getElementById("stockDimsFields");
+    if (!dimsEl) return;
+    if (kindVal === "box") {
+      dimsEl.innerHTML = `
+        <div class="form-row"><label>Width X (mm)</label><input id="cfgStockW" type="number" step="1" min="1" value="${setup.stock.width || 100}" /></div>
+        <div class="form-row"><label>Depth Y (mm)</label><input id="cfgStockD" type="number" step="1" min="1" value="${setup.stock.depth || 80}" /></div>
+        <div class="form-row"><label>Height Z (mm)</label><input id="cfgStockH" type="number" step="1" min="1" value="${setup.stock.height || 22}" /></div>
+      `;
+    } else {
+      dimsEl.innerHTML = `
+        <div class="form-row"><label>Stock D / S (mm)</label><input id="cfgStockDiam" type="number" step="0.5" min="1" value="${setup.stock.diameter || 40}" /></div>
+        <div class="form-row"><label>Face Allow (mm)</label><input id="cfgFaceAllow" type="number" step="0.2" min="0" value="${setup.stock.face_allowance ?? 1.0}" /></div>
+        <div class="form-row"><label>Chuck Z Limit</label><input id="cfgChuckZ" type="number" step="1" value="${setup.wcs.chuck_z_limit}" /></div>
+      `;
+    }
+  };
+
   box.innerHTML = `
     <div class="stat-card">
       <div style="font-weight:700;margin-bottom:6px">WCS &amp; Material</div>
@@ -123,45 +146,43 @@ export function renderSetupConfigPanel() {
     <div class="stat-card">
       <div style="font-weight:700;margin-bottom:6px">Stock &amp; Fixture Envelope</div>
       <div class="form-row"><label>Stock Kind</label><select id="cfgStockKind">${kindOpts}</select></div>
-      ${
-        isBox
-          ? `
-        <div class="form-row"><label>Width X (mm)</label><input id="cfgStockW" type="number" step="1" value="${setup.stock.width}" /></div>
-        <div class="form-row"><label>Depth Y (mm)</label><input id="cfgStockD" type="number" step="1" value="${setup.stock.depth}" /></div>
-        <div class="form-row"><label>Height Z (mm)</label><input id="cfgStockH" type="number" step="1" value="${setup.stock.height}" /></div>
-      `
-          : `
-        <div class="form-row"><label>Stock D / S (mm)</label><input id="cfgStockDiam" type="number" step="0.5" value="${setup.stock.diameter}" /></div>
-        <div class="form-row"><label>Face Allow (mm)</label><input id="cfgFaceAllow" type="number" step="0.2" value="${setup.stock.face_allowance}" /></div>
-        <div class="form-row"><label>Chuck Z Limit</label><input id="cfgChuckZ" type="number" step="1" value="${setup.wcs.chuck_z_limit}" /></div>
-      `
-      }
+      <div id="stockDimsFields"></div>
     </div>
     <button id="btnApplySetup" class="btn btn-accent" style="width:100%">Apply Setup &amp; Recalculate</button>
   `;
 
+  renderStockFields(setup.stock.kind);
+  document.getElementById("cfgStockKind").addEventListener("change", (e) => {
+    renderStockFields(e.target.value);
+  });
+
   document.getElementById("btnApplySetup").addEventListener("click", async () => {
-    const body = {
-      wcs_code: document.getElementById("cfgWcs").value,
-      material: document.getElementById("cfgMat").value,
-      stock_kind: document.getElementById("cfgStockKind").value,
-    };
-    if (isBox) {
-      body.stock_width = Number(document.getElementById("cfgStockW").value);
-      body.stock_depth = Number(document.getElementById("cfgStockD").value);
-      body.stock_height = Number(document.getElementById("cfgStockH").value);
-    } else {
-      body.stock_diameter = Number(document.getElementById("cfgStockDiam").value);
-      body.face_allowance = Number(document.getElementById("cfgFaceAllow").value);
-      body.chuck_z_limit = Number(document.getElementById("cfgChuckZ").value);
+    try {
+      const selectedKind = document.getElementById("cfgStockKind").value;
+      const body = {
+        wcs_code: document.getElementById("cfgWcs").value,
+        material: document.getElementById("cfgMat").value,
+        stock_kind: selectedKind,
+      };
+      if (selectedKind === "box") {
+        body.stock_width = Number(document.getElementById("cfgStockW").value);
+        body.stock_depth = Number(document.getElementById("cfgStockD").value);
+        body.stock_height = Number(document.getElementById("cfgStockH").value);
+      } else {
+        body.stock_diameter = Number(document.getElementById("cfgStockDiam").value);
+        body.face_allowance = Number(document.getElementById("cfgFaceAllow").value);
+        body.chuck_z_limit = Number(document.getElementById("cfgChuckZ").value);
+      }
+      const res = await apiJson(`/api/projects/${state.projectId}/setups/${state.activeSetupId}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      state.project = res.project;
+      await onSelectSetupFn?.(state.activeSetupId);
+    } catch (err) {
+      window.dispatchEvent(new CustomEvent("opencam:error", { detail: err?.message || String(err) }));
     }
-    const res = await apiJson(`/api/projects/${state.projectId}/setups/${state.activeSetupId}`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    });
-    state.project = res.project;
-    await onSelectSetupFn?.(state.activeSetupId);
   });
 }
 
@@ -205,17 +226,21 @@ export async function renderOperationEditor() {
   `;
 
   document.getElementById("btnApplyOp").addEventListener("click", async () => {
-    op.name = document.getElementById("edOpName").value;
-    op.enabled = document.getElementById("edOpEnabled").checked;
-    op.tool_id = document.getElementById("edOpTool").value;
-    box.querySelectorAll("[data-param]").forEach((inp) => {
-      const k = inp.dataset.param;
-      const t = inp.dataset.type;
-      if (t === "bool") op.params[k] = inp.checked;
-      else if (t === "number") op.params[k] = Number(inp.value);
-      else op.params[k] = inp.value;
-    });
-    await onSaveProjectFn?.();
+    try {
+      op.name = document.getElementById("edOpName").value;
+      op.enabled = document.getElementById("edOpEnabled").checked;
+      op.tool_id = document.getElementById("edOpTool").value;
+      box.querySelectorAll("[data-param]").forEach((inp) => {
+        const k = inp.dataset.param;
+        const t = inp.dataset.type;
+        if (t === "bool") op.params[k] = inp.checked;
+        else if (t === "number") op.params[k] = Number(inp.value);
+        else op.params[k] = inp.value;
+      });
+      await onSaveProjectFn?.();
+    } catch (err) {
+      window.dispatchEvent(new CustomEvent("opencam:error", { detail: err?.message || String(err) }));
+    }
   });
 
   // Live Kienzle cutting condition & spindle power calculation
@@ -288,22 +313,38 @@ export function renderToolTable() {
   `;
 
   document.getElementById("btnApplyTools").addEventListener("click", async () => {
-    syncToolInputs(box);
-    await onSaveProjectFn?.();
+    const btn = document.getElementById("btnApplyTools");
+    try {
+      syncToolInputs(box);
+      btn.textContent = "Recalculating...";
+      await onSaveProjectFn?.();
+      btn.textContent = "Applied!";
+      setTimeout(() => { btn.textContent = "Apply & Recalc"; }, 1200);
+    } catch (err) {
+      btn.textContent = "Apply & Recalc";
+      window.dispatchEvent(new CustomEvent("opencam:error", { detail: err?.message || String(err) }));
+    }
   });
 
   document.getElementById("btnSaveUserLib").addEventListener("click", async () => {
-    syncToolInputs(box);
-    for (const t of state.project.tools) {
-      await apiJson("/api/libraries/tools", {
+    const btn = document.getElementById("btnSaveUserLib");
+    try {
+      syncToolInputs(box);
+      btn.disabled = true;
+      await apiJson("/api/libraries/tools/batch", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(t),
+        body: JSON.stringify(state.project.tools),
       });
+      btn.textContent = "Saved!";
+      setTimeout(() => {
+        btn.textContent = "Save to Library";
+        btn.disabled = false;
+      }, 1400);
+    } catch (err) {
+      btn.disabled = false;
+      window.dispatchEvent(new CustomEvent("opencam:error", { detail: err?.message || String(err) }));
     }
-    const btn = document.getElementById("btnSaveUserLib");
-    btn.textContent = "Saved!";
-    setTimeout(() => { btn.textContent = "Save to Library"; }, 1400);
   });
 }
 

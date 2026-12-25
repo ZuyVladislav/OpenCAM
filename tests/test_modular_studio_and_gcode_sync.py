@@ -11,13 +11,23 @@ def test_modular_frontend_es_modules_and_brep_edges_and_gcode_sync(tmp_path):
     app = create_app(workspace_dir=tmp_path / "ws_mod_ui")
     client = TestClient(app)
 
-    # 1. Verify modular frontend files are served cleanly (no monolithic app.js)
+    # 1. Verify modular frontend files & offline vendored Three.js are served cleanly (0 CDN dependencies)
     idx = client.get("/")
     assert idx.status_code == 200
+    assert "cdn.jsdelivr.net" not in idx.text
+    assert "/static/vendor/three/three.module.js" in idx.text
     assert "/static/js/main.js" in idx.text
-    for mod in ("state.js", "viewport3d.js", "gcode_sync.js", "panels.js", "main.js"):
-        r = client.get(f"/static/js/{mod}")
-        assert r.status_code == 200, f"Missing frontend module {mod}"
+    for asset in (
+        "js/state.js",
+        "js/viewport3d.js",
+        "js/gcode_sync.js",
+        "js/panels.js",
+        "js/main.js",
+        "vendor/three/three.module.js",
+        "vendor/three/OrbitControls.js",
+    ):
+        r = client.get(f"/static/{asset}")
+        assert r.status_code == 200, f"Missing frontend asset {asset}"
 
     # 2. Generate part & verify B-Rep edge catalog in /mesh payload
     pid = client.post("/api/parts/generate", json={"family": "fitting"}).json()["part_id"]
