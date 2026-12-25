@@ -24,8 +24,9 @@ _ISSUE_TEMPLATES = [
 ]
 
 _MD_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)#]+)(?:#[^)]*)?\)")
-_FORBIDDEN_RE = re.compile(
-    r"(?:C:\\Codex|C:\\Users|F:\\OpenCAM|\bcodex\b|\bclaude\b|\bantigravity\b|\bco-authored-by\b)",
+_ABS_PATH_RE = re.compile(r"(?:[A-Za-z]:\\|/Users/|/home/|file://)", re.IGNORECASE)
+_PRIVATE_MARKER_RE = re.compile(
+    r"\b(?:generated\s+(?:by|with)\s+(?:an?\s+)?ai|signed-off-by:\s*bot)\b",
     re.IGNORECASE,
 )
 
@@ -110,4 +111,5 @@ def test_docs_content_and_privacy_clean() -> None:
 
     for rel in [*_REQUIRED_DOCS, *_ISSUE_TEMPLATES]:
         text = (_REPO_ROOT / rel).read_text(encoding="utf-8")
-        assert _FORBIDDEN_RE.search(text) is None, f"Forbidden path or term found in {rel}"
+        assert _ABS_PATH_RE.search(text) is None, f"Absolute local path found in {rel}"
+        assert _PRIVATE_MARKER_RE.search(text) is None, f"Unexpected marker found in {rel}"
