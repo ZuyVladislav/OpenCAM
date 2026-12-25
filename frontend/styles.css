@@ -127,7 +127,16 @@ html, body {
 .op-card.selected-op { border-color: var(--accent); background: #1e2d3d; box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.35); }
 .op-card.active-op { border-left: 3px solid #facc15; }
 .op-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
-.op-name { font-weight: 600; font-size: 12px; }
+.op-top-left { display: flex; align-items: center; gap: 5px; min-width: 0; flex: 1; }
+.op-name { font-weight: 600; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.op-controls { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+.op-toggle { margin: 0; cursor: pointer; accent-color: var(--accent); flex-shrink: 0; }
+.op-recalc-btn {
+  background: #0f172a; border: 1px solid var(--border); color: var(--accent);
+  border-radius: 4px; width: 20px; height: 19px; padding: 0; line-height: 1;
+  font-size: 12px; cursor: pointer; display: grid; place-items: center;
+}
+.op-recalc-btn:hover { border-color: var(--accent); background: #0c4a6e; color: #fff; }
 .op-meta { display: flex; gap: 8px; font-size: 11px; color: var(--muted); }
 .badge {
   padding: 1px 6px; border-radius: 4px; font-size: 10px; font-weight: 700;
@@ -192,6 +201,7 @@ html, body {
   justify-content: center !important; font-weight: 700; color: var(--green);
 }
 .dro-status.error { color: var(--red); border-color: #7f1d1d; }
+.dro-status.stale { color: var(--amber); border-color: #92400e; }
 
 .right-tabs {
   display: flex; border-bottom: 1px solid var(--border);

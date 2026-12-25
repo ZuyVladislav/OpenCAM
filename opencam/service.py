@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import math
 import re
+import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -19,7 +20,7 @@ import trimesh
 from pydantic import BaseModel, Field
 
 from opencam.batch import BatchReport, BatchVariantSpec, default_25_fitting_variants, run_batch
-from opencam.cam import build_auto_project, calculate_project
+from opencam.cam import build_auto_project, calculate_operation, calculate_project, calculate_setup
 from opencam.compat import StcpInspectionReport, inspect_stcp, stcp_to_ocam_project
 from opencam.geometry import (
     BRepEdgeInfo,
@@ -44,6 +45,7 @@ from opencam.models import (
     MaterialSpec,
     OperationKind,
     OperationSpec,
+    OperationToolpath,
     ProjectSpec,
     SetupToolpath,
     ToolSpec,
@@ -60,6 +62,7 @@ from opencam.postprocessors import (
     list_postprocessors,
     verify_gcode,
 )
+from opencam.reports import SetupSheetData, build_setup_sheet_data, generate_setup_sheet_html
 from opencam.simulation import (
     SimulationResult,
     bind_frames_to_gcode_lines,
@@ -112,6 +115,18 @@ class SetupToolpathSummary(BaseModel):
 
 class GenerateToolpathResponse(BaseModel):
     project_id: str
+    setups: list[SetupToolpathSummary] = Field(default_factory=list)
+
+
+class RecalculateOperationResponse(BaseModel):
+    project_id: str
+    setup_id: str
+    op_id: str
+    recalc_ms: float
+    recalculated_count: int
+    reused_count: int
+    project: ProjectSpec
+    setup_summary: SetupToolpathSummary
     setups: list[SetupToolpathSummary] = Field(default_factory=list)
 
 
@@ -951,3 +966,185 @@ class OpenCAMService:
         else:
             specs = default_25_fitting_variants()[: max(1, min(25, count))]
         return run_batch(specs, out_dir=out_dir, render_snapshots=render_snapshots)
+
+    @staticmethod
+    def _build_setup_toolpath_summary(stp: SetupToolpath) -> SetupToolpathSummary:
+        return SetupToolpathSummary(
+            setup_id=stp.setup_id,
+            setup_name=stp.setup_name,
+            program_number=stp.program_number,
+            operation_count=len(stp.operations),
+            total_cutting_length_mm=stp.total_cutting_length_mm,
+            total_time_sec=stp.total_time_sec,
+            operations=[
+                {
+                    "id": op.operation_id,
+                    "name": op.operation_name,
+                    "kind": op.operation_kind,
+                    "tool_number": op.tool_number,
+                    "live_tool": op.live_tool,
+                    "is_polar": op.is_polar,
+                    "cutting_length_mm": op.cutting_length_mm,
+                    "estimated_time_sec": op.estimated_time_sec,
+                    "block_count": len(op.blocks),
+                }
+                for op in stp.operations
+            ],
+        )
+
+    def recalculate_operation(
+        self,
+        project_id: str,
+        setup_id: str,
+        op_id: str,
+        updated_op: Optional[OperationSpec] = None,
+    ) -> RecalculateOperationResponse:
+        """Recalculate CLData for a single operation while preserving cached toolpaths of all others."""
+        if project_id not in self._projects:
+            raise KeyError(f"Unknown project_id '{project_id}'")
+        sess = self._projects[project_id]
+        setup = next((s for s in sess.project.setups if s.id == setup_id), None)
+        if setup is None:
+            raise KeyError(f"Setup '{setup_id}' not found in project '{project_id}'")
+
+        op_idx = next((i for i, o in enumerate(setup.operations) if o.id == op_id), None)
+        if op_idx is None:
+            raise KeyError(f"Operation '{op_id}' not found in setup '{setup_id}'")
+
+        if updated_op is not None:
+            # Ensure referenced tool exists before mutating setup state
+            sess.project.get_tool(updated_op.tool_id)
+            if updated_op.id != op_id:
+                updated_op = updated_op.model_copy(update={"id": op_id})
+            setup.operations[op_idx] = updated_op
+
+        t0 = time.perf_counter()
+        mesh = self._parts[sess.part_id].loaded.mesh if (sess.part_id and sess.part_id in self._parts) else None
+        mach = self._resolve_machine(sess.project.machine_key)
+
+        existing_stp = sess.toolpaths.get(setup_id)
+        recalculated_count = 0
+        reused_count = 0
+
+        if existing_stp is None:
+            new_stp = calculate_setup(setup, sess.project, mesh=mesh, machine_profile=mach)
+            recalculated_count = len(new_stp.operations)
+        else:
+            existing_by_id: dict[str, OperationToolpath] = {
+                op_tp.operation_id: op_tp for op_tp in existing_stp.operations
+            }
+            new_ops_tp: list[OperationToolpath] = []
+            prev_tool_id: Optional[str] = None
+            for op in setup.operations:
+                if not op.enabled:
+                    continue
+                same_tool = prev_tool_id == op.tool_id
+                if op.id == op_id or op.id not in existing_by_id:
+                    tp = calculate_operation(
+                        op,
+                        setup,
+                        sess.project,
+                        mesh=mesh,
+                        same_tool_as_prev=same_tool,
+                        machine_profile=mach,
+                    )
+                    recalculated_count += 1
+                else:
+                    tp = existing_by_id[op.id]
+                    reused_count += 1
+                new_ops_tp.append(tp)
+                prev_tool_id = op.tool_id
+            new_stp = SetupToolpath(
+                setup_id=setup.id,
+                setup_name=setup.name,
+                program_number=setup.program_number,
+                operations=new_ops_tp,
+            )
+
+        sess.toolpaths[setup_id] = new_stp
+        # Invalidate simulation and G-code caches for this setup only
+        sess.simulations.pop(setup_id, None)
+        for cache_key in [k for k in sess.gcodes if k.startswith(f"{setup_id}:")]:
+            sess.gcodes.pop(cache_key, None)
+
+        recalc_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        setup_summary = self._build_setup_toolpath_summary(new_stp)
+        all_summaries = [
+            self._build_setup_toolpath_summary(sess.toolpaths[s.id])
+            for s in sess.project.setups
+            if s.id in sess.toolpaths
+        ]
+        return RecalculateOperationResponse(
+            project_id=project_id,
+            setup_id=setup_id,
+            op_id=op_id,
+            recalc_ms=recalc_ms,
+            recalculated_count=recalculated_count,
+            reused_count=reused_count,
+            project=sess.project,
+            setup_summary=setup_summary,
+            setups=all_summaries,
+        )
+
+    def generate_setup_sheet(
+        self,
+        project_id: str,
+        fmt: str = "html",
+        setup_id: Optional[str] = None,
+    ) -> SetupSheetData | str:
+        """Generate industrial printable setup sheet (HTML/PDF-ready or JSON data model)."""
+        if project_id not in self._projects:
+            raise KeyError(f"Unknown project_id '{project_id}'")
+        fmt_norm = fmt.strip().lower()
+        if fmt_norm not in {"html", "json"}:
+            raise ValueError(f"Unsupported setup sheet format '{fmt}'. Choose: html, json")
+
+        sess = self._projects[project_id]
+        if setup_id and not any(s.id == setup_id for s in sess.project.setups):
+            raise KeyError(f"Setup '{setup_id}' not found in project '{project_id}'")
+        if not sess.toolpaths or any(s.id not in sess.toolpaths for s in sess.project.setups if not setup_id or s.id == setup_id):
+            self.generate_toolpath(project_id)
+
+        machine = self._resolve_machine(sess.project.machine_key)
+        post_key = sess.project.postprocessor
+        post = get_postprocessor(post_key)
+        cfg = PostProcessorConfig(**(sess.project.post_config or {}))
+
+        gcode_reports: dict[str, GCodeVerificationReport] = {}
+        for s in sess.project.setups:
+            if setup_id and s.id != setup_id:
+                continue
+            stp = sess.toolpaths.get(s.id)
+            if stp is None:
+                continue
+            cache_key = f"{s.id}:{post_key}"
+            gcode = sess.gcodes.get(cache_key)
+            if gcode is None:
+                gcode = post.post_process(stp, machine, wcs_code=s.wcs.code, config=cfg)
+                sess.gcodes[cache_key] = gcode
+            gcode_reports[s.id] = verify_gcode(gcode, dialect=post_key, machine=machine)
+
+        mat_map = {m.key.lower(): m for m in self.libraries.list_materials()}
+        holder_map = {h.id: h for h in self.libraries.list_holders()}
+
+        if fmt_norm == "json":
+            return build_setup_sheet_data(
+                sess.project,
+                sess.toolpaths,
+                simulations=sess.simulations,
+                gcode_reports=gcode_reports,
+                setup_id=setup_id,
+                machine=machine,
+                materials=mat_map,
+                holders=holder_map,
+            )
+        return generate_setup_sheet_html(
+            sess.project,
+            sess.toolpaths,
+            simulations=sess.simulations,
+            gcode_reports=gcode_reports,
+            setup_id=setup_id,
+            machine=machine,
+            materials=mat_map,
+            holders=holder_map,
+        )
