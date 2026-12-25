@@ -40,14 +40,19 @@
       <span class="sep"></span>
 
       <select id="machineSelect" title="CNC Machine Profile">
-        <option value="haas_sl30">HAAS SL-30 Turn-Mill</option>
-        <option value="fanuc_0itf_turnmill">Fanuc 0i-TF Turn-Mill</option>
-        <option value="sinumerik_840d_turnmill">Sinumerik 840D sl</option>
-        <option value="haas_vf2_mill">HAAS VF-2 (3-Axis Mill)</option>
-        <option value="dmu50_5axis">DMG MORI DMU 50 (5-Axis RTCP)</option>
-        <option value="haas_umc750_5axis">HAAS UMC-750 (5-Axis RTCP)</option>
-        <option value="dual_turret_subspindle">Dual-Turret Sub-Spindle (2-CH)</option>
+        <optgroup label="Production 1.0 (Safety-Gate Verified)">
+          <option value="haas_sl30">HAAS SL-30 Turn-Mill</option>
+          <option value="fanuc_0itf_turnmill">Fanuc 0i-TF Turn-Mill</option>
+          <option value="sinumerik_840d_turnmill">Sinumerik 840D sl</option>
+          <option value="haas_vf2_mill">HAAS VF-2 (3-Axis / HSM)</option>
+        </optgroup>
+        <optgroup label="Experimental / Preview">
+          <option value="dmu50_5axis">[EXP] DMG MORI DMU 50 (5-Axis RTCP)</option>
+          <option value="haas_umc750_5axis">[EXP] HAAS UMC-750 (5-Axis RTCP)</option>
+          <option value="dual_turret_subspindle">[EXP] Dual-Turret Sub-Spindle (2-CH)</option>
+        </optgroup>
       </select>
+      <span id="maturityBadge" class="pill pill-prod">PROD 1.0</span>
 
       <select id="postSelect" title="Postprocessor">
         <option value="haas">Post: HAAS (.nc)</option>
@@ -98,6 +103,7 @@
         </div>
         <div class="layer-toggles">
           <label><input type="checkbox" id="visPart" checked /> Part</label>
+          <label title="Show B-Rep Edges (Shift+Click to pick edge)"><input type="checkbox" id="visEdges" checked /> Edges</label>
           <label><input type="checkbox" id="visStock" checked /> Stock</label>
           <label><input type="checkbox" id="visChuck" checked /> Fixtures/Kin.</label>
           <label><input type="checkbox" id="visPaths" checked /> Toolpaths</label>
@@ -154,11 +160,12 @@
       </div>
     </section>
 
-    <!-- Right panel: G-Code / Simulation Report / MCP -->
+    <!-- Right panel: G-Code / Setup / Operation / Tools / Sim / MCP -->
     <aside class="panel panel-right">
       <div class="right-tabs">
         <button class="rtab active" data-tab="gcode">G-Code</button>
-        <button class="rtab" data-tab="opedit">Operation</button>
+        <button class="rtab" data-tab="setup">Setup</button>
+        <button class="rtab" data-tab="opedit">Op</button>
         <button class="rtab" data-tab="tools">Tools</button>
         <button class="rtab" data-tab="sim">Sim</button>
         <button class="rtab" data-tab="api">MCP</button>
@@ -179,7 +186,11 @@
           <label class="chk"><input type="checkbox" id="cfgHsmSmooth" checked /> HSM</label>
         </div>
         <div class="gcode-meta" id="gcodeMeta"></div>
-        <pre id="gcodeView" class="gcode-view mono"></pre>
+        <div id="gcodeView" class="gcode-view mono"></div>
+      </div>
+
+      <div id="tab-setup" class="tab-pane">
+        <div id="setupConfigBox" class="sim-report">Loading setup configuration...</div>
       </div>
 
       <div id="tab-opedit" class="tab-pane">
@@ -217,6 +228,6 @@
     </aside>
   </main>
 
-  <script type="module" src="/static/app.js"></script>
+  <script type="module" src="/static/js/main.js"></script>
 </body>
 </html>

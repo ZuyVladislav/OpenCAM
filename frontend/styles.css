@@ -336,3 +336,31 @@ html, body {
 .dev-c-green { background: #16a34a; color: #fff; border-radius: 3px; padding: 2px 4px; }
 .dev-c-blue { background: #0284c7; color: #fff; border-radius: 3px; padding: 2px 4px; }
 .dev-stats { font-size: 10.5px; color: var(--muted); line-height: 1.4; }
+
+.pill-prod { color: #34d399; border-color: #065f46; background: rgba(16, 185, 129, 0.12); font-weight: 700; }
+.pill-exp { color: #fbbf24; border-color: #92400e; background: rgba(245, 158, 11, 0.14); font-weight: 700; }
+.badge-exp { color: #fbbf24; border-color: #92400e; background: rgba(245, 158, 11, 0.14); }
+.warn-tag { color: var(--amber); font-weight: 700; }
+
+.gc-line {
+  display: flex;
+  gap: 8px;
+  padding: 1px 4px;
+  border-radius: 3px;
+  white-space: pre;
+}
+.gc-clickable { cursor: pointer; }
+.gc-clickable:hover { background: rgba(56, 189, 248, 0.14); }
+.gc-line.active-line {
+  background: rgba(250, 204, 21, 0.22);
+  border-left: 2px solid #facc15;
+  color: #fef08a;
+}
+.gc-ln { color: #475569; user-select: none; min-width: 26px; text-align: right; }
+
+.power-bar {
+  width: 100%; height: 6px; background: #0a0f14; border-radius: 3px; margin-top: 5px; overflow: hidden;
+  border: 1px solid var(--border);
+}
+.power-fill { height: 100%; background: linear-gradient(90deg, #10b981, #38bdf8); transition: width 0.2s; }
+.power-fill.over { background: #ef4444; }

@@ -57,7 +57,12 @@ from opencam.postprocessors import (
     list_postprocessors,
     verify_gcode,
 )
-from opencam.simulation import SimulationResult, render_simulation_snapshot, simulate_setup
+from opencam.simulation import (
+    SimulationResult,
+    bind_frames_to_gcode_lines,
+    render_simulation_snapshot,
+    simulate_setup,
+)
 
 
 @dataclass
@@ -310,9 +315,56 @@ class OpenCAMService:
             "indices": idxs,
             "triangle_face_ids": tri_fids,
             "faces": faces,
+            "edges": [e.model_dump() for e in loaded.edge_catalog],
             "bbox_min": list(loaded.bbox_min),
             "bbox_max": list(loaded.bbox_max),
         }
+
+    def update_setup_config(
+        self,
+        project_id: str,
+        setup_id: str,
+        wcs_code: Optional[str] = None,
+        material: Optional[str] = None,
+        stock_kind: Optional[str] = None,
+        stock_diameter: Optional[float] = None,
+        stock_width: Optional[float] = None,
+        stock_depth: Optional[float] = None,
+        stock_height: Optional[float] = None,
+        face_allowance: Optional[float] = None,
+        chuck_z_limit: Optional[float] = None,
+    ) -> PlanOperationsResponse:
+        """Update WCS (G54-G59), workpiece material, stock geometry, or fixture limit for a setup."""
+        if project_id not in self._projects:
+            raise KeyError(f"Unknown project_id '{project_id}'")
+        sess = self._projects[project_id]
+        setup = next((s for s in sess.project.setups if s.id == setup_id), None)
+        if setup is None:
+            raise KeyError(f"Setup '{setup_id}' not found")
+        if wcs_code:
+            setup.wcs.code = wcs_code.strip().upper()
+        if chuck_z_limit is not None:
+            setup.wcs.chuck_z_limit = float(chuck_z_limit)
+        if material:
+            setup.stock.material = material.strip().lower()
+        if stock_kind:
+            from opencam.models.project import StockKind
+
+            setup.stock.kind = StockKind(stock_kind)
+        if stock_diameter is not None and stock_diameter > 0:
+            setup.stock.diameter = float(stock_diameter)
+        if stock_width is not None and stock_width > 0:
+            setup.stock.width = float(stock_width)
+        if stock_depth is not None and stock_depth > 0:
+            setup.stock.depth = float(stock_depth)
+        if stock_height is not None and stock_height > 0:
+            setup.stock.height = float(stock_height)
+        if face_allowance is not None and face_allowance >= 0:
+            setup.stock.face_allowance = float(face_allowance)
+        sess.toolpaths.clear()
+        sess.simulations.clear()
+        sess.gcodes.clear()
+        return PlanOperationsResponse(project_id=project_id, part_id=sess.part_id, project=sess.project)
 
     def add_operation_from_face(
         self,
@@ -684,7 +736,15 @@ class OpenCAMService:
         sess = self._projects[project_id]
         if setup_id not in sess.simulations:
             self.simulate(project_id, setup_id=setup_id, include_mesh=True)
-        return sess.simulations[setup_id]
+        sim = sess.simulations[setup_id]
+        # Bind each simulation frame to its 1-based G-code line for synchronous G-code <-> 3D playback
+        post_key = sess.project.postprocessor
+        cache_key = f"{setup_id}:{post_key}"
+        if cache_key not in sess.gcodes:
+            self.postprocess(project_id, setup_id=setup_id, postprocessor=post_key)
+        if cache_key in sess.gcodes:
+            bind_frames_to_gcode_lines(sim.frames, sess.gcodes[cache_key])
+        return sim
 
     def get_deviation_map(
         self,

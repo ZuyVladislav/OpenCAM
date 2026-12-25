@@ -1,0 +1,61 @@
+/**
+ * Central application state, API helper, and Production 1.0 vs Experimental capability metadata.
+ */
+
+export const state = {
+  partId: null,
+  projectId: null,
+  project: null,
+  analysis: null,
+  activeSetupId: "setup_1",
+  selectedOpId: null,
+  selectedFaceId: null,
+  selectedEdgeId: null,
+  partMeshRef: null,
+  simPayload: null,
+  partMeshPayload: null,
+  materials: [],
+  holders: [],
+  wasmSim: null,
+  playing: false,
+  frameIdx: 0,
+  lastTick: 0,
+  gcodeText: "",
+  lineToFrame: new Map(),
+};
+
+export const EXPERIMENTAL_MACHINES = new Set([
+  "dmu50_5axis",
+  "haas_umc750_5axis",
+  "dual_turret_subspindle",
+]);
+
+export const OP_LABELS = {
+  lathe_od_finish: "+ OD Finish",
+  lathe_od_groove: "+ Groove",
+  lathe_od_thread: "+ Thread",
+  lathe_id_bore: "+ ID Bore",
+  lathe_drill: "+ Drill",
+  lathe_tap: "+ Tap",
+  lathe_face: "+ Facing",
+  lathe_parting: "+ Parting",
+  mill_2d_pocket: "+ 2.5D Pocket",
+  mill_2d_contour: "+ 2.5D Contour",
+  mill_hsm_adaptive: "+ HSM Adaptive",
+  mill_rest_machining: "+ Rest Corner",
+  millturn_hex_c_axis: "+ C-Axis Flat",
+  millturn_engrave_c_axis: "+ Engrave",
+  mill_3plus2_indexed: "+ 3+2 Indexed",
+  mill_5axis_surface: "+ 5-Axis RTCP [EXP]",
+  mill_5axis_swarf: "+ 5-Axis Swarf [EXP]",
+  mill_3d_dropcutter: "+ 3D Surface",
+};
+
+export async function apiJson(url, opts = {}) {
+  const r = await fetch(url, opts);
+  if (!r.ok) {
+    const err = await r.text();
+    throw new Error(`${r.status}: ${err}`);
+  }
+  return r.json();
+}

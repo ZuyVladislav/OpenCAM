@@ -80,6 +80,7 @@ class SimulationFrame(BaseModel):
     az: float = 1.0
     feed: float = 0.0
     spindle_rpm: float = 0.0
+    gcode_line: Optional[int] = None
 
 
 class SimulationResult(BaseModel):
@@ -231,6 +232,36 @@ class _FallbackLatheStock:
                 c, d = (iz + 1) * nt + itn, (iz + 1) * nt + it
                 idxs.extend([a, b, c, a, c, d])
         return verts, idxs
+
+
+def bind_frames_to_gcode_lines(frames: list[SimulationFrame], gcode: str) -> None:
+    """Map each SimulationFrame 1-to-1 to its corresponding 1-based G-code line number for synchronous playback."""
+    if not frames or not gcode:
+        return
+    motion_lines: list[int] = []
+    for idx, raw in enumerate(gcode.splitlines(), start=1):
+        s = raw.strip()
+        if not s or s.startswith("%") or s.startswith(";") or (s.startswith("(") and s.endswith(")")):
+            continue
+        # Match motion/cycle lines carrying coordinates or canned cycles
+        if any(
+            tok in s
+            for tok in (
+                "G00", "G01", "G02", "G03", "G32", "G33", "G71", "G76", "G81", "G83", "G84",
+                "G0 ", "G1 ", "G2 ", "G3 ", "CYCLE83", "CYCLE84", "CYCLE97", " X", " Y", " Z", " C", " W",
+            )
+        ):
+            if "G28" in s or "G53" in s or "SUPA" in s or "G68.2" in s or "CYCLE800" in s:
+                continue
+            motion_lines.append(idx)
+
+    if not motion_lines:
+        return
+    m_len = len(motion_lines)
+    f_len = len(frames)
+    for i, f in enumerate(frames):
+        mapped_idx = min(m_len - 1, int(round(i * (m_len - 1) / max(f_len - 1, 1))))
+        f.gcode_line = motion_lines[mapped_idx]
 
 
 def _transform_part_verts_for_setup(

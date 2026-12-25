@@ -15,14 +15,17 @@ from pydantic import BaseModel, Field
 try:
     from OCP.Bnd import Bnd_Box
     from OCP.BRep import BRep_Tool
-    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.BRepAdaptor import BRepAdaptor_Curve, BRepAdaptor_Surface
     from OCP.BRepBndLib import BRepBndLib
     from OCP.BRepGProp import BRepGProp
     from OCP.BRepMesh import BRepMesh_IncrementalMesh
     from OCP.GeomAbs import (
+        GeomAbs_BSplineCurve,
         GeomAbs_BSplineSurface,
+        GeomAbs_Circle,
         GeomAbs_Cone,
         GeomAbs_Cylinder,
+        GeomAbs_Line,
         GeomAbs_Plane,
         GeomAbs_Sphere,
         GeomAbs_Torus,
@@ -30,7 +33,7 @@ try:
     from OCP.GProp import GProp_GProps
     from OCP.IFSelect import IFSelect_RetDone
     from OCP.STEPControl import STEPControl_Reader
-    from OCP.TopAbs import TopAbs_FACE, TopAbs_REVERSED
+    from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_REVERSED
     from OCP.TopExp import TopExp_Explorer
     from OCP.TopLoc import TopLoc_Location
     from OCP.TopoDS import TopoDS
@@ -57,9 +60,21 @@ class BRepFaceInfo(BaseModel):
     suggested_ops: list[str] = Field(default_factory=list)
 
 
+class BRepEdgeInfo(BaseModel):
+    """Analytical OpenCASCADE B-Rep edge / contour chain for visual 3D edge picking."""
+
+    edge_id: int
+    curve_type: str  # circle | line | bspline | other
+    radius: Optional[float] = None
+    diameter: Optional[float] = None
+    length_mm: float = 0.0
+    center: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    points: list[tuple[float, float, float]] = Field(default_factory=list)
+
+
 @dataclass
 class LoadedPart:
-    """Loaded 3D CAD part with optional B-Rep shape, triangulated mesh, and per-face picking map."""
+    """Loaded 3D CAD part with optional B-Rep shape, triangulated mesh, and per-face/edge picking maps."""
 
     path: Path
     format: str
@@ -73,6 +88,7 @@ class LoadedPart:
     render_indices: list[int] = field(default_factory=list)
     triangle_face_ids: list[int] = field(default_factory=list)
     face_catalog: list[BRepFaceInfo] = field(default_factory=list)
+    edge_catalog: list[BRepEdgeInfo] = field(default_factory=list)
 
     @property
     def size(self) -> tuple[float, float, float]:
@@ -254,6 +270,98 @@ def extract_brep_face_map(
     return vertices, indices, triangle_face_ids, face_catalog
 
 
+def extract_brep_edges(shape: Any, max_edges: int = 240) -> list[BRepEdgeInfo]:
+    """Extract deduplicated 3D OpenCASCADE B-Rep edges (circles, lines, splines) for visual edge/chain picking."""
+    if not HAS_OCP:
+        return []
+    _as_edge = getattr(TopoDS, "Edge_s", None) or TopoDS.Edge
+    explorer = TopExp_Explorer(shape, TopAbs_EDGE)
+    edges: list[BRepEdgeInfo] = []
+    seen_keys: set[tuple[int, int, int, int, int, int]] = set()
+    eid = 0
+
+    while explorer.More() and len(edges) < max_edges:
+        edge = _as_edge(explorer.Current())
+        try:
+            curve = BRepAdaptor_Curve(edge)
+            u0 = float(curve.FirstParameter())
+            u1 = float(curve.LastParameter())
+            if not math.isfinite(u0) or not math.isfinite(u1) or abs(u1 - u0) < 1e-6:
+                explorer.Next()
+                continue
+            ctype = curve.GetType()
+            n_pts = 2 if ctype == GeomAbs_Line else (20 if ctype == GeomAbs_Circle else 12)
+            pts: list[tuple[float, float, float]] = []
+            for k in range(n_pts):
+                u = u0 + (u1 - u0) * (k / max(n_pts - 1, 1))
+                p = curve.Value(u)
+                pts.append((round(float(p.X()), 3), round(float(p.Y()), 3), round(float(p.Z()), 3)))
+            if len(pts) < 2:
+                explorer.Next()
+                continue
+            p_start, p_end = pts[0], pts[-1]
+            p_mid = pts[len(pts) // 2]
+            key = (
+                int(round(p_mid[0] * 10)),
+                int(round(p_mid[1] * 10)),
+                int(round(p_mid[2] * 10)),
+                int(round((p_start[0] + p_end[0]) * 5)),
+                int(round((p_start[1] + p_end[1]) * 5)),
+                int(round((p_start[2] + p_end[2]) * 5)),
+            )
+            if key in seen_keys:
+                explorer.Next()
+                continue
+            seen_keys.add(key)
+
+            length = sum(
+                math.sqrt((pts[k + 1][0] - pts[k][0]) ** 2 + (pts[k + 1][1] - pts[k][1]) ** 2 + (pts[k + 1][2] - pts[k][2]) ** 2)
+                for k in range(len(pts) - 1)
+            )
+            if length < 0.25:
+                explorer.Next()
+                continue
+
+            cname = "other"
+            rad: Optional[float] = None
+            diam: Optional[float] = None
+            center = p_mid
+            if ctype == GeomAbs_Circle:
+                cname = "circle"
+                circ = curve.Circle()
+                rad = round(float(circ.Radius()), 3)
+                diam = round(rad * 2.0, 3)
+                loc = circ.Location()
+                center = (round(float(loc.X()), 3), round(float(loc.Y()), 3), round(float(loc.Z()), 3))
+            elif ctype == GeomAbs_Line:
+                cname = "line"
+                center = (
+                    round(0.5 * (p_start[0] + p_end[0]), 3),
+                    round(0.5 * (p_start[1] + p_end[1]), 3),
+                    round(0.5 * (p_start[2] + p_end[2]), 3),
+                )
+            elif ctype == GeomAbs_BSplineCurve:
+                cname = "bspline"
+
+            edges.append(
+                BRepEdgeInfo(
+                    edge_id=eid,
+                    curve_type=cname,
+                    radius=rad,
+                    diameter=diam,
+                    length_mm=round(length, 3),
+                    center=center,
+                    points=pts,
+                )
+            )
+            eid += 1
+        except Exception:
+            pass
+        explorer.Next()
+
+    return edges
+
+
 def shape_to_trimesh(
     shape: Any,
     linear_deflection: float = 0.08,
@@ -302,6 +410,7 @@ def load_step(path: str | Path, linear_deflection: float = 0.08) -> LoadedPart:
     r_verts, r_idxs, tri_face_ids, face_catalog = extract_brep_face_map(
         shape, linear_deflection=linear_deflection
     )
+    edge_catalog = extract_brep_edges(shape)
     if not r_verts or not r_idxs:
         raise ValueError("OpenCASCADE shape produced empty triangulation.")
     mesh = trimesh.Trimesh(
@@ -323,11 +432,13 @@ def load_step(path: str | Path, linear_deflection: float = 0.08) -> LoadedPart:
             "engine": "OpenCASCADE (OCP)",
             "faces": int(len(mesh.faces)),
             "brep_faces": len(face_catalog),
+            "brep_edges": len(edge_catalog),
         },
         render_vertices=r_verts,
         render_indices=r_idxs,
         triangle_face_ids=tri_face_ids,
         face_catalog=face_catalog,
+        edge_catalog=edge_catalog,
     )
 
 
