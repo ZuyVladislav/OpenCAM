@@ -139,6 +139,7 @@ class PostProcessorConfig(BaseModel):
 
     arc_format: Literal["R", "IJ"] = "R"
     retract_mode: Literal["G28", "G53", "SUPA"] = "G28"
+    drill_q_unit: Literal["auto", "mm", "micron"] = "auto"
     use_line_numbers: bool = False
     line_number_start: int = Field(default=10, ge=1)
     line_number_step: int = Field(default=10, ge=1)
