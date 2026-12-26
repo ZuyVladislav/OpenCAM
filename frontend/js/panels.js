@@ -369,6 +369,7 @@ export function renderSetupConfigPanel() {
         body: JSON.stringify(body),
       });
       state.project = res.project;
+      state.nestingResult = null;
       await onSelectSetupFn?.(state.activeSetupId);
     } catch (err) {
       if (pushed) onRollbackMutateFn?.(false);
@@ -418,10 +419,15 @@ export function renderSetupConfigPanel() {
       });
       state.project = res.project;
       state.selectedOpId = null;
+      state.nestingResult = null;
       await onSelectSetupFn?.(state.activeSetupId);
+      const warnSuffix =
+        Array.isArray(res.warnings) && res.warnings.length > 0
+          ? ` | Warnings (${res.warnings.length}): ${res.warnings[0]}`
+          : "";
       window.dispatchEvent(
         new CustomEvent("opencam:toast", {
-          detail: `Applied '${res.template_name}' (${res.operations_applied} ops, Kienzle -> ${res.target_material})`,
+          detail: `Applied '${res.template_name}' (${res.operations_applied} ops, Kienzle -> ${res.target_material})${warnSuffix}`,
         })
       );
     } catch (err) {
@@ -462,6 +468,7 @@ export function renderSetupConfigPanel() {
     try {
       const cfg = {
         setup_id: state.activeSetupId,
+        base_wcs: setup.wcs_code || "G54",
         part_count: Math.max(1, Math.round(Number(document.getElementById("nestCount")?.value || 4))),
         sheet_width_mm: Math.max(20, Number(document.getElementById("nestSheetW")?.value || 400)),
         sheet_depth_mm: Math.max(20, Number(document.getElementById("nestSheetD")?.value || 300)),

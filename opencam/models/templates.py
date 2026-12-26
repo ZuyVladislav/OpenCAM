@@ -9,6 +9,7 @@ target project's workpiece material and machine limits.
 
 from __future__ import annotations
 
+import hashlib
 import re
 from datetime import datetime, timezone
 from typing import Any, Literal, Optional
@@ -96,10 +97,24 @@ class ApplyTemplateResult(BaseModel):
     project: ProjectSpec
 
 
+_CYRILLIC_TRANSLIT: dict[str, str] = {
+    "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e",
+    "ж": "zh", "з": "z", "и": "i", "й": "y", "к": "k", "л": "l", "м": "m",
+    "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u",
+    "ф": "f", "х": "kh", "ц": "ts", "ч": "ch", "ш": "sh", "щ": "shch",
+    "ъ": "", "ы": "y", "ь": "", "э": "e", "ю": "yu", "я": "ya",
+}
+
+
 def slugify_template_id(name: str) -> str:
-    """Create a deterministic filesystem/URL-safe slug from a template display name."""
-    cleaned = re.sub(r"[^a-zA-Z0-9]+", "_", name.strip().lower()).strip("_")
-    return cleaned[:64] if cleaned else "custom_template"
+    """Create a deterministic filesystem/URL-safe slug from a template display name (ASCII + Cyrillic)."""
+    raw = name.strip()
+    translit = "".join(_CYRILLIC_TRANSLIT.get(ch, ch) for ch in raw.lower())
+    cleaned = re.sub(r"[^a-z0-9]+", "_", translit).strip("_")
+    if cleaned:
+        return cleaned[:64]
+    digest = hashlib.sha1(raw.encode("utf-8")).hexdigest()[:8] if raw else "default"
+    return f"custom_template_{digest}"
 
 
 def _pick_tools(lib: list[ToolSpec], ids: set[str]) -> list[ToolSpec]:
