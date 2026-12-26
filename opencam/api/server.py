@@ -15,6 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError
 
 from opencam import __version__
+from opencam.cam import NestingConfig
 from opencam.mcp import OpenCAMMCPServer, create_mcp_router
 from opencam.models import (
     CostParameters,
@@ -23,6 +24,7 @@ from opencam.models import (
     MachineProfile,
     MaterialSpec,
     OperationSpec,
+    ProcessTemplateSpec,
     ProjectSpec,
     ToolSpec,
 )
@@ -116,6 +118,13 @@ class BackplotRequest(BaseModel):
     stock_bounds: Optional[dict[str, float]] = None
     max_call_depth: int = Field(default=16, ge=1, le=64)
     max_expanded_blocks: int = Field(default=50000, ge=100, le=500000)
+    reset_g52_on_wcs_change: bool = False
+
+
+class ApplyTemplateRequest(BaseModel):
+    setup_id: Optional[str] = None
+    replace_operations: bool = True
+    material_override: Optional[str] = None
 
 
 def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
@@ -269,6 +278,40 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
     def api_lib_delete_machine(machine_key: str) -> list[dict[str, Any]]:
         return svc.delete_library_machine(machine_key)
 
+    @app.get("/api/libraries/templates")
+    def api_lib_templates() -> list[dict[str, Any]]:
+        return svc.list_library_templates()
+
+    @app.post("/api/libraries/templates")
+    def api_lib_save_or_upsert_template(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        try:
+            if "project_id" in payload and payload.get("project_id"):
+                name = str(payload.get("name") or "").strip()
+                if not name:
+                    raise ValueError("Template 'name' is required when saving from a project")
+                return svc.save_project_as_template(
+                    project_id=str(payload["project_id"]),
+                    name=name,
+                    setup_id=payload.get("setup_id"),
+                    template_id=payload.get("id") or payload.get("template_id"),
+                    description=str(payload.get("description") or ""),
+                    category=payload.get("category"),
+                    tags=payload.get("tags"),
+                )
+            tpl = ProcessTemplateSpec.model_validate(payload)
+            return svc.upsert_library_template(tpl)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.delete("/api/libraries/templates/{template_id}")
+    def api_lib_delete_template(template_id: str) -> list[dict[str, Any]]:
+        try:
+            return svc.delete_library_template(template_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
     @app.get("/api/postprocessors")
     def api_postprocessors() -> list[dict[str, Any]]:
         return svc.list_postprocessors()
@@ -320,6 +363,7 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
                 stock_bounds=req.stock_bounds,
                 max_call_depth=req.max_call_depth,
                 max_expanded_blocks=req.max_expanded_blocks,
+                reset_g52_on_wcs_change=req.reset_g52_on_wcs_change,
             )
             return res.model_dump()
         except (ValueError, ValidationError) as exc:
@@ -482,6 +526,38 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
     def api_update_feed_optimization(project_id: str, config: FeedOptimizerConfig) -> dict[str, Any]:
         try:
             return svc.update_feed_optimization(project_id, config).model_dump()
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/projects/{project_id}/apply-template/{template_id}")
+    def api_apply_template(
+        project_id: str,
+        template_id: str,
+        req: Optional[ApplyTemplateRequest] = Body(default=None),
+    ) -> dict[str, Any]:
+        try:
+            r = req if req is not None else ApplyTemplateRequest()
+            return svc.apply_template(
+                project_id=project_id,
+                template_id=template_id,
+                setup_id=r.setup_id,
+                replace_operations=r.replace_operations,
+                material_override=r.material_override,
+            ).model_dump()
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/projects/{project_id}/nest")
+    def api_nest_project(
+        project_id: str,
+        config: Optional[NestingConfig] = Body(default=None),
+    ) -> dict[str, Any]:
+        try:
+            return svc.nest_project(project_id=project_id, config=config).model_dump()
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except (ValueError, ValidationError) as exc:

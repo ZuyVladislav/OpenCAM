@@ -22,11 +22,14 @@ from pydantic import BaseModel, Field
 
 from opencam.batch import BatchReport, BatchVariantSpec, default_25_fitting_variants, run_batch
 from opencam.cam import (
+    NestingConfig,
+    NestingResult,
     aggregate_feed_optimization_stats,
     build_auto_project,
     calculate_operation,
     calculate_project,
     calculate_setup,
+    nest_setup_toolpath,
     optimize_operation_feedrates,
 )
 from opencam.compat import StcpInspectionReport, inspect_stcp, stcp_to_ocam_project
@@ -47,6 +50,7 @@ from opencam.geometry import (
     load_part,
 )
 from opencam.models import (
+    ApplyTemplateResult,
     CostParameters,
     FeedOptimizerConfig,
     HolderSpec,
@@ -57,11 +61,14 @@ from opencam.models import (
     OperationKind,
     OperationSpec,
     OperationToolpath,
+    ProcessTemplateSpec,
     ProjectSpec,
     SetupToolpath,
     ToolSpec,
     UserLibraryStore,
+    apply_template_to_setup,
     compute_cutting_conditions,
+    create_template_from_project,
     estimate_manufacturing_economics,
     export_holders_csv,
     export_tools_csv,
@@ -342,6 +349,152 @@ class OpenCAMService:
 
     def delete_library_material(self, material_key: str) -> list[dict[str, Any]]:
         return [m.model_dump() for m in self.libraries.delete_material(material_key)]
+
+    # ---- Machining Knowledge Base / Reusable Process Templates ----
+    def list_library_templates(self) -> list[dict[str, Any]]:
+        return [t.model_dump() for t in self.libraries.list_templates()]
+
+    def upsert_library_template(self, template: ProcessTemplateSpec | dict[str, Any]) -> dict[str, Any]:
+        validated = (
+            template
+            if isinstance(template, ProcessTemplateSpec)
+            else ProcessTemplateSpec.model_validate(template)
+        )
+        items = self.libraries.upsert_template(validated)
+        return {
+            "template": validated.model_dump(),
+            "templates": [t.model_dump() for t in items],
+        }
+
+    def save_project_as_template(
+        self,
+        project_id: str,
+        name: str,
+        *,
+        setup_id: Optional[str] = None,
+        template_id: Optional[str] = None,
+        description: str = "",
+        category: Optional[str] = None,
+        tags: Optional[list[str]] = None,
+    ) -> dict[str, Any]:
+        if project_id not in self._projects:
+            raise KeyError(f"Unknown project_id '{project_id}'")
+        sess = self._projects[project_id]
+        try:
+            mach = self._resolve_machine(sess.project.machine_key)
+        except KeyError:
+            mach = None
+        tpl = create_template_from_project(
+            sess.project,
+            name=name,
+            template_id=template_id,
+            setup_id=setup_id,
+            description=description,
+            category=category,  # type: ignore[arg-type]
+            tags=tags,
+            machine=mach,
+        )
+        items = self.libraries.upsert_template(tpl)
+        return {
+            "template": tpl.model_dump(),
+            "templates": [t.model_dump() for t in items],
+        }
+
+    def delete_library_template(self, template_id: str) -> list[dict[str, Any]]:
+        return [t.model_dump() for t in self.libraries.delete_template(template_id)]
+
+    def apply_template(
+        self,
+        project_id: str,
+        template_id: str,
+        *,
+        setup_id: Optional[str] = None,
+        replace_operations: bool = True,
+        material_override: Optional[str] = None,
+    ) -> ApplyTemplateResult:
+        """Apply a saved ProcessTemplateSpec to a project setup with Kienzle cutting recalculation."""
+        if project_id not in self._projects:
+            raise KeyError(f"Unknown project_id '{project_id}'")
+        sess = self._projects[project_id]
+        template = self.libraries.get_template(template_id)
+
+        setup = next((s for s in sess.project.setups if not setup_id or s.id == setup_id), None)
+        if setup is None:
+            raise KeyError(f"Setup '{setup_id}' not found in project '{project_id}'")
+
+        if material_override:
+            setup.stock.material = material_override.strip().lower()
+
+        machine = self._resolve_machine(sess.project.machine_key)
+        target_mat = self._resolve_material(setup.stock.material)
+        applied_ops, added_tools, regimes, warnings = apply_template_to_setup(
+            sess.project,
+            setup,
+            template,
+            machine,
+            material_spec=target_mat,
+            replace_operations=replace_operations,
+        )
+
+        # Invalidate cached CLData, simulation & G-code for the mutated setup
+        sess.toolpaths.pop(setup.id, None)
+        sess.simulations.pop(setup.id, None)
+        for cache_key in [k for k in sess.gcodes if k.startswith(f"{setup.id}:")]:
+            sess.gcodes.pop(cache_key, None)
+
+        return ApplyTemplateResult(
+            project_id=project_id,
+            setup_id=setup.id,
+            template_id=template.id,
+            template_name=template.name,
+            source_material=template.default_material,
+            target_material=setup.stock.material,
+            operations_applied=len(applied_ops),
+            tools_added=added_tools,
+            recalculated_regimes=regimes,
+            warnings=warnings,
+            project=sess.project,
+        )
+
+    def nest_project(
+        self,
+        project_id: str,
+        config: Optional[NestingConfig] = None,
+    ) -> NestingResult:
+        """Nest a project setup onto a multi-part fixture plate with optional Multi-WCS & tool consolidation."""
+        if project_id not in self._projects:
+            raise KeyError(f"Unknown project_id '{project_id}'")
+        cfg = config if config is not None else NestingConfig()
+        sess = self._projects[project_id]
+        setup = next((s for s in sess.project.setups if not cfg.setup_id or s.id == cfg.setup_id), None)
+        if setup is None:
+            raise KeyError(f"Setup '{cfg.setup_id}' not found in project '{project_id}'")
+        if setup.id not in sess.toolpaths:
+            self.generate_toolpath(project_id, setup_id=setup.id)
+        stp = sess.toolpaths[setup.id]
+        machine = self._resolve_machine(sess.project.machine_key)
+        post_key = cfg.postprocessor or sess.project.postprocessor
+        post, verify_dialect = self._resolve_postprocessor(post_key)
+
+        if isinstance(post, DeclarativePostProcessor):
+            post_cfg = (
+                PostProcessorConfig.model_validate(sess.project.post_config)
+                if sess.project.post_config
+                else None
+            )
+        else:
+            post_cfg = PostProcessorConfig(**(sess.project.post_config or {}))
+
+        return nest_setup_toolpath(
+            setup,
+            stp,
+            machine,
+            post,
+            verify_dialect,
+            cfg,
+            project_id=project_id,
+            post_config=post_cfg,
+        )
 
     def _resolve_postprocessor(self, post_key: str) -> tuple[PostProcessor, str]:
         k = post_key.strip().lower()

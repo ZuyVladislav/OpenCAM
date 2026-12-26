@@ -54,6 +54,7 @@ class _BlockGeom:
     feed_mode: str
     nominal_feed: float
     plane: str
+    comp_mode: Optional[str] = None
     t_in: Optional[tuple[float, float, float]] = None
     t_out: Optional[tuple[float, float, float]] = None
     arc_radius: Optional[float] = None
@@ -308,11 +309,16 @@ def optimize_operation_feedrates(
     prev_rot_by_idx: dict[int, tuple[Optional[float], Optional[float], Optional[float]]] = {}
     in_polar = False
     in_tilted = False
+    cur_comp: Optional[str] = None
     feed_mode = "G98" if is_mill_like else "G99"
     cur_feed = 300.0 if feed_mode == "G98" else 0.18
 
     for idx, b in enumerate(op_tp.blocks):
         prev_rot_by_idx[idx] = (cur_a, cur_b, cur_c)
+        if b.comp_mode in {"left", "right"}:
+            cur_comp = b.comp_mode
+        elif b.comp_mode == "off":
+            cur_comp = None
         if b.feed_mode:
             feed_mode = b.feed_mode
         elif b.live_tool or b.is_polar_coords:
@@ -369,6 +375,7 @@ def optimize_operation_feedrates(
                 feed_mode=feed_mode,
                 nominal_feed=cur_feed,
                 plane=plane,
+                comp_mode=cur_comp,
                 t_in=t_in,
                 t_out=t_out,
                 arc_radius=arc_r,
@@ -398,13 +405,22 @@ def optimize_operation_feedrates(
     lead_moves_modulated = 0
     peak_reductions_pct: list[float] = []
 
-    # 2a. Internal arc compensation: F_prog = F_nominal * (R_arc - R_tool) / R_arc when R_arc < 2.5 * R_tool
+    # 2a. Internal (concave) arc compensation: F_prog = F_nominal * (R_arc - R_tool) / R_arc when R_arc < 2.5 * R_tool.
+    # When cutter radius compensation (G41/G42) is active, distinguish concave (internal) from convex (external) arcs
+    # and never throttle feedrate on convex outside corners/bosses:
+    #   G41 (comp_mode="left", material on right):  CCW (G03) = concave, CW (G02) = convex
+    #   G42 (comp_mode="right", material on left):  CW (G02) = concave, CCW (G03) = convex
     if config.arc_compensation_enabled:
         r_limit = config.arc_radius_ratio_threshold * tool_r
         for g in geoms:
             if g.block.motion not in {MotionType.ARC_CW, MotionType.ARC_CCW}:
                 continue
             if g.arc_radius is None or g.arc_radius <= 0.05:
+                continue
+            is_cw = g.block.motion == MotionType.ARC_CW
+            if g.comp_mode == "left" and is_cw:
+                continue
+            if g.comp_mode == "right" and not is_cw:
                 continue
             if g.arc_radius < r_limit:
                 if g.arc_radius > tool_r:

@@ -52,6 +52,16 @@ from .project import (
     StockSpec,
     WorkpieceCoordinateSystem,
 )
+from .templates import (
+    ApplyTemplateResult,
+    ProcessTemplateSpec,
+    TemplateOperationSpec,
+    TemplateRegimeSummary,
+    apply_template_to_setup,
+    create_template_from_project,
+    default_process_templates,
+    slugify_template_id,
+)
 from .tools import (
     CuttingConditions,
     HolderSpec,
@@ -64,6 +74,7 @@ from .tools import (
 )
 
 __all__ = [
+    "ApplyTemplateResult",
     "AxisLimits",
     "ChuckSpec",
     "CoolantMode",
@@ -88,12 +99,15 @@ __all__ = [
     "OperationSpec",
     "OperationToolLifeEstimate",
     "OperationToolpath",
+    "ProcessTemplateSpec",
     "ProjectSpec",
     "SetupSpec",
     "SetupToolpath",
     "SpindleMode",
     "StockKind",
     "StockSpec",
+    "TemplateOperationSpec",
+    "TemplateRegimeSummary",
     "ToolCategory",
     "ToolImportResult",
     "ToolLifeSummary",
@@ -102,11 +116,14 @@ __all__ = [
     "TurretStation",
     "UserLibraryStore",
     "WorkpieceCoordinateSystem",
+    "apply_template_to_setup",
     "compute_cutting_conditions",
     "compute_stock_volume_mm3",
+    "create_template_from_project",
     "default_holder_library",
     "default_material_price_per_kg",
     "default_mill_tool_library",
+    "default_process_templates",
     "default_turnmill_tool_library",
     "estimate_manufacturing_economics",
     "estimate_taylor_tool_life",
@@ -118,4 +135,5 @@ __all__ = [
     "import_tools",
     "list_machine_profiles",
     "list_materials",
+    "slugify_template_id",
 ]

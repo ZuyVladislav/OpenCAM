@@ -1379,6 +1379,7 @@ def _backplot_iso(
     arc_subdiv_deg: float = 15.0,
     max_call_depth: int = 16,
     max_expanded_blocks: int = 50000,
+    reset_g52_on_wcs_change: bool = False,
 ) -> BackplotResult:
     """Backplot ISO G-code (HAAS, Fanuc, Sinumerik, Mazak, Okuma, Brother, Syntec) into 3D frames.
 
@@ -1418,6 +1419,12 @@ def _backplot_iso(
     tilt_mat = np.eye(3, dtype=np.float64)
     g52_offset = [0.0, 0.0, 0.0]
     g92_offset = [0.0, 0.0, 0.0]
+    active_wcs = "G54"
+    g92_thread_active = False
+    g92_thread_start_x = 0.0
+    g92_thread_start_z = 0.0
+    g92_thread_z_end = 0.0
+    g92_thread_taper = 0.0
     canned_drill_g: Optional[int] = None  # 81, 82, 83, 84, 74
     canned_r_plane: float = 2.0
     canned_z_bottom: float = -10.0
@@ -1543,7 +1550,8 @@ def _backplot_iso(
         stop_on_m99: bool = False,
     ) -> None:
         nonlocal diam_mode, plane, abs_mode, modal_motion, polar_active, polar_uses_radial_x
-        nonlocal tilted_active, tilt_origin, tilt_mat
+        nonlocal tilted_active, tilt_origin, tilt_mat, active_wcs
+        nonlocal g92_thread_active, g92_thread_start_x, g92_thread_start_z, g92_thread_z_end, g92_thread_taper
         nonlocal canned_drill_g, canned_r_plane, canned_z_bottom, canned_retract_mode
         nonlocal canned_init_z, canned_r_inc, canned_z_inc, in_okuma_lap_contour
         nonlocal cur_x, cur_y, cur_z, cur_a, cur_b, cur_c, cur_tool, cur_rpm, cur_feed
@@ -1770,6 +1778,7 @@ def _backplot_iso(
                 t_num = t_raw // 100 if t_raw >= 100 else t_raw
                 if t_num > 0:
                     cur_tool = t_num
+                    g92_thread_active = False
                     hint = _apply_tool_hint(cur_tool, line_no, _extract_comment_text(raw, dialect=dialect))
                     tc_rec = {"line": line_no, "tool": cur_tool, "nose_radius_mm": cur_nose_radius}
                     if "diameter_mm" in hint:
@@ -1949,10 +1958,27 @@ def _backplot_iso(
                         plane = "G18"
                 elif abs(g - 80.0) < 1e-6:
                     canned_drill_g = None
+                    g92_thread_active = False
                 elif abs(g - 69.0) < 1e-6:
                     tilted_active = False
                     tilt_mat = np.eye(3, dtype=np.float64)
                     tilt_origin = (0.0, 0.0, 0.0)
+                elif abs(g - 54.1) < 1e-6:
+                    p_ext = int(round(word_map.get("P", 1.0)))
+                    new_wcs = f"G54.1 P{p_ext}"
+                    cycles.add("G54.1")
+                    if reset_g52_on_wcs_change:
+                        g52_offset[0] = 0.0
+                        g52_offset[1] = 0.0
+                        g52_offset[2] = 0.0
+                    active_wcs = new_wcs
+                elif 54.0 <= g <= 59.0 and abs(g - round(g)) < 1e-6:
+                    new_wcs = f"G{int(round(g))}"
+                    if reset_g52_on_wcs_change:
+                        g52_offset[0] = 0.0
+                        g52_offset[1] = 0.0
+                        g52_offset[2] = 0.0
+                    active_wcs = new_wcs
                 elif abs(g - 41.0) < 1e-6:
                     cycles.add("G41")
                 elif abs(g - 42.0) < 1e-6:
@@ -1991,17 +2017,40 @@ def _backplot_iso(
                 g92_offset[2] = 0.0
                 continue
 
-            # Work Coordinate System Preset G92 X.. Y.. Z.. (or Fanuc lathe Type A G92 X.. Z.. F.. threading)
+            # Work Coordinate System Preset G92 X.. Y.. Z.. (or Fanuc lathe Type A modal G92 X.. Z.. [R..] F.. threading)
             if any(abs(g - 92.0) < 1e-6 for g in g_vals):
-                if (not is_mill) and "F" in word_map and ("X" in word_map or "Z" in word_map):
+                if (not is_mill) and "F" in word_map and ("X" in word_map or "U" in word_map or "Z" in word_map or "W" in word_map):
                     cycles.add("G92_THREAD")
+                    canned_drill_g = None
                     x_div = _active_x_divisor()
                     ox, _, oz = _active_offset()
-                    tx = (word_map["X"] / x_div + ox) if "X" in word_map else cur_x
-                    tz = (word_map["Z"] + oz) if "Z" in word_map else cur_z
+                    g92_thread_start_x = cur_x
+                    g92_thread_start_z = cur_z
+                    if "X" in word_map:
+                        tx = (word_map["X"] / x_div + ox) if abs_mode else (cur_x + word_map["X"] / x_div)
+                    elif "U" in word_map:
+                        tx = cur_x + word_map["U"] / x_div
+                    else:
+                        tx = cur_x
+                    if "Z" in word_map:
+                        tz = (word_map["Z"] + oz) if abs_mode else (cur_z + word_map["Z"])
+                    elif "W" in word_map:
+                        tz = cur_z + word_map["W"]
+                    else:
+                        tz = cur_z
+                    g92_thread_z_end = tz
+                    g92_thread_taper = (word_map["R"] / x_div) if "R" in word_map else 0.0
+                    g92_thread_active = True
                     motion_blocks += 1
-                    _emit_frame("thread", (tx, 0.0, tz), line_no, is_cut=True)
-                    cur_x, cur_z = tx, tz
+                    if has_pos:
+                        _emit_frame("rapid", (tx + g92_thread_taper, 0.0, g92_thread_start_z), line_no, is_cut=False)
+                        _emit_frame("thread", (tx, 0.0, tz), line_no, is_cut=True)
+                        _emit_frame("rapid", (g92_thread_start_x, 0.0, tz), line_no, is_cut=False)
+                        _emit_frame("rapid", (g92_thread_start_x, 0.0, g92_thread_start_z), line_no, is_cut=False)
+                        cur_x, cur_z = g92_thread_start_x, g92_thread_start_z
+                    else:
+                        _emit_frame("thread", (tx, 0.0, tz), line_no, is_cut=True)
+                        cur_x, cur_z = tx, tz
                     has_pos = True
                     continue
                 if any(ax in word_map for ax in ("X", "Y", "Z")):
@@ -2016,13 +2065,14 @@ def _backplot_iso(
                 continue
 
             # Update modal Group 01 motion (G00/G01/G02/G03/G32/G33) before G53/G28 skip;
-            # per ISO 6983, any Group 01 motion automatically cancels an active canned drill cycle.
+            # per ISO 6983, any Group 01 motion automatically cancels an active canned drill or G92 thread cycle.
             motion_g_hit: Optional[int] = None
             for g in g_vals:
                 gi = int(round(g))
                 if abs(g - gi) < 1e-6 and gi in {0, 1, 2, 3, 32, 33}:
                     motion_g_hit = gi
                     canned_drill_g = None
+                    g92_thread_active = False
                     if gi in {0, 1, 2, 3}:
                         modal_motion = gi
                     if gi in {32, 33}:
@@ -2113,6 +2163,7 @@ def _backplot_iso(
 
             # Handle 2-block G76 threading cycle
             if any(abs(g - 76.0) < 1e-6 for g in g_vals):
+                g92_thread_active = False
                 cycles.add("G76")
                 if "X" in word_map and "Z" in word_map:
                     x_div = _active_x_divisor()
@@ -2131,6 +2182,7 @@ def _backplot_iso(
                 None,
             )
             if drill_g_hit is not None:
+                g92_thread_active = False
                 if canned_drill_g is None:
                     canned_init_z = cur_z
                 canned_drill_g = drill_g_hit
@@ -2190,6 +2242,39 @@ def _backplot_iso(
                 _emit_frame("tap" if canned_drill_g in {84, 74} else "drill", (hx, hy, z_bot), line_no, is_cut=True)
                 _emit_frame("rapid", (hx, hy, z_ret), line_no, is_cut=False)
                 cur_x, cur_y, cur_z = hx, hy, z_ret
+                has_pos = True
+                continue
+
+            # Repeat active modal Fanuc Type A G92 threading cycle on subsequent X../U../Z../W.. lines
+            if (
+                g92_thread_active
+                and motion_g_hit is None
+                and ("X" in word_map or "U" in word_map or "Z" in word_map or "W" in word_map)
+            ):
+                x_div = _active_x_divisor()
+                ox, _, oz = _active_offset()
+                if "X" in word_map:
+                    tx = (word_map["X"] / x_div + ox) if abs_mode else (g92_thread_start_x + word_map["X"] / x_div)
+                elif "U" in word_map:
+                    tx = g92_thread_start_x + word_map["U"] / x_div
+                else:
+                    tx = g92_thread_start_x
+                if "Z" in word_map:
+                    tz = (word_map["Z"] + oz) if abs_mode else (g92_thread_start_z + word_map["Z"])
+                    g92_thread_z_end = tz
+                elif "W" in word_map:
+                    tz = g92_thread_start_z + word_map["W"]
+                    g92_thread_z_end = tz
+                else:
+                    tz = g92_thread_z_end
+                if "R" in word_map:
+                    g92_thread_taper = word_map["R"] / x_div
+                motion_blocks += 1
+                _emit_frame("rapid", (tx + g92_thread_taper, 0.0, g92_thread_start_z), line_no, is_cut=False)
+                _emit_frame("thread", (tx, 0.0, tz), line_no, is_cut=True)
+                _emit_frame("rapid", (g92_thread_start_x, 0.0, tz), line_no, is_cut=False)
+                _emit_frame("rapid", (g92_thread_start_x, 0.0, g92_thread_start_z), line_no, is_cut=False)
+                cur_x, cur_z = g92_thread_start_x, g92_thread_start_z
                 has_pos = True
                 continue
 
@@ -2396,6 +2481,7 @@ def backplot_gcode(
     stock_bounds: Optional[dict[str, float]] = None,
     max_call_depth: int = 16,
     max_expanded_blocks: int = 50000,
+    reset_g52_on_wcs_change: bool = False,
 ) -> BackplotResult:
     """Parse raw NC text independently and reconstruct 3D toolpath, arc checks, and optional Dexel mesh."""
     d_norm = dialect.strip().lower() if dialect else "auto"
@@ -2423,6 +2509,7 @@ def backplot_gcode(
             arc_subdiv_deg=arc_subdiv_deg,
             max_call_depth=max_call_depth,
             max_expanded_blocks=max_expanded_blocks,
+            reset_g52_on_wcs_change=reset_g52_on_wcs_change,
         )
 
     if include_mesh:

@@ -10,6 +10,7 @@ from pydantic import BaseModel
 
 from .machines import MachineProfile, list_machine_profiles
 from .materials import MaterialSpec, list_materials
+from .templates import ProcessTemplateSpec, default_process_templates
 from .tools import (
     HolderSpec,
     ToolSpec,
@@ -32,6 +33,7 @@ class UserLibraryStore:
         self._machines_path = self.dir / "machines.json"
         self._materials_path = self.dir / "materials.json"
         self._post_defs_path = self.dir / "post_definitions.json"
+        self._templates_path = self.dir / "templates.json"
 
     def _load_list(self, path: Path, model_cls: type[T], defaults: list[T]) -> list[T]:
         if not path.exists():
@@ -148,4 +150,31 @@ class UserLibraryStore:
         norm = key.strip().lower()
         items = [d for d in self.list_post_definitions() if d.key != norm]
         self._save_list(self._post_defs_path, items)
+        return items
+
+    # ---- Process Templates (Machining Knowledge Base) ----
+    def list_templates(self) -> list[ProcessTemplateSpec]:
+        return self._load_list(self._templates_path, ProcessTemplateSpec, default_process_templates())
+
+    def get_template(self, template_id: str) -> ProcessTemplateSpec:
+        norm = template_id.strip().lower()
+        for tpl in self.list_templates():
+            if tpl.id.lower() == norm:
+                return tpl
+        raise KeyError(f"Process template '{template_id}' not found")
+
+    def upsert_template(self, template: ProcessTemplateSpec) -> list[ProcessTemplateSpec]:
+        norm = template.id.strip().lower()
+        items = [t for t in self.list_templates() if t.id.lower() != norm]
+        items.append(template)
+        self._save_list(self._templates_path, items)
+        return items
+
+    def delete_template(self, template_id: str) -> list[ProcessTemplateSpec]:
+        norm = template_id.strip().lower()
+        existing = self.list_templates()
+        items = [t for t in existing if t.id.lower() != norm]
+        if len(items) == len(existing):
+            raise KeyError(f"Process template '{template_id}' not found")
+        self._save_list(self._templates_path, items)
         return items

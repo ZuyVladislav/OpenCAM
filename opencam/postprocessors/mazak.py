@@ -143,6 +143,13 @@ class MazakPostProcessor(PostProcessor):
             ctx.lines.append(f"({sanitize_comment(b.comment)})")
             return
 
+        if m == MotionType.WORK_OFFSET and b.wcs_code:
+            ctx.wcs_code = b.wcs_code
+            if b.comment:
+                ctx.lines.append(f"({sanitize_comment(b.comment)})")
+            ctx.lines.append(f"G90 {b.wcs_code}")
+            return
+
         if m == MotionType.TOOL_CHANGE:
             if not is_first_tool:
                 if ctx.tnrc_active:

@@ -32,6 +32,7 @@ class MotionType(str, Enum):
     SPINDLE = "spindle"
     COOLANT = "coolant"
     TOOL_CHANGE = "tool_change"
+    WORK_OFFSET = "work_offset"
     COMMENT = "comment"
     DWELL = "dwell"
 
@@ -116,6 +117,7 @@ class ToolpathBlock(BaseModel):
     coolant: Optional[CoolantMode] = None
     tool_number: Optional[int] = None
     tool_offset: Optional[int] = None
+    wcs_code: Optional[str] = Field(default=None, description="Active Work Coordinate System code (e.g. G54..G59, G54.1 P1..P24)")
     live_tool: bool = False
     is_polar_coords: bool = False
     comp_mode: Optional[str] = Field(default=None, description="Cutter/TNRC compensation: 'left' (G41), 'right' (G42), 'off' (G40)")
