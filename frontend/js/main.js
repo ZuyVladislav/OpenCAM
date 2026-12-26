@@ -606,6 +606,7 @@ async function loadBackplotFromNCFile(file) {
       line_count: bp.line_count,
       arcs_count: bp.arcs_count,
       cycles_detected: bp.cycles_detected,
+      issues: bp.issues || [],
       badge: bp.valid ? "BACKPLOT PASS" : "BACKPLOT ERRORS",
     },
     frames

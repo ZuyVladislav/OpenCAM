@@ -325,6 +325,13 @@ class SinumerikPostProcessor(PostProcessor):
             if b.coolant == CoolantMode.FLOOD and not ctx.coolant_on:
                 ctx.lines.append("M8")
                 ctx.coolant_on = True
+            if (is_mill or ctx.tilted_plane_active) and (b.x is not None or b.y is not None):
+                pos_words = ["G00"]
+                if b.x is not None:
+                    pos_words.append(f"X{fmt_num(b.x)}")
+                if b.y is not None:
+                    pos_words.append(f"Y{fmt_num(b.y)}")
+                ctx.lines.append(" ".join(pos_words))
             dir_code = 3 if tc.right_hand else 4
             ctx.lines.append(
                 f"CYCLE84({fmt_num(tc.r_plane)},0.,2.,{fmt_num(tc.z_bottom)},,0,{dir_code},,{fmt_num(tc.pitch)},0,{tc.rpm},{tc.rpm})"
@@ -482,14 +489,22 @@ class SinumerikPostProcessor(PostProcessor):
                     ctx.modal_w = wv
 
         if m in {MotionType.ARC_CW, MotionType.ARC_CCW}:
-            if ctx.config.arc_format == "IJ" and (b.i is not None or b.j is not None):
+            in_g18 = not is_mill and not ctx.polar_active and not ctx.tilted_plane_active
+            has_ijk = b.i is not None or b.j is not None or (in_g18 and b.k is not None)
+            if ctx.config.arc_format == "IJ" and has_ijk:
                 words.append(f"I={fmt_num(b.i or 0.0)}")
-                words.append(f"J={fmt_num(b.j or 0.0)}")
+                if in_g18:
+                    words.append(f"K={fmt_num(b.k or 0.0)}")
+                else:
+                    words.append(f"J={fmt_num(b.j or 0.0)}")
             elif b.r is not None:
                 words.append(f"CR={fmt_num(b.r)}")
-            elif b.i is not None or b.j is not None:
+            elif has_ijk:
                 words.append(f"I={fmt_num(b.i or 0.0)}")
-                words.append(f"J={fmt_num(b.j or 0.0)}")
+                if in_g18:
+                    words.append(f"K={fmt_num(b.k or 0.0)}")
+                else:
+                    words.append(f"J={fmt_num(b.j or 0.0)}")
 
         if m == MotionType.THREAD_PASS and b.feed is not None:
             words.append(f"K{fmt_num(b.feed)}")

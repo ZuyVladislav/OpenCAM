@@ -28,7 +28,8 @@ from opencam.simulation.kinematics import forward_tool_axis
 _ISO_WORD_RE = re.compile(r"([A-Z]+)\s*=?\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+))")
 _PAREN_COMMENT_RE = re.compile(r"\([^)]*\)")
 _HH_COORD_RE = re.compile(r"\b([XYZABC])([+-]?\d+(?:\.\d*)?|\.\d+)")
-_HH_PARAM_RE = re.compile(r"\b(SPA|SPB|SPC|Q\d+|R|F)([+-]?\d+(?:\.\d*)?|\.\d+)")
+_HH_INC_COORD_RE = re.compile(r"\bI([XYZABC])([+-]?\d+(?:\.\d*)?|\.\d+)")
+_HH_PARAM_RE = re.compile(r"\b(SPA|SPB|SPC|Q\d+|R|F|PR|PA|IPA)([+-]?\d+(?:\.\d*)?|\.\d+)")
 
 SUPPORTED_BACKPLOT_DIALECTS = (
     "haas",
@@ -125,6 +126,7 @@ class BackplotComparisonReport(BaseModel):
     x_bounds_delta_mm: float = 0.0
     y_bounds_delta_mm: float = 0.0
     z_bounds_delta_mm: float = 0.0
+    trajectory_max_dev_mm: float = 0.0
     arc_errors: int = 0
     issues: list[BackplotComparisonIssue] = Field(default_factory=list)
 
@@ -182,12 +184,26 @@ def _infer_is_lathe_program(gcode: str, dialect: str, machine: Optional[MachineP
         return bool(machine.diameter_programming)
     if dialect == "heidenhain":
         return False
-    upper = gcode.upper()
-    if any(tok in upper for tok in ("DIAMON", "G96", "G50", "G71", "G76", "G112", "G12.1", "TRANSMIT", "G137")):
+    cleaned = "\n".join(_strip_iso_comments(line, dialect=dialect).upper() for line in gcode.splitlines())
+    # In Sinumerik 840D, G71 means metric units (mm) — NOT a Fanuc lathe roughing cycle!
+    lathe_tokens = (
+        r"\bDIAMON\b",
+        r"\bG96\b",
+        r"\bG50\b",
+        r"\bG76\b",
+        r"\bG112\b",
+        r"\bG12\.1\b",
+        r"\bTRANSMIT\b",
+        r"\bG137\b",
+        r"\bCYCLE97\b",
+    )
+    if dialect != "sinumerik":
+        lathe_tokens = (*lathe_tokens, r"\bG71\b")
+    if any(re.search(pat, cleaned) for pat in lathe_tokens):
         return True
-    if re.search(r"\bG18\b", upper) and not re.search(r"\bG17\b", upper):
+    if re.search(r"\bG18\b", cleaned) and not re.search(r"\bG17\b", cleaned):
         return True
-    if re.search(r"\bT\d{4}\b", upper) and "M06" not in upper and "M6" not in upper:
+    if re.search(r"\bT\d{4}\b", cleaned) and not re.search(r"\bM0?6\b", cleaned):
         return True
     return False
 
@@ -532,6 +548,7 @@ def _backplot_heidenhain(
     cur = (0.0, 0.0, 0.0)
     cur_a, cur_b, cur_c = 0.0, 0.0, 0.0
     cur_tool = 1
+    spindle_axis = "Z"
     cur_rpm = 0.0
     cur_feed = 0.0
     cc_center: Optional[tuple[float, float]] = None
@@ -542,6 +559,53 @@ def _backplot_heidenhain(
     active_cycle: Optional[str] = None
     q_params: dict[int, float] = {}
     motion_blocks = 0
+
+    def _hh_plane() -> str:
+        if spindle_axis == "Y":
+            return "G18"
+        if spindle_axis == "X":
+            return "G19"
+        return "G17"
+
+    def _apply_hh_coords(text_u: str) -> tuple[tuple[float, float, float], bool]:
+        nonlocal cur_a, cur_b, cur_c
+        abs_c = {ax: float(val) for ax, val in _HH_COORD_RE.findall(text_u)}
+        inc_c = {ax: float(val) for ax, val in _HH_INC_COORD_RE.findall(text_u)}
+        if not abs_c and not inc_c:
+            return cur, False
+        nx = abs_c["X"] if "X" in abs_c else (cur[0] + inc_c["X"] if "X" in inc_c else cur[0])
+        ny = abs_c["Y"] if "Y" in abs_c else (cur[1] + inc_c["Y"] if "Y" in inc_c else cur[1])
+        nz = abs_c["Z"] if "Z" in abs_c else (cur[2] + inc_c["Z"] if "Z" in inc_c else cur[2])
+        if "A" in abs_c:
+            cur_a = abs_c["A"]
+        elif "A" in inc_c:
+            cur_a += inc_c["A"]
+        if "B" in abs_c:
+            cur_b = abs_c["B"]
+        elif "B" in inc_c:
+            cur_b += inc_c["B"]
+        if "C" in abs_c:
+            cur_c = abs_c["C"]
+        elif "C" in inc_c:
+            cur_c += inc_c["C"]
+        return (nx, ny, nz), True
+
+    def _exec_active_cycle(line_no: int) -> None:
+        nonlocal cur, motion_blocks
+        if not active_cycle:
+            return
+        motion_blocks += 1
+        r_pl = q_params.get(200, 2.0)
+        depth = q_params.get(201, -10.0)
+        surf = q_params.get(203, 0.0)
+        z_r = surf + r_pl
+        z_bot = surf - abs(depth) if depth < 0 else surf - depth
+        p_top = _transform_point((cur[0], cur[1], z_r), tilted_active, tilt_origin, tilt_mat)
+        p_bot = _transform_point((cur[0], cur[1], z_bot), tilted_active, tilt_origin, tilt_mat)
+        _emit_frame("rapid", p_top, line_no, is_cut=False)
+        _emit_frame("drill" if active_cycle == "CYCL200" else "tap", p_bot, line_no, is_cut=True)
+        _emit_frame("rapid", p_top, line_no, is_cut=False)
+        cur = (cur[0], cur[1], z_r)
 
     def _emit_frame(
         motion: str,
@@ -592,11 +656,13 @@ def _backplot_heidenhain(
         if upper.startswith(("BEGIN PGM", "END PGM", "BLK FORM", "STOP", "M30", "M02", "M2")):
             continue
 
-        m_tc = re.match(r"TOOL\s+CALL\s+(\d+)(?:.*?S([+-]?\d+(?:\.\d*)?))?", upper)
+        m_tc = re.match(r"TOOL\s+CALL\s+(\d+)(?:\s+([XYZ]))?(?:.*?S([+-]?\d+(?:\.\d*)?))?", upper)
         if m_tc:
             cur_tool = int(m_tc.group(1))
             if m_tc.group(2):
-                cur_rpm = float(m_tc.group(2))
+                spindle_axis = m_tc.group(2)
+            if m_tc.group(3):
+                cur_rpm = float(m_tc.group(3))
             tool_changes.append({"line": line_no, "tool": cur_tool, "rpm": cur_rpm})
             continue
 
@@ -660,51 +726,142 @@ def _backplot_heidenhain(
             continue
 
         if "CYCL CALL" in upper and active_cycle:
-            motion_blocks += 1
-            r_pl = q_params.get(200, 2.0)
-            depth = q_params.get(201, -10.0)
-            surf = q_params.get(203, 0.0)
-            z_r = surf + r_pl
-            z_bot = surf - abs(depth) if depth < 0 else surf - depth
-            p_top = _transform_point((cur[0], cur[1], z_r), tilted_active, tilt_origin, tilt_mat)
-            p_bot = _transform_point((cur[0], cur[1], z_bot), tilted_active, tilt_origin, tilt_mat)
-            _emit_frame("rapid", p_top, line_no, is_cut=False)
-            _emit_frame("drill" if active_cycle == "CYCL200" else "tap", p_bot, line_no, is_cut=True)
-            _emit_frame("rapid", p_top, line_no, is_cut=False)
-            cur = (cur[0], cur[1], z_r)
+            _exec_active_cycle(line_no)
             continue
 
-        # CC X.. Y.. arc center
-        if upper.startswith("CC "):
-            coords = {ax: float(val) for ax, val in _HH_COORD_RE.findall(upper)}
-            cc_center = (coords.get("X", cur[0]), coords.get("Y", cur[1]))
+        # CC X.. Y.. (or CC alone) arc center
+        if upper == "CC" or upper.startswith("CC "):
+            cc_pt, _ = _apply_hh_coords(upper)
+            cc_center = (cc_pt[0], cc_pt[1])
             continue
 
         # Machine-coordinate safety retract M91/M92 — skip from cutting geometry
         is_mach_retract = bool(re.search(r"\bM9[12]\b", upper))
+        has_m99 = bool(re.search(r"\bM99\b", upper))
+
+        # Polar linear move: LP PR.. PA.. [Z..|IZ..]
+        if re.match(r"^LP\s+", upper):
+            if is_mach_retract:
+                continue
+            params = {k: float(v) for k, v in _HH_PARAM_RE.findall(upper)}
+            if "PR" in params or "PA" in params:
+                cx, cy = cc_center if cc_center is not None else (cur[0], cur[1])
+                pr = params.get("PR", math.hypot(cur[0] - cx, cur[1] - cy))
+                pa_rad = math.radians(params.get("PA", math.degrees(math.atan2(cur[1] - cy, cur[0] - cx))))
+                z_pt, _ = _apply_hh_coords(upper)
+                nx = cx + pr * math.cos(pa_rad)
+                ny = cy + pr * math.sin(pa_rad)
+                nz = z_pt[2]
+                motion_blocks += 1
+                is_rapid = "FMAX" in upper
+                m_f = re.search(r"\bF(\d+(?:\.\d*)?)", upper)
+                if m_f and not is_rapid:
+                    cur_feed = float(m_f.group(1))
+                cur = (round(nx, 4), round(ny, 4), round(nz, 4))
+                wpt = _transform_point(cur, tilted_active, tilt_origin, tilt_mat)
+                _emit_frame("rapid" if is_rapid else "linear", wpt, line_no, is_cut=(not is_rapid))
+                if has_m99 and active_cycle:
+                    _exec_active_cycle(line_no)
+            continue
+
+        # Polar circular / helical arc: CP IPA.. [Z..|IZ..] DR+/DR-
+        if re.match(r"^CP\s+", upper):
+            params = {k: float(v) for k, v in _HH_PARAM_RE.findall(upper)}
+            if "IPA" in params or "PA" in params:
+                cx, cy = cc_center if cc_center is not None else (0.0, 0.0)
+                r_cur = math.hypot(cur[0] - cx, cur[1] - cy)
+                m_f = re.search(r"\bF(\d+(?:\.\d*)?)", upper)
+                if m_f:
+                    cur_feed = float(m_f.group(1))
+                z_pt, _ = _apply_hh_coords(upper)
+                nz = z_pt[2]
+                if "IPA" in params:
+                    ipa = params["IPA"]
+                    if "DR-" in upper:
+                        cw = True
+                        sweep_deg = abs(ipa)
+                    elif "DR+" in upper:
+                        cw = False
+                        sweep_deg = abs(ipa)
+                    else:
+                        cw = ipa < 0.0
+                        sweep_deg = abs(ipa)
+                    sweep_rad = math.radians(-sweep_deg if cw else sweep_deg)
+                else:
+                    ang0 = math.atan2(cur[1] - cy, cur[0] - cx)
+                    ang1 = math.radians(params["PA"])
+                    cw = "DR-" in upper
+                    sweep_rad = ang1 - ang0
+                    if cw and sweep_rad >= 0.0:
+                        sweep_rad -= 2.0 * math.pi
+                    elif (not cw) and sweep_rad <= 0.0:
+                        sweep_rad += 2.0 * math.pi
+                    sweep_deg = abs(math.degrees(sweep_rad))
+
+                motion_blocks += 1
+                if r_cur < 1e-5:
+                    issues.append(
+                        BackplotIssue(
+                            severity="error",
+                            line=line_no,
+                            code="ARC_ZERO_RADIUS",
+                            message="Heidenhain CP polar arc has zero radius from CC center",
+                        )
+                    )
+                    continue
+                ang0 = math.atan2(cur[1] - cy, cur[0] - cx)
+                step_deg = max(2.0, min(90.0, arc_subdiv_deg))
+                n_seg = max(2, int(math.ceil(max(sweep_deg, 1.0) / step_deg)))
+                end_pt = (
+                    round(cx + r_cur * math.cos(ang0 + sweep_rad), 4),
+                    round(cy + r_cur * math.sin(ang0 + sweep_rad), 4),
+                    round(nz, 4),
+                )
+                chord = math.hypot(end_pt[0] - cur[0], end_pt[1] - cur[1])
+                arc_info = BackplotArcInfo(
+                    line=line_no,
+                    plane="G17",
+                    cw=cw,
+                    start=cur,
+                    end=end_pt,
+                    center=(round(cx, 4), round(cy, 4), round(0.5 * (cur[2] + nz), 4)),
+                    radius=round(r_cur, 4),
+                    chord=round(chord, 4),
+                    sweep_deg=round(sweep_deg, 2),
+                    valid=True,
+                )
+                arcs.append(arc_info)
+                m_lbl = "arc_cw" if cw else "arc_ccw"
+                for k in range(1, n_seg + 1):
+                    frac = k / n_seg
+                    ang = ang0 + sweep_rad * frac
+                    ap = (
+                        round(cx + r_cur * math.cos(ang), 4),
+                        round(cy + r_cur * math.sin(ang), 4),
+                        round(cur[2] + (nz - cur[2]) * frac, 4),
+                    )
+                    _emit_frame(m_lbl, _transform_point(ap, tilted_active, tilt_origin, tilt_mat), line_no, is_cut=True)
+                cur = end_pt
+            continue
 
         # Arc CR (radius format) or C (center from CC)
         if re.match(r"^(?:CR|C)\s+", upper):
             motion_blocks += 1
-            coords = {ax: float(val) for ax, val in _HH_COORD_RE.findall(upper)}
+            end_pt, _ = _apply_hh_coords(upper)
             m_f = re.search(r"\bF(\d+(?:\.\d*)?)", upper)
             if m_f:
                 cur_feed = float(m_f.group(1))
-            nx = coords.get("X", cur[0])
-            ny = coords.get("Y", cur[1])
-            nz = coords.get("Z", cur[2])
             cw = "DR-" in upper
-            end_pt = (nx, ny, nz)
             if upper.startswith("CR "):
                 m_r = re.search(r"\bR([+-]?\d+(?:\.\d*)?|\.\d+)", upper)
                 r_val = float(m_r.group(1)) if m_r else None
-                plane = "G17" if ("Y" in coords or abs(ny - cur[1]) > 1e-6) else "G18"
+                plane = _hh_plane()
                 arc_pts, arc_info, issue = _interpolate_arc_3d(
                     cur, end_pt, plane=plane, cw=cw, line_no=line_no, r_val=r_val, subdiv_deg=arc_subdiv_deg
                 )
             else:
                 arc_pts, arc_info, issue = _interpolate_arc_3d(
-                    cur, end_pt, plane="G17", cw=cw, line_no=line_no, center_abs_uv=cc_center, subdiv_deg=arc_subdiv_deg
+                    cur, end_pt, plane=_hh_plane(), cw=cw, line_no=line_no, center_abs_uv=cc_center, subdiv_deg=arc_subdiv_deg
                 )
             arcs.append(arc_info)
             if issue:
@@ -717,8 +874,8 @@ def _backplot_heidenhain(
 
         # Linear / Rapid move L
         if re.match(r"^L\s+", upper):
-            coords = {ax: float(val) for ax, val in _HH_COORD_RE.findall(upper)}
-            if not coords:
+            next_pt, has_coords = _apply_hh_coords(upper)
+            if not has_coords:
                 continue
             if is_mach_retract:
                 continue
@@ -727,18 +884,11 @@ def _backplot_heidenhain(
             m_f = re.search(r"\bF(\d+(?:\.\d*)?)", upper)
             if m_f and not is_rapid:
                 cur_feed = float(m_f.group(1))
-            nx = coords.get("X", cur[0])
-            ny = coords.get("Y", cur[1])
-            nz = coords.get("Z", cur[2])
-            if "A" in coords:
-                cur_a = coords["A"]
-            if "B" in coords:
-                cur_b = coords["B"]
-            if "C" in coords:
-                cur_c = coords["C"]
-            cur = (nx, ny, nz)
+            cur = next_pt
             wpt = _transform_point(cur, tilted_active, tilt_origin, tilt_mat)
             _emit_frame("rapid" if is_rapid else "linear", wpt, line_no, is_cut=(not is_rapid))
+            if has_m99 and active_cycle:
+                _exec_active_cycle(line_no)
 
     has_err = any(i.severity == "error" for i in issues)
     return BackplotResult(
@@ -792,6 +942,10 @@ def _backplot_iso(
     canned_drill_g: Optional[int] = None  # 81, 82, 83, 84, 74
     canned_r_plane: float = 2.0
     canned_z_bottom: float = -10.0
+    canned_retract_mode: int = 98  # 98=initial Z, 99=R-plane
+    canned_init_z: float = 0.0
+    canned_r_inc: float = 0.0
+    canned_z_inc: float = -10.0
 
     # Okuma LAP G85/N.. G81..G80 state
     okuma_lap_labels: set[int] = set()
@@ -833,6 +987,7 @@ def _backplot_iso(
         if is_cut:
             cut_pts.append(wpt)
         n_vec = tilt_mat[:, 2] if tilted_active else np.array([0.0, 0.0, 1.0])
+        c_out = round(local_pt[1], 4) if (is_polar_frame and not is_mill) else round(cur_c, 3)
         frames.append(
             SimulationFrame(
                 op_id=f"nc_T{cur_tool:02d}",
@@ -848,7 +1003,7 @@ def _backplot_iso(
                 z=round(wpt[2], 4),
                 a=round(cur_a, 3),
                 b=round(cur_b, 3),
-                c=round(cur_c, 3),
+                c=c_out,
                 ax=round(float(n_vec[0]), 5),
                 ay=round(float(n_vec[1]), 5),
                 az=round(float(n_vec[2]), 5),
@@ -885,23 +1040,30 @@ def _backplot_iso(
         if re.search(r"\bDIAMON\b", upper):
             diam_mode = True
             cycles.add("DIAMON")
+            upper = re.sub(r"\bDIAMON\b", "", upper).strip()
         if re.search(r"\bDIAMOF\b", upper):
             diam_mode = False
             cycles.add("DIAMOF")
+            upper = re.sub(r"\bDIAMOF\b", "", upper).strip()
 
         if re.search(r"\bTRANSMIT\b", upper):
             polar_active = True
             polar_uses_radial_x = not diam_mode
             plane = "G17"
             cycles.add("TRANSMIT")
-            continue
+            upper = re.sub(r"\bTRANSMIT\b", "", upper).strip()
         if re.search(r"\bTRAFOOF\b", upper):
             if polar_active:
                 polar_active = False
                 polar_uses_radial_x = False
-            continue
+                if not is_mill:
+                    cur_y = 0.0
+                    plane = "G18"
+            upper = re.sub(r"\bTRAFOOF\b", "", upper).strip()
         if re.search(r"\bTRAORI\b", upper):
             cycles.add("TRAORI")
+            upper = re.sub(r"\bTRAORI\b", "", upper).strip()
+        if not upper:
             continue
 
         # Sinumerik CYCLE800(...)
@@ -1028,7 +1190,12 @@ def _backplot_iso(
         # Update spindle / feed / tool
         if "S" in word_map:
             cur_rpm = word_map["S"]
-        if "F" in word_map and not any(abs(g - 71.0) < 1e-6 or abs(g - 76.0) < 1e-6 or abs(g - 85.0) < 1e-6 for g in g_vals):
+        if "F" in word_map and not any(
+            (dialect != "sinumerik" and abs(g - 71.0) < 1e-6)
+            or abs(g - 76.0) < 1e-6
+            or abs(g - 85.0) < 1e-6
+            for g in g_vals
+        ):
             cur_feed = word_map["F"]
         if "T" in word_map:
             t_raw = int(round(word_map["T"]))
@@ -1055,6 +1222,10 @@ def _backplot_iso(
                 abs_mode = True
             elif abs(g - 91.0) < 1e-6:
                 abs_mode = False
+            elif abs(g - 98.0) < 1e-6:
+                canned_retract_mode = 98
+            elif abs(g - 99.0) < 1e-6:
+                canned_retract_mode = 99
             elif abs(g - 17.0) < 1e-6:
                 plane = "G17"
             elif abs(g - 18.0) < 1e-6:
@@ -1070,6 +1241,7 @@ def _backplot_iso(
                 polar_active = False
                 polar_uses_radial_x = False
                 if not is_mill:
+                    cur_y = 0.0
                     plane = "G18"
             elif abs(g - 12.1) < 1e-6:
                 polar_active = True
@@ -1080,6 +1252,7 @@ def _backplot_iso(
                 polar_active = False
                 polar_uses_radial_x = False
                 if not is_mill:
+                    cur_y = 0.0
                     plane = "G18"
             elif abs(g - 137.0) < 1e-6:
                 polar_active = True
@@ -1090,6 +1263,7 @@ def _backplot_iso(
                 polar_active = False
                 polar_uses_radial_x = False
                 if not is_mill:
+                    cur_y = 0.0
                     plane = "G18"
             elif abs(g - 80.0) < 1e-6:
                 canned_drill_g = None
@@ -1116,6 +1290,19 @@ def _backplot_iso(
             elif abs(g - 85.0) < 1e-6:
                 cycles.add("G85")
 
+        # Update modal Group 01 motion (G00/G01/G02/G03/G32/G33) before G53/G28 skip;
+        # per ISO 6983, any Group 01 motion automatically cancels an active canned drill cycle.
+        motion_g_hit: Optional[int] = None
+        for g in g_vals:
+            gi = int(round(g))
+            if abs(g - gi) < 1e-6 and gi in {0, 1, 2, 3, 32, 33}:
+                motion_g_hit = gi
+                canned_drill_g = None
+                if gi in {0, 1, 2, 3}:
+                    modal_motion = gi
+                if gi in {32, 33}:
+                    cycles.add(f"G{gi}")
+
         # 3+2 Tilted Working Plane: G68.2 X.. Y.. Z.. I.. J.. K..
         if any(abs(g - 68.2) < 1e-6 for g in g_vals):
             cycles.add("G68.2")
@@ -1136,12 +1323,20 @@ def _backplot_iso(
         if has_g53 or has_g28:
             continue
 
-        # Skip dwell (G04), coordinate preset (G50/G92), work offsets alone, G70/G71 header/G85 call
-        if any(abs(g - 4.0) < 1e-6 or abs(g - 50.0) < 1e-6 or abs(g - 92.0) < 1e-6 or abs(g - 70.0) < 1e-6 or abs(g - 85.0) < 1e-6 for g in g_vals):
+        # Skip dwell (G04), coordinate preset (G50/G92), G85 call, and Fanuc G70 finish cycle
+        # (In Sinumerik, G70/G71 are inch/metric unit codes and must NOT discard motion on the block!)
+        if any(
+            abs(g - 4.0) < 1e-6
+            or abs(g - 50.0) < 1e-6
+            or abs(g - 92.0) < 1e-6
+            or abs(g - 85.0) < 1e-6
+            or (dialect != "sinumerik" and abs(g - 70.0) < 1e-6)
+            for g in g_vals
+        ):
             continue
 
-        # Handle G71 (either Fanuc/HAAS rough cycle or Okuma compound threading cycle)
-        if any(abs(g - 71.0) < 1e-6 for g in g_vals):
+        # Handle G71 (Fanuc/HAAS rough cycle or Okuma compound threading cycle; NOT Sinumerik metric G71)
+        if dialect != "sinumerik" and any(abs(g - 71.0) < 1e-6 for g in g_vals):
             cycles.add("G71")
             if dialect == "okuma" and "X" in word_map and "Z" in word_map:
                 x_div = _active_x_divisor()
@@ -1174,44 +1369,63 @@ def _backplot_iso(
             None,
         )
         if drill_g_hit is not None:
+            if canned_drill_g is None:
+                canned_init_z = cur_z
             canned_drill_g = drill_g_hit
             cycles.add(f"G{drill_g_hit}")
-            if "R" in word_map:
-                canned_r_plane = word_map["R"]
-            if "Z" in word_map:
-                canned_z_bottom = word_map["Z"]
             x_div = _active_x_divisor()
-            hx = (word_map["X"] / x_div) if "X" in word_map else (cur_x if (is_mill or tilted_active) else 0.0)
-            hy = word_map["Y"] if "Y" in word_map else (cur_y if (is_mill or tilted_active) else 0.0)
+            if abs_mode:
+                if "R" in word_map:
+                    canned_r_plane = word_map["R"]
+                if "Z" in word_map:
+                    canned_z_bottom = word_map["Z"]
+                hx = (word_map["X"] / x_div) if "X" in word_map else (cur_x if (is_mill or tilted_active) else 0.0)
+                hy = word_map["Y"] if "Y" in word_map else (cur_y if (is_mill or tilted_active) else 0.0)
+                r_abs = canned_r_plane
+                z_bot = canned_z_bottom
+            else:
+                if "R" in word_map:
+                    canned_r_inc = word_map["R"]
+                if "Z" in word_map:
+                    canned_z_inc = word_map["Z"]
+                hx = cur_x + (word_map["X"] / x_div if "X" in word_map else 0.0)
+                hy = cur_y + (word_map["Y"] if "Y" in word_map else 0.0)
+                r_abs = canned_init_z + canned_r_inc
+                z_bot = r_abs + canned_z_inc
+                canned_r_plane = r_abs
+                canned_z_bottom = z_bot
+            z_ret = canned_init_z if (canned_retract_mode == 98 and (is_mill or tilted_active) and has_pos) else r_abs
             motion_blocks += 1
-            _emit_frame("rapid", (hx, hy, canned_r_plane), line_no, is_cut=False)
-            _emit_frame("tap" if drill_g_hit in {84, 74} else "drill", (hx, hy, canned_z_bottom), line_no, is_cut=True)
-            _emit_frame("rapid", (hx, hy, canned_r_plane), line_no, is_cut=False)
-            cur_x, cur_y, cur_z = hx, hy, canned_r_plane
+            _emit_frame("rapid", (hx, hy, r_abs), line_no, is_cut=False)
+            _emit_frame("tap" if drill_g_hit in {84, 74} else "drill", (hx, hy, z_bot), line_no, is_cut=True)
+            _emit_frame("rapid", (hx, hy, z_ret), line_no, is_cut=False)
+            cur_x, cur_y, cur_z = hx, hy, z_ret
             has_pos = True
             continue
-
-        # Check explicit motion G-code on this block
-        motion_g_hit: Optional[int] = None
-        for g in g_vals:
-            gi = int(round(g))
-            if abs(g - gi) < 1e-6 and gi in {0, 1, 2, 3, 32, 33}:
-                motion_g_hit = gi
-                if gi in {0, 1, 2, 3}:
-                    modal_motion = gi
-                if gi in {32, 33}:
-                    cycles.add(f"G{gi}")
 
         # Repeat active modal canned drill cycle on pure XY positioning lines
         if canned_drill_g is not None and motion_g_hit is None and ("X" in word_map or "Y" in word_map):
             x_div = _active_x_divisor()
-            hx = (word_map["X"] / x_div) if "X" in word_map else cur_x
-            hy = word_map["Y"] if "Y" in word_map else cur_y
+            if abs_mode:
+                hx = (word_map["X"] / x_div) if "X" in word_map else cur_x
+                hy = word_map["Y"] if "Y" in word_map else cur_y
+                r_abs = word_map.get("R", canned_r_plane)
+                z_bot = word_map.get("Z", canned_z_bottom)
+            else:
+                hx = cur_x + (word_map["X"] / x_div if "X" in word_map else 0.0)
+                hy = cur_y + (word_map["Y"] if "Y" in word_map else 0.0)
+                if "R" in word_map:
+                    canned_r_inc = word_map["R"]
+                if "Z" in word_map:
+                    canned_z_inc = word_map["Z"]
+                r_abs = canned_init_z + canned_r_inc
+                z_bot = r_abs + canned_z_inc
+            z_ret = canned_init_z if (canned_retract_mode == 98 and (is_mill or tilted_active) and has_pos) else r_abs
             motion_blocks += 1
-            _emit_frame("rapid", (hx, hy, canned_r_plane), line_no, is_cut=False)
-            _emit_frame("tap" if canned_drill_g in {84, 74} else "drill", (hx, hy, canned_z_bottom), line_no, is_cut=True)
-            _emit_frame("rapid", (hx, hy, canned_r_plane), line_no, is_cut=False)
-            cur_x, cur_y, cur_z = hx, hy, canned_r_plane
+            _emit_frame("rapid", (hx, hy, r_abs), line_no, is_cut=False)
+            _emit_frame("tap" if canned_drill_g in {84, 74} else "drill", (hx, hy, z_bot), line_no, is_cut=True)
+            _emit_frame("rapid", (hx, hy, z_ret), line_no, is_cut=False)
+            cur_x, cur_y, cur_z = hx, hy, z_ret
             has_pos = True
             continue
 
@@ -1418,6 +1632,11 @@ def backplot_gcode(
     d_norm = dialect.strip().lower() if dialect else "auto"
     if not d_norm or d_norm == "auto":
         d_norm = detect_gcode_dialect(gcode)
+    elif d_norm not in SUPPORTED_BACKPLOT_DIALECTS:
+        raise ValueError(
+            f"Unsupported G-code dialect '{dialect}'. "
+            f"Supported dialects: {', '.join(SUPPORTED_BACKPLOT_DIALECTS)} or 'auto'."
+        )
 
     if d_norm == "heidenhain":
         res = _backplot_heidenhain(gcode, machine=machine, arc_subdiv_deg=arc_subdiv_deg)
@@ -1547,6 +1766,36 @@ def _extract_cldata_reference_points(
     return pts, motion_cnt
 
 
+def _max_nearest_point_dist_mm(
+    src_pts: list[tuple[float, float, float]],
+    dst_pts: list[tuple[float, float, float]],
+) -> float:
+    """Compute max directed Euclidean distance from every point in `src_pts` to nearest point in `dst_pts`."""
+    if not src_pts or not dst_pts:
+        return 0.0
+    a = np.asarray(src_pts, dtype=np.float64)
+    b = np.asarray(dst_pts, dtype=np.float64)
+    if len(a) > 1:
+        keep_a = np.ones(len(a), dtype=bool)
+        keep_a[1:] = np.any(np.abs(a[1:] - a[:-1]) > 1e-4, axis=1)
+        a = a[keep_a]
+    if len(b) > 1:
+        keep_b = np.ones(len(b), dtype=bool)
+        keep_b[1:] = np.any(np.abs(b[1:] - b[:-1]) > 1e-4, axis=1)
+        b = b[keep_b]
+    b_sq = np.sum(b * b, axis=1)[None, :]
+    max_d2 = 0.0
+    chunk = 256
+    for start in range(0, len(a), chunk):
+        ac = a[start : start + chunk]
+        a_sq = np.sum(ac * ac, axis=1)[:, None]
+        d2 = np.maximum(0.0, a_sq + b_sq - 2.0 * (ac @ b.T))
+        cur_max = float(np.max(np.min(d2, axis=1)))
+        if cur_max > max_d2:
+            max_d2 = cur_max
+    return math.sqrt(max_d2)
+
+
 def compare_backplot_to_toolpath(
     backplot: BackplotResult,
     setup_tp: SetupToolpath,
@@ -1559,13 +1808,17 @@ def compare_backplot_to_toolpath(
       - Broken arcs (`ARC_RADIUS_TOO_SMALL`, `ARC_CENTER_MISMATCH`, `ARC_ZERO_RADIUS`)
       - 2x diameter/radius scaling errors on X (e.g. forgotten DIAMOF or G112 scaling bug)
       - Sign inversions on X, Y, or Z
-      - Dropped motion blocks / truncated NC output
+      - Dropped motion blocks / truncated NC output (`BACKPLOT_EMPTY`, `BACKPLOT_DROPPED_MOTIONS`)
+      - Interior 3D geometry / arc-direction (`G02` vs `G03`) deviations (`TRAJECTORY_GEOMETRY_MISMATCH`)
       - Bounding-box mismatches across X, Y, Z beyond `pos_tol_mm`
     """
     issues: list[BackplotComparisonIssue] = []
     cl_pts, cl_motion_cnt = _extract_cldata_reference_points(setup_tp, machine=machine)
     cl_bounds = _compute_bounds(cl_pts)
     bp_bounds = backplot.cutting_bounds if backplot.cutting_bounds.has_points else backplot.bounds
+    has_rough_cycle = any(
+        b.motion == MotionType.ROUGH_CYCLE for op in setup_tp.operations for b in op.blocks
+    )
 
     arc_errors = sum(
         1 for i in backplot.issues
@@ -1598,13 +1851,28 @@ def compare_backplot_to_toolpath(
                 message=f"CLData has {cl_motion_cnt} motions but backplotted G-code produced 0 motions",
             )
         )
+    elif not has_rough_cycle and cl_motion_cnt >= 4 and backplot.motion_blocks < max(2, int(cl_motion_cnt * 0.5)):
+        issues.append(
+            BackplotComparisonIssue(
+                severity="error",
+                code="BACKPLOT_DROPPED_MOTIONS",
+                message=(
+                    f"Backplotted G-code retained only {backplot.motion_blocks} motions "
+                    f"out of {cl_motion_cnt} CLData motions"
+                ),
+                expected=float(cl_motion_cnt),
+                actual=float(backplot.motion_blocks),
+                delta=float(cl_motion_cnt - backplot.motion_blocks),
+            )
+        )
 
     dx_max = 0.0
     dy_max = 0.0
     dz_max = 0.0
+    traj_dev_mm = 0.0
 
     if cl_bounds.has_points and bp_bounds.has_points:
-        # Check X, Y, Z bounds against CLData
+        # Check X, Y, Z bounds against CLData with strict pos_tol_mm (no 4mm blind spot on ROUGH_CYCLE)
         axis_specs = [
             ("X", cl_bounds.x_min, cl_bounds.x_max, bp_bounds.x_min, bp_bounds.x_max),
             ("Y", cl_bounds.y_min, cl_bounds.y_max, bp_bounds.y_min, bp_bounds.y_max),
@@ -1624,17 +1892,7 @@ def compare_backplot_to_toolpath(
             else:
                 dz_max = round(d_axis, 4)
 
-            # Note: Roughing cycles (e.g. Sinumerik expanded G71 passes) may extend slightly
-            # outward by stock allowance (+X/+Z approach), so allow small outward expansion on X_max/Z_max
-            # while still catching any 2x scale error, sign inversion, or gross bounding-box mismatch.
-            has_rough_cycle = any(
-                b.motion == MotionType.ROUGH_CYCLE for op in setup_tp.operations for b in op.blocks
-            )
-            eff_tol = pos_tol_mm
-            if has_rough_cycle and axis_name in {"X", "Z"}:
-                eff_tol = max(pos_tol_mm, 4.0)
-
-            if d_axis > eff_tol:
+            if d_axis > pos_tol_mm:
                 # Diagnose specific failure class: sign inversion vs 2x diameter/radius scaling error
                 c_mid = 0.5 * (c_min + c_max)
                 b_mid = 0.5 * (b_min + b_max)
@@ -1655,7 +1913,7 @@ def compare_backplot_to_toolpath(
                 else:
                     code = f"{axis_name}_BOUNDS_MISMATCH"
                     msg = (
-                        f"{axis_name}-axis bounds mismatch ({d_axis:.3f} mm > tol {eff_tol:.2f} mm): "
+                        f"{axis_name}-axis bounds mismatch ({d_axis:.3f} mm > tol {pos_tol_mm:.2f} mm): "
                         f"CLData [{c_min:.3f}, {c_max:.3f}] vs Backplot [{b_min:.3f}, {b_max:.3f}]"
                     )
                 issues.append(
@@ -1670,6 +1928,33 @@ def compare_backplot_to_toolpath(
                     )
                 )
 
+        # Bidirectional 3D cutting-point cloud check catches interior arc inversions (G02 vs G03),
+        # dropped pockets/holes inside the bounding box, and symmetric sign flips.
+        # (Skip only for Sinumerik expanded roughing cycles which legitimately synthesize extra stock passes.)
+        if not (has_rough_cycle and backplot.dialect == "sinumerik"):
+            bp_cut_pts = [(f.x, f.y, f.z) for f in backplot.frames if f.motion != "rapid"]
+            if not bp_cut_pts:
+                bp_cut_pts = [(f.x, f.y, f.z) for f in backplot.frames]
+            if cl_pts and bp_cut_pts:
+                d_cl_to_bp = _max_nearest_point_dist_mm(cl_pts, bp_cut_pts)
+                d_bp_to_cl = _max_nearest_point_dist_mm(bp_cut_pts, cl_pts)
+                traj_dev_mm = round(max(d_cl_to_bp, d_bp_to_cl), 4)
+                if traj_dev_mm > pos_tol_mm and not any(
+                    i.code.endswith(("_SIGN_INVERSION", "_SCALE_MISMATCH", "_BOUNDS_MISMATCH"))
+                    for i in issues
+                ):
+                    issues.append(
+                        BackplotComparisonIssue(
+                            severity="error",
+                            code="TRAJECTORY_GEOMETRY_MISMATCH",
+                            message=(
+                                f"3D trajectory geometry deviates by {traj_dev_mm:.3f} mm "
+                                f"(CL->BP={d_cl_to_bp:.3f} mm, BP->CL={d_bp_to_cl:.3f} mm > tol {pos_tol_mm:.2f} mm)"
+                            ),
+                            delta=traj_dev_mm,
+                        )
+                    )
+
     passed = not any(i.severity == "error" for i in issues)
     return BackplotComparisonReport(
         passed=passed,
@@ -1680,6 +1965,7 @@ def compare_backplot_to_toolpath(
         x_bounds_delta_mm=dx_max,
         y_bounds_delta_mm=dy_max,
         z_bounds_delta_mm=dz_max,
+        trajectory_max_dev_mm=traj_dev_mm,
         arc_errors=arc_errors,
         issues=issues,
     )

@@ -345,6 +345,14 @@ class HeidenhainPostProcessor(PostProcessor):
             ctx.lines.append("  Q203=+0 ;SURFACE COORDINATE ~")
             ctx.lines.append(f"  Q204={_fmt_hh_unsigned(max(2.0, dc.r_plane + 10.0))} ;2ND SET-UP CLEARANCE ~")
             ctx.lines.append("  Q211=+0 ;DWELL TIME AT DEPTH")
+            if b.x is not None or b.y is not None:
+                pos_parts = ["L"]
+                if b.x is not None:
+                    pos_parts.append(f"X{_fmt_hh(b.x)}")
+                if b.y is not None:
+                    pos_parts.append(f"Y{_fmt_hh(b.y)}")
+                pos_parts.extend(["R0", "FMAX"])
+                ctx.lines.append(" ".join(pos_parts))
             ctx.lines.append("CYCL CALL")
             ctx.reset_motion_modals()
             return f_mm_min
@@ -361,6 +369,14 @@ class HeidenhainPostProcessor(PostProcessor):
             ctx.lines.append(f"  Q239={_fmt_hh(tc.pitch if tc.right_hand else -tc.pitch)} ;PITCH ~")
             ctx.lines.append("  Q203=+0 ;SURFACE COORDINATE ~")
             ctx.lines.append(f"  Q204={_fmt_hh_unsigned(max(5.0, tc.r_plane + 10.0))} ;2ND SET-UP CLEARANCE")
+            if b.x is not None or b.y is not None:
+                pos_parts = ["L"]
+                if b.x is not None:
+                    pos_parts.append(f"X{_fmt_hh(b.x)}")
+                if b.y is not None:
+                    pos_parts.append(f"Y{_fmt_hh(b.y)}")
+                pos_parts.extend(["R0", "FMAX"])
+                ctx.lines.append(" ".join(pos_parts))
             ctx.lines.append("CYCL CALL")
             ctx.reset_motion_modals()
             return cur_feed
