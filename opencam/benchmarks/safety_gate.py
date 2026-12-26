@@ -702,6 +702,7 @@ def run_safety_gate(
                 cmp_rep.x_bounds_delta_mm,
                 cmp_rep.y_bounds_delta_mm,
                 cmp_rep.z_bounds_delta_mm,
+                cmp_rep.trajectory_max_dev_mm,
             )
             if not bp.valid:
                 all_backplot_valid = False

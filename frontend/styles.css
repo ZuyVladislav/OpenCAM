@@ -610,6 +610,11 @@ html, body {
   border-left: 2px solid #facc15;
   color: #fef08a;
 }
+.gc-line.gc-error {
+  background: rgba(239, 68, 68, 0.2);
+  border-left: 2px solid #ef4444;
+  color: #fecaca;
+}
 .gc-ln { color: #475569; user-select: none; min-width: 26px; text-align: right; }
 
 .power-bar {

@@ -587,6 +587,227 @@ def test_api_gcode_backplot_and_nc_file_upload(tmp_path: Path) -> None:
     assert up_body["backplot"]["dialect"] == "sinumerik"
     assert up_body["backplot"]["valid"] is True
 
+    # Unknown dialect -> HTTP 422
+    r_bad_dialect = client.post("/api/gcode/backplot", json={"gcode": "G0 X10 Z5", "dialect": "unknown_ctrl"})
+    assert r_bad_dialect.status_code == 422
+
+
+def test_backplotter_sinumerik_g71_metric_and_iso_modal_hardening() -> None:
+    # 1. Sinumerik G71 is metric units (mm), NOT a Fanuc lathe rough cycle
+    nc_sinu_mill = "G17 G71 G90 G94\nG0 X0 Y0 Z10\nG71 G90 G0 X10 Y20 Z-2\nM30\n"
+    bp_sm = backplot_gcode(nc_sinu_mill, dialect="sinumerik")
+    assert bp_sm.valid and bp_sm.is_mill_3axis
+    assert "G71" not in bp_sm.cycles_detected
+    assert bp_sm.motion_blocks == 2
+    assert abs(bp_sm.bounds.x_max - 10.0) < 1e-3 and abs(bp_sm.bounds.y_max - 20.0) < 1e-3
+
+    # 2. Group 01 G00 automatically cancels active canned cycle G83 (no phantom drill on next XY)
+    nc_cancel = "%\nO5101\nG17 G90\nG00 X10. Y10. Z50.\nG83 X10. Y10. Z-10. R2. Q3. F100.\nG00 Z50.\nX30. Y30.\nM30\n%\n"
+    bp_c = backplot_gcode(nc_cancel, dialect="fanuc")
+    assert bp_c.frames[-1].motion == "rapid"
+    assert (bp_c.frames[-1].x, bp_c.frames[-1].y, bp_c.frames[-1].z) == (30.0, 30.0, 50.0)
+    assert sum(1 for f in bp_c.frames if f.motion == "drill") == 1
+
+    # 3. G53 G00 Z0 updates modal_motion to G00 before skipping machine-coordinate retract
+    nc_g53 = "%\nO5102\nG17 G90\nG00 X0. Y0. Z10.\nG01 X10. Z-5. F200.\nG53 G00 Z0.\nX20. Y20.\nM30\n%\n"
+    bp_53 = backplot_gcode(nc_g53, dialect="haas")
+    assert bp_53.frames[-1].motion == "rapid"
+
+    # 4. G91 incremental canned drilling cycle G81 + repeated hole
+    nc_g91 = "%\nO5103\nG17 G90\nG00 X10. Y10. Z20.\nG91\nG81 X5. Y5. Z-12. R-18. F100.\nX10. Y0.\nG80 G90\nM30\n%\n"
+    bp_91 = backplot_gcode(nc_g91, dialect="fanuc")
+    drills = [f for f in bp_91.frames if f.motion == "drill"]
+    assert len(drills) == 2
+    assert (drills[0].x, drills[0].y, drills[0].z) == (15.0, 15.0, -10.0)
+    assert (drills[1].x, drills[1].y, drills[1].z) == (25.0, 15.0, -10.0)
+
+    # 5. Full 360-deg I/J circle & major arc R < 0 (270 deg)
+    bp_360 = backplot_gcode("%\nO5104\nG17 G90\nG00 X10. Y0. Z-2.\nG02 I-10. J0. F300.\nM30\n%\n", dialect="fanuc")
+    assert bp_360.valid and abs(bp_360.arcs[0].sweep_deg - 360.0) < 0.1
+    assert abs(bp_360.cutting_bounds.x_min - (-10.0)) < 0.1 and abs(bp_360.cutting_bounds.y_max - 10.0) < 0.1
+
+    bp_270 = backplot_gcode("%\nO5105\nG17 G90\nG00 X10. Y0. Z-2.\nG03 X0. Y10. R-10. F300.\nM30\n%\n", dialect="fanuc")
+    assert bp_270.valid and abs(bp_270.arcs[0].sweep_deg - 270.0) < 0.1
+
+    with pytest.raises(ValueError, match="Unsupported G-code dialect"):
+        backplot_gcode("G0 X10.", dialect="bogus_ctrl")
+
+
+def test_backplotter_polar_transmit_and_g112_arc_dexel_coords() -> None:
+    nc_tr = (
+        "G18 G71 G90 DIAMON\nTRANSMIT\nDIAMOF\nG17\n"
+        "G0 X15. Y-10. Z5.\nG1 Z-4. F200.\nG1 X15. Y10.\n"
+        "TRAFOOF DIAMON G18\nG0 X40. Z5.\nM30\n"
+    )
+    bp_tr = backplot_gcode(nc_tr, dialect="sinumerik", include_mesh=True)
+    assert bp_tr.valid
+    assert bp_tr.frames[0].is_polar and bp_tr.frames[0].c == -10.0
+    assert bp_tr.frames[2].is_polar and bp_tr.frames[2].c == 10.0
+    # After TRAFOOF DIAMON G18, virtual polar Y resets to 0 and X40 is diameter -> radius 20
+    assert not bp_tr.frames[-1].is_polar
+    assert bp_tr.frames[-1].x == 20.0 and bp_tr.frames[-1].y == 0.0
+    assert bp_tr.removed_volume_mm3 > 500.0
+
+    nc_g112_arc = "%\nO5201\nG18 G90\nG112\nG00 X10. C0. Z-2.\nG03 X0. C10. R10. F200.\nG113\nM30\n%\n"
+    bp_g112 = backplot_gcode(nc_g112_arc, dialect="haas")
+    assert bp_g112.valid and bp_g112.arcs_count == 1
+    assert all(abs(f.c - f.y) < 1e-3 for f in bp_g112.frames if f.is_polar)
+
+
+def test_backplotter_heidenhain_incremental_polar_cp_lp_and_m99() -> None:
+    # Horizontal CR in XY without repeating unchanged Y must stay in G17 (tool axis Z), not flip to G18!
+    nc_cr = "0 BEGIN PGM H1 MM\n1 TOOL CALL 1 Z S3000\n2 L X+0 Y+0 Z-5 F300\n3 CR X+20 R+10 DR+\n4 END PGM H1 MM\n"
+    bp_cr = backplot_gcode(nc_cr, dialect="heidenhain")
+    assert bp_cr.valid and bp_cr.arcs_count == 1
+    assert bp_cr.arcs[0].plane == "G17"
+    assert abs(bp_cr.cutting_bounds.z_min - (-5.0)) < 1e-3
+
+    # Incremental IX/IY/IZ, polar LP PR/PA, helical polar CP IPA/IZ, and M99 cycle call
+    nc_polar = (
+        "0 BEGIN PGM H2 MM\n"
+        "1 TOOL CALL 1 Z S3000\n"
+        "2 L X+0 Y+0 Z+0 F300\n"
+        "3 L IX+10 IY+5 IZ-2 F300\n"
+        "4 CC X+10 Y+5\n"
+        "5 LP PR+10 PA+0 FMAX\n"
+        "6 CP IPA+90 IZ-1.5 DR+ F200\n"
+        "7 CYCL DEF 200 DRILLING ~\n Q200=2 ~\n Q201=-10 ~\n Q203=+0\n"
+        "8 L X+25 Y+15 FMAX M99\n"
+        "9 END PGM H2 MM\n"
+    )
+    bp_p = backplot_gcode(nc_polar, dialect="heidenhain")
+    assert bp_p.valid and bp_p.arcs_count == 1
+    assert abs(bp_p.arcs[0].sweep_deg - 90.0) < 0.1
+    assert abs(bp_p.arcs[0].end[0] - 10.0) < 0.05 and abs(bp_p.arcs[0].end[1] - 15.0) < 0.05
+    assert abs(bp_p.arcs[0].end[2] - (-3.5)) < 0.05
+    assert any(f.motion == "drill" and f.x == 25.0 and f.y == 15.0 and f.z == -10.0 for f in bp_p.frames)
+
+
+def test_compare_backplot_catches_dropped_motions_inverted_arc_and_g71_shift() -> None:
+    mach_m = get_machine_profile("haas_vf2_mill")
+    stp = SetupToolpath(
+        setup_id="s_strict",
+        setup_name="Strict Geometry Verification",
+        program_number=7000,
+        operations=[
+            OperationToolpath(
+                operation_id="op1",
+                operation_name="Contour + Interior Arc",
+                operation_kind="mill_2d_contour",
+                tool_id="T1",
+                tool_number=1,
+                tool_offset=1,
+                live_tool=True,
+                blocks=[
+                    ToolpathBlock(motion=MotionType.RAPID, x=0.0, y=0.0, z=10.0, live_tool=True),
+                    ToolpathBlock(motion=MotionType.LINEAR, x=0.0, y=0.0, z=-5.0, feed=200.0, live_tool=True),
+                    ToolpathBlock(motion=MotionType.LINEAR, x=40.0, y=0.0, live_tool=True),
+                    ToolpathBlock(motion=MotionType.LINEAR, x=40.0, y=40.0, live_tool=True),
+                    ToolpathBlock(motion=MotionType.LINEAR, x=0.0, y=40.0, live_tool=True),
+                    ToolpathBlock(motion=MotionType.LINEAR, x=0.0, y=0.0, live_tool=True),
+                    ToolpathBlock(motion=MotionType.LINEAR, x=10.0, y=20.0, live_tool=True),
+                    ToolpathBlock(motion=MotionType.ARC_CCW, x=30.0, y=20.0, r=10.0, live_tool=True),
+                ],
+            )
+        ],
+    )
+    # Fault A: Dropped >60% motions while preserving outer bbox corners
+    nc_drop = "%\nO7000\nG17 G90\nG00 X0. Y0. Z10.\nG01 X0. Y0. Z-5. F200.\nG01 X40. Y40.\nM30\n%\n"
+    c_drop = compare_backplot_to_toolpath(backplot_gcode(nc_drop, "haas", mach_m), stp, mach_m)
+    assert not c_drop.passed
+    assert any(i.code == "BACKPLOT_DROPPED_MOTIONS" for i in c_drop.issues)
+    assert any(i.code == "TRAJECTORY_GEOMETRY_MISMATCH" for i in c_drop.issues)
+
+    # Fault B: Arc direction inverted (G02 instead of G03) entirely inside outer bbox
+    nc_inv = (
+        "%\nO7001\nG17 G90\nG00 X0. Y0. Z10.\nG01 X0. Y0. Z-5. F200.\n"
+        "G01 X40. Y0.\nG01 X40. Y40.\nG01 X0. Y40.\nG01 X0. Y0.\n"
+        "G01 X10. Y20.\nG02 X30. Y20. R10.\nM30\n%\n"
+    )
+    c_inv = compare_backplot_to_toolpath(backplot_gcode(nc_inv, "haas", mach_m), stp, mach_m)
+    assert not c_inv.passed
+    assert any(i.code == "TRAJECTORY_GEOMETRY_MISMATCH" for i in c_inv.issues)
+    assert c_inv.trajectory_max_dev_mm > 10.0
+
+    # Fault C: 3.0mm crash shift on G71 rough cycle must NOT be masked by a loose tolerance
+    mach_l = get_machine_profile("haas_sl30")
+    stp_l = SetupToolpath(
+        setup_id="s_g71_shift",
+        setup_name="G71 Shift",
+        program_number=7002,
+        operations=[
+            OperationToolpath(
+                operation_id="op_l",
+                operation_name="OD Rough",
+                operation_kind="lathe_od_rough",
+                tool_id="T1",
+                tool_number=1,
+                tool_offset=1,
+                blocks=[
+                    ToolpathBlock(
+                        motion=MotionType.ROUGH_CYCLE,
+                        rough_cycle=CycleRoughTurnData(
+                            depth_of_cut=1.5,
+                            retract=0.5,
+                            allowance_x=0.4,
+                            allowance_z=0.1,
+                            feed=0.2,
+                            profile_points=[(12.0, 0.0), (15.0, -20.0)],
+                        ),
+                    )
+                ],
+            )
+        ],
+    )
+    nc_shift = "%\nO7002\nG18 G90\nT0101\nG71 U1.5 R0.5\nG71 P100 Q200 U0.4 W0.1 F0.2\nN100 G00 X18.\nG01 Z0.\nN200 G01 X24. Z-20.\nM30\n%\n"
+    c_shift = compare_backplot_to_toolpath(backplot_gcode(nc_shift, "haas", mach_l), stp_l, mach_l)
+    assert not c_shift.passed
+    assert any(i.code == "X_BOUNDS_MISMATCH" for i in c_shift.issues)
+
+
+@pytest.mark.parametrize(
+    ("dialect", "machine_key"),
+    [
+        ("haas", "haas_sl30"),
+        ("fanuc", "fanuc_0itf_turnmill"),
+        ("sinumerik", "sinumerik_840d_turnmill"),
+        ("mazak", "mazak_integrex_i200"),
+        ("okuma", "okuma_multus_u3000"),
+        ("syntec", "syntec_22ta_turnmill"),
+    ],
+)
+def test_lathe_g18_ij_turning_arcs_emit_k_across_all_dialects(dialect: str, machine_key: str) -> None:
+    mach = get_machine_profile(machine_key)
+    stp = SetupToolpath(
+        setup_id="s_g18k",
+        setup_name="G18 I/K Fillet",
+        program_number=8010,
+        operations=[
+            OperationToolpath(
+                operation_id="op1",
+                operation_name="OD Fillet",
+                operation_kind="lathe_od_finish",
+                tool_id="T1",
+                tool_number=1,
+                tool_offset=1,
+                blocks=[
+                    ToolpathBlock(motion=MotionType.TOOL_CHANGE, tool_number=1),
+                    ToolpathBlock(motion=MotionType.RAPID, x=12.0, z=2.0),
+                    ToolpathBlock(motion=MotionType.LINEAR, x=10.0, z=0.0, feed=0.15),
+                    ToolpathBlock(motion=MotionType.ARC_CCW, x=15.0, z=-5.0, r=5.0, i=0.0, k=-5.0),
+                    ToolpathBlock(motion=MotionType.LINEAR, x=15.0, z=-15.0),
+                ],
+            )
+        ],
+    )
+    post = get_postprocessor(dialect)
+    nc = post.post_process(stp, mach, config=PostProcessorConfig(arc_format="IJ"))
+    assert "K" in nc, f"Expected K word in G18 IJ arc for {dialect}:\n{nc}"
+    bp = backplot_gcode(nc, dialect=dialect, machine=mach)
+    assert bp.valid and bp.arcs_count == 1, f"G18 IJ failed for {dialect}: {bp.issues}"
+    cmp_r = compare_backplot_to_toolpath(bp, stp, mach, pos_tol_mm=0.1)
+    assert cmp_r.passed, f"G18 IJ mismatch for {dialect}: {cmp_r.issues}"
+
 
 # ---------------------------------------------------------------------------
 # 6. 30-Part Industrial Safety Gate (backward compat + backplot-verified 30/30)

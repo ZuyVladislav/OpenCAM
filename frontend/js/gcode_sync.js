@@ -55,6 +55,18 @@ export function renderGCodeListing(gcodeText, dialect, meta, frames) {
     }
   }
 
+  // Map error/warning lines to messages for inline highlighting
+  const issueByLine = new Map();
+  const issues = Array.isArray(meta?.issues) ? meta.issues : [];
+  for (const iss of issues) {
+    if (iss?.line != null) {
+      const ln = Number(iss.line);
+      const prev = issueByLine.get(ln);
+      const msg = `${iss.code || "ERROR"}: ${iss.message || ""}`;
+      issueByLine.set(ln, prev ? `${prev} | ${msg}` : msg);
+    }
+  }
+
   const lines = state.gcodeText.split("\n");
   const view = document.getElementById("gcodeView");
   if (!view) return;
@@ -63,7 +75,10 @@ export function renderGCodeListing(gcodeText, dialect, meta, frames) {
       const ln = idx + 1;
       const mappedFrame = state.lineToFrame.has(ln) ? state.lineToFrame.get(ln) : "";
       const clickable = mappedFrame !== "" ? "gc-clickable" : "";
-      return `<div class="gc-line ${clickable}" data-ln="${ln}" data-frame="${mappedFrame}"><span class="gc-ln">${String(ln).padStart(3, " ")}</span><span class="gc-code">${escapeHtml(text)}</span></div>`;
+      const errMsg = issueByLine.get(ln);
+      const errCls = errMsg ? " gc-error" : "";
+      const titleAttr = errMsg ? ` title="${escapeHtml(errMsg)}"` : "";
+      return `<div class="gc-line ${clickable}${errCls}" data-ln="${ln}" data-frame="${mappedFrame}"${titleAttr}><span class="gc-ln">${String(ln).padStart(3, " ")}</span><span class="gc-code">${escapeHtml(text)}</span></div>`;
     })
     .join("");
 
