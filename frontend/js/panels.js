@@ -16,6 +16,7 @@ let onJumpToCollisionFn = null;
 let onJumpToGanttTimeFn = null;
 let onBeforeMutateFn = null;
 let onRollbackMutateFn = null;
+let onRefreshEconomicsFn = null;
 
 function escAttr(str) {
   return String(str ?? "")
@@ -33,6 +34,7 @@ export function initPanels({
   onJumpToGanttTime,
   onBeforeMutate,
   onRollbackMutate,
+  onRefreshEconomics,
 }) {
   onSelectSetupFn = onSelectSetup;
   onSaveProjectFn = onSaveProject;
@@ -41,6 +43,7 @@ export function initPanels({
   onJumpToGanttTimeFn = onJumpToGanttTime || null;
   onBeforeMutateFn = onBeforeMutate || null;
   onRollbackMutateFn = onRollbackMutate || null;
+  onRefreshEconomicsFn = onRefreshEconomics || null;
 }
 
 export function renderAFR() {
@@ -854,6 +857,71 @@ function _renderMultichannelGantt(gantt) {
   `;
 }
 
+function _renderFeedOptCard(fo) {
+  if (!fo || !fo.enabled) return "";
+  const delta = Number(fo.estimated_time_delta_sec || 0);
+  const deltaSign = delta > 0 ? "+" : "";
+  return `
+    <div id="feedOptCard" class="stat-card">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
+        <strong>Intelligent Feedrate Optimization</strong>
+        <span class="pill mono ok-tag">ACTIVE</span>
+      </div>
+      <div class="mono" style="font-size:11px">
+        <div>Corners decelerated: <strong>${Number(fo.corners_decelerated || 0)}</strong> | Small arcs comp.: <strong>${Number(fo.arcs_compensated || 0)}</strong></div>
+        <div>Air-cuts accelerated: <strong>${Number(fo.air_cuts_accelerated || 0)}</strong> | Lead-in/out: <strong>${Number(fo.lead_moves_modulated || 0)}</strong></div>
+        <div>Cycle delta: <strong>${deltaSign}${delta.toFixed(2)} s</strong> (${Number(fo.original_time_sec || 0).toFixed(1)}s &rarr; ${Number(fo.optimized_time_sec || 0).toFixed(1)}s)</div>
+        <div>Peak engagement reduction: <span class="ok-tag">-${Number(fo.peak_engagement_reduction_pct || 0).toFixed(1)}%</span></div>
+      </div>
+    </div>
+  `;
+}
+
+function _renderEconomicsCard(econ) {
+  if (!econ) return "";
+  const cur = escAttr(econ.currency || "USD");
+  const bd = econ.cost_breakdown_pct || {};
+  const toolsRows = (econ.tools || [])
+    .slice(0, 8)
+    .map((t) => {
+      const ppe = Number(t.parts_per_edge || 0);
+      const ppeStr = ppe >= 9999 ? "&gt;9999" : String(ppe);
+      const cls = t.warning ? "warn-tag" : "";
+      return `
+        <tr>
+          <td class="mono">${escAttr(t.tool_code)}</td>
+          <td class="${cls}">${Number(t.effective_tool_life_min || 0).toFixed(1)}m</td>
+          <td><strong>${ppeStr}</strong></td>
+          <td>${Number(t.tool_cost_per_part || 0).toFixed(2)} ${cur}</td>
+        </tr>`;
+    })
+    .join("");
+  return `
+    <div id="economicsCard" class="stat-card">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+        <strong>Taylor Tool Life &amp; Cost Estimator</strong>
+        <span class="pill mono">${cur}</span>
+      </div>
+      <div class="econ-inputs">
+        <label class="mono">Batch <input id="econBatchInput" type="number" min="1" max="1000000" step="10" value="${Number(econ.batch_size || state.econBatchSize || 100)}" /></label>
+        <label class="mono">Rate/h <input id="econRateInput" type="number" min="1" step="5" value="${Number(state.econMachineRate || 65)}" /></label>
+        <button id="btnRefreshEcon" type="button" class="mini-btn">Recalc</button>
+      </div>
+      <div class="mono" style="font-size:11px;margin-top:6px">
+        <div><strong>1 Part:</strong> <span class="ok-tag">${Number(econ.total_cost_per_part || 0).toFixed(2)} ${cur}</span> | <strong>Batch (${Number(econ.batch_size || 1)}):</strong> ${Number(econ.total_batch_cost || 0).toFixed(2)} ${cur}</div>
+        <div>Stock: ${escAttr(econ.material_key)} (${Number(econ.stock_mass_kg || 0).toFixed(3)} kg @ ${Number(econ.material_price_per_kg || 0).toFixed(2)} ${cur}/kg)</div>
+        <div>Cycle: ${Number(econ.total_cycle_time_sec_per_part || 0).toFixed(1)}s/part | Batch time: ${Number(econ.total_batch_time_hours || 0).toFixed(2)} h</div>
+        <div>Breakdown: Mach ${Number(bd.machine || 0)}% | Mat ${Number(bd.material || 0)}% | Tool ${Number(bd.tooling || 0)}% | Setup ${Number(bd.setup || 0)}%</div>
+      </div>
+      ${
+        toolsRows
+          ? `<table class="econ-table mono"><thead><tr><th>Tool</th><th>T (min)</th><th>Pcs/Edge</th><th>Cost/Pc</th></tr></thead><tbody>${toolsRows}</tbody></table>`
+          : ""
+      }
+    </div>
+  `;
+}
+
 export function renderSimReport() {
   const sim = state.simPayload;
   if (!sim) return;
@@ -934,6 +1002,8 @@ export function renderSimReport() {
     : "";
 
   const ganttHtml = _renderMultichannelGantt(state.ganttPayload || sim.multichannel_gantt);
+  const feedOptHtml = _renderFeedOptCard(state.feedOptStats);
+  const econHtml = _renderEconomicsCard(state.economicsPayload);
   const box = document.getElementById("simReportBox");
   box.innerHTML = `
     <div class="stat-card">
@@ -943,11 +1013,23 @@ export function renderSimReport() {
       <div><strong>Final Part Volume:</strong> ${(sim.final_volume_mm3 / 1000).toFixed(2)} cm³</div>
       <div><strong>Simulation Frames:</strong> ${frames.length}</div>
     </div>
+    ${feedOptHtml}
+    ${econHtml}
     ${ganttHtml}
     ${rotaryHtml}
     ${devHtml}
     ${collHtml}
   `;
+
+  box.querySelector("#btnRefreshEcon")?.addEventListener("click", async () => {
+    const bVal = Math.max(1, Math.round(Number(box.querySelector("#econBatchInput")?.value || 100)));
+    const rVal = Math.max(1, Number(box.querySelector("#econRateInput")?.value || 65));
+    state.econBatchSize = bVal;
+    state.econMachineRate = rVal;
+    if (onRefreshEconomicsFn) {
+      await onRefreshEconomicsFn(bVal, rVal);
+    }
+  });
 
   box.querySelectorAll(".issue-card").forEach((card) => {
     card.addEventListener("click", () => {

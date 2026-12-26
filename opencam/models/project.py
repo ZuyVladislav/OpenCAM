@@ -8,6 +8,7 @@ from typing import Any, Optional
 
 from pydantic import BaseModel, Field
 
+from .cldata import FeedOptimizerConfig
 from .tools import CuttingConditions, ToolSpec, default_turnmill_tool_library
 
 
@@ -103,6 +104,7 @@ class ProjectSpec(BaseModel):
     machine_key: str = "haas_sl30"
     postprocessor: str = "haas"
     post_config: dict[str, Any] = Field(default_factory=dict)
+    feed_optimization: FeedOptimizerConfig = Field(default_factory=FeedOptimizerConfig)
     units: str = "mm"
     tools: list[ToolSpec] = Field(default_factory=default_turnmill_tool_library)
     setups: list[SetupSpec] = Field(default_factory=list)

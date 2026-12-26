@@ -1,5 +1,12 @@
 from .auto_process import build_auto_project
 from .engine import calculate_operation, calculate_project, calculate_setup
+from .feed_optimizer import (
+    FeedOptimizationStats,
+    FeedOptimizerConfig,
+    OperationFeedOptSummary,
+    optimize_operation_feedrates,
+    optimize_setup_feedrates,
+)
 from .five_axis import (
     ToolAxisOptimizationConfig,
     ToolAxisOptimizationReport,
@@ -27,6 +34,9 @@ from .milling import (
 )
 
 __all__ = [
+    "FeedOptimizationStats",
+    "FeedOptimizerConfig",
+    "OperationFeedOptSummary",
     "ToolAxisOptimizationConfig",
     "ToolAxisOptimizationReport",
     "build_auto_project",
@@ -46,6 +56,8 @@ __all__ = [
     "generate_rest_machining_toolpath",
     "generate_trochoidal_slot_toolpath",
     "optimize_5axis_tool_axes",
+    "optimize_operation_feedrates",
+    "optimize_setup_feedrates",
     "project_polylines_to_curved_surface",
     "solve_5axis_ik",
     "solve_5axis_ik_within_limits",

@@ -40,9 +40,12 @@ from opencam.geometry import (
     load_part,
 )
 from opencam.models import (
+    CostParameters,
+    FeedOptimizerConfig,
     HolderSpec,
     MachineKind,
     MachineProfile,
+    ManufacturingEconomicsReport,
     MaterialSpec,
     OperationKind,
     OperationSpec,
@@ -52,6 +55,7 @@ from opencam.models import (
     ToolSpec,
     UserLibraryStore,
     compute_cutting_conditions,
+    estimate_manufacturing_economics,
     export_holders_csv,
     export_tools_csv,
     get_machine_profile,
@@ -123,6 +127,7 @@ class SetupToolpathSummary(BaseModel):
     total_cutting_length_mm: float
     total_time_sec: float
     operations: list[dict[str, Any]] = Field(default_factory=list)
+    feed_optimization: Optional[dict[str, Any]] = None
 
 
 class GenerateToolpathResponse(BaseModel):
@@ -832,6 +837,8 @@ class OpenCAMService:
         use_g76: bool = False,
         use_tnrc: bool = False,
         program_base: int = 2021,
+        optimize_feedrates: bool = False,
+        feed_optimization: Optional[FeedOptimizerConfig] = None,
     ) -> PlanOperationsResponse:
         if part_id not in self._parts:
             raise KeyError(f"Unknown part_id '{part_id}'. Call cam_import_step first.")
@@ -850,9 +857,27 @@ class OpenCAMService:
             program_base=program_base,
             machine_profile=mach,
         )
+        if feed_optimization is not None:
+            proj.feed_optimization = feed_optimization
+        elif optimize_feedrates:
+            proj.feed_optimization = FeedOptimizerConfig(enabled=True)
         proj_id = f"proj_{uuid.uuid4().hex[:10]}"
         self._projects[proj_id] = _ProjectSession(project_id=proj_id, project=proj, part_id=part_id)
         return PlanOperationsResponse(project_id=proj_id, part_id=part_id, project=proj)
+
+    def update_feed_optimization(
+        self,
+        project_id: str,
+        config: FeedOptimizerConfig,
+    ) -> PlanOperationsResponse:
+        if project_id not in self._projects:
+            raise KeyError(f"Unknown project_id '{project_id}'")
+        sess = self._projects[project_id]
+        sess.project.feed_optimization = config
+        sess.toolpaths.clear()
+        sess.simulations.clear()
+        sess.gcodes.clear()
+        return PlanOperationsResponse(project_id=project_id, part_id=sess.part_id, project=sess.project)
 
     def register_project(self, project: ProjectSpec) -> PlanOperationsResponse:
         proj_id = f"proj_{uuid.uuid4().hex[:10]}"
@@ -914,6 +939,7 @@ class OpenCAMService:
                         }
                         for op in stp.operations
                     ],
+                    feed_optimization=stp.feed_optimization.model_dump() if stp.feed_optimization else None,
                 )
             )
         return GenerateToolpathResponse(project_id=project_id, setups=summaries)
@@ -1188,6 +1214,7 @@ class OpenCAMService:
                 }
                 for op in stp.operations
             ],
+            feed_optimization=stp.feed_optimization.model_dump() if stp.feed_optimization else None,
         )
 
     def recalculate_operation(
@@ -1312,6 +1339,33 @@ class OpenCAMService:
             min_clearance_mm=min_clearance_mm,
         )
 
+    def get_manufacturing_economics(
+        self,
+        project_id: str,
+        cost_params: Optional[CostParameters] = None,
+        setup_id: Optional[str] = None,
+    ) -> ManufacturingEconomicsReport:
+        """Compute Taylor tool life & single-part/batch manufacturing cost report for a project."""
+        if project_id not in self._projects:
+            raise KeyError(f"Unknown project_id '{project_id}'")
+        sess = self._projects[project_id]
+        if setup_id and not any(s.id == setup_id for s in sess.project.setups):
+            raise KeyError(f"Setup '{setup_id}' not found in project '{project_id}'")
+        if not sess.toolpaths or any(
+            s.id not in sess.toolpaths for s in sess.project.setups if not setup_id or s.id == setup_id
+        ):
+            self.generate_toolpath(project_id)
+        machine = self._resolve_machine(sess.project.machine_key)
+        mat_map = {m.key.lower(): m for m in self.libraries.list_materials()}
+        return estimate_manufacturing_economics(
+            sess.project,
+            sess.toolpaths,
+            params=cost_params,
+            setup_id=setup_id,
+            machine=machine,
+            materials=mat_map,
+        )
+
     def generate_setup_sheet(
         self,
         project_id: str,
@@ -1319,6 +1373,7 @@ class OpenCAMService:
         setup_id: Optional[str] = None,
         lang: str = "en",
         paper: str = "a4_landscape",
+        cost_params: Optional[CostParameters] = None,
     ) -> SetupSheetData | str:
         """Generate industrial printable setup sheet (HTML/PDF-ready or JSON data model)."""
         if project_id not in self._projects:
@@ -1371,6 +1426,7 @@ class OpenCAMService:
                 holders=holder_map,
                 lang=lang,
                 paper=paper,
+                cost_params=cost_params,
             )
         return generate_setup_sheet_html(
             sess.project,
@@ -1383,4 +1439,5 @@ class OpenCAMService:
             holders=holder_map,
             lang=lang,
             paper=paper,
+            cost_params=cost_params,
         )

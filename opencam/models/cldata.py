@@ -197,11 +197,59 @@ class OperationToolpath(BaseModel):
         self.estimated_time_sec = round(t_sec, 2)
 
 
+class FeedOptimizerConfig(BaseModel):
+    """Configuration for intelligent feedrate optimization (corner deceleration, arc & air-cut control)."""
+
+    enabled: bool = False
+    corner_angle_threshold_deg: float = Field(default=35.0, ge=5.0, le=170.0)
+    min_corner_feed_ratio: float = Field(default=0.45, ge=0.15, le=0.95)
+    decel_distance_mm: float = Field(default=0.0, ge=0.0, description="0.0 = auto max(1.5, 0.5*tool_diameter)")
+    arc_compensation_enabled: bool = True
+    arc_radius_ratio_threshold: float = Field(default=2.5, ge=1.1, le=10.0)
+    min_arc_feed_ratio: float = Field(default=0.35, ge=0.15, le=0.95)
+    air_cut_feed_multiplier: float = Field(default=1.6, ge=1.0, le=4.0)
+    lead_in_feed_ratio: float = Field(default=0.65, ge=0.2, le=1.0)
+    lead_out_feed_ratio: float = Field(default=0.80, ge=0.2, le=1.0)
+    max_feed_mm_min: Optional[float] = Field(default=None, gt=0.0)
+
+
+class OperationFeedOptSummary(BaseModel):
+    """Per-operation feedrate optimization metrics."""
+
+    operation_id: str
+    operation_name: str
+    corners_decelerated: int = 0
+    arcs_compensated: int = 0
+    air_cuts_accelerated: int = 0
+    lead_moves_modulated: int = 0
+    original_time_sec: float = 0.0
+    optimized_time_sec: float = 0.0
+    estimated_time_delta_sec: float = 0.0
+    peak_engagement_reduction_pct: float = 0.0
+
+
+class FeedOptimizationStats(BaseModel):
+    """Aggregated setup-level intelligent feedrate optimization report."""
+
+    enabled: bool = False
+    operations_optimized: int = 0
+    corners_decelerated: int = 0
+    arcs_compensated: int = 0
+    air_cuts_accelerated: int = 0
+    lead_moves_modulated: int = 0
+    original_time_sec: float = 0.0
+    optimized_time_sec: float = 0.0
+    estimated_time_delta_sec: float = 0.0
+    peak_engagement_reduction_pct: float = 0.0
+    per_operation: list[OperationFeedOptSummary] = Field(default_factory=list)
+
+
 class SetupToolpath(BaseModel):
     setup_id: str
     setup_name: str
     program_number: int = 1001
     operations: list[OperationToolpath] = Field(default_factory=list)
+    feed_optimization: Optional[FeedOptimizationStats] = None
 
     @property
     def total_time_sec(self) -> float:

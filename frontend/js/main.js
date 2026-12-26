@@ -226,10 +226,31 @@ function updateMaturityBadge() {
   }
 }
 
+async function refreshEconomics(batchSize = state.econBatchSize, machineRate = state.econMachineRate) {
+  if (!state.projectId) {
+    state.economicsPayload = null;
+    return;
+  }
+  try {
+    state.economicsPayload = await apiJson(
+      `/api/projects/${state.projectId}/economics?batch_size=${encodeURIComponent(batchSize)}&machine_hourly_rate=${encodeURIComponent(machineRate)}`
+    );
+  } catch {
+    state.economicsPayload = null;
+  }
+  renderSimReport();
+}
+
 async function selectSetup(setupId) {
   state.activeSetupId = setupId;
   activeIssueIdx = -1;
   const tpSummary = await apiJson(`/api/projects/${state.projectId}/calculate`, { method: "POST" });
+  const activeTp = tpSummary?.setups?.find((s) => s.setup_id === setupId);
+  state.feedOptStats = activeTp?.feed_optimization || null;
+  const chkFeed = document.getElementById("chkFeedOpt");
+  if (chkFeed && state.project?.feed_optimization) {
+    chkFeed.checked = Boolean(state.project.feed_optimization.enabled);
+  }
   renderProjectTree(tpSummary);
   state.simPayload = await apiJson(`/api/projects/${state.projectId}/simulation/${setupId}`);
   state.ganttPayload = state.simPayload?.multichannel_gantt || null;
@@ -242,6 +263,13 @@ async function selectSetup(setupId) {
     } catch {
       state.ganttPayload = null;
     }
+  }
+  try {
+    state.economicsPayload = await apiJson(
+      `/api/projects/${state.projectId}/economics?batch_size=${encodeURIComponent(state.econBatchSize)}&machine_hourly_rate=${encodeURIComponent(state.econMachineRate)}`
+    );
+  } catch {
+    state.economicsPayload = null;
   }
   renderSceneGeometry();
   renderSimReport();
@@ -303,6 +331,7 @@ async function planAndCalculate(preserveSetupPrefs = false) {
       use_g71: document.getElementById("chkG71").checked,
       use_g76: document.getElementById("chkG76").checked,
       use_tnrc: document.getElementById("chkTnrc").checked,
+      optimize_feedrates: Boolean(document.getElementById("chkFeedOpt")?.checked),
     }),
   });
   state.projectId = plan.project_id;
@@ -352,6 +381,22 @@ async function loadPresetPart() {
 // ---- Wire Controls ----
 document.getElementById("btnGenerate").addEventListener("click", () => runSafe(loadPresetPart));
 document.getElementById("btnRecalc").addEventListener("click", () => runSafe(() => planAndCalculate(true)));
+document.getElementById("chkFeedOpt")?.addEventListener("change", (e) => {
+  if (!state.projectId || !state.project) return;
+  const enabled = Boolean(e.target.checked);
+  runSafe(async () => {
+    recordUndoPoint(enabled ? "Enable Feed Optimization" : "Disable Feed Optimization");
+    const cfg = { ...(state.project.feed_optimization || {}), enabled };
+    const upd = await apiJson(`/api/projects/${state.projectId}/feed-optimization`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(cfg),
+    });
+    state.project = upd.project;
+    await selectSetup(state.activeSetupId);
+    showToast(enabled ? "Feedrate optimization enabled (corner & arc control)" : "Feedrate optimization disabled");
+  });
+});
 document.getElementById("btnUndo")?.addEventListener("click", () => runSafe(performUndo));
 document.getElementById("btnRedo")?.addEventListener("click", () => runSafe(performRedo));
 window.addEventListener("keydown", (e) => {
@@ -425,7 +470,7 @@ document.getElementById("btnSetupSheet")?.addEventListener("click", () => {
   const lang = document.getElementById("sheetLangSelect")?.value || "en";
   const paper = document.getElementById("sheetPaperSelect")?.value || "a4_landscape";
   window.open(
-    `/api/projects/${state.projectId}/setup-sheet?format=html&lang=${encodeURIComponent(lang)}&paper=${encodeURIComponent(paper)}`,
+    `/api/projects/${state.projectId}/setup-sheet?format=html&lang=${encodeURIComponent(lang)}&paper=${encodeURIComponent(paper)}&batch_size=${encodeURIComponent(state.econBatchSize)}&machine_hourly_rate=${encodeURIComponent(state.econMachineRate)}`,
     "_blank",
     "noopener"
   );
@@ -510,6 +555,8 @@ async function loadBackplotFromNCFile(file) {
   state.analysis = null;
   state.partMeshPayload = null;
   state.ganttPayload = null;
+  state.feedOptStats = null;
+  state.economicsPayload = null;
   state.selectedOpId = null;
   activeIssueIdx = -1;
   clearHistory();
@@ -573,8 +620,12 @@ async function loadBackplotFromNCFile(file) {
     if (tcList.length) {
       opList.innerHTML = tcList
         .map(
-          (tc, idx) =>
-            `<div class="op-item"><div class="op-title">T${String(tc.tool).padStart(2, "0")} @ Line ${tc.line}</div><div class="op-meta">Tool Change #${idx + 1}</div></div>`
+          (tc, idx) => {
+            const dimInfo = tc.diameter_mm != null
+              ? ` | D${Number(tc.diameter_mm).toFixed(1)}`
+              : (tc.nose_radius_mm != null ? ` | R${Number(tc.nose_radius_mm).toFixed(2)}` : "");
+            return `<div class="op-item"><div class="op-title">T${String(tc.tool).padStart(2, "0")} @ Line ${tc.line}</div><div class="op-meta">Tool Change #${idx + 1}${dimInfo}</div></div>`;
+          }
         )
         .join("");
     } else {
@@ -589,6 +640,7 @@ async function loadBackplotFromNCFile(file) {
       <div class="afr-row"><span>File</span><span>${_escapeHtml(file.name)}</span></div>
       <div class="afr-row"><span>Dialect</span><span>${_escapeHtml(String(bp.dialect || "").toUpperCase())}</span></div>
       <div class="afr-row"><span>Frames / Arcs</span><span>${frames.length} / ${bp.arcs_count}</span></div>
+      ${bp.subprogram_calls ? `<div class="afr-row"><span>Subprogram Calls</span><span>${bp.subprogram_calls} (${bp.expanded_blocks} blk)</span></div>` : ""}
       <div class="afr-row"><span>X Range</span><span>${b.x_min.toFixed(2)} .. ${b.x_max.toFixed(2)} mm</span></div>
       <div class="afr-row"><span>Y Range</span><span>${b.y_min.toFixed(2)} .. ${b.y_max.toFixed(2)} mm</span></div>
       <div class="afr-row"><span>Z Range</span><span>${b.z_min.toFixed(2)} .. ${b.z_max.toFixed(2)} mm</span></div>
@@ -709,6 +761,7 @@ document.querySelectorAll(".rtab").forEach((btn) => {
     onJumpToGanttTime: (tSec, segMeta) => jumpToGanttTime(tSec, segMeta),
     onBeforeMutate: (label) => recordUndoPoint(label),
     onRollbackMutate: (restore) => rollbackUndoPoint(restore),
+    onRefreshEconomics: (batchSize, machineRate) => runSafe(() => refreshEconomics(batchSize, machineRate)),
   });
   updateUndoRedoButtons();
 
