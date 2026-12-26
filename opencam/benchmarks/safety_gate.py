@@ -36,12 +36,12 @@ from opencam.geometry import (
 from opencam.models.machines import get_machine_profile
 from opencam.models.project import OperationKind, OperationSpec
 from opencam.postprocessors import PostProcessorConfig, get_postprocessor, verify_gcode
-from opencam.simulation import simulate_setup
+from opencam.simulation import backplot_gcode, compare_backplot_to_toolpath, simulate_setup
 
 
 class SafetyGateCaseSpec(BaseModel):
     case_id: str
-    category: str  # turning | c_axis | drilling_tapping | hsm_rest | indexed_3plus2
+    category: str  # turning | c_axis | drilling_tapping | hsm_rest | indexed_3plus2 | b_axis | hsm_v21 | turnmill_v21
     family: str  # fitting | shaft | bushing | flange | pocket_plate | tilted_block
     machine_key: str
     postprocessor: str
@@ -52,6 +52,7 @@ class SafetyGateCaseSpec(BaseModel):
     hex_bar_stock: bool = False
     add_hsm_rest: bool = False
     add_tap_and_radial: bool = False
+    extra_op_mode: Optional[str] = None
     post_config: dict[str, Any] = Field(default_factory=dict)
     expected_cycles: list[str] = Field(default_factory=list)
 
@@ -64,6 +65,10 @@ class SafetyGateCaseResult(BaseModel):
     passed: bool
     setups_checked: int
     gcode_valid: bool
+    backplot_valid: bool = True
+    backplot_matched: bool = True
+    backplot_arc_errors: int = 0
+    backplot_max_delta_mm: float = 0.0
     tnrc_balanced: bool
     polar_balanced: bool
     hsm_balanced: bool
@@ -307,6 +312,124 @@ def default_20_safety_gate_cases() -> list[SafetyGateCaseSpec]:
     ]
 
 
+def default_30_safety_gate_cases() -> list[SafetyGateCaseSpec]:
+    """Return the expanded 30-part Industrial Safety Gate suite (20 canonical + 10 v2.1/v2.2 industrial cases)."""
+    return [
+        *default_20_safety_gate_cases(),
+        # ---- F. B-Axis Turn-Mill, HSM v2.1, Curved Engraving, Constant-Scallop & 8-Dialect Coverage (10 parts) ----
+        SafetyGateCaseSpec(
+            case_id="SG21_baxis_tilted_pocket_mazak_integrex",
+            category="b_axis",
+            family="shaft",
+            machine_key="mazak_integrex_i200",
+            postprocessor="mazak",
+            part_params={"total_length": 84.0, "d_base": 44.0, "d_mid": 36.0, "d_tip": 26.0},
+            extra_op_mode="baxis_pocket",
+            post_config={"retract_mode": "G53"},
+            expected_cycles=["G68.2", "G53.1"],
+        ),
+        SafetyGateCaseSpec(
+            case_id="SG22_baxis_angled_hole_okuma_multus",
+            category="b_axis",
+            family="shaft",
+            machine_key="okuma_multus_u3000",
+            postprocessor="okuma",
+            part_params={"total_length": 86.0, "d_base": 46.0, "d_mid": 36.0, "d_tip": 24.0},
+            extra_op_mode="baxis_hole",
+            post_config={"retract_mode": "G53"},
+            expected_cycles=["G68.2", "G53.1", "G83"],
+        ),
+        SafetyGateCaseSpec(
+            case_id="SG23_hsm_plunge_rough_haas_vf2",
+            category="hsm_v21",
+            family="pocket_plate",
+            machine_key="haas_vf2_mill",
+            postprocessor="haas",
+            part_params={"width": 100.0, "depth": 80.0, "height": 26.0},
+            extra_op_mode="plunge_rough",
+            post_config={"retract_mode": "G53", "hsm_smoothing_enabled": True},
+            expected_cycles=[],
+        ),
+        SafetyGateCaseSpec(
+            case_id="SG24_hsm_trochoidal_slot_brother_speedio",
+            category="hsm_v21",
+            family="pocket_plate",
+            machine_key="brother_speedio_s700",
+            postprocessor="brother",
+            part_params={"width": 110.0, "depth": 80.0, "height": 22.0},
+            extra_op_mode="trochoidal_slot",
+            post_config={"arc_format": "R", "retract_mode": "G53", "hsm_smoothing_enabled": True},
+            expected_cycles=["G05.1"],
+        ),
+        SafetyGateCaseSpec(
+            case_id="SG25_hsm_3d_pencil_fanuc",
+            category="hsm_v21",
+            family="pocket_plate",
+            machine_key="haas_vf2_mill",
+            postprocessor="fanuc",
+            part_params={"width": 100.0, "depth": 80.0, "height": 24.0},
+            extra_op_mode="pencil_3d",
+            post_config={"retract_mode": "G53", "hsm_smoothing_enabled": True},
+            expected_cycles=["G05.1"],
+        ),
+        SafetyGateCaseSpec(
+            case_id="SG26_curved_engrave_c_axis_wrap_haas",
+            category="c_axis",
+            family="shaft",
+            machine_key="haas_sl30",
+            postprocessor="haas",
+            part_params={"total_length": 88.0, "d_base": 42.0, "d_mid": 36.0, "d_tip": 26.0},
+            extra_op_mode="curved_engrave",
+            post_config={"retract_mode": "G53"},
+            expected_cycles=[],
+        ),
+        SafetyGateCaseSpec(
+            case_id="SG27_3d_constant_scallop_sinumerik",
+            category="hsm_v21",
+            family="pocket_plate",
+            machine_key="haas_vf2_mill",
+            postprocessor="sinumerik",
+            part_params={"width": 96.0, "depth": 76.0, "height": 22.0},
+            extra_op_mode="constant_scallop",
+            post_config={"retract_mode": "SUPA", "hsm_smoothing_enabled": True},
+            expected_cycles=["CYCLE832"],
+        ),
+        SafetyGateCaseSpec(
+            case_id="SG28_brother_speedio_s700_hsm_rest_ij",
+            category="hsm_rest",
+            family="pocket_plate",
+            machine_key="brother_speedio_s700",
+            postprocessor="brother",
+            part_params={"width": 100.0, "depth": 80.0, "height": 22.0, "pocket_width": 62.0, "pocket_depth": 44.0},
+            add_hsm_rest=True,
+            post_config={"arc_format": "IJ", "retract_mode": "G53", "hsm_smoothing_enabled": True},
+            expected_cycles=["G05.1"],
+        ),
+        SafetyGateCaseSpec(
+            case_id="SG29_syntec_22ta_turnmill_g71_g76_g12_1",
+            category="turnmill_v21",
+            family="fitting",
+            machine_key="syntec_22ta_turnmill",
+            postprocessor="syntec",
+            part_params={"thread_diameter": 27.0, "thread_pitch": 1.5, "hex_across_flats": 32.0},
+            use_g71=True,
+            use_g76=True,
+            use_tnrc=True,
+            post_config={"retract_mode": "G53"},
+            expected_cycles=["G71", "G76", "G12.1", "G42"],
+        ),
+        SafetyGateCaseSpec(
+            case_id="SG30_heidenhain_tnc640_5axis_tilted",
+            category="indexed_3plus2",
+            family="tilted_block",
+            machine_key="heidenhain_tnc640_5axis",
+            postprocessor="heidenhain",
+            part_params={"width": 84.0, "depth": 72.0, "height": 36.0, "tilt_angle_deg": 30.0},
+            expected_cycles=["PLANE", "TCPM"],
+        ),
+    ]
+
+
 def _generate_case_step(spec: SafetyGateCaseSpec, step_path: Path) -> Path:
     if spec.family == "fitting":
         return generate_fitting_step(step_path, FittingParams(**spec.part_params))
@@ -421,12 +544,138 @@ def run_safety_gate(
                     )
                 )
 
+        if spec.extra_op_mode and proj.setups:
+            s0 = proj.setups[0]
+            zt = round(afr.max_z, 3)
+            em_id = next((t.id for t in proj.tools if t.category.value == "endmill"), proj.tools[0].id)
+            ball_id = next((t.id for t in proj.tools if t.category.value == "ballmill"), em_id)
+            drill_id = next((t.id for t in proj.tools if t.category.value == "drill"), em_id)
+            if spec.extra_op_mode == "baxis_pocket":
+                s0.operations.append(
+                    OperationSpec(
+                        id="sg_baxis_pocket",
+                        name="B-Axis Tilted Pocket (B35)",
+                        kind=OperationKind.MILLTURN_BAXIS_FEATURE,
+                        tool_id=em_id,
+                        params={
+                            "feature_type": "pocket",
+                            "b_angle": 35.0,
+                            "c_angle": 0.0,
+                            "plane_origin": [round(afr.max_outer_diameter / 2.0, 2), 0.0, -24.0],
+                            "width": 16.0,
+                            "length": 14.0,
+                            "depth": 3.0,
+                            "z_step": 1.5,
+                        },
+                    )
+                )
+            elif spec.extra_op_mode == "baxis_hole":
+                s0.operations.append(
+                    OperationSpec(
+                        id="sg_baxis_hole",
+                        name="B-Axis Angled Peck Hole (B45)",
+                        kind=OperationKind.MILLTURN_BAXIS_FEATURE,
+                        tool_id=drill_id,
+                        params={
+                            "feature_type": "drill",
+                            "b_angle": 45.0,
+                            "c_angle": 0.0,
+                            "plane_origin": [round(afr.max_outer_diameter / 2.0, 2), 0.0, -26.0],
+                            "depth": 10.0,
+                            "peck_q": 3.0,
+                            "retract_mode": "chip_breaking",
+                        },
+                    )
+                )
+            elif spec.extra_op_mode == "plunge_rough":
+                s0.operations = [
+                    OperationSpec(
+                        id="sg_plunge_rough",
+                        name="01 Adaptive Plunge Roughing",
+                        kind=OperationKind.MILL_PLUNGE_ROUGH,
+                        tool_id=em_id,
+                        params={
+                            "boundary": [(-26.0, -18.0), (26.0, -18.0), (26.0, 18.0), (-26.0, 18.0)],
+                            "z_top": zt,
+                            "z_bottom": round(zt - 10.0, 3),
+                            "z_safe": round(zt + 14.0, 3),
+                        },
+                    )
+                ]
+            elif spec.extra_op_mode == "trochoidal_slot":
+                s0.operations = [
+                    OperationSpec(
+                        id="sg_trochoidal_slot",
+                        name="01 Trochoidal Slot Milling",
+                        kind=OperationKind.MILL_TROCHOIDAL_SLOT,
+                        tool_id=em_id,
+                        params={
+                            "path": [(-28.0, 0.0), (28.0, 0.0)],
+                            "slot_width": 18.0,
+                            "z_top": zt,
+                            "z_bottom": round(zt - 6.0, 3),
+                            "z_step": 6.0,
+                            "z_safe": round(zt + 14.0, 3),
+                        },
+                    )
+                ]
+            elif spec.extra_op_mode == "pencil_3d":
+                s0.operations = [
+                    OperationSpec(
+                        id="sg_3d_pencil",
+                        name="01 3D Pencil Corner Finishing",
+                        kind=OperationKind.MILL_3D_PENCIL,
+                        tool_id=ball_id,
+                        params={
+                            "prev_tool_diameter": 12.0,
+                            "z_safe": round(zt + 14.0, 3),
+                            "sampling": 1.5,
+                        },
+                    )
+                ]
+            elif spec.extra_op_mode == "curved_engrave":
+                s0.operations.append(
+                    OperationSpec(
+                        id="sg_curved_engrave",
+                        name="Curved Cylinder C-Axis Wrap Engraving",
+                        kind=OperationKind.MILL_CURVED_ENGRAVE,
+                        tool_id=em_id,
+                        params={
+                            "mode": "c_axis_wrap",
+                            "surface_type": "cylinder",
+                            "text": "OC22",
+                            "radius_start": round(afr.max_outer_diameter / 2.0, 3),
+                            "z_start": -16.0,
+                            "char_height_mm": 5.0,
+                            "engrave_depth_mm": 0.25,
+                        },
+                    )
+                )
+            elif spec.extra_op_mode == "constant_scallop":
+                s0.operations = [
+                    OperationSpec(
+                        id="sg_const_scallop",
+                        name="01 3D Constant-Scallop Finishing",
+                        kind=OperationKind.MILL_3D_CONSTANT_SCALLOP,
+                        tool_id=ball_id,
+                        params={
+                            "scallop_height_mm": 0.12,
+                            "pattern": "adaptive_raster",
+                            "z_safe": round(zt + 14.0, 3),
+                        },
+                    )
+                ]
+
         machine = get_machine_profile(spec.machine_key)
         post = get_postprocessor(spec.postprocessor)
         p_cfg = PostProcessorConfig(**spec.post_config) if spec.post_config else PostProcessorConfig()
         tps = calculate_project(proj, mesh=loaded.mesh)
 
         all_gcode_valid = True
+        all_backplot_valid = True
+        all_backplot_matched = True
+        total_bp_arc_errors = 0
+        max_bp_delta = 0.0
         all_tnrc_ok = True
         all_polar_ok = True
         all_hsm_ok = True
@@ -444,6 +693,22 @@ def run_safety_gate(
             (cdir / f"{s.id}{post.file_extension}").write_text(gcode, encoding="utf-8")
             rep = verify_gcode(gcode, dialect=spec.postprocessor, machine=machine)
             detected_cycles.update(rep.cycles_detected)
+
+            bp = backplot_gcode(gcode, dialect=spec.postprocessor, machine=machine, include_mesh=False)
+            cmp_rep = compare_backplot_to_toolpath(bp, stp, machine)
+            total_bp_arc_errors += cmp_rep.arc_errors
+            max_bp_delta = max(
+                max_bp_delta,
+                cmp_rep.x_bounds_delta_mm,
+                cmp_rep.y_bounds_delta_mm,
+                cmp_rep.z_bounds_delta_mm,
+            )
+            if not bp.valid:
+                all_backplot_valid = False
+                reasons.append(f"{s.id}: Backplot invalid ({[i.code for i in bp.issues if i.severity == 'error']})")
+            if not cmp_rep.passed:
+                all_backplot_matched = False
+                reasons.append(f"{s.id}: Backplot/CLData mismatch ({[i.code for i in cmp_rep.issues]})")
 
             if not rep.valid:
                 all_gcode_valid = False
@@ -487,6 +752,8 @@ def run_safety_gate(
 
         passed = (
             all_gcode_valid
+            and all_backplot_valid
+            and all_backplot_matched
             and all_tnrc_ok
             and all_polar_ok
             and all_hsm_ok
@@ -505,6 +772,10 @@ def run_safety_gate(
                 passed=passed,
                 setups_checked=len(proj.setups),
                 gcode_valid=all_gcode_valid,
+                backplot_valid=all_backplot_valid,
+                backplot_matched=all_backplot_matched,
+                backplot_arc_errors=total_bp_arc_errors,
+                backplot_max_delta_mm=round(max_bp_delta, 4),
                 tnrc_balanced=all_tnrc_ok,
                 polar_balanced=all_polar_ok,
                 hsm_balanced=all_hsm_ok,
@@ -531,19 +802,20 @@ def run_safety_gate(
 
     (out / "safety_gate_report.json").write_text(report.model_dump_json(indent=2), encoding="utf-8")
     md_lines = [
-        "# OpenCAM 20-Part Industrial Safety Gate Report",
+        f"# OpenCAM {report.total_cases}-Part Industrial Safety Gate Report",
         "",
         f"- **Result:** `{'PASS' if report.all_passed else 'FAIL'}` ({report.passed_cases}/{report.total_cases} parts)",
         f"- **Elapsed:** `{report.total_elapsed_sec:.2f} s`",
         "",
-        "| # | Case ID | Category | Machine | Post | G-Code | TNRC/HSM/Polar | Collisions | Cycles | Status |",
-        "|---|---|---|---|---|---|---|---|---|---|",
+        "| # | Case ID | Category | Machine | Post | G-Code | Backplot | TNRC/HSM/Polar | Collisions | Cycles | Status |",
+        "|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for idx, r in enumerate(results, start=1):
         bal = "OK" if (r.tnrc_balanced and r.hsm_balanced and r.polar_balanced and r.tilted_plane_balanced) else "FAIL"
+        bp_str = f"PASS ({r.backplot_max_delta_mm:.2f}mm)" if (r.backplot_valid and r.backplot_matched) else "FAIL"
         md_lines.append(
             f"| {idx} | `{r.case_id}` | {r.category} | `{r.machine_key}` | `{r.postprocessor}` | "
-            f"{'PASS' if r.gcode_valid else 'FAIL'} | {bal} | {r.collision_count} | "
+            f"{'PASS' if r.gcode_valid else 'FAIL'} | {bp_str} | {bal} | {r.collision_count} | "
             f"{', '.join(r.cycles_detected[:5])} | **{'PASS' if r.passed else 'FAIL'}** |"
         )
     (out / "safety_gate_report.md").write_text("\n".join(md_lines) + "\n", encoding="utf-8")

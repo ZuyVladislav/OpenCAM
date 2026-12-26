@@ -1,3 +1,15 @@
+from .backplotter import (
+    SUPPORTED_BACKPLOT_DIALECTS,
+    BackplotArcInfo,
+    BackplotBounds,
+    BackplotComparisonIssue,
+    BackplotComparisonReport,
+    BackplotIssue,
+    BackplotResult,
+    backplot_gcode,
+    compare_backplot_to_toolpath,
+    detect_gcode_dialect,
+)
 from .engine import (
     DeviationMapSummary,
     SimulationCollision,
@@ -26,6 +38,13 @@ from .multichannel import (
 from .snapshot import render_simulation_snapshot
 
 __all__ = [
+    "SUPPORTED_BACKPLOT_DIALECTS",
+    "BackplotArcInfo",
+    "BackplotBounds",
+    "BackplotComparisonIssue",
+    "BackplotComparisonReport",
+    "BackplotIssue",
+    "BackplotResult",
     "BoxFixture",
     "DeviationMapSummary",
     "DualTurretGanttResult",
@@ -37,9 +56,12 @@ __all__ = [
     "SimulationResult",
     "SyncBarrierEvent",
     "TurretInterferenceEvent",
+    "backplot_gcode",
     "bind_frames_to_gcode_lines",
     "build_machine_assembly",
     "check_kinematic_bvh_collisions",
+    "compare_backplot_to_toolpath",
+    "detect_gcode_dialect",
     "evaluate_tool_assembly_clearance",
     "evaluate_tool_assembly_clearances_batch",
     "forward_tool_axis",

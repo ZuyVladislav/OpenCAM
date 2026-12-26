@@ -63,6 +63,7 @@ class GanttSegment(BaseModel):
     w_end: Optional[float] = None
     is_axial: bool = False
     is_subspindle: bool = False
+    block_index: Optional[int] = None
 
 
 class SyncBarrierEvent(BaseModel):
@@ -221,9 +222,10 @@ def _compile_channel_events(
     home_x: float = 120.0,
     home_z: float = 120.0,
     home_w: float = 220.0,
+    orig_block_indices: Optional[dict[str, list[int]]] = None,
 ) -> list[dict[str, Any]]:
     """Convert one channel's SetupToolpath into an ordered sequence of timed motion & sync events."""
-    events: list[dict[str, Any]] = []
+    out_events: list[dict[str, Any]] = []
     cur_x = home_x
     cur_z = home_z
     cur_w = home_w
@@ -234,7 +236,17 @@ def _compile_channel_events(
     for op_tp in ch_setup.operations:
         is_axial = _is_axial_op(op_tp)
         is_sub = op_tp.operation_kind == "lathe_subspindle_transfer"
-        for b in op_tp.blocks:
+        op_orig_indices = orig_block_indices.get(op_tp.operation_id) if orig_block_indices else None
+        for local_idx, b in enumerate(op_tp.blocks):
+            orig_b_idx = (
+                op_orig_indices[local_idx]
+                if (op_orig_indices is not None and local_idx < len(op_orig_indices))
+                else local_idx
+            )
+
+            def _push_ev(ev: dict[str, Any], _idx: int = orig_b_idx) -> None:
+                ev["block_index"] = _idx
+                out_events.append(ev)
             if b.feed_mode:
                 feed_mode = b.feed_mode
             if b.spindle_speed is not None:
@@ -253,7 +265,7 @@ def _compile_channel_events(
                     cur_feed_mm_min = max(float(b.feed) * cur_rpm, 20.0)
 
             if b.motion == MotionType.CHANNEL_SYNC and b.sync_code is not None:
-                events.append(
+                _push_ev(
                     {
                         "type": "sync",
                         "sync_code": int(b.sync_code),
@@ -269,7 +281,7 @@ def _compile_channel_events(
                 continue
 
             if b.motion == MotionType.TOOL_CHANGE:
-                events.append(
+                _push_ev(
                     {
                         "type": "activity",
                         "kind": "tool_change",
@@ -293,7 +305,7 @@ def _compile_channel_events(
             if b.motion == MotionType.SUBSPINDLE_SYNC:
                 act = b.subspindle_action or "sync"
                 dur = 1.2 if act in {"sync_on", "clamp", "unclamp_main"} else 0.8
-                events.append(
+                _push_ev(
                     {
                         "type": "activity",
                         "kind": "subspindle",
@@ -314,7 +326,7 @@ def _compile_channel_events(
                 continue
 
             if b.motion == MotionType.DWELL:
-                events.append(
+                _push_ev(
                     {
                         "type": "activity",
                         "kind": "sync",
@@ -340,7 +352,7 @@ def _compile_channel_events(
                 pecks = max(1, math.ceil(depth / max(dc.peck_q, 1.0)))
                 f_mm_min = max(dc.feed * cur_rpm, 30.0)
                 dur = max(0.2, (depth / f_mm_min) * 60.0 + pecks * 0.45)
-                events.append(
+                _push_ev(
                     {
                         "type": "activity",
                         "kind": "cut",
@@ -368,7 +380,7 @@ def _compile_channel_events(
                 f_tap = max(tc.pitch * tap_rpm, 20.0)
                 dur_in = max(0.1, (depth / f_tap) * 60.0)
                 dur_out = max(0.1, (depth / f_tap) * 60.0)
-                events.append(
+                _push_ev(
                     {
                         "type": "activity",
                         "kind": "cut",
@@ -386,7 +398,7 @@ def _compile_channel_events(
                         "is_subspindle": False,
                     }
                 )
-                events.append(
+                _push_ev(
                     {
                         "type": "activity",
                         "kind": "cut",
@@ -422,7 +434,7 @@ def _compile_channel_events(
                     for p_idx in range(n_passes):
                         r_cut = max(r_min + rc.allowance_x, r_start - (p_idx + 1) * ap)
                         dur_cut = max(0.05, (abs(z_hi - z_lo) / f_rough) * 60.0)
-                        events.append(
+                        _push_ev(
                             {
                                 "type": "activity",
                                 "kind": "cut",
@@ -441,7 +453,7 @@ def _compile_channel_events(
                             }
                         )
                         dur_ret = max(0.02, (math.hypot(rc.retract, z_hi - z_lo) / max(rapid_mm_min, 1000.0)) * 60.0)
-                        events.append(
+                        _push_ev(
                             {
                                 "type": "activity",
                                 "kind": "rapid",
@@ -478,7 +490,7 @@ def _compile_channel_events(
                 for p_idx in range(n_total):
                     frac = min(1.0, (p_idx + 1) / max(n_rough, 1))
                     r_p = r_maj - frac * (r_maj - r_min)
-                    events.append(
+                    _push_ev(
                         {
                             "type": "activity",
                             "kind": "cut",
@@ -496,7 +508,7 @@ def _compile_channel_events(
                             "is_subspindle": False,
                         }
                     )
-                    events.append(
+                    _push_ev(
                         {
                             "type": "activity",
                             "kind": "rapid",
@@ -528,7 +540,7 @@ def _compile_channel_events(
                 dist = abs(nw - cur_w)
                 rate = rapid_mm_min if b.motion == MotionType.RAPID else cur_feed_mm_min
                 dur = max(0.05, (dist / max(rate, 10.0)) * 60.0)
-                events.append(
+                _push_ev(
                     {
                         "type": "activity",
                         "kind": "subspindle" if b.motion != MotionType.RAPID else "rapid",
@@ -556,7 +568,7 @@ def _compile_channel_events(
             is_rapid = b.motion == MotionType.RAPID
             rate = max(rapid_mm_min, 1000.0) if is_rapid else max(cur_feed_mm_min, 10.0)
             dur = max(0.02, (dist / rate) * 60.0)
-            events.append(
+            _push_ev(
                 {
                     "type": "activity",
                     "kind": "rapid" if is_rapid else "cut",
@@ -576,7 +588,7 @@ def _compile_channel_events(
             )
             cur_x, cur_z = nx, nz
 
-    return events
+    return out_events
 
 
 def _sample_channel_state(
@@ -740,8 +752,20 @@ def simulate_dual_turret_gantt(
         else 22.0
     )
 
+    orig_idx_by_ch: dict[int, dict[str, list[int]]] = {}
+    for op in setup_tp.operations:
+        for b_idx, b in enumerate(op.blocks):
+            orig_idx_by_ch.setdefault(b.channel, {}).setdefault(op.operation_id, []).append(b_idx)
+
     ev_by_ch: dict[int, list[dict[str, Any]]] = {
-        ch: _compile_channel_events(by_ch[ch], ch, rapid_mm_min=rapid_rate, home_x=home_x, home_z=home_z)
+        ch: _compile_channel_events(
+            by_ch[ch],
+            ch,
+            rapid_mm_min=rapid_rate,
+            home_x=home_x,
+            home_z=home_z,
+            orig_block_indices=orig_idx_by_ch.get(ch),
+        )
         for ch in channels
     }
 
@@ -784,6 +808,7 @@ def simulate_dual_turret_gantt(
                     w_end=round(ev["w1"], 3) if ev["w1"] is not None else None,
                     is_axial=ev["is_axial"],
                     is_subspindle=ev["is_subspindle"],
+                    block_index=ev.get("block_index"),
                 )
             )
             t += dur
@@ -838,6 +863,7 @@ def simulate_dual_turret_gantt(
                 w_end=round(ev["w1"], 3) if ev["w1"] is not None else None,
                 is_axial=ev["is_axial"],
                 is_subspindle=ev["is_subspindle"],
+                block_index=ev.get("block_index"),
             )
         )
         return t_cur + dur
@@ -887,6 +913,7 @@ def simulate_dual_turret_gantt(
                             z_end=round(ev1[i1]["z"], 3),
                             is_axial=ev1[i1]["is_axial"],
                             is_subspindle=ev1[i1]["is_subspindle"],
+                            block_index=ev1[i1].get("block_index"),
                         )
                     )
                 if w2 > 1e-4:
@@ -909,6 +936,7 @@ def simulate_dual_turret_gantt(
                             w_end=ev2[i2]["w"],
                             is_axial=ev2[i2]["is_axial"],
                             is_subspindle=ev2[i2]["is_subspindle"],
+                            block_index=ev2[i2].get("block_index"),
                         )
                     )
                 barriers.append(

@@ -238,50 +238,62 @@ def _emit_helical_ramp_entry(
 
     tan_a = max(math.tan(math.radians(max(0.5, min(15.0, ramp_angle_deg)))), 0.01)
     dz_per_turn = max(0.25, 2.0 * math.pi * r * tan_a)
-    n_half_turns = max(2, int(math.ceil((depth / dz_per_turn) * 2.0)))
-    dz_half = depth / n_half_turns
+    # Use 90-degree quarter arcs (chord = r*sqrt(2) ~= 1.414*r << 2*r) so R-format
+    # never triggers chord > 2*R rounding errors on fractional helix centers.
+    n_quarters = max(4, int(math.ceil((depth / dz_per_turn) * 4.0)))
+    dz_quarter = depth / n_quarters
 
     cur_z = z_start
     blocks.append(ToolpathBlock(motion=MotionType.LINEAR, z=round(cur_z, 3), feed=ramp_feed, live_tool=True))
 
-    # Alternate 180-degree CCW helical arcs from (cx+r, cy) -> (cx-r, cy) -> (cx+r, cy)
-    at_plus = True
-    for step in range(n_half_turns):
-        cur_z = z_target if step == n_half_turns - 1 else round(cur_z - dz_half, 3)
-        if at_plus:
-            nx, ny = round(cx - r, 3), round(cy, 3)
-            iv, jv = round(-r, 3), 0.0
-        else:
-            nx, ny = round(cx + r, 3), round(cy, 3)
-            iv, jv = round(r, 3), 0.0
+    quarter_pts = (
+        (round(cx, 3), round(cy + r, 3)),      # Q1: 90 deg
+        (round(cx - r, 3), round(cy, 3)),      # Q2: 180 deg
+        (round(cx, 3), round(cy - r, 3)),      # Q3: 270 deg
+        (sx, sy),                              # Q4: 360 deg (return to start)
+    )
+    r_word = round(r, 3)
+    px, py = sx, sy
+    q_idx = 0
+    for step in range(n_quarters):
+        cur_z = z_target if step == n_quarters - 1 else round(cur_z - dz_quarter, 3)
+        nx, ny = quarter_pts[q_idx]
+        iv = round(cx - px, 3)
+        jv = round(cy - py, 3)
         blocks.append(
             ToolpathBlock(
                 motion=MotionType.ARC_CCW,
                 x=nx,
                 y=ny,
                 z=round(cur_z, 3),
-                r=round(r, 3),
+                r=r_word,
                 i=iv,
                 j=jv,
                 feed=ramp_feed if step == 0 else None,
                 live_tool=True,
             )
         )
-        at_plus = not at_plus
+        px, py = nx, ny
+        q_idx = (q_idx + 1) % 4
 
-    # Flat clean-up semicircle at bottom Z
-    if not at_plus:
+    # Flat clean-up quarter arcs at bottom Z until returning to (sx, sy)
+    while q_idx != 0:
+        nx, ny = quarter_pts[q_idx]
+        iv = round(cx - px, 3)
+        jv = round(cy - py, 3)
         blocks.append(
             ToolpathBlock(
                 motion=MotionType.ARC_CCW,
-                x=sx,
-                y=sy,
-                r=round(r, 3),
-                i=round(r, 3),
-                j=0.0,
+                x=nx,
+                y=ny,
+                r=r_word,
+                i=iv,
+                j=jv,
                 live_tool=True,
             )
         )
+        px, py = nx, ny
+        q_idx = (q_idx + 1) % 4
     return (sx, sy)
 
 
@@ -1368,67 +1380,188 @@ def detect_concave_pencil_chains(
     return [[(pt, bis) for _, pt, bis, _ in chain] for chain in detailed]
 
 
+def _solve_min_norm_halfspaces_2d(
+    reqs: list[tuple[np.ndarray, float]],
+    max_mag: float,
+) -> tuple[float, float]:
+    """Find minimum-norm 2D offset delta satisfying dot(delta, d_k) >= m_k for all k (handles 3+ walls)."""
+    if not reqs:
+        return (0.0, 0.0)
+    if len(reqs) == 1:
+        d0, m0 = reqs[0]
+        p = d0 * m0
+        mag = float(np.linalg.norm(p))
+        if mag > max_mag > 1e-9:
+            p = p * (max_mag / mag)
+        return (float(p[0]), float(p[1]))
+
+    tol = 1e-6
+    best_pt: Optional[np.ndarray] = None
+    best_norm = float("inf")
+
+    def _consider(cand: np.ndarray) -> None:
+        nonlocal best_pt, best_norm
+        if all(float(np.dot(cand, dk)) >= mk - tol for dk, mk in reqs):
+            nrm = float(np.linalg.norm(cand))
+            if nrm < best_norm:
+                best_norm = nrm
+                best_pt = cand
+
+    # 1. Single active constraints
+    for di, mi in reqs:
+        _consider(di * mi)
+
+    # 2. All pairwise active-set intersections (exact miter for 2, 3, or N walls)
+    n = len(reqs)
+    for i in range(n):
+        d0, m0 = reqs[i]
+        for j in range(i + 1, n):
+            d1, m1 = reqs[j]
+            det = float(d0[0] * d1[1] - d0[1] * d1[0])
+            if abs(det) > 1e-4:
+                cand = np.array(
+                    [
+                        (m0 * d1[1] - m1 * d0[1]) / det,
+                        (d0[0] * m1 - d1[0] * m0) / det,
+                    ],
+                    dtype=np.float64,
+                )
+                _consider(cand)
+
+    if best_pt is None:
+        # Fallback: cyclic projection (POCS) onto all half-spaces
+        p = np.zeros(2, dtype=np.float64)
+        for _ in range(48):
+            max_viol = 0.0
+            for dk, mk in reqs:
+                viol = mk - float(np.dot(p, dk))
+                if viol > 0.0:
+                    p = p + viol * dk
+                    if viol > max_viol:
+                        max_viol = viol
+            if max_viol < 1e-6:
+                break
+        best_pt = p
+
+    mag = float(np.linalg.norm(best_pt))
+    if mag > max_mag > 1e-9:
+        best_pt = best_pt * (max_mag / mag)
+    return (float(best_pt[0]), float(best_pt[1]))
+
+
+def _solve_min_norm_halfspaces_3d(
+    normals: list[np.ndarray],
+    r_pad: float,
+    max_mag: float,
+) -> np.ndarray:
+    """Find minimum-norm 3D ball-center offset c satisfying dot(c, n_k) >= r_pad for 1..N converging planes."""
+    if not normals:
+        return np.zeros(3, dtype=np.float64)
+    if len(normals) == 1:
+        return normals[0] * r_pad
+
+    tol = 1e-6
+    best_pt: Optional[np.ndarray] = None
+    best_norm = float("inf")
+
+    def _consider(cand: np.ndarray) -> None:
+        nonlocal best_pt, best_norm
+        if all(float(np.dot(cand, nk)) >= r_pad - tol for nk in normals):
+            nrm = float(np.linalg.norm(cand))
+            if nrm < best_norm:
+                best_norm = nrm
+                best_pt = cand
+
+    n = len(normals)
+    # 1. Single active plane
+    for ni in normals:
+        _consider(ni * r_pad)
+
+    # 2. Pairwise active planes (minimum-norm point on intersection line of 2 planes)
+    rhs2 = np.array([r_pad, r_pad], dtype=np.float64)
+    for i in range(n):
+        for j in range(i + 1, n):
+            a2 = np.vstack([normals[i], normals[j]])  # (2, 3)
+            gram = a2 @ a2.T  # (2, 2)
+            det = float(gram[0, 0] * gram[1, 1] - gram[0, 1] * gram[1, 0])
+            if abs(det) > 1e-6:
+                lam = np.linalg.solve(gram, rhs2)
+                _consider(a2.T @ lam)
+
+    # 3. All 3-plane vertex intersections (exact 3D trihedral corner miter for 3+ sloped walls)
+    rhs3 = np.array([r_pad, r_pad, r_pad], dtype=np.float64)
+    for i in range(n):
+        for j in range(i + 1, n):
+            for k in range(j + 1, n):
+                a3 = np.vstack([normals[i], normals[j], normals[k]])
+                if abs(float(np.linalg.det(a3))) > 1e-5:
+                    try:
+                        cand = np.linalg.solve(a3, rhs3)
+                        _consider(cand)
+                    except np.linalg.LinAlgError:
+                        pass
+
+    if best_pt is None:
+        # Fallback: cyclic half-space projection (POCS) for degenerate / over-constrained vertices
+        p = np.zeros(3, dtype=np.float64)
+        for _ in range(64):
+            max_viol = 0.0
+            for nk in normals:
+                viol = r_pad - float(np.dot(p, nk))
+                if viol > 0.0:
+                    p = p + viol * nk
+                    if viol > max_viol:
+                        max_viol = viol
+            if max_viol < 1e-6:
+                break
+        best_pt = p
+
+    mag = float(np.linalg.norm(best_pt))
+    if mag > max_mag > 1e-9:
+        best_pt = best_pt * (max_mag / mag)
+    return best_pt
+
+
 def _compute_pencil_vertex_offset(
     constraints: list[tuple[np.ndarray, float, np.ndarray, np.ndarray]],
     eff_r: float,
     is_ball: bool,
 ) -> tuple[float, float, float]:
-    """Compute exact gouge-free (dx, dy, dz_tip_offset) for a vertex touching 1 or more concave wall/floor edges."""
+    """Compute exact gouge-free (dx, dy, dz_tip_offset) for a vertex touching 1, 2, or 3+ converging walls/floors."""
     r_pad = eff_r + 0.005  # 5 um clearance prevents false wall hits at exact tangent boundary
     if not constraints:
         return (0.0, 0.0, 0.0)
 
-    # Deduplicate distinct XY wall push directions so corners (e.g., 90-deg pocket corners) miter cleanly
-    xy_reqs: list[tuple[np.ndarray, float]] = []
-    dz_offsets: list[float] = []
-    for bis, cos_half, na, nb in constraints:
-        if is_ball:
+    if is_ball:
+        # Collect all distinct incident unit face normals from every converging valley edge
+        face_normals: list[np.ndarray] = []
+        dz_floor_bounds: list[float] = []
+        for bis, cos_half, na, nb in constraints:
             shift = bis * (r_pad / cos_half)
-            dz_offsets.append(float(shift[2] - eff_r))
-            h_vec = np.array([float(shift[0]), float(shift[1])], dtype=np.float64)
-            h_len = float(np.linalg.norm(h_vec))
-            if h_len > 1e-4:
-                h_dir = h_vec / h_len
-                if not any(float(np.dot(h_dir, d)) > 0.96 for d, _ in xy_reqs):
-                    xy_reqs.append((h_dir, h_len))
-        else:
-            dz_offsets.append(0.0)
-            # For a flat cylindrical endmill, every non-horizontal incident face imposes dot(delta_xy, n_xy_unit) >= r_pad
+            dz_floor_bounds.append(float(shift[2] - eff_r))
             for nf in (na, nb):
-                nxy = np.array([float(nf[0]), float(nf[1])], dtype=np.float64)
-                nl = float(np.linalg.norm(nxy))
-                if nl > 0.15:
-                    h_dir = nxy / nl
-                    if not any(float(np.dot(h_dir, d)) > 0.96 for d, _ in xy_reqs):
-                        xy_reqs.append((h_dir, r_pad))
+                nl = float(np.linalg.norm(nf))
+                if nl > 1e-6:
+                    nu = nf / nl
+                    if not any(float(np.dot(nu, u)) > 0.995 for u in face_normals):
+                        face_normals.append(nu)
+        c_off = _solve_min_norm_halfspaces_3d(face_normals, r_pad=r_pad, max_mag=r_pad * 2.8)
+        dz_off = max(float(c_off[2] - eff_r), max(dz_floor_bounds) if dz_floor_bounds else float(c_off[2] - eff_r))
+        return (float(c_off[0]), float(c_off[1]), dz_off)
 
-    dz_off = max(dz_offsets) if dz_offsets else 0.0
-    if not xy_reqs:
-        return (0.0, 0.0, dz_off)
-    if len(xy_reqs) == 1:
-        d0, m0 = xy_reqs[0]
-        return (float(d0[0] * m0), float(d0[1] * m0), dz_off)
+    # Flat cylindrical endmill: every non-horizontal incident face imposes dot(delta_xy, n_xy_unit) >= r_pad
+    xy_reqs: list[tuple[np.ndarray, float]] = []
+    for _bis, _cos_half, na, nb in constraints:
+        for nf in (na, nb):
+            nxy = np.array([float(nf[0]), float(nf[1])], dtype=np.float64)
+            nl = float(np.linalg.norm(nxy))
+            if nl > 0.15:
+                h_dir = nxy / nl
+                if not any(float(np.dot(h_dir, d)) > 0.985 for d, _ in xy_reqs):
+                    xy_reqs.append((h_dir, r_pad))
 
-    # Solve exact 2D miter intersection of the two strongest wall constraints: dot(delta, d0) = m0, dot(delta, d1) = m1
-    d0, m0 = xy_reqs[0]
-    d1, m1 = xy_reqs[1]
-    det = float(d0[0] * d1[1] - d0[1] * d1[0])
-    if abs(det) > 0.15:
-        dx = float((m0 * d1[1] - m1 * d0[1]) / det)
-        dy = float((d0[0] * m1 - d1[0] * m0) / det)
-        # Clamp extreme acute-corner miter spikes
-        mag = math.hypot(dx, dy)
-        max_mag = r_pad * 2.5
-        if mag > max_mag:
-            dx *= max_mag / mag
-            dy *= max_mag / mag
-        return (dx, dy, dz_off)
-
-    avg = d0 * m0 + d1 * m1
-    al = float(np.linalg.norm(avg))
-    if al > 1e-6:
-        avg = (avg / al) * max(m0, m1)
-    return (float(avg[0]), float(avg[1]), dz_off)
+    dx, dy = _solve_min_norm_halfspaces_2d(xy_reqs, max_mag=r_pad * 2.5)
+    return (dx, dy, 0.0)
 
 
 def _build_default_concave_pocket_mesh(setup: SetupSpec) -> trimesh.Trimesh:
@@ -1586,14 +1719,16 @@ def generate_3d_pencil_toolpath(
         sampled_chains.append(pts_3d)
 
     first_cut = True
+    z_stock_clear = max(float(setup.stock.height), z_top_mesh) + 2.0
     for pts_3d in sampled_chains:
         p0 = pts_3d[0]
+        z_rapid_approach = round(min(z_safe, max(z_stock_clear, p0[2] + 3.0)), 3)
         blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=round(z_safe, 3), live_tool=True))
         blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=p0[0], y=p0[1], live_tool=True))
         blocks.append(
             ToolpathBlock(
                 motion=MotionType.RAPID,
-                z=round(min(z_safe, p0[2] + 3.0), 3),
+                z=z_rapid_approach,
                 coolant=CoolantMode.FLOOD if first_cut else None,
                 live_tool=True,
             )

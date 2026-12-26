@@ -26,42 +26,38 @@ function escapeHtml(str) {
   return str.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
-export async function refreshGCode() {
-  if (!state.projectId) return;
-  const qs = buildGCodeQueryParams();
-  const res = await apiJson(`/api/projects/${state.projectId}/gcode?setup_id=${state.activeSetupId}&${qs}`);
-  const s = res.setups[0];
-  if (!s) return;
-  state.gcodeText = s.gcode;
+export function renderGCodeListing(gcodeText, dialect, meta, frames) {
+  state.gcodeText = gcodeText || "";
+  const valid = Boolean(meta?.valid);
+  const lineCount = Number(meta?.line_count ?? state.gcodeText.split("\n").length);
+  const arcsCount = Number(meta?.arcs_count ?? 0);
+  const cycles = Array.isArray(meta?.cycles_detected) ? meta.cycles_detected : [];
+  const badgeText = meta?.badge || (valid ? "VERIFIED PASS" : "ERRORS");
 
-  const v = s.verification;
-  document.getElementById("gcodeMeta").innerHTML = `
-    <span class="${v.valid ? "ok-tag" : "err-tag"}">${v.valid ? "VERIFIED PASS" : "ERRORS"}</span>
-    <span class="pill">${s.dialect.toUpperCase()}</span>
-    <span class="pill">${v.line_count} lines</span>
-    ${v.arcs_count ? `<span class="pill">${v.arcs_count} arcs</span>` : ""}
-    <span class="pill">${v.cycles_detected.join(", ") || "Linear"}</span>
-  `;
-
-  // Sync fresh per-operation frame -> G-code line bindings returned by server
-  const frames = state.simPayload?.frames || [];
-  if (Array.isArray(s.frame_gcode_lines) && s.frame_gcode_lines.length === frames.length) {
-    for (let i = 0; i < frames.length; i++) {
-      frames[i].gcode_line = s.frame_gcode_lines[i];
-    }
+  const metaEl = document.getElementById("gcodeMeta");
+  if (metaEl) {
+    metaEl.innerHTML = `
+      <span class="${valid ? "ok-tag" : "err-tag"}">${escapeHtml(badgeText)}</span>
+      <span class="pill">${escapeHtml(String(dialect || "iso").toUpperCase())}</span>
+      <span class="pill">${lineCount} lines</span>
+      ${arcsCount ? `<span class="pill">${arcsCount} arcs</span>` : ""}
+      <span class="pill">${escapeHtml(cycles.join(", ") || "Linear")}</span>
+    `;
   }
 
   // Build reverse index: gcode_line -> earliest frame index
   state.lineToFrame = new Map();
-  for (let i = 0; i < frames.length; i++) {
-    const ln = frames[i].gcode_line;
+  const flist = Array.isArray(frames) ? frames : [];
+  for (let i = 0; i < flist.length; i++) {
+    const ln = flist[i].gcode_line;
     if (ln != null && !state.lineToFrame.has(ln)) {
       state.lineToFrame.set(ln, i);
     }
   }
 
-  const lines = s.gcode.split("\n");
+  const lines = state.gcodeText.split("\n");
   const view = document.getElementById("gcodeView");
+  if (!view) return;
   view.innerHTML = lines
     .map((text, idx) => {
       const ln = idx + 1;
@@ -82,9 +78,27 @@ export async function refreshGCode() {
     });
   });
 
-  if (frames.length && frames[state.frameIdx]) {
-    highlightActiveGCodeLine(frames[state.frameIdx]);
+  if (flist.length && flist[state.frameIdx]) {
+    highlightActiveGCodeLine(flist[state.frameIdx]);
   }
+}
+
+export async function refreshGCode() {
+  if (!state.projectId) return;
+  const qs = buildGCodeQueryParams();
+  const res = await apiJson(`/api/projects/${state.projectId}/gcode?setup_id=${state.activeSetupId}&${qs}`);
+  const s = res.setups[0];
+  if (!s) return;
+
+  // Sync fresh per-operation frame -> G-code line bindings returned by server
+  const frames = state.simPayload?.frames || [];
+  if (Array.isArray(s.frame_gcode_lines) && s.frame_gcode_lines.length === frames.length) {
+    for (let i = 0; i < frames.length; i++) {
+      frames[i].gcode_line = s.frame_gcode_lines[i];
+    }
+  }
+
+  renderGCodeListing(s.gcode, s.dialect, s.verification, frames);
 }
 
 export function highlightActiveGCodeLine(frame) {

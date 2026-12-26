@@ -3,7 +3,13 @@
  */
 
 import { WasmStockSimulator } from "/static/wasm_sim.js";
-import { buildGCodeQueryParams, highlightActiveGCodeLine, initGCodeSync, refreshGCode } from "./gcode_sync.js";
+import {
+  buildGCodeQueryParams,
+  highlightActiveGCodeLine,
+  initGCodeSync,
+  refreshGCode,
+  renderGCodeListing,
+} from "./gcode_sync.js";
 import { initPanels, renderAFR, renderProjectTree, renderSimReport } from "./panels.js";
 import {
   EXPERIMENTAL_MACHINES,
@@ -464,10 +470,161 @@ document.getElementById("projUpload").addEventListener("change", async (e) => {
   });
 });
 
+const NC_BACKPLOT_EXTS = new Set([".nc", ".mpf", ".eia", ".min", ".h"]);
+
+function _escapeHtml(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+function _inferDialectFromExt(ext) {
+  if (ext === ".mpf") return "sinumerik";
+  if (ext === ".h") return "heidenhain";
+  if (ext === ".eia") return "mazak";
+  if (ext === ".min") return "okuma";
+  return "auto";
+}
+
+async function loadBackplotFromNCFile(file) {
+  const gcodeText = await file.text();
+  const ext = (file.name.match(/\.[^.]+$/)?.[0] || "").toLowerCase();
+  const dialectHint = _inferDialectFromExt(ext);
+  const bp = await apiJson("/api/gcode/backplot", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      gcode: gcodeText,
+      dialect: dialectHint,
+      include_mesh: true,
+    }),
+  });
+
+  state.playing = false;
+  const playBtn = document.getElementById("btnPlay");
+  if (playBtn) playBtn.textContent = "Play";
+  state.partId = null;
+  state.projectId = null;
+  state.project = null;
+  state.analysis = null;
+  state.partMeshPayload = null;
+  state.ganttPayload = null;
+  state.selectedOpId = null;
+  activeIssueIdx = -1;
+  clearHistory();
+  updateUndoRedoButtons();
+
+  const frames = bp.frames || [];
+  const lineToFrameIdx = new Map();
+  for (let i = 0; i < frames.length; i++) {
+    const ln = frames[i].gcode_line;
+    if (ln != null && !lineToFrameIdx.has(ln)) lineToFrameIdx.set(ln, i);
+  }
+  const collisions = (bp.issues || []).map((iss) => {
+    const fi = lineToFrameIdx.get(iss.line) ?? 0;
+    const f = frames[fi] || { x: 0, y: 0, z: 0 };
+    return {
+      severity: iss.severity || "error",
+      code: iss.code || "BACKPLOT_ERROR",
+      operation_id: `line_${iss.line}`,
+      block_index: fi,
+      frame_index: fi,
+      frame_end_index: fi,
+      x: f.x ?? 0,
+      y: f.y ?? 0,
+      z: f.z ?? 0,
+      message: `L${iss.line}: ${iss.message}`,
+    };
+  });
+
+  state.simPayload = {
+    setup_id: "nc_backplot",
+    engine: `Independent NC Backplotter (${String(bp.dialect || "iso").toUpperCase()}) + Rust Dexel`,
+    is_mill_3axis: Boolean(bp.is_mill_3axis),
+    is_5axis: false,
+    is_volumetric_ipw: false,
+    initial_volume_mm3: bp.initial_volume_mm3 || 0,
+    removed_volume_mm3: bp.removed_volume_mm3 || 0,
+    final_volume_mm3: bp.final_volume_mm3 || 0,
+    removal_percent: bp.removal_percent || 0,
+    collision_free: Boolean(bp.valid) && collisions.length === 0,
+    collisions,
+    frames,
+    mesh_vertices: bp.mesh_vertices || [],
+    mesh_indices: bp.mesh_indices || [],
+    kinematic_assembly: null,
+    axis_limits: null,
+    deviation_map: null,
+    multichannel_gantt: null,
+  };
+
+  const b = bp.cutting_bounds?.has_points ? bp.cutting_bounds : bp.bounds;
+  const setupTabs = document.getElementById("setupTabs");
+  if (setupTabs) {
+    setupTabs.innerHTML = `<button class="setup-tab active">NC Backplot</button>`;
+  }
+  const cycleBadge = document.getElementById("cycleTimeBadge");
+  if (cycleBadge) cycleBadge.textContent = `${frames.length} fr`;
+
+  const opList = document.getElementById("opList");
+  if (opList) {
+    const tcList = bp.tool_changes || [];
+    if (tcList.length) {
+      opList.innerHTML = tcList
+        .map(
+          (tc, idx) =>
+            `<div class="op-item"><div class="op-title">T${String(tc.tool).padStart(2, "0")} @ Line ${tc.line}</div><div class="op-meta">Tool Change #${idx + 1}</div></div>`
+        )
+        .join("");
+    } else {
+      opList.innerHTML = `<div class="op-item"><div class="op-title">${_escapeHtml(file.name)}</div><div class="op-meta">${bp.motion_blocks} motions | ${bp.arcs_count} arcs</div></div>`;
+    }
+  }
+
+  const afrBox = document.getElementById("afrBox");
+  if (afrBox) {
+    afrBox.innerHTML = `
+      <div class="afr-row"><span>Mode</span><span><strong>NC Backplot</strong></span></div>
+      <div class="afr-row"><span>File</span><span>${_escapeHtml(file.name)}</span></div>
+      <div class="afr-row"><span>Dialect</span><span>${_escapeHtml(String(bp.dialect || "").toUpperCase())}</span></div>
+      <div class="afr-row"><span>Frames / Arcs</span><span>${frames.length} / ${bp.arcs_count}</span></div>
+      <div class="afr-row"><span>X Range</span><span>${b.x_min.toFixed(2)} .. ${b.x_max.toFixed(2)} mm</span></div>
+      <div class="afr-row"><span>Y Range</span><span>${b.y_min.toFixed(2)} .. ${b.y_max.toFixed(2)} mm</span></div>
+      <div class="afr-row"><span>Z Range</span><span>${b.z_min.toFixed(2)} .. ${b.z_max.toFixed(2)} mm</span></div>
+      <div class="afr-row"><span>Status</span><span class="${bp.valid ? "ok-tag" : "err-tag"}">${bp.valid ? "PASS" : `${collisions.length} ERROR(S)`}</span></div>
+    `;
+  }
+
+  renderSceneGeometry();
+  renderSimReport();
+  renderGCodeListing(
+    gcodeText,
+    bp.dialect,
+    {
+      valid: bp.valid,
+      line_count: bp.line_count,
+      arcs_count: bp.arcs_count,
+      cycles_detected: bp.cycles_detected,
+      badge: bp.valid ? "BACKPLOT PASS" : "BACKPLOT ERRORS",
+    },
+    frames
+  );
+  showToast(
+    `Backplotted ${file.name} (${String(bp.dialect).toUpperCase()}): ${frames.length} frames, ${bp.arcs_count} arcs${bp.valid ? "" : `, ${collisions.length} error(s)`}`,
+    !bp.valid
+  );
+}
+
 document.getElementById("fileUpload").addEventListener("change", async (e) => {
   const file = e.target.files?.[0];
   if (!file) return;
+  const ext = (file.name.match(/\.[^.]+$/)?.[0] || "").toLowerCase();
   await runSafe(async () => {
+    if (NC_BACKPLOT_EXTS.has(ext)) {
+      await loadBackplotFromNCFile(file);
+      return;
+    }
     const fd = new FormData();
     fd.append("file", file);
     const res = await apiJson("/api/parts/upload", { method: "POST", body: fd });
@@ -487,6 +644,7 @@ document.getElementById("fileUpload").addEventListener("change", async (e) => {
     renderAFR();
     await planAndCalculate();
   });
+  e.target.value = "";
 });
 
 document.getElementById("btnPlay").addEventListener("click", () => {

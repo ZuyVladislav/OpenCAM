@@ -87,6 +87,7 @@ class SimulationFrame(BaseModel):
     feed: float = 0.0
     spindle_rpm: float = 0.0
     channel: int = 1
+    block_index: Optional[int] = None
     t_start_sec: Optional[float] = None
     t_sec: Optional[float] = None
     gcode_line: Optional[int] = None
@@ -418,20 +419,73 @@ def _bind_frames_to_gantt_times(
     frames: list[SimulationFrame],
     gantt_res: Any,
 ) -> None:
-    """Attach exact cycle timestamps (t_start_sec, t_sec) from dual-turret Gantt schedule (including WAITM delays)."""
+    """Attach exact cycle timestamps (t_start_sec, t_sec) from dual-turret Gantt schedule (including WAITM delays).
+
+    Prefers exact 1-to-1 `(channel, op_id, block_index)` matching so canned cycles (`G71`/`G76`)
+    that emit multiple Gantt passes per CLData block map strictly to that block's real [t_start, t_end]
+    window instead of drifting across neighbouring blocks.
+    """
     if not frames or gantt_res is None:
         return
     segs = getattr(gantt_res, "segments", None) or []
     motion_by_key: dict[tuple[int, str], list[Any]] = {}
+    segs_by_block: dict[tuple[int, str, int], list[Any]] = {}
     for seg in segs:
-        if getattr(seg, "kind", "") in {"cut", "rapid", "subspindle"}:
-            motion_by_key.setdefault((int(seg.channel), str(seg.op_id)), []).append(seg)
+        kind = getattr(seg, "kind", "")
+        ch = int(seg.channel)
+        op_id = str(seg.op_id)
+        if kind in {"cut", "rapid", "subspindle"}:
+            motion_by_key.setdefault((ch, op_id), []).append(seg)
+        b_idx = getattr(seg, "block_index", None)
+        if b_idx is not None and kind in {"cut", "rapid", "subspindle", "tool_change", "sync"}:
+            segs_by_block.setdefault((ch, op_id, int(b_idx)), []).append(seg)
 
     frames_by_key: dict[tuple[int, str], list[SimulationFrame]] = {}
     for f in frames:
         frames_by_key.setdefault((int(f.channel), str(f.op_id)), []).append(f)
 
     for key, flist in frames_by_key.items():
+        ch, op_id = key
+        # Check if exact block_index metadata is present on both frames and Gantt segments
+        has_exact_blocks = any(
+            f.block_index is not None and (ch, op_id, int(f.block_index)) in segs_by_block
+            for f in flist
+        )
+        if has_exact_blocks:
+            # Group consecutive frames sharing the same block_index (e.g. G71 profile points)
+            frames_by_bidx: dict[int, list[SimulationFrame]] = {}
+            for f in flist:
+                if f.block_index is not None:
+                    frames_by_bidx.setdefault(int(f.block_index), []).append(f)
+            for b_idx, b_frames in frames_by_bidx.items():
+                b_segs = segs_by_block.get((ch, op_id, b_idx))
+                if not b_segs:
+                    continue
+                t0 = float(b_segs[0].t_start)
+                t1 = float(b_segs[-1].t_end)
+                m = len(b_frames)
+                if m == 1:
+                    b_frames[0].t_start_sec = round(t0, 4)
+                    b_frames[0].t_sec = round(t1, 4)
+                else:
+                    span = max(0.0, t1 - t0)
+                    for k, bf in enumerate(b_frames):
+                        bf.t_start_sec = round(t0 + span * (k / m), 4)
+                        bf.t_sec = round(t0 + span * ((k + 1) / m), 4)
+
+            # Fill any zero-distance / unmatched frames in this operation by local neighbour continuity
+            op_segs = motion_by_key.get(key) or []
+            op_start = float(op_segs[0].t_start) if op_segs else 0.0
+            prev_t = op_start
+            for f in flist:
+                if f.t_sec is None:
+                    f.t_start_sec = round(prev_t, 4)
+                    f.t_sec = round(prev_t, 4)
+                else:
+                    prev_t = f.t_sec
+            continue
+
+        # Fallback for synthetic frames/segments without block_index metadata
         slist = motion_by_key.get(key)
         if not slist:
             continue
@@ -449,13 +503,15 @@ def _bind_frames_to_gantt_times(
                 f.t_start_sec = round(float(seg.t_start), 4)
                 f.t_sec = round(float(seg.t_end), 4)
 
-    last_t = 0.0
+    last_t_by_ch: dict[int, float] = {}
     for f in frames:
+        ch = int(f.channel)
         if f.t_sec is None:
-            f.t_start_sec = round(last_t, 4)
-            f.t_sec = round(last_t, 4)
+            lt = last_t_by_ch.get(ch, 0.0)
+            f.t_start_sec = round(lt, 4)
+            f.t_sec = round(lt, 4)
         else:
-            last_t = f.t_sec
+            last_t_by_ch[ch] = f.t_sec
 
 
 def simulate_setup(
@@ -728,6 +784,7 @@ def _simulate_turnmill(
                                 feed=dc.feed,
                                 spindle_rpm=cur_rpm,
                                 channel=b.channel,
+                                block_index=b_idx,
                             )
                         )
                     loc_x, loc_y, loc_z = hx, hy, dc.r_plane
@@ -751,6 +808,7 @@ def _simulate_turnmill(
                         feed=dc.feed,
                         spindle_rpm=cur_rpm,
                         channel=b.channel,
+                        block_index=b_idx,
                     )
                 )
                 cur_x, cur_z = 0.0, dc.r_plane
@@ -778,6 +836,7 @@ def _simulate_turnmill(
                             feed=rc.feed,
                             spindle_rpm=cur_rpm,
                             channel=b.channel,
+                            block_index=b_idx,
                         )
                     )
                 continue
@@ -809,6 +868,7 @@ def _simulate_turnmill(
                         feed=tc.pitch,
                         spindle_rpm=cur_rpm,
                         channel=b.channel,
+                        block_index=b_idx,
                     )
                 )
                 continue
@@ -864,6 +924,7 @@ def _simulate_turnmill(
                         feed=cur_feed,
                         spindle_rpm=cur_rpm,
                         channel=b.channel,
+                        block_index=b_idx,
                     )
                 )
                 loc_x, loc_y, loc_z = nlx, nly, nlz
@@ -908,6 +969,7 @@ def _simulate_turnmill(
                         feed=cur_feed,
                         spindle_rpm=cur_rpm,
                         channel=b.channel,
+                        block_index=b_idx,
                     )
                 )
             else:
@@ -941,6 +1003,7 @@ def _simulate_turnmill(
                         feed=cur_feed,
                         spindle_rpm=cur_rpm,
                         channel=b.channel,
+                        block_index=b_idx,
                     )
                 )
 
@@ -1121,6 +1184,7 @@ def _simulate_mill_3axis(
                     c=nc,
                     feed=cur_feed,
                     spindle_rpm=cur_rpm,
+                    block_index=b_idx,
                 )
             )
             cur_x, cur_y, cur_z = nx, ny, nz
@@ -1316,6 +1380,7 @@ def _simulate_5axis_volumetric(
                     az=round(nax[2], 5),
                     feed=cur_feed,
                     spindle_rpm=cur_rpm,
+                    block_index=b_idx,
                 )
             )
             cur_x, cur_y, cur_z = nx, ny, nz
