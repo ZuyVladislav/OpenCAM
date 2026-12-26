@@ -634,7 +634,7 @@ def _adapt_template_operations_to_afr(
         mill_z_min = round(min_z, 3)
         part_h = max(length, float(setup.stock.height), 4.0)
 
-    # Measure template's original milling XY and Z envelope to preserve nested proportions between operations
+    # Measure template's original milling XY and Z envelope separately for outside profile vs nested pockets
     mill_2d_kinds = {
         OperationKind.MILL_2D_CONTOUR,
         OperationKind.MILL_2D_POCKET,
@@ -643,56 +643,78 @@ def _adapt_template_operations_to_afr(
         OperationKind.MILL_REST_MACHINING,
         OperationKind.MILL_TROCHOIDAL_SLOT,
     }
-    tpl_poly_xs: list[float] = []
-    tpl_poly_ys: list[float] = []
+    tpl_inner_xs: list[float] = []
+    tpl_inner_ys: list[float] = []
+    tpl_outer_xs: list[float] = []
+    tpl_outer_ys: list[float] = []
     tpl_z_tops: list[float] = []
     tpl_z_bots: list[float] = []
     for t_op in template.operations:
         if t_op.kind not in mill_2d_kinds:
             continue
         p = t_op.params or {}
+        is_outside_contour = (
+            t_op.kind == OperationKind.MILL_2D_CONTOUR
+            and str(p.get("side", "outside")).strip().lower() == "outside"
+        )
         for pkey in ("boundary", "contour"):
             pts = p.get(pkey)
             if isinstance(pts, list) and len(pts) >= 3:
                 for pt in pts:
                     if isinstance(pt, (list, tuple)) and len(pt) >= 2:
-                        tpl_poly_xs.append(float(pt[0]))
-                        tpl_poly_ys.append(float(pt[1]))
+                        if is_outside_contour:
+                            tpl_outer_xs.append(float(pt[0]))
+                            tpl_outer_ys.append(float(pt[1]))
+                        else:
+                            tpl_inner_xs.append(float(pt[0]))
+                            tpl_inner_ys.append(float(pt[1]))
         if isinstance(p.get("z_top"), (int, float)):
             tpl_z_tops.append(float(p["z_top"]))
         if isinstance(p.get("z_bottom"), (int, float)):
             tpl_z_bots.append(float(p["z_bottom"]))
 
-    has_mill_polys = bool(tpl_poly_xs and tpl_poly_ys)
-    if has_mill_polys:
-        tpl_cx = 0.5 * (min(tpl_poly_xs) + max(tpl_poly_xs))
-        tpl_cy = 0.5 * (min(tpl_poly_ys) + max(tpl_poly_ys))
-        tpl_w = max(max(tpl_poly_xs) - min(tpl_poly_xs), 1.0)
-        tpl_d = max(max(tpl_poly_ys) - min(tpl_poly_ys), 1.0)
-        target_w = max(8.0, part_w * 0.72)
-        target_d = max(8.0, part_d * 0.72)
-        mill_sx = target_w / tpl_w
-        mill_sy = target_d / tpl_d
+    has_inner_polys = bool(tpl_inner_xs and tpl_inner_ys)
+    if has_inner_polys:
+        tpl_in_cx = 0.5 * (min(tpl_inner_xs) + max(tpl_inner_xs))
+        tpl_in_cy = 0.5 * (min(tpl_inner_ys) + max(tpl_inner_ys))
+        tpl_in_w = max(max(tpl_inner_xs) - min(tpl_inner_xs), 1.0)
+        tpl_in_d = max(max(tpl_inner_ys) - min(tpl_inner_ys), 1.0)
+        mill_in_sx = max(8.0, part_w * 0.72) / tpl_in_w
+        mill_in_sy = max(8.0, part_d * 0.72) / tpl_in_d
     else:
-        tpl_cx = tpl_cy = 0.0
-        mill_sx = mill_sy = 1.0
+        tpl_in_cx = tpl_in_cy = 0.0
+        mill_in_sx = mill_in_sy = 1.0
+
+    has_outer_polys = bool(tpl_outer_xs and tpl_outer_ys)
+    if has_outer_polys:
+        tpl_out_cx = 0.5 * (min(tpl_outer_xs) + max(tpl_outer_xs))
+        tpl_out_cy = 0.5 * (min(tpl_outer_ys) + max(tpl_outer_ys))
+        tpl_out_w = max(max(tpl_outer_xs) - min(tpl_outer_xs), 1.0)
+        tpl_out_d = max(max(tpl_outer_ys) - min(tpl_outer_ys), 1.0)
+        mill_out_sx = max(8.0, part_w) / tpl_out_w
+        mill_out_sy = max(8.0, part_d) / tpl_out_d
+    else:
+        tpl_out_cx = tpl_out_cy = 0.0
+        mill_out_sx = mill_out_sy = 1.0
 
     has_mill_z = bool(tpl_z_tops and tpl_z_bots)
+    has_mill_zbot_only = bool((not tpl_z_tops) and tpl_z_bots)
+    target_depth = min(max(part_h * 0.75, 2.0), max(part_h - 1.5, 1.5))
     if has_mill_z:
         tpl_z_hi = max(tpl_z_tops)
         tpl_z_lo = min(tpl_z_bots)
         tpl_z_span = max(tpl_z_hi - tpl_z_lo, 1.0)
-        # Preserve safe bottom wall >= 1.5 mm above part bottom
-        target_depth = min(max(part_h * 0.75, 2.0), max(part_h - 1.5, 1.5))
     else:
         tpl_z_hi = mill_z_top
-        tpl_z_span = max(part_h * 0.75, 1.0)
-        target_depth = tpl_z_span
+        tpl_z_span = max(target_depth, 1.0)
 
     def _map_mill_z(z_val: float) -> float:
         frac = max(0.0, min(1.0, (tpl_z_hi - z_val) / tpl_z_span))
         mapped = mill_z_top - frac * target_depth
         return round(max(mill_z_min + 1.0, min(mill_z_top, mapped)), 3)
+
+    idx_3plus2_plane = 0
+    idx_3plus2_hole = 0
 
     for idx, t_op in enumerate(template.operations):
         p = adapted_list[idx]
@@ -758,11 +780,17 @@ def _adapt_template_operations_to_afr(
                 adapted_fields.update({"outer_diameter", "bottom_diameter"})
 
         elif kind == OperationKind.LATHE_OD_THREAD:
-            if threads:
-                th = threads[0]
+            accessible_th = None
+            for th in threads:
                 ta = _to_setup_local_z(float(th.z_start), origin_is_max_z, min_z, max_z)
                 tb = _to_setup_local_z(float(th.z_end), origin_is_max_z, min_z, max_z)
-                th_z_end = round(max(min(ta, tb), chuck_limit + 2.5), 3)
+                th_hi, th_lo = max(ta, tb), min(ta, tb)
+                if th_lo >= chuck_limit + 1.5 and th_hi >= -5.0:
+                    accessible_th = (th, th_lo)
+                    break
+            if accessible_th is not None:
+                th, th_lo = accessible_th
+                th_z_end = round(max(th_lo, chuck_limit + 2.5), 3)
                 p["major_diameter"] = round(float(th.nominal_diameter), 3)
                 p["pitch"] = round(float(th.pitch), 3)
                 p["z_end"] = th_z_end
@@ -839,16 +867,34 @@ def _adapt_template_operations_to_afr(
                 adapted_fields.add("plane_origin")
 
         elif kind in mill_2d_kinds:
-            if has_mill_polys:
+            is_outside_contour = (
+                kind == OperationKind.MILL_2D_CONTOUR
+                and str(p.get("side", "outside")).strip().lower() == "outside"
+            )
+            if is_outside_contour and has_outer_polys:
                 for pkey in ("boundary", "contour"):
                     pts = p.get(pkey)
                     if isinstance(pts, list) and len(pts) >= 3:
                         p[pkey] = _scale_polygon_2d(
                             pts,
-                            src_cx=tpl_cx,
-                            src_cy=tpl_cy,
-                            scale_x=mill_sx,
-                            scale_y=mill_sy,
+                            src_cx=tpl_out_cx,
+                            src_cy=tpl_out_cy,
+                            scale_x=mill_out_sx,
+                            scale_y=mill_out_sy,
+                            dst_cx=part_cx,
+                            dst_cy=part_cy,
+                        )
+                        adapted_fields.add(pkey)
+            elif (not is_outside_contour) and has_inner_polys:
+                for pkey in ("boundary", "contour"):
+                    pts = p.get(pkey)
+                    if isinstance(pts, list) and len(pts) >= 3:
+                        p[pkey] = _scale_polygon_2d(
+                            pts,
+                            src_cx=tpl_in_cx,
+                            src_cy=tpl_in_cy,
+                            scale_x=mill_in_sx,
+                            scale_y=mill_in_sy,
                             dst_cx=part_cx,
                             dst_cy=part_cy,
                         )
@@ -866,14 +912,43 @@ def _adapt_template_operations_to_afr(
                     if isinstance(p.get("z_step"), (int, float)) and float(p["z_step"]) > depth_cut:
                         p["z_step"] = round(max(0.5, depth_cut), 3)
                 p["z_safe"] = round(mill_z_top + 20.0, 3)
+            elif has_mill_zbot_only and isinstance(p.get("z_bottom"), (int, float)):
+                p["z_bottom"] = round(max(mill_z_min + 1.0, mill_z_top - target_depth), 3)
+                if isinstance(p.get("z_step"), (int, float)):
+                    depth_cut = max(0.5, mill_z_top - float(p["z_bottom"]))
+                    if float(p["z_step"]) > depth_cut:
+                        p["z_step"] = round(depth_cut, 3)
+                p["z_safe"] = round(mill_z_top + 20.0, 3)
+                adapted_fields.add("z_bottom")
 
-        elif kind == OperationKind.MILL_3PLUS2_INDEXED and tilted_planes:
-            tp = tilted_planes[0]
-            p["plane_origin"] = [round(float(v), 3) for v in tp.origin]
-            p["plane_normal"] = [round(float(v), 6) for v in tp.normal]
-            if len(tp.contour_2d) >= 3:
-                p["contour"] = [[round(float(u) * 0.78, 3), round(float(v) * 0.78, 3)] for u, v in tp.contour_2d]
-            adapted_fields.update({"plane_origin", "plane_normal"})
+        elif kind == OperationKind.MILL_3PLUS2_INDEXED:
+            ftype = str(p.get("feature_type", "contour")).strip().lower()
+            if ftype == "drill" and tilted_holes:
+                th = tilted_holes[idx_3plus2_hole % len(tilted_holes)]
+                idx_3plus2_hole += 1
+                p["plane_origin"] = [round(float(th.x), 3), round(float(th.y), 3), round(float(th.z), 3)]
+                p["plane_normal"] = [round(float(v), 6) for v in th.axis]
+                p["hole_depth"] = round(max(2.0, float(th.depth)), 3)
+                p["world_z_safe"] = round(mill_z_top + 32.0, 3)
+                adapted_fields.update({"plane_origin", "plane_normal", "hole_depth"})
+            elif ftype != "drill" and tilted_planes:
+                tp = tilted_planes[idx_3plus2_plane % len(tilted_planes)]
+                idx_3plus2_plane += 1
+                p["plane_origin"] = [round(float(v), 3) for v in tp.origin]
+                p["plane_normal"] = [round(float(v), 6) for v in tp.normal]
+                if len(tp.contour_2d) >= 3:
+                    pts_2d = [(float(u), float(v)) for u, v in tp.contour_2d]
+                    if len(pts_2d) >= 4 and math.hypot(pts_2d[0][0] - pts_2d[-1][0], pts_2d[0][1] - pts_2d[-1][1]) < 1e-3:
+                        pts_2d = pts_2d[:-1]
+                    cu = sum(pt[0] for pt in pts_2d) / len(pts_2d)
+                    cv = sum(pt[1] for pt in pts_2d) / len(pts_2d)
+                    p["contour"] = [
+                        [round(cu + (u - cu) * 0.72, 3), round(cv + (v - cv) * 0.72, 3)]
+                        for u, v in pts_2d
+                    ]
+                    adapted_fields.add("contour")
+                p["world_z_safe"] = round(mill_z_top + 32.0, 3)
+                adapted_fields.update({"plane_origin", "plane_normal"})
 
     return adapted_list, sorted(adapted_fields)
 

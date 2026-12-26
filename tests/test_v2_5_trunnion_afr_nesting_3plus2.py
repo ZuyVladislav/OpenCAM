@@ -38,13 +38,16 @@ from opencam.geometry.analyzer import DetectedTiltedHole, DetectedTiltedPlane
 from opencam.models import (
     MotionType,
     OperationKind,
+    OperationSpec,
     OperationToolpath,
+    ProjectSpec,
     SetupSpec,
     SetupToolpath,
     StockKind,
     StockSpec,
     ToolpathBlock,
     WorkpieceCoordinateSystem,
+    default_mill_tool_library,
     get_machine_profile,
 )
 from opencam.postprocessors import get_postprocessor, verify_gcode
@@ -565,3 +568,445 @@ def test_auto_3plus2_tilted_holes_and_planes_across_5_controllers(
     sim = simulate_setup(setup, stp, project, machine, include_mesh=False)
     assert sim.collision_free, f"[{dialect}] collisions: {[c.model_dump() for c in sim.collisions]}"
     assert any(fr.motion == "drill" for fr in sim.frames)
+
+
+# ---------------------------------------------------------------------------
+# 5. Deep Hardening Regression Tests (v2.5 Review Fixes)
+# ---------------------------------------------------------------------------
+def test_trunnion_cutter_plunge_bchead_and_analytic_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Trunnion check detects cutter plunge into platter, analytic fallback without Rust BVH, and BC_HEAD_TABLE."""
+    import opencam.simulation.kinematics as kin_mod
+
+    mach = get_machine_profile("dmu50_5axis")
+    setup = SetupSpec(
+        id="s_hard",
+        name="5x Hard",
+        wcs=WorkpieceCoordinateSystem(code="G54", origin_z=0.0, part_z_length=30.0),
+        stock=StockSpec(kind=StockKind.BOX, width=80.0, depth=80.0, height=30.0),
+        operations=[],
+    )
+    asm = build_machine_assembly(mach, setup)
+
+    # 1) Direct cutter plunge into platter at A=0 (z below pivot_z)
+    f_cutter = [
+        SimulationFrame(
+            op_id="op_cut",
+            op_name="Plunge",
+            tool_number=1,
+            tool_radius=6.0,
+            motion="linear",
+            x=0.0,
+            y=0.0,
+            z=asm.trunnion_pivot_z - 3.0,
+            a=0.0,
+            c=0.0,
+            ax=0.0,
+            ay=0.0,
+            az=1.0,
+        )
+    ]
+    c_cut = check_trunnion_dynamic_collisions(f_cutter, asm, mach)
+    assert any(c["code"] == "TRUNNION_HEAD_COLLISION" for c in c_cut)
+
+    # 2) Pure-Python analytical fallback when Rust BVH is unavailable
+    monkeypatch.setattr(kin_mod, "HAS_RUST_BVH", False)
+    f_steep = [
+        SimulationFrame(
+            op_id="op_fb",
+            op_name="Steep",
+            tool_number=1,
+            tool_radius=6.0,
+            motion="linear",
+            x=0.0,
+            y=0.0,
+            z=-5.0,
+            a=105.0,
+            c=0.0,
+            ax=0.0,
+            ay=-0.966,
+            az=-0.259,
+        )
+    ]
+    c_fb = check_trunnion_dynamic_collisions(f_steep, asm, mach)
+    assert any(c["code"] == "TRUNNION_HEAD_COLLISION" for c in c_fb)
+
+    # 3) BC_HEAD_TABLE: table stays flat while head tilts by B -> no false bed collision
+    mach_bcht = mach.model_copy(deep=True)
+    mach_bcht.five_axis_kinematics = "BC_HEAD_TABLE"
+    mach_bcht.axis_limits.b_min = -110.0
+    mach_bcht.axis_limits.b_max = 110.0
+    mach_bcht.axis_limits.z_min = -90.0
+    asm_bcht = build_machine_assembly(mach_bcht, setup)
+    f_bcht = [
+        SimulationFrame(
+            op_id="op_bcht",
+            op_name="BHead",
+            tool_number=1,
+            tool_radius=6.0,
+            motion="linear",
+            x=0.0,
+            y=0.0,
+            z=40.0,
+            b=85.0,
+            c=0.0,
+            ax=0.996,
+            ay=0.0,
+            az=0.087,
+        )
+    ]
+    c_bcht = check_trunnion_dynamic_collisions(f_bcht, asm_bcht, mach_bcht)
+    assert c_bcht == []
+
+
+def test_5axis_optimizer_avoids_trunnion_yoke_collision() -> None:
+    """optimize_5axis_tool_axes accounts for dynamic trunnion platter/yokes so downstream sim has 0 collisions."""
+    from opencam.cam.five_axis import ToolAxisOptimizationConfig, optimize_5axis_tool_axes
+
+    mach = get_machine_profile("dmu50_5axis")
+    tools = default_mill_tool_library()
+    t12 = next(t for t in tools if t.id == "M02_ENDMILL_12")
+    setup = SetupSpec(
+        id="s_opt",
+        name="5x Opt",
+        wcs=WorkpieceCoordinateSystem(code="G54", origin_z=0.0, part_z_length=30.0),
+        stock=StockSpec(kind=StockKind.BOX, width=80.0, depth=80.0, height=30.0),
+        operations=[],
+    )
+    op_tp = OperationToolpath(
+        operation_id="op_yoke",
+        operation_name="Yoke Avoidance",
+        operation_kind="mill_5axis_surface",
+        tool_id=t12.id,
+        tool_number=t12.number,
+        tool_offset=t12.offset,
+        live_tool=True,
+        is_5axis=True,
+        blocks=[
+            ToolpathBlock(motion=MotionType.RTCP_ON),
+            ToolpathBlock(
+                motion=MotionType.LINEAR,
+                x=98.0,
+                y=55.0,
+                z=-15.0,
+                a=90.0,
+                c=0.0,
+                tool_axis=(0.0, -1.0, 0.0),
+                feed=500.0,
+            ),
+            ToolpathBlock(motion=MotionType.RTCP_OFF),
+        ],
+    )
+    opt_tp, rep = optimize_5axis_tool_axes(
+        op_tp, setup, t12, mach, config=ToolAxisOptimizationConfig(max_tilt_change_deg=60.0)
+    )
+    assert rep.blocks_adjusted >= 1
+    assert rep.remaining_collisions == 0
+
+    proj = ProjectSpec(name="OptTrunnion", machine_key="dmu50_5axis", postprocessor="sinumerik", tools=tools, setups=[setup])
+    sim = simulate_setup(
+        setup,
+        SetupToolpath(setup_id="s_opt", setup_name="s_opt", operations=[opt_tp]),
+        proj,
+        mach,
+        include_mesh=False,
+    )
+    assert sim.collision_free, [c.model_dump() for c in sim.collisions]
+
+
+def test_5axis_non_volumetric_3plus2_resets_angles_and_transforms_coords() -> None:
+    """_simulate_mill_3axis with is_5axis=True properly maps 3+2 tilted frames and resets A/B/C on TILTED_PLANE_OFF."""
+    from opencam.cam.five_axis import generate_3plus2_indexed_toolpath
+
+    mach = get_machine_profile("dmu50_5axis")
+    tools = default_mill_tool_library()
+    t12 = next(t for t in tools if t.id == "M02_ENDMILL_12")
+    setup = SetupSpec(
+        id="s_dex",
+        name="5x Dexel",
+        wcs=WorkpieceCoordinateSystem(code="G54", origin_z=0.0, part_z_length=30.0),
+        stock=StockSpec(kind=StockKind.BOX, width=80.0, depth=80.0, height=30.0),
+        operations=[],
+    )
+    op32 = OperationSpec(
+        id="op32_dex",
+        name="3+2 Face",
+        kind=OperationKind.MILL_3PLUS2_INDEXED,
+        tool_id=t12.id,
+        params={
+            "plane_normal": [0.0, 0.5, 0.866025],
+            "plane_origin": [0.0, 10.0, 25.0],
+            "contour": [[-8.0, -8.0], [8.0, -8.0], [8.0, 8.0], [-8.0, 8.0]],
+            "z_top": 2.0,
+            "z_bottom": 0.0,
+            "z_safe": 25.0,
+            "world_z_safe": 55.0,
+        },
+    )
+    tp32 = generate_3plus2_indexed_toolpath(op32, setup, t12, mach)
+    proj = ProjectSpec(name="Dex32", machine_key="dmu50_5axis", postprocessor="sinumerik", tools=tools, setups=[setup])
+    sim = simulate_setup(
+        setup,
+        SetupToolpath(setup_id="s_dex", setup_name="s_dex", operations=[tp32]),
+        proj,
+        mach,
+        include_mesh=False,
+        use_volumetric_ipw=False,
+    )
+    tilted = [f for f in sim.frames if abs(f.a) > 1.0]
+    assert tilted
+    assert abs(tilted[0].ay - 0.5) < 1e-3 and abs(tilted[0].az - 0.86603) < 1e-3
+    # Last frame after TILTED_PLANE_OFF must have rotary angles reset back to 0.0
+    assert abs(sim.frames[-1].a) < 1e-3 and abs(sim.frames[-1].c) < 1e-3
+
+
+def test_afr_template_outside_contour_zbottom_only_and_multiface_3plus2() -> None:
+    """AFR template adaptation preserves outside-contour full size, adapts z_bottom-only ops, and maps distinct 3+2 faces/holes."""
+    from opencam.models.templates import (
+        ProcessTemplateSpec,
+        TemplateOperationSpec,
+        apply_template_to_setup,
+    )
+
+    tools = default_mill_tool_library()
+    mach_3x = get_machine_profile("haas_vf2_mill")
+    setup_neg = SetupSpec(
+        id="s_neg",
+        name="NegZ Plate",
+        wcs=WorkpieceCoordinateSystem(code="G54", origin_z=-15.0, part_z_length=15.0),
+        stock=StockSpec(kind=StockKind.BOX, width=120.0, depth=90.0, height=15.0),
+        operations=[],
+    )
+    proj_3x = ProjectSpec(name="p3x", machine_key="haas_vf2_mill", postprocessor="haas", tools=tools, setups=[setup_neg])
+    analysis_plate = PartAnalysis(
+        part_name="plate_120x90",
+        total_length=15.0,
+        min_z=-15.0,
+        max_z=0.0,
+        max_outer_diameter=120.0,
+        recommended_stock_diameter=125.0,
+        recommended_stock_length=30.0,
+        volume_mm3=162000.0,
+        estimated_mass_kg_steel=1.27,
+    )
+    tpl_out = ProcessTemplateSpec(
+        id="tpl_outside_and_zb",
+        name="Outside + ZBottomOnly",
+        category="milling",
+        tools=tools,
+        operations=[
+            TemplateOperationSpec(
+                name="Outside Profile",
+                kind=OperationKind.MILL_2D_CONTOUR,
+                tool_id="M02_ENDMILL_12",
+                params={"contour": [[-40, -30], [40, -30], [40, 30], [-40, 30]], "side": "outside", "z_bottom": 10.0},
+            ),
+        ],
+    )
+    af: list[str] = []
+    ops_out, _, _, _ = apply_template_to_setup(
+        proj_3x,
+        setup_neg,
+        tpl_out,
+        mach_3x,
+        analysis=analysis_plate,
+        part_bbox=((-60.0, -45.0, -15.0), (60.0, 45.0, 0.0)),
+        adapt_geometry=True,
+        adapted_fields_out=af,
+    )
+    c_pts = ops_out[0].params["contour"]
+    assert abs((max(p[0] for p in c_pts) - min(p[0] for p in c_pts)) - 120.0) < 0.2
+    assert abs((max(p[1] for p in c_pts) - min(p[1] for p in c_pts)) - 90.0) < 0.2
+    assert -14.5 < ops_out[0].params["z_bottom"] < -1.0
+    assert "z_bottom" in af
+
+    # Multi-face 3+2 template: 2 contours + 1 drill map to distinct planes & tilted hole
+    mach_5x = get_machine_profile("dmu50_5axis")
+    setup_5x = SetupSpec(
+        id="s5",
+        name="5x",
+        wcs=WorkpieceCoordinateSystem(code="G54", origin_z=0.0, part_z_length=40.0),
+        stock=StockSpec(kind=StockKind.BOX, width=90.0, depth=90.0, height=40.0),
+        operations=[],
+    )
+    proj_5x = ProjectSpec(name="p5x", machine_key="dmu50_5axis", postprocessor="sinumerik", tools=tools, setups=[setup_5x])
+    a_mf = PartAnalysis(
+        part_name="mf",
+        total_length=40.0,
+        min_z=0.0,
+        max_z=40.0,
+        max_outer_diameter=90.0,
+        recommended_stock_diameter=95.0,
+        recommended_stock_length=50.0,
+        volume_mm3=200000.0,
+        estimated_mass_kg_steel=1.5,
+        tilted_planes=[
+            DetectedTiltedPlane(origin=(15.0, 0.0, 30.0), normal=(0.5, 0.0, 0.866025), tilt_angle_deg=30.0, c_angle_deg=0.0, width=25.0, length=25.0, area=625.0, contour_2d=[(-10, -10), (10, -10), (10, 10), (-10, 10)]),
+            DetectedTiltedPlane(origin=(-15.0, 0.0, 30.0), normal=(-0.5, 0.0, 0.866025), tilt_angle_deg=30.0, c_angle_deg=180.0, width=25.0, length=25.0, area=625.0, contour_2d=[(-10, -10), (10, -10), (10, 10), (-10, 10)]),
+        ],
+        tilted_holes=[
+            DetectedTiltedHole(x=0.0, y=18.0, z=28.0, axis=(0.0, 0.707107, 0.707107), diameter=8.0, depth=14.0, tilt_angle_deg=45.0, c_angle_deg=90.0),
+        ],
+    )
+    tpl_32 = ProcessTemplateSpec(
+        id="tpl_32_mf",
+        name="3+2 MF",
+        category="5axis",
+        tools=tools,
+        operations=[
+            TemplateOperationSpec(name="F1", kind=OperationKind.MILL_3PLUS2_INDEXED, tool_id="M02_ENDMILL_12", params={"feature_type": "contour", "plane_origin": [0, 0, 10], "plane_normal": [0, 0.5, 0.866]}),
+            TemplateOperationSpec(name="F2", kind=OperationKind.MILL_3PLUS2_INDEXED, tool_id="M02_ENDMILL_12", params={"feature_type": "contour", "plane_origin": [0, 0, 10], "plane_normal": [0, -0.5, 0.866]}),
+            TemplateOperationSpec(name="H1", kind=OperationKind.MILL_3PLUS2_INDEXED, tool_id="M04_DRILL_8", params={"feature_type": "drill", "plane_origin": [0, 0, 10], "plane_normal": [0.5, 0, 0.866], "hole_depth": 10.0}),
+        ],
+    )
+    ops_32, _, _, _ = apply_template_to_setup(proj_5x, setup_5x, tpl_32, mach_5x, analysis=a_mf, adapt_geometry=True)
+    assert ops_32[0].params["plane_origin"] == [15.0, 0.0, 30.0]
+    assert ops_32[1].params["plane_origin"] == [-15.0, 0.0, 30.0]
+    assert ops_32[2].params["plane_origin"] == [0.0, 18.0, 28.0]
+    assert ops_32[2].params["hole_depth"] == 14.0
+
+
+def test_nesting_r_format_arc_and_modal_x_only_slot_stay_inside_sheet() -> None:
+    """Non-centered R-format arcs and modal X-only slots center accurately without drifting outside sheet."""
+    from opencam.cam.nesting import _compute_toolpath_xy_center, build_nested_setup_toolpath
+
+    mach = get_machine_profile("haas_vf2_mill")
+    post = get_postprocessor("haas")
+    setup = SetupSpec(
+        id="s_rarc",
+        name="R-Arc",
+        wcs=WorkpieceCoordinateSystem(code="G54", origin_z=0.0, part_z_length=20.0),
+        stock=StockSpec(kind=StockKind.BOX, width=80.0, depth=40.0, height=20.0),
+        operations=[],
+    )
+    op_r = OperationToolpath(
+        operation_id="op_r",
+        operation_name="R-arc",
+        operation_kind="mill_2d_contour",
+        tool_id="M01",
+        tool_number=1,
+        tool_offset=1,
+        live_tool=True,
+        blocks=[
+            ToolpathBlock(motion=MotionType.TOOL_CHANGE, tool_number=1, tool_offset=1, live_tool=True),
+            ToolpathBlock(motion=MotionType.SPINDLE, spindle_speed=4000.0, live_tool=True),
+            ToolpathBlock(motion=MotionType.RAPID, z=30.0, live_tool=True),
+            ToolpathBlock(motion=MotionType.RAPID, x=0.0, y=0.0, live_tool=True),
+            ToolpathBlock(motion=MotionType.LINEAR, z=-5.0, feed=200.0, live_tool=True),
+            ToolpathBlock(motion=MotionType.ARC_CW, x=80.0, y=0.0, r=40.0, feed=500.0, live_tool=True),
+            ToolpathBlock(motion=MotionType.LINEAR, x=0.0, y=0.0, feed=500.0, live_tool=True),
+            ToolpathBlock(motion=MotionType.RAPID, z=30.0, live_tool=True),
+        ],
+    )
+    stp_r = SetupToolpath(setup_id="s_rarc", setup_name="R-Arc", operations=[op_r])
+    assert _compute_toolpath_xy_center(stp_r, 80.0, 40.0) == (40.0, 20.0)
+
+    cfg = NestingConfig(
+        part_count=2,
+        sheet_width_mm=220.0,
+        sheet_depth_mm=150.0,
+        margin_x_mm=10.0,
+        margin_y_mm=10.0,
+        clearance_mm=10.0,
+        layout_mode="grid",
+        allowed_rotations_deg=[180],
+        output_mode="single_wcs",
+        part_width_mm=80.0,
+        part_depth_mm=40.0,
+    )
+    res = nest_setup_toolpath(setup, stp_r, mach, post, "haas", cfg)
+    bp = backplot_gcode(res.gcode, dialect="haas", machine=mach, include_mesh=False)
+    assert res.verification.valid and bp.valid
+    assert bp.cutting_bounds.y_min >= cfg.margin_y_mm - 0.05
+    assert bp.cutting_bounds.y_max <= cfg.sheet_depth_mm - cfg.margin_y_mm + 0.05
+
+    # Modal X-only second operation keeps Y=0 at placement bottom edge (margin_y=10.0), not center!
+    op_x_only = OperationToolpath(
+        operation_id="op_x",
+        operation_name="X-only slot",
+        operation_kind="mill_2d_contour",
+        tool_id="M01",
+        tool_number=1,
+        tool_offset=1,
+        live_tool=True,
+        blocks=[
+            ToolpathBlock(motion=MotionType.RAPID, z=30.0, live_tool=True),
+            ToolpathBlock(motion=MotionType.RAPID, x=10.0, live_tool=True),
+            ToolpathBlock(motion=MotionType.LINEAR, z=-5.0, feed=200.0, live_tool=True),
+            ToolpathBlock(motion=MotionType.LINEAR, x=70.0, feed=500.0, live_tool=True),
+            ToolpathBlock(motion=MotionType.RAPID, z=30.0, live_tool=True),
+        ],
+    )
+    from opencam.cam.nesting import compute_nesting_placements
+
+    cfg0 = cfg.model_copy(update={"part_count": 1, "allowed_rotations_deg": [0]})
+    pl0 = compute_nesting_placements(80.0, 40.0, cfg0)
+    nested_stp, _, _ = build_nested_setup_toolpath(
+        SetupToolpath(setup_id="s_rarc", setup_name="R-Arc", operations=[op_r, op_x_only]),
+        pl0,
+        cfg0,
+    )
+    op2_ys = [b.y for b in nested_stp.operations[1].blocks if b.y is not None]
+    assert op2_ys and all(abs(y - 10.0) < 1e-3 for y in op2_ys)
+
+
+@pytest.mark.parametrize(
+    ("machine_key", "dialect"),
+    [
+        ("haas_umc750_5axis", "haas"),
+        ("dmu50_5axis", "sinumerik"),
+        ("heidenhain_tnc640_5axis", "heidenhain"),
+        ("okuma_mu5000v_5axis", "okuma"),
+    ],
+)
+def test_auto_3plus2_steep_65deg_multiface_and_holes_step_zero_collisions(
+    tmp_path: Path, machine_key: str, dialect: str
+) -> None:
+    """Real STEP prism with 30/45/65 deg tilted faces & 30/65 deg blind holes achieves 0 collisions across controllers."""
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox, BRepPrimAPI_MakeCylinder
+    from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt
+    from OCP.STEPControl import STEPControl_AsIs, STEPControl_Writer
+
+    shape = BRepPrimAPI_MakeBox(gp_Pnt(-45, -45, 0), 90.0, 90.0, 45.0).Shape()
+    for orig, norm in (
+        ((0.0, 28.0, 32.0), (0.0, math.sin(math.radians(30)), math.cos(math.radians(30)))),
+        ((-28.0, 0.0, 32.0), (-math.sin(math.radians(45)), 0.0, math.cos(math.radians(45)))),
+        ((30.0, 0.0, 26.0), (math.sin(math.radians(65)), 0.0, math.cos(math.radians(65)))),
+    ):
+        cyl = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(*orig), gp_Dir(*norm)), 120.0, 90.0).Shape()
+        shape = BRepAlgoAPI_Cut(shape, cyl).Shape()
+    for orig, axis_in, depth in (
+        ((0.0, 28.0, 32.0), (0.0, -math.sin(math.radians(30)), -math.cos(math.radians(30))), 14.0),
+        ((30.0, 0.0, 26.0), (-math.sin(math.radians(65)), 0.0, -math.cos(math.radians(65))), 12.0),
+    ):
+        hcyl = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(*orig), gp_Dir(*axis_in)), 4.0, depth).Shape()
+        shape = BRepAlgoAPI_Cut(shape, hcyl).Shape()
+
+    step_path = tmp_path / f"steep_65deg_{dialect}.step"
+    writer = STEPControl_Writer()
+    writer.Transfer(shape, STEPControl_AsIs)
+    writer.Write(str(step_path))
+
+    loaded = load_part(step_path)
+    analysis = analyze_part(loaded)
+    assert len(analysis.tilted_planes) == 3
+    assert len(analysis.tilted_holes) == 2
+
+    mach = get_machine_profile(machine_key)
+    proj = build_auto_project(analysis, part_file=str(step_path), machine_key=machine_key, postprocessor=dialect)
+    setup = proj.setups[0]
+    tps = calculate_project(proj, mesh=loaded.mesh)
+    stp = tps[setup.id]
+    gcode = get_postprocessor(dialect).post_process(stp, mach, wcs_code=setup.wcs.code)
+
+    ver = verify_gcode(gcode, dialect=dialect, machine=mach)
+    assert ver.valid, ver.issues
+    bp = backplot_gcode(gcode, dialect=dialect, machine=mach, include_mesh=False)
+    assert bp.valid, bp.issues
+
+    part_mesh = (
+        loaded.mesh.vertices.astype(float).ravel().tolist(),
+        loaded.mesh.faces.astype(int).ravel().tolist(),
+    )
+    sim = simulate_setup(setup, stp, proj, mach, include_mesh=False, part_mesh=part_mesh)
+    assert sim.collision_free, f"[{machine_key}/{dialect}] collisions: {[c.model_dump() for c in sim.collisions]}"

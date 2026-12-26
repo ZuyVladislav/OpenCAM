@@ -853,19 +853,57 @@ def trunnion_world_transform(
     pivot_z: float = -40.0,
     kinematics: str = "AC_TABLE",
 ) -> tuple[float, float, float]:
-    """Map a 3D point from workpiece coordinates into machine world coordinates for AC_TABLE / BC_TABLE trunnion.
+    """Map a 3D point from workpiece coordinates into machine world coordinates for 5-axis rotary tables.
 
-    Inverse of `forward_tool_axis`: satisfies R_{W->M} * forward_tool_axis(A, B, C) == (0, 0, 1).
+    - `AC_TABLE`: table rotates by C around Z, then tilts by A around X -> R_{W->M} * forward_tool_axis == (0,0,1).
+    - `BC_TABLE`: table rotates by C around Z, then tilts by B around Y -> R_{W->M} * forward_tool_axis == (0,0,1).
+    - `BC_HEAD_TABLE`: table stays horizontal (only C rotates around Z); B tilts the spindle head.
     """
     rel = (pt_work[0], pt_work[1], pt_work[2] - pivot_z)
     after_c = _rot_z_vec(rel, -c_deg)
     if kinematics == "AC_TABLE":
         tilted = _rot_x_vec(after_c, -a_deg)
-    elif kinematics in {"BC_TABLE", "BC_HEAD_TABLE"}:
+    elif kinematics == "BC_TABLE":
         tilted = _rot_y_vec(after_c, -b_deg)
     else:
         tilted = after_c
     return (tilted[0], tilted[1], tilted[2] + pivot_z)
+
+
+def _trunnion_yoke_boxes(assembly: MachineKinematicAssembly) -> list[BoxFixture]:
+    """Return cradle-frame AABB boxes for the twin tilting cradle yokes (empty for BC_HEAD_TABLE)."""
+    if assembly.five_axis_kinematics not in {"AC_TABLE", "BC_TABLE"}:
+        return []
+    platter_r = max(20.0, float(assembly.trunnion_diameter) * 0.5)
+    pivot_z = float(assembly.trunnion_pivot_z)
+    yw = float(assembly.trunnion_yoke_width_mm)
+    yd = float(assembly.trunnion_yoke_depth_mm)
+    yh = float(assembly.trunnion_yoke_height_mm)
+    yz_c = pivot_z + float(assembly.trunnion_yoke_z_offset_mm)
+    span = platter_r + 14.0
+
+    yoke_boxes: list[BoxFixture] = []
+    if assembly.five_axis_kinematics == "BC_TABLE":
+        for side, lbl in ((-1.0, "trunnion_yoke_ny"), (1.0, "trunnion_yoke_py")):
+            cy = side * span
+            yoke_boxes.append(
+                BoxFixture(
+                    name=lbl,
+                    bmin=(-yd * 0.5, cy - yw * 0.5, yz_c - yh * 0.5),
+                    bmax=(yd * 0.5, cy + yw * 0.5, yz_c + yh * 0.5),
+                )
+            )
+    else:
+        for side, lbl in ((-1.0, "trunnion_yoke_nx"), (1.0, "trunnion_yoke_px")):
+            cx = side * span
+            yoke_boxes.append(
+                BoxFixture(
+                    name=lbl,
+                    bmin=(cx - yw * 0.5, -yd * 0.5, yz_c - yh * 0.5),
+                    bmax=(cx + yw * 0.5, yd * 0.5, yz_c + yh * 0.5),
+                )
+            )
+    return yoke_boxes
 
 
 def trunnion_cradle_mesh(
@@ -908,39 +946,203 @@ def trunnion_cradle_mesh(
         idxs.extend([b0, b1, t1, b0, t1, t0])
 
     # 2. Twin tilting cradle yokes (oriented along +-X for AC_TABLE, +-Y for BC_TABLE)
-    yw = float(assembly.trunnion_yoke_width_mm)
-    yd = float(assembly.trunnion_yoke_depth_mm)
-    yh = float(assembly.trunnion_yoke_height_mm)
-    yz_c = pivot_z + float(assembly.trunnion_yoke_z_offset_mm)
-    span = platter_r + 14.0
-
-    yoke_boxes: list[BoxFixture] = []
-    if assembly.five_axis_kinematics in {"BC_TABLE", "BC_HEAD_TABLE"}:
-        for side, lbl in ((-1.0, "trunnion_yoke_ny"), (1.0, "trunnion_yoke_py")):
-            cy = side * span
-            yoke_boxes.append(
-                BoxFixture(
-                    name=lbl,
-                    bmin=(-yd * 0.5, cy - yw * 0.5, yz_c - yh * 0.5),
-                    bmax=(yd * 0.5, cy + yw * 0.5, yz_c + yh * 0.5),
-                )
-            )
-    else:
-        for side, lbl in ((-1.0, "trunnion_yoke_nx"), (1.0, "trunnion_yoke_px")):
-            cx = side * span
-            yoke_boxes.append(
-                BoxFixture(
-                    name=lbl,
-                    bmin=(cx - yw * 0.5, -yd * 0.5, yz_c - yh * 0.5),
-                    bmax=(cx + yw * 0.5, yd * 0.5, yz_c + yh * 0.5),
-                )
-            )
-
-    y_verts, y_idxs = boxes_to_mesh(yoke_boxes)
-    v_offset = len(verts) // 3
-    verts.extend(y_verts)
-    idxs.extend(i + v_offset for i in y_idxs)
+    yoke_boxes = _trunnion_yoke_boxes(assembly)
+    if yoke_boxes:
+        y_verts, y_idxs = boxes_to_mesh(yoke_boxes)
+        v_offset = len(verts) // 3
+        verts.extend(y_verts)
+        idxs.extend(i + v_offset for i in y_idxs)
     return verts, idxs
+
+
+def _capsule_hits_trunnion_analytic(
+    p0: tuple[float, float, float],
+    p1: tuple[float, float, float],
+    radius: float,
+    assembly: MachineKinematicAssembly,
+    yoke_boxes: list[BoxFixture],
+) -> tuple[bool, float, tuple[float, float, float]]:
+    """Pure-Python analytical capsule vs (platter cylinder + cradle yoke AABBs) fallback when Rust BVH is absent."""
+    platter_r = max(20.0, float(assembly.trunnion_diameter) * 0.5)
+    thick = max(6.0, float(assembly.trunnion_platter_thickness_mm))
+    z_top = float(assembly.trunnion_pivot_z)
+    z_bot = z_top - thick
+
+    seg_len = math.sqrt((p1[0] - p0[0]) ** 2 + (p1[1] - p0[1]) ** 2 + (p1[2] - p0[2]) ** 2)
+    n_samples = max(4, min(20, int(math.ceil(seg_len / 8.0)) + 1))
+
+    best_pen = 0.0
+    best_pt = p0
+    for k in range(n_samples + 1):
+        t = k / n_samples
+        qx = p0[0] + t * (p1[0] - p0[0])
+        qy = p0[1] + t * (p1[1] - p0[1])
+        qz = p0[2] + t * (p1[2] - p0[2])
+
+        # Distance to platter cylinder [r <= platter_r, z in [z_bot, z_top]]
+        dr = max(0.0, math.hypot(qx, qy) - platter_r)
+        dz = max(0.0, max(z_bot - qz, qz - z_top))
+        dist_cyl = math.hypot(dr, dz)
+        if dist_cyl < radius:
+            pen = radius - dist_cyl
+            if pen > best_pen:
+                best_pen = pen
+                best_pt = (qx, qy, qz)
+
+        # Distance to each yoke AABB
+        for bx in yoke_boxes:
+            cx = max(bx.bmin[0], min(qx, bx.bmax[0]))
+            cy = max(bx.bmin[1], min(qy, bx.bmax[1]))
+            cz = max(bx.bmin[2], min(qz, bx.bmax[2]))
+            dist_box = math.sqrt((qx - cx) ** 2 + (qy - cy) ** 2 + (qz - cz) ** 2)
+            if dist_box < radius:
+                pen = radius - dist_box
+                if pen > best_pen:
+                    best_pen = pen
+                    best_pt = (cx, cy, cz)
+
+    return (best_pen > 0.0, round(best_pen, 4), best_pt)
+
+
+def _cradle_pose_from_workpiece(
+    tip_w: tuple[float, float, float],
+    a_deg: float,
+    b_deg: float,
+    c_deg: float,
+    pivot_z: float,
+    kinematics: str,
+) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+    """Map workpiece tool tip and machine spindle axis into the cradle-local frame."""
+    rel_c = _rot_z_vec((tip_w[0], tip_w[1], tip_w[2] - pivot_z), -c_deg)
+    tip_t = (rel_c[0], rel_c[1], rel_c[2] + pivot_z)
+    if kinematics == "AC_TABLE":
+        ar = math.radians(a_deg)
+        u_t = (0.0, -math.sin(ar), math.cos(ar))
+    else:
+        # Both BC_TABLE (table tilts -B) and BC_HEAD_TABLE (head tilts +B) yield the same relative angle
+        br = math.radians(b_deg)
+        u_t = (math.sin(br), 0.0, math.cos(br))
+    return tip_t, u_t
+
+
+def _build_spindle_cradle_capsules(
+    tip_t: tuple[float, float, float],
+    u_t: tuple[float, float, float],
+    *,
+    cutter_r: float,
+    flute_len: float,
+    holder_len: float,
+    holder_r: float,
+    head_r: float,
+    head_h: float,
+    housing_r: float,
+    safety_margin_mm: float = 0.0,
+) -> list[tuple[tuple[float, float, float], tuple[float, float, float], float, str]]:
+    """Build (p0, p1, radius, part_label) capsules for cutter, holder, spindle nose, and housing in cradle frame."""
+    m = max(0.0, float(safety_margin_mm))
+    caps: list[tuple[tuple[float, float, float], tuple[float, float, float], float, str]] = []
+
+    # 1. Cutter / flute capsule (catches direct plunge of endmill/drill into platter or cradle yokes)
+    c_rad = max(0.5, float(cutter_r)) + m
+    c_end = max(c_rad + 0.5, float(flute_len))
+    c0 = (tip_t[0] + u_t[0] * min(c_rad, 2.0), tip_t[1] + u_t[1] * min(c_rad, 2.0), tip_t[2] + u_t[2] * min(c_rad, 2.0))
+    c1 = (tip_t[0] + u_t[0] * c_end, tip_t[1] + u_t[1] * c_end, tip_t[2] + u_t[2] * c_end)
+    caps.append((c0, c1, c_rad, "cutting tool"))
+
+    # 2. Tool holder capsule
+    h_rad_eff = float(holder_r) + m
+    h_start = float(flute_len) + 1.5 + h_rad_eff
+    h_end = max(h_start + 1.0, float(flute_len) + float(holder_len) - float(holder_r))
+    h0 = (tip_t[0] + u_t[0] * h_start, tip_t[1] + u_t[1] * h_start, tip_t[2] + u_t[2] * h_start)
+    h1 = (tip_t[0] + u_t[0] * h_end, tip_t[1] + u_t[1] * h_end, tip_t[2] + u_t[2] * h_end)
+    caps.append((h0, h1, h_rad_eff, "tool holder"))
+
+    # 3. Spindle nose capsule
+    head_face = float(flute_len) + float(holder_len) + 4.0
+    head_r_eff = float(head_r) + m
+    hd0 = (
+        tip_t[0] + u_t[0] * (head_face + head_r_eff),
+        tip_t[1] + u_t[1] * (head_face + head_r_eff),
+        tip_t[2] + u_t[2] * (head_face + head_r_eff),
+    )
+    hd1 = (hd0[0] + u_t[0] * float(head_h), hd0[1] + u_t[1] * float(head_h), hd0[2] + u_t[2] * float(head_h))
+    caps.append((hd0, hd1, head_r_eff, "spindle head"))
+
+    # 4. Upper spindle head housing capsule
+    housing_r_eff = float(housing_r) + m
+    hs_off = head_face + float(head_h) * 0.45 + housing_r_eff
+    hs0 = (tip_t[0] + u_t[0] * hs_off, tip_t[1] + u_t[1] * hs_off, tip_t[2] + u_t[2] * hs_off)
+    hs1 = (hs0[0] + u_t[0] * float(head_h), hs0[1] + u_t[1] * float(head_h), hs0[2] + u_t[2] * float(head_h))
+    caps.append((hs0, hs1, housing_r_eff, "spindle housing"))
+    return caps
+
+
+def evaluate_trunnion_clearances_batch(
+    poses: list[tuple[tuple[float, float, float], float, float, float]],
+    assembly: MachineKinematicAssembly,
+    trunnion_bvh: Any = None,
+    *,
+    cutter_radius_mm: float = 4.0,
+    flute_length_mm: Optional[float] = None,
+    holder_length_mm: Optional[float] = None,
+    holder_radius_mm: Optional[float] = None,
+    safety_margin_mm: float = 0.0,
+) -> list[tuple[bool, float, str]]:
+    """Batch-evaluate dynamic 5-axis trunnion platter/yoke clearance for (tip_w, a_deg, b_deg, c_deg) poses.
+
+    Shared by both `optimize_5axis_tool_axes` and `check_trunnion_dynamic_collisions` so optimizer
+    solutions are guaranteed to pass downstream simulation trunnion verification.
+    """
+    n_poses = len(poses)
+    if n_poses == 0 or not assembly.has_trunnion:
+        return [(False, 0.0, "") for _ in range(n_poses)]
+    kin = assembly.five_axis_kinematics
+    if kin not in {"AC_TABLE", "BC_TABLE", "BC_HEAD_TABLE"}:
+        return [(False, 0.0, "") for _ in range(n_poses)]
+
+    pivot_z = float(assembly.trunnion_pivot_z)
+    flute = float(assembly.flute_length_mm if flute_length_mm is None else flute_length_mm)
+    h_len = float(assembly.holder_length_mm if holder_length_mm is None else holder_length_mm)
+    h_rad = float(assembly.holder_radius_mm if holder_radius_mm is None else holder_radius_mm)
+    head_r = float(assembly.spindle_head_radius_mm)
+    head_h = float(assembly.spindle_head_height_mm)
+    housing_r = float(assembly.spindle_housing_radius_mm)
+
+    caps: list[tuple[tuple[float, float, float], tuple[float, float, float], float]] = []
+    meta: list[int] = []
+    for idx, (tip_w, a_deg, b_deg, c_deg) in enumerate(poses):
+        tip_t, u_t = _cradle_pose_from_workpiece(tip_w, a_deg, b_deg, c_deg, pivot_z, kin)
+        for p0, p1, rad, _lbl in _build_spindle_cradle_capsules(
+            tip_t,
+            u_t,
+            cutter_r=cutter_radius_mm,
+            flute_len=flute,
+            holder_len=h_len,
+            holder_r=h_rad,
+            head_r=head_r,
+            head_h=head_h,
+            housing_r=housing_r,
+            safety_margin_mm=safety_margin_mm,
+        ):
+            caps.append((p0, p1, rad))
+            meta.append(idx)
+
+    if trunnion_bvh is not None:
+        res_list = _bvh_check_capsules_batch(trunnion_bvh, caps)
+    else:
+        yoke_boxes = _trunnion_yoke_boxes(assembly)
+        res_list = [_capsule_hits_trunnion_analytic(p0, p1, r, assembly, yoke_boxes) for p0, p1, r in caps]
+
+    max_pens = [0.0] * n_poses
+    hit_codes = [""] * n_poses
+    for pose_idx, (hit, pen, _) in zip(meta, res_list):
+        if hit and pen > 0.5:
+            if pen > max_pens[pose_idx]:
+                max_pens[pose_idx] = pen
+            if not hit_codes[pose_idx]:
+                hit_codes[pose_idx] = "TRUNNION_HEAD_COLLISION"
+
+    return [(bool(hit_codes[i]), round(max_pens[i], 4), hit_codes[i]) for i in range(n_poses)]
 
 
 def check_trunnion_dynamic_collisions(
@@ -951,11 +1153,13 @@ def check_trunnion_dynamic_collisions(
 ) -> list[dict[str, Any]]:
     """Dynamic 5-axis trunnion collision & machine-world envelope verification for AC_TABLE / BC_TABLE mills.
 
-    For each frame (A, B, C):
-    1. Transforms vertical spindle holder, spindle nose, and spindle housing into the dynamically tilted
-       cradle frame and tests exact 3D intersections against the rotary platter & cradle yokes via Rust BVH.
-    2. Transforms the tilted platter, cradle yokes, and fixture boxes into machine world coordinates to
-       detect bed/column crashes and world-space linear travel excursions at steep rotary angles.
+    For each frame (A, B, C) and interpolated mid-segment poses on long/high-slew moves:
+    1. Transforms vertical spindle cutter, holder, spindle nose, and spindle housing into the dynamically
+       tilted cradle frame and tests exact 3D intersections against the rotary platter & cradle yokes
+       (via Rust BVH, or analytical cylinder+AABB fallback when Rust BVH is unavailable).
+    2. For tilting tables (`AC_TABLE` / `BC_TABLE`), transforms the tilted platter, cradle yokes, and
+       fixture boxes into machine world coordinates to detect bed/column crashes and world-space linear
+       travel excursions at steep rotary angles.
     """
     if (
         not frames
@@ -965,6 +1169,7 @@ def check_trunnion_dynamic_collisions(
         return []
 
     kin = assembly.five_axis_kinematics
+    is_tilting_table = kin in {"AC_TABLE", "BC_TABLE"}
     pivot_z = float(assembly.trunnion_pivot_z)
     platter_r = max(20.0, float(assembly.trunnion_diameter) * 0.5)
     platter_thick = max(6.0, float(assembly.trunnion_platter_thickness_mm))
@@ -975,6 +1180,7 @@ def check_trunnion_dynamic_collisions(
     head_h = float(assembly.spindle_head_height_mm)
     housing_r = float(assembly.spindle_housing_radius_mm)
     limits = machine.axis_limits
+    yoke_boxes = _trunnion_yoke_boxes(assembly)
 
     trunnion_bvh = None
     if HAS_RUST_BVH:
@@ -1003,13 +1209,22 @@ def check_trunnion_dynamic_collisions(
             ]
         )
 
-    # 8 rim sample points on platter bottom/top in cradle coords (independent of C)
-    platter_rim_pts: list[tuple[float, float, float]] = []
+    # 8 rim sample points on platter bottom/top + 8 corners per tilting yoke in cradle coords (independent of C)
+    cradle_env_pts: list[tuple[float, float, float]] = []
     for k in range(8):
         ang = k * (math.pi / 4.0)
         rx, ry = platter_r * math.cos(ang), platter_r * math.sin(ang)
-        platter_rim_pts.append((rx, ry, pivot_z))
-        platter_rim_pts.append((rx, ry, pivot_z - platter_thick))
+        cradle_env_pts.append((rx, ry, pivot_z))
+        cradle_env_pts.append((rx, ry, pivot_z - platter_thick))
+    for ybx in yoke_boxes:
+        x0, y0, z0 = ybx.bmin
+        x1, y1, z1 = ybx.bmax
+        cradle_env_pts.extend(
+            [
+                (x0, y0, z0), (x1, y0, z0), (x1, y1, z0), (x0, y1, z0),
+                (x0, y0, z1), (x1, y0, z1), (x1, y1, z1), (x0, y1, z1),
+            ]
+        )
 
     bed_z_limit = float(limits.z_min) - 2.0
     col_x_lim = max(abs(float(limits.x_min)), abs(float(limits.x_max))) + 35.0
@@ -1021,6 +1236,7 @@ def check_trunnion_dynamic_collisions(
         b_val = float(getattr(f, "b", 0.0) or 0.0)
         c_val = float(getattr(f, "c", 0.0) or 0.0)
         tip_w = (float(f.x), float(f.y), float(f.z))
+        cutter_r = max(0.5, float(getattr(f, "tool_radius", 4.0) or 4.0))
 
         h_spec = tool_holders.get(f.op_id) if tool_holders else None
         flute = float(h_spec.get("flute_length_mm", default_flute)) if h_spec else default_flute
@@ -1033,141 +1249,159 @@ def check_trunnion_dynamic_collisions(
         else:
             h_rad = default_h_rad
 
-        # 1. Machine-world spindle tip & rotated trunnion bed/column clearance checks
-        tip_m = trunnion_world_transform(tip_w, a_val, b_val, c_val, pivot_z, kin)
-        if (f.op_id, "MACHINE_TRAVEL_EXCEEDED") not in seen_op_codes:
-            exceeded_axes: list[str] = []
-            if tip_m[0] < float(limits.x_min) - 1.0 or tip_m[0] > float(limits.x_max) + 1.0:
-                exceeded_axes.append(f"X={tip_m[0]:.1f} [{limits.x_min:.0f},{limits.x_max:.0f}]")
-            if tip_m[1] < float(limits.y_min) - 1.0 or tip_m[1] > float(limits.y_max) + 1.0:
-                exceeded_axes.append(f"Y={tip_m[1]:.1f} [{limits.y_min:.0f},{limits.y_max:.0f}]")
-            if tip_m[2] < float(limits.z_min) - 1.0 or tip_m[2] > float(limits.z_max) + 1.0:
-                exceeded_axes.append(f"Z={tip_m[2]:.1f} [{limits.z_min:.0f},{limits.z_max:.0f}]")
-            if exceeded_axes:
-                seen_op_codes.add((f.op_id, "MACHINE_TRAVEL_EXCEEDED"))
-                collisions.append(
-                    {
-                        "severity": "error",
-                        "code": "MACHINE_TRAVEL_EXCEEDED",
-                        "operation_id": f.op_id,
-                        "block_index": idx,
-                        "frame_index": idx,
-                        "frame_end_index": idx,
-                        "x": round(tip_w[0], 2),
-                        "y": round(tip_w[1], 2),
-                        "z": round(tip_w[2], 2),
-                        "message": (
-                            f"Dynamic 5-axis trunnion pose (A={a_val:.1f}, B={b_val:.1f}, C={c_val:.1f} deg) "
-                            f"pushes spindle outside machine travel: {', '.join(exceeded_axes)}"
-                        ),
-                    }
+        # Build list of (tip_w, a, b, c) poses including interpolated mid-segment poses on long/high-slew moves
+        poses_to_check: list[tuple[tuple[float, float, float], float, float, float]] = [(tip_w, a_val, b_val, c_val)]
+        if idx > 0:
+            prev_f = frames[idx - 1]
+            if prev_f.op_id == f.op_id:
+                p_tip = (float(prev_f.x), float(prev_f.y), float(prev_f.z))
+                pa = float(getattr(prev_f, "a", 0.0) or 0.0)
+                pb = float(getattr(prev_f, "b", 0.0) or 0.0)
+                pc = float(getattr(prev_f, "c", 0.0) or 0.0)
+                seg_dist = math.sqrt(
+                    (tip_w[0] - p_tip[0]) ** 2 + (tip_w[1] - p_tip[1]) ** 2 + (tip_w[2] - p_tip[2]) ** 2
                 )
+                rot_delta = max(abs(a_val - pa), abs(b_val - pb), abs(c_val - pc))
+                if seg_dist > 12.0 or rot_delta > 15.0:
+                    n_sub = min(16, max(2, int(math.ceil(max(seg_dist / 12.0, rot_delta / 15.0)))))
+                    for sub_k in range(1, n_sub):
+                        t_sub = sub_k / n_sub
+                        s_tip = (
+                            p_tip[0] + t_sub * (tip_w[0] - p_tip[0]),
+                            p_tip[1] + t_sub * (tip_w[1] - p_tip[1]),
+                            p_tip[2] + t_sub * (tip_w[2] - p_tip[2]),
+                        )
+                        poses_to_check.append(
+                            (
+                                s_tip,
+                                pa + t_sub * (a_val - pa),
+                                pb + t_sub * (b_val - pb),
+                                pc + t_sub * (c_val - pc),
+                            )
+                        )
 
-        if (f.op_id, "TRUNNION_HEAD_COLLISION") not in seen_op_codes and (abs(a_val) > 1e-2 or abs(b_val) > 1e-2):
-            # Check tilted platter rim + fixture corners against machine bed Z and rear column envelope
-            min_world_z = float("inf")
-            max_abs_x = 0.0
-            max_abs_y = 0.0
-            for px, py, pz in platter_rim_pts:
-                rel = (px, py, pz - pivot_z)
-                wt = _rot_x_vec(rel, -a_val) if kin == "AC_TABLE" else _rot_y_vec(rel, -b_val)
-                wx, wy, wz = wt[0], wt[1], wt[2] + pivot_z
-                if wz < min_world_z:
-                    min_world_z = wz
-                if abs(wx) > max_abs_x:
-                    max_abs_x = abs(wx)
-                if abs(wy) > max_abs_y:
-                    max_abs_y = abs(wy)
-            for fc in fix_corners:
-                wx, wy, wz = trunnion_world_transform(fc, a_val, b_val, c_val, pivot_z, kin)
-                if wz < min_world_z:
-                    min_world_z = wz
-                if abs(wx) > max_abs_x:
-                    max_abs_x = abs(wx)
-                if abs(wy) > max_abs_y:
-                    max_abs_y = abs(wy)
+        for cur_tip, ca, cb, cc in poses_to_check:
+            # 1. Machine-world spindle tip & rotated trunnion bed/column clearance checks
+            tip_m = trunnion_world_transform(cur_tip, ca, cb, cc, pivot_z, kin)
+            if (f.op_id, "MACHINE_TRAVEL_EXCEEDED") not in seen_op_codes:
+                exceeded_axes: list[str] = []
+                if tip_m[0] < float(limits.x_min) - 1.0 or tip_m[0] > float(limits.x_max) + 1.0:
+                    exceeded_axes.append(f"X={tip_m[0]:.1f} [{limits.x_min:.0f},{limits.x_max:.0f}]")
+                if tip_m[1] < float(limits.y_min) - 1.0 or tip_m[1] > float(limits.y_max) + 1.0:
+                    exceeded_axes.append(f"Y={tip_m[1]:.1f} [{limits.y_min:.0f},{limits.y_max:.0f}]")
+                if tip_m[2] < float(limits.z_min) - 1.0 or tip_m[2] > float(limits.z_max) + 1.0:
+                    exceeded_axes.append(f"Z={tip_m[2]:.1f} [{limits.z_min:.0f},{limits.z_max:.0f}]")
+                if exceeded_axes:
+                    seen_op_codes.add((f.op_id, "MACHINE_TRAVEL_EXCEEDED"))
+                    collisions.append(
+                        {
+                            "severity": "error",
+                            "code": "MACHINE_TRAVEL_EXCEEDED",
+                            "operation_id": f.op_id,
+                            "block_index": idx,
+                            "frame_index": idx,
+                            "frame_end_index": idx,
+                            "x": round(cur_tip[0], 2),
+                            "y": round(cur_tip[1], 2),
+                            "z": round(cur_tip[2], 2),
+                            "message": (
+                                f"Dynamic 5-axis trunnion pose (A={ca:.1f}, B={cb:.1f}, C={cc:.1f} deg) "
+                                f"pushes spindle outside machine travel: {', '.join(exceeded_axes)}"
+                            ),
+                        }
+                    )
 
-            if min_world_z < bed_z_limit:
-                seen_op_codes.add((f.op_id, "TRUNNION_HEAD_COLLISION"))
-                collisions.append(
-                    {
-                        "severity": "error",
-                        "code": "TRUNNION_HEAD_COLLISION",
-                        "operation_id": f.op_id,
-                        "block_index": idx,
-                        "frame_index": idx,
-                        "frame_end_index": idx,
-                        "x": round(tip_w[0], 2),
-                        "y": round(tip_w[1], 2),
-                        "z": round(tip_w[2], 2),
-                        "message": (
-                            f"Tilted trunnion/fixture collided with machine bed (world Z={min_world_z:.1f} < "
-                            f"{bed_z_limit:.1f} mm) at A={a_val:.1f}, B={b_val:.1f}, C={c_val:.1f} deg"
-                        ),
-                    }
-                )
-            elif max_abs_y > col_y_lim or max_abs_x > col_x_lim:
-                seen_op_codes.add((f.op_id, "TRUNNION_HEAD_COLLISION"))
-                collisions.append(
-                    {
-                        "severity": "error",
-                        "code": "TRUNNION_HEAD_COLLISION",
-                        "operation_id": f.op_id,
-                        "block_index": idx,
-                        "frame_index": idx,
-                        "frame_end_index": idx,
-                        "x": round(tip_w[0], 2),
-                        "y": round(tip_w[1], 2),
-                        "z": round(tip_w[2], 2),
-                        "message": (
-                            f"Tilted trunnion/fixture collided with machine column/enclosure "
-                            f"(|X|={max_abs_x:.1f}/{col_x_lim:.0f}, |Y|={max_abs_y:.1f}/{col_y_lim:.0f} mm) "
-                            f"at A={a_val:.1f}, B={b_val:.1f}, C={c_val:.1f} deg"
-                        ),
-                    }
-                )
+            if (
+                is_tilting_table
+                and (f.op_id, "TRUNNION_HEAD_COLLISION") not in seen_op_codes
+                and (abs(ca) > 1e-2 or abs(cb) > 1e-2)
+            ):
+                # Check tilted platter rim + yoke corners + fixture corners against machine bed Z & rear column
+                min_world_z = float("inf")
+                max_abs_x = 0.0
+                max_abs_y = 0.0
+                for px, py, pz in cradle_env_pts:
+                    rel = (px, py, pz - pivot_z)
+                    wt = _rot_x_vec(rel, -ca) if kin == "AC_TABLE" else _rot_y_vec(rel, -cb)
+                    wx, wy, wz = wt[0], wt[1], wt[2] + pivot_z
+                    if wz < min_world_z:
+                        min_world_z = wz
+                    if abs(wx) > max_abs_x:
+                        max_abs_x = abs(wx)
+                    if abs(wy) > max_abs_y:
+                        max_abs_y = abs(wy)
+                for fc in fix_corners:
+                    wx, wy, wz = trunnion_world_transform(fc, ca, cb, cc, pivot_z, kin)
+                    if wz < min_world_z:
+                        min_world_z = wz
+                    if abs(wx) > max_abs_x:
+                        max_abs_x = abs(wx)
+                    if abs(wy) > max_abs_y:
+                        max_abs_y = abs(wy)
 
-        # 2. Exact Rust BVH check of tool holder + spindle head + spindle housing against tilted platter & yokes
+                if min_world_z < bed_z_limit:
+                    seen_op_codes.add((f.op_id, "TRUNNION_HEAD_COLLISION"))
+                    collisions.append(
+                        {
+                            "severity": "error",
+                            "code": "TRUNNION_HEAD_COLLISION",
+                            "operation_id": f.op_id,
+                            "block_index": idx,
+                            "frame_index": idx,
+                            "frame_end_index": idx,
+                            "x": round(cur_tip[0], 2),
+                            "y": round(cur_tip[1], 2),
+                            "z": round(cur_tip[2], 2),
+                            "message": (
+                                f"Tilted trunnion/fixture collided with machine bed (world Z={min_world_z:.1f} < "
+                                f"{bed_z_limit:.1f} mm) at A={ca:.1f}, B={cb:.1f}, C={cc:.1f} deg"
+                            ),
+                        }
+                    )
+                elif max_abs_y > col_y_lim or max_abs_x > col_x_lim:
+                    seen_op_codes.add((f.op_id, "TRUNNION_HEAD_COLLISION"))
+                    collisions.append(
+                        {
+                            "severity": "error",
+                            "code": "TRUNNION_HEAD_COLLISION",
+                            "operation_id": f.op_id,
+                            "block_index": idx,
+                            "frame_index": idx,
+                            "frame_end_index": idx,
+                            "x": round(cur_tip[0], 2),
+                            "y": round(cur_tip[1], 2),
+                            "z": round(cur_tip[2], 2),
+                            "message": (
+                                f"Tilted trunnion/fixture collided with machine column/enclosure "
+                                f"(|X|={max_abs_x:.1f}/{col_x_lim:.0f}, |Y|={max_abs_y:.1f}/{col_y_lim:.0f} mm) "
+                                f"at A={ca:.1f}, B={cb:.1f}, C={cc:.1f} deg"
+                            ),
+                        }
+                    )
+
+            # 2. Exact 3D check (Rust BVH or analytical fallback) of cutter + holder + spindle head + housing
+            tip_t, u_t = _cradle_pose_from_workpiece(cur_tip, ca, cb, cc, pivot_z, kin)
+            for p0, p1, rad, part_lbl in _build_spindle_cradle_capsules(
+                tip_t,
+                u_t,
+                cutter_r=cutter_r,
+                flute_len=flute,
+                holder_len=h_len,
+                holder_r=h_rad,
+                head_r=head_r,
+                head_h=head_h,
+                housing_r=housing_r,
+            ):
+                cradle_caps.append((p0, p1, rad))
+                cradle_meta.append((f.op_id, idx, ca, cb, cc, part_lbl))
+
+    if cradle_caps:
         if trunnion_bvh is not None:
-            # Map tip_w into cradle frame via Rz(-C) around (0, 0, pivot_z)
-            rel_c = _rot_z_vec((tip_w[0], tip_w[1], tip_w[2] - pivot_z), -c_val)
-            tip_t = (rel_c[0], rel_c[1], rel_c[2] + pivot_z)
-            # Machine vertical spindle axis (0, 0, 1)_M expressed in cradle frame T: R_tilt^T * (0,0,1)
-            if kin == "AC_TABLE":
-                ar = math.radians(a_val)
-                u_t = (0.0, -math.sin(ar), math.cos(ar))
-            else:
-                br = math.radians(b_val)
-                u_t = (math.sin(br), 0.0, math.cos(br))
-
-            # Holder capsule
-            h_start = flute + 1.5 + h_rad
-            h_end = max(h_start + 1.0, flute + h_len - h_rad)
-            h0 = (tip_t[0] + u_t[0] * h_start, tip_t[1] + u_t[1] * h_start, tip_t[2] + u_t[2] * h_start)
-            h1 = (tip_t[0] + u_t[0] * h_end, tip_t[1] + u_t[1] * h_end, tip_t[2] + u_t[2] * h_end)
-            cradle_caps.append((h0, h1, h_rad))
-            cradle_meta.append((f.op_id, idx, a_val, b_val, c_val, "tool holder"))
-
-            # Spindle nose capsule
-            head_face = flute + h_len + 4.0
-            hd0 = (
-                tip_t[0] + u_t[0] * (head_face + head_r),
-                tip_t[1] + u_t[1] * (head_face + head_r),
-                tip_t[2] + u_t[2] * (head_face + head_r),
-            )
-            hd1 = (hd0[0] + u_t[0] * head_h, hd0[1] + u_t[1] * head_h, hd0[2] + u_t[2] * head_h)
-            cradle_caps.append((hd0, hd1, head_r))
-            cradle_meta.append((f.op_id, idx, a_val, b_val, c_val, "spindle head"))
-
-            # Upper spindle head housing capsule
-            hs_off = head_face + head_h * 0.45 + housing_r
-            hs0 = (tip_t[0] + u_t[0] * hs_off, tip_t[1] + u_t[1] * hs_off, tip_t[2] + u_t[2] * hs_off)
-            hs1 = (hs0[0] + u_t[0] * head_h, hs0[1] + u_t[1] * head_h, hs0[2] + u_t[2] * head_h)
-            cradle_caps.append((hs0, hs1, housing_r))
-            cradle_meta.append((f.op_id, idx, a_val, b_val, c_val, "spindle housing"))
-
-    if trunnion_bvh is not None and cradle_caps:
-        res_list = _bvh_check_capsules_batch(trunnion_bvh, cradle_caps)
+            res_list = _bvh_check_capsules_batch(trunnion_bvh, cradle_caps)
+        else:
+            res_list = [
+                _capsule_hits_trunnion_analytic(p0, p1, r, assembly, yoke_boxes) for p0, p1, r in cradle_caps
+            ]
         for (op_id, f_idx, a_val, b_val, c_val, part_lbl), (hit, pen, cp_t) in zip(cradle_meta, res_list):
             if not hit or pen <= 0.5 or (op_id, "TRUNNION_HEAD_COLLISION") in seen_op_codes:
                 continue

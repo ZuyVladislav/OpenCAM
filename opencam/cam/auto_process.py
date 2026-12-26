@@ -1273,6 +1273,83 @@ def _build_3plus2_face_contour(tp_feat: Any, scale: float = 0.68) -> list[list[f
     return [[-hw, -hl], [hw, -hl], [hw, hl], [-hw, hl]]
 
 
+def _ray_aabb_max_exit_t(
+    origin: tuple[float, float, float],
+    direction: tuple[float, float, float],
+    bmin: tuple[float, float, float],
+    bmax: tuple[float, float, float],
+) -> float:
+    """Return max positive parameter t where ray (origin + t * direction) exits AABB [bmin, bmax], or 0.0 if missed."""
+    t_near = -1e18
+    t_far = 1e18
+    for i in range(3):
+        di = direction[i]
+        oi = origin[i]
+        if abs(di) < 1e-9:
+            if oi < bmin[i] - 1e-6 or oi > bmax[i] + 1e-6:
+                return 0.0
+        else:
+            t1 = (bmin[i] - oi) / di
+            t2 = (bmax[i] - oi) / di
+            if t1 > t2:
+                t1, t2 = t2, t1
+            if t1 > t_near:
+                t_near = t1
+            if t2 < t_far:
+                t_far = t2
+            if t_near > t_far + 1e-6:
+                return 0.0
+    return max(0.0, t_far) if t_far > 0.0 else 0.0
+
+
+def _compute_tilted_stock_clearance(
+    plane_origin: tuple[float, float, float],
+    plane_normal: tuple[float, float, float],
+    local_points_2d: list[tuple[float, float]],
+    stock_bmin: tuple[float, float, float],
+    stock_bmax: tuple[float, float, float],
+    tool_radius_mm: float,
+) -> tuple[float, float]:
+    """Compute guaranteed collision-free (z_safe_local, stock_top_local) along a 3+2 tilted plane normal.
+
+    - `z_safe_local` lies strictly beyond the supporting separating plane of all 8 stock box corners
+      plus tool radius margin, mathematically guaranteeing 0 RAPID_IN_STOCK at any tilt angle (0..85 deg).
+    - `stock_top_local` is the maximum positive stock thickness along +normal above the feature points.
+    """
+    from opencam.postprocessors.base import tilted_plane_basis
+
+    u_vec, v_vec, n_vec = tilted_plane_basis(plane_normal)
+    ox, oy, oz = plane_origin
+
+    # Separating hyperplane over all 8 corners of the box stock
+    max_corner_proj = 0.0
+    for sx in (stock_bmin[0], stock_bmax[0]):
+        for sy in (stock_bmin[1], stock_bmax[1]):
+            for sz in (stock_bmin[2], stock_bmax[2]):
+                proj = (sx - ox) * n_vec[0] + (sy - oy) * n_vec[1] + (sz - oz) * n_vec[2]
+                if proj > max_corner_proj:
+                    max_corner_proj = proj
+
+    z_safe_local = round(max(20.0, max_corner_proj + tool_radius_mm + 8.0), 2)
+
+    # Exact local stock height above the actual feature points (expanded by tool_radius)
+    pts = local_points_2d or [(0.0, 0.0)]
+    exp_bmin = (stock_bmin[0] - tool_radius_mm, stock_bmin[1] - tool_radius_mm, stock_bmin[2])
+    exp_bmax = (stock_bmax[0] + tool_radius_mm, stock_bmax[1] + tool_radius_mm, stock_bmax[2])
+    max_exit = 0.0
+    for lu, lv in pts:
+        pw = (
+            ox + lu * u_vec[0] + lv * v_vec[0],
+            oy + lu * u_vec[1] + lv * v_vec[1],
+            oz + lu * u_vec[2] + lv * v_vec[2],
+        )
+        t_exit = _ray_aabb_max_exit_t(pw, n_vec, exp_bmin, exp_bmax)
+        if t_exit > max_exit:
+            max_exit = t_exit
+
+    return z_safe_local, round(max_exit, 2)
+
+
 def _build_5axis_mill_project(
     analysis: PartAnalysis,
     part_file: Optional[str],
@@ -1291,6 +1368,10 @@ def _build_5axis_mill_project(
     z_top = round(analysis.max_z, 3)
     z_safe = round(z_top + 25.0, 3)
     world_z_safe = round(z_top + 32.0, 3)
+    stock_w = w + 6.0
+    stock_d = d + 6.0
+    stock_bmin = (-stock_w * 0.5, -stock_d * 0.5, float(analysis.min_z))
+    stock_bmax = (stock_w * 0.5, stock_d * 0.5, float(analysis.min_z) + h)
 
     pmi = analysis.pmi
     pmi_fine = bool(
@@ -1326,8 +1407,24 @@ def _build_5axis_mill_project(
             reachable_holes.append(th_feat)
     reachable_holes.sort(key=lambda h_f: (round(float(h_f.c_angle_deg), 1), round(float(h_f.tilt_angle_deg), 1)))
 
+    mill_tool = next((t for t in tools if t.id == "M02_ENDMILL_12"), tools[0])
+    drill_tool = next((t for t in tools if t.id == "M04_DRILL_8"), tools[0])
+
     for f_idx, tp_feat in enumerate(reachable_planes, start=1):
         face_contour = _build_3plus2_face_contour(tp_feat)
+        p_orig = (round(float(tp_feat.origin[0]), 3), round(float(tp_feat.origin[1]), 3), round(float(tp_feat.origin[2]), 3))
+        p_norm = (round(float(tp_feat.normal[0]), 6), round(float(tp_feat.normal[1]), 6), round(float(tp_feat.normal[2]), 6))
+        z_safe_loc, stock_top_loc = _compute_tilted_stock_clearance(
+            p_orig,
+            p_norm,
+            [(pt[0], pt[1]) for pt in face_contour],
+            stock_bmin,
+            stock_bmax,
+            tool_radius_mm=max(mill_tool.diameter * 0.5, 6.0),
+        )
+        face_z_top = round(max(2.0, stock_top_loc + 1.0), 2)
+        base_step = 1.0 if pmi_fine else 2.0
+        face_z_step = round(max(base_step, min(6.0, face_z_top / 4.0)), 2) if face_z_top > 6.0 else base_step
         ops.append(
             OperationSpec(
                 id=f"m5_op{op_num:02d}_3plus2_face{f_idx}",
@@ -1339,13 +1436,13 @@ def _build_5axis_mill_project(
                 tool_id="M02_ENDMILL_12",
                 params={
                     "feature_type": "contour",
-                    "plane_normal": [round(float(v), 6) for v in tp_feat.normal],
-                    "plane_origin": [round(float(v), 3) for v in tp_feat.origin],
+                    "plane_normal": list(p_norm),
+                    "plane_origin": list(p_orig),
                     "contour": face_contour,
-                    "z_top": 2.0,
+                    "z_top": face_z_top,
                     "z_bottom": 0.0,
-                    "z_step": 1.0 if pmi_fine else 2.0,
-                    "z_safe": 20.0,
+                    "z_step": face_z_step,
+                    "z_safe": z_safe_loc,
                     "world_z_safe": world_z_safe,
                 },
             )
@@ -1353,6 +1450,17 @@ def _build_5axis_mill_project(
         op_num += 1
 
     for h_idx, th_feat in enumerate(reachable_holes, start=1):
+        h_orig = (round(float(th_feat.x), 3), round(float(th_feat.y), 3), round(float(th_feat.z), 3))
+        h_norm = (round(float(th_feat.axis[0]), 6), round(float(th_feat.axis[1]), 6), round(float(th_feat.axis[2]), 6))
+        z_safe_loc, stock_top_loc = _compute_tilted_stock_clearance(
+            h_orig,
+            h_norm,
+            [(0.0, 0.0)],
+            stock_bmin,
+            stock_bmax,
+            tool_radius_mm=max(drill_tool.diameter * 0.5, 4.0),
+        )
+        hole_r_plane = round(min(z_safe_loc - 2.0, max(3.0, stock_top_loc + drill_tool.diameter * 0.5 + 2.5)), 2)
         ops.append(
             OperationSpec(
                 id=f"m5_op{op_num:02d}_3plus2_hole{h_idx}",
@@ -1365,12 +1473,12 @@ def _build_5axis_mill_project(
                 params={
                     "feature_type": "drill",
                     "use_canned_cycle": True,
-                    "plane_normal": [round(float(v), 6) for v in th_feat.axis],
-                    "plane_origin": [round(float(th_feat.x), 3), round(float(th_feat.y), 3), round(float(th_feat.z), 3)],
+                    "plane_normal": list(h_norm),
+                    "plane_origin": list(h_orig),
                     "hole_depth": round(max(2.0, float(th_feat.depth)), 3),
-                    "r_plane": 3.0,
+                    "r_plane": hole_r_plane,
                     "peck_q": round(min(4.0, max(1.5, float(th_feat.diameter) * 0.7)), 2),
-                    "z_safe": 20.0,
+                    "z_safe": z_safe_loc,
                     "world_z_safe": world_z_safe,
                 },
             )
@@ -1380,6 +1488,12 @@ def _build_5axis_mill_project(
     # Fallback single tilted pocket when no explicit angled faces/holes were detected (e.g. impeller cone)
     has_indexed_features = bool(ops)
     if not has_indexed_features:
+        fb_orig = (0.0, 0.0, round(z_top, 2))
+        fb_norm = (0.0, 0.5, 0.866025)
+        fb_contour = [(-12.0, -12.0), (12.0, -12.0), (12.0, 12.0), (-12.0, 12.0)]
+        fb_z_safe, _ = _compute_tilted_stock_clearance(
+            fb_orig, fb_norm, fb_contour, stock_bmin, stock_bmax, tool_radius_mm=6.0
+        )
         ops.append(
             OperationSpec(
                 id=f"m5_op{op_num:02d}_3plus2",
@@ -1387,13 +1501,13 @@ def _build_5axis_mill_project(
                 kind=OperationKind.MILL_3PLUS2_INDEXED,
                 tool_id="M02_ENDMILL_12",
                 params={
-                    "plane_normal": [0.0, 0.5, 0.866025],
-                    "plane_origin": [0.0, 0.0, round(z_top, 2)],
-                    "contour": [(-12.0, -12.0), (12.0, -12.0), (12.0, 12.0), (-12.0, 12.0)],
+                    "plane_normal": list(fb_norm),
+                    "plane_origin": list(fb_orig),
+                    "contour": fb_contour,
                     "z_top": 2.0,
                     "z_bottom": 0.0,
                     "z_step": 2.0,
-                    "z_safe": 24.0,
+                    "z_safe": max(24.0, fb_z_safe),
                     "world_z_safe": world_z_safe,
                 },
             )

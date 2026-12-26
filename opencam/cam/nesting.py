@@ -621,6 +621,42 @@ def _arc_xy_extrema(
     return pts
 
 
+def _arc_r_to_ij(
+    x0: float,
+    y0: float,
+    x1: float,
+    y1: float,
+    r_val: float,
+    is_cw: bool,
+) -> Optional[tuple[float, float]]:
+    """Recover incremental arc center (I, J) from endpoints (x0, y0)->(x1, y1) and ISO signed radius R."""
+    dx = x1 - x0
+    dy = y1 - y0
+    chord = math.hypot(dx, dy)
+    r_abs = abs(float(r_val))
+    if chord < 1e-6 or r_abs < 1e-6:
+        return None
+    if chord > 2.0 * r_abs + 1e-4:
+        return None
+    half = 0.5 * chord
+    h = math.sqrt(max(0.0, r_abs * r_abs - half * half))
+    mx = 0.5 * (x0 + x1)
+    my = 0.5 * (y0 + y1)
+    # Unit left-hand normal to chord (-dy/chord, dx/chord)
+    ux = -dy / chord
+    uy = dx / chord
+    # ISO G02/G03 signed R convention:
+    # CCW + R>0 (<=180 deg) -> center on left (+u); CCW + R<0 (>180 deg) -> center on right (-u)
+    # CW  + R>0 (<=180 deg) -> center on right (-u); CW  + R<0 (>180 deg) -> center on left (+u)
+    if is_cw:
+        sign = -1.0 if r_val >= 0.0 else 1.0
+    else:
+        sign = 1.0 if r_val >= 0.0 else -1.0
+    cx = mx + sign * h * ux
+    cy = my + sign * h * uy
+    return (cx - x0, cy - y0)
+
+
 def _compute_toolpath_xy_center(
     setup_tp: SetupToolpath,
     part_width_mm: Optional[float] = None,
@@ -677,21 +713,27 @@ def _compute_toolpath_xy_center(
                 and prev_y is not None
                 and cur_x is not None
                 and cur_y is not None
-                and (b.i is not None or b.j is not None)
             ):
-                for ex, ey in _arc_xy_extrema(
-                    prev_x,
-                    prev_y,
-                    cur_x,
-                    cur_y,
-                    float(b.i or 0.0),
-                    float(b.j or 0.0),
-                    is_cw=(m == MotionType.ARC_CW),
-                ):
-                    cut_xs.append(ex)
-                    cut_ys.append(ey)
-                    all_xs.append(ex)
-                    all_ys.append(ey)
+                is_cw_arc = m == MotionType.ARC_CW
+                arc_ij: Optional[tuple[float, float]] = None
+                if b.i is not None or b.j is not None:
+                    arc_ij = (float(b.i or 0.0), float(b.j or 0.0))
+                elif b.r is not None:
+                    arc_ij = _arc_r_to_ij(prev_x, prev_y, cur_x, cur_y, float(b.r), is_cw=is_cw_arc)
+                if arc_ij is not None:
+                    for ex, ey in _arc_xy_extrema(
+                        prev_x,
+                        prev_y,
+                        cur_x,
+                        cur_y,
+                        arc_ij[0],
+                        arc_ij[1],
+                        is_cw=is_cw_arc,
+                    ):
+                        cut_xs.append(ex)
+                        cut_ys.append(ey)
+                        all_xs.append(ex)
+                        all_ys.append(ey)
 
     xs = cut_xs if cut_xs else all_xs
     ys = cut_ys if cut_ys else all_ys
@@ -715,6 +757,14 @@ def _compute_toolpath_xy_center(
         non_centered_y = (min_y < -half_d - 1e-3) or (max_y > half_d + 1e-3)
     else:
         non_centered_y = (max_y - min_y) > 1e-3 and abs(cy) > 1e-4
+
+    # Consistent corner-origin detection: if one axis clearly uses a non-centered corner origin
+    # and the orthogonal axis lies strictly on one side of zero (e.g. 1st-quadrant [0..W, 0..D]),
+    # center both axes together instead of half-centering one axis.
+    if non_centered_x and not non_centered_y and (min_y >= -1e-3 or max_y <= 1e-3):
+        non_centered_y = True
+    elif non_centered_y and not non_centered_x and (min_x >= -1e-3 or max_x <= 1e-3):
+        non_centered_x = True
 
     px = round(cx, 4) if (non_centered_x and abs(cx) >= 1e-4) else 0.0
     py = round(cy, 4) if (non_centered_y and abs(cy) >= 1e-4) else 0.0
@@ -763,10 +813,11 @@ def _transform_blocks_for_placement(
         # First station for this tool: emit WCS switch right after TOOL_CHANGE (or before if none)
         out.append(ToolpathBlock(motion=MotionType.COMMENT, comment=part_tag))
 
-    # Initialize modal XY to the first explicit X/Y in this operation (falling back to source pivot)
-    # so partial-axis leading moves on non-centered paths never drag coordinates toward (0, 0).
-    cur_x = next((float(b.x) for b in blocks if b.x is not None), pivot_x)
-    cur_y = next((float(b.y) for b in blocks if b.y is not None), pivot_y)
+    # Initialize modal XY to the first explicit X/Y in this operation (falling back to modal 0.0
+    # when an axis is completely absent from the operation so X-only / Y-only slots preserve their
+    # true local axis coordinate instead of jumping to the part center).
+    cur_x = next((float(b.x) for b in blocks if b.x is not None), 0.0)
+    cur_y = next((float(b.y) for b in blocks if b.y is not None), 0.0)
     tool_change_seen = False
     wcs_emitted = skip_tool_setup and emit_wcs_block
     last_feed: Optional[float] = None
