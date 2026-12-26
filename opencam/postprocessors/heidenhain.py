@@ -168,6 +168,10 @@ class HeidenhainPostProcessor(PostProcessor):
                 ctx.rtcp_active = False
             if ctx.tilted_plane_active:
                 ctx.lines.append("PLANE RESET STAY")
+                ctx.lines.append("CYCL DEF 7.0 DATUM SHIFT")
+                ctx.lines.append("CYCL DEF 7.1 X+0")
+                ctx.lines.append("CYCL DEF 7.2 Y+0")
+                ctx.lines.append("CYCL DEF 7.3 Z+0")
                 ctx.tilted_plane_active = False
             if ctx.smoothing_active:
                 ctx.lines.append("CYCL DEF 32.0 TOLERANCE")
@@ -262,6 +266,14 @@ class HeidenhainPostProcessor(PostProcessor):
             return cur_feed
 
         if m == MotionType.TILTED_PLANE_ON:
+            ox = float(b.x) if b.x is not None else 0.0
+            oy = float(b.y) if b.y is not None else 0.0
+            oz = float(b.z) if b.z is not None else 0.0
+            if abs(ox) > 1e-4 or abs(oy) > 1e-4 or abs(oz) > 1e-4:
+                ctx.lines.append("CYCL DEF 7.0 DATUM SHIFT")
+                ctx.lines.append(f"CYCL DEF 7.1 X{_fmt_hh(ox)}")
+                ctx.lines.append(f"CYCL DEF 7.2 Y{_fmt_hh(oy)}")
+                ctx.lines.append(f"CYCL DEF 7.3 Z{_fmt_hh(oz)}")
             rz, ry, rx = tilted_plane_zyx_angles(b.tool_axis, b.a, b.b, b.c, ctx.machine.five_axis_kinematics)
             ctx.lines.append(
                 f"PLANE SPATIAL SPA{_fmt_hh(rx)} SPB{_fmt_hh(ry)} SPC{_fmt_hh(rz)} TURN FMAX SEQ- TABLE ROT"
@@ -273,6 +285,10 @@ class HeidenhainPostProcessor(PostProcessor):
         if m == MotionType.TILTED_PLANE_OFF:
             if ctx.tilted_plane_active:
                 ctx.lines.append("PLANE RESET STAY")
+                ctx.lines.append("CYCL DEF 7.0 DATUM SHIFT")
+                ctx.lines.append("CYCL DEF 7.1 X+0")
+                ctx.lines.append("CYCL DEF 7.2 Y+0")
+                ctx.lines.append("CYCL DEF 7.3 Z+0")
                 ctx.tilted_plane_active = False
                 ctx.reset_motion_modals()
             return cur_feed
@@ -398,15 +414,21 @@ class HeidenhainPostProcessor(PostProcessor):
             tx = b.x if b.x is not None else (ctx.modal_x or 0.0)
             ty = (b.y if b.y is not None else (b.c if (ctx.polar_active and b.c is not None) else (ctx.modal_y or 0.0)))
             tz = b.z if b.z is not None else (ctx.modal_z or 0.0)
+            has_helical_z = b.z is not None and (ctx.modal_z is None or abs(tz - ctx.modal_z) > 1e-4)
             if ctx.config.arc_format == "IJ" and (b.i is not None or b.j is not None):
                 cx = (ctx.modal_x or 0.0) + (b.i or 0.0)
                 cy = (ctx.modal_y or 0.0) + (b.j or 0.0)
                 ctx.lines.append(f"CC X{_fmt_hh(cx)} Y{_fmt_hh(cy)}")
-                parts = ["C", f"X{_fmt_hh(tx)}", f"Y{_fmt_hh(ty)}", dr]
+                parts = ["C", f"X{_fmt_hh(tx)}", f"Y{_fmt_hh(ty)}"]
+                if has_helical_z:
+                    parts.append(f"Z{_fmt_hh(tz)}")
+                parts.append(dr)
             elif b.r is not None:
                 parts = ["CR", f"X{_fmt_hh(tx)}"]
                 if b.y is not None or ctx.polar_active:
                     parts.append(f"Y{_fmt_hh(ty)}")
+                    if has_helical_z:
+                        parts.append(f"Z{_fmt_hh(tz)}")
                 else:
                     parts.append(f"Z{_fmt_hh(tz)}")
                 parts.append(f"R{_fmt_hh(abs(b.r))}")
@@ -415,7 +437,10 @@ class HeidenhainPostProcessor(PostProcessor):
                 cx = (ctx.modal_x or 0.0) + (b.i or 0.0)
                 cy = (ctx.modal_y or 0.0) + (b.j or 0.0)
                 ctx.lines.append(f"CC X{_fmt_hh(cx)} Y{_fmt_hh(cy)}")
-                parts = ["C", f"X{_fmt_hh(tx)}", f"Y{_fmt_hh(ty)}", dr]
+                parts = ["C", f"X{_fmt_hh(tx)}", f"Y{_fmt_hh(ty)}"]
+                if has_helical_z:
+                    parts.append(f"Z{_fmt_hh(tz)}")
+                parts.append(dr)
 
             if comp_word:
                 parts.append(comp_word)

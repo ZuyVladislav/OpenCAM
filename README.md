@@ -10,7 +10,7 @@
 [![Rust](https://img.shields.io/badge/Rust-opencam--sim-DEA584.svg)](crates/opencam-sim/Cargo.toml)
 [![MCP](https://img.shields.io/badge/MCP-stdio%20%26%20HTTP-10b981.svg)](opencam/mcp/server.py)
 
-**OpenCAM** is a modular open-source CNC CAM platform combining **OpenCASCADE**, **OpenCAMLib**, **Clipper2**, a native **Rust + WebAssembly 3D Dexel / Volumetric SDF IPW / BVH collision engine (`opencam-sim`)**, a **modular offline Three.js 3D Studio**, a **GOST/DIN/AISI 18-material & Kienzle spindle-power database**, 8 clean-room postprocessors (**HAAS / Fanuc / Sinumerik / Heidenhain TNC 640 / Mazak SmoothX / Okuma OSP-P300 / Brother Speedio / Syntec**) plus declarative YAML/JSON post definitions, a **20-part Safety Gate & 20-part STEP corpus**, and a **standalone Windows desktop bundle** (zero manual Python setup).
+**OpenCAM** is a modular open-source CNC CAM platform combining **OpenCASCADE**, **OpenCAMLib**, **Clipper2**, a native **Rust + WebAssembly 3D Dexel / Volumetric SDF IPW / BVH collision engine (`opencam-sim`)**, an **Independent NC-to-3D Backplotter & Reverse G-Code Verifier** across all 8 controller dialects, a **modular offline Three.js 3D Studio** (with direct `.nc`/`.mpf`/`.eia`/`.min`/`.h` backplot upload), a **GOST/DIN/AISI 18-material & Kienzle spindle-power database**, 8 clean-room postprocessors (**HAAS / Fanuc / Sinumerik / Heidenhain TNC 640 / Mazak SmoothX / Okuma OSP-P300 / Brother Speedio / Syntec**) plus declarative YAML/JSON post definitions, a **30-part Industrial Safety Gate & 20-part STEP corpus**, and a **standalone Windows desktop bundle** (zero manual Python setup).
 
 ---
 
@@ -18,7 +18,7 @@
 
 See [PRODUCTION_MATRIX.md](PRODUCTION_MATRIX.md) for the complete verification matrix.
 
-- **Production 1.0 (Verified by 20-Part Industrial Safety Gate, 0 Collisions):**
+- **Production 1.0 (Verified by 30-Part Industrial Safety Gate with Independent NC Backplotter, 0 Collisions):**
   - **Turning:** facing, roughing (`G71`/explicit), finishing (analytical B-Rep profiles with real `G02`/`G03` fillet arcs, balanced TNRC `G41`/`G42`/`G40`, `no_plunge`), ID boring & internal micro-chamfer passes, grooving, parting, threading (`G32`/`G76`), peck drilling & rigid tapping (`G81`–`G84` / `CYCLE83`–`CYCLE84`).
   - **C-Axis Mill-Turn:** polar interpolation (`G112`/`G12.1`/`G137`/`TRANSMIT`), radial C-index cross-drilling, planar & curved cylindrical/conical 3D STEP & stroke engraving (`MILL_CURVED_ENGRAVE` 4-axis C-wrap & 5-axis RTCP).
   - **2.5D/3D Milling + HSM:** Clipper2 contours/pockets, constant-engagement HSM adaptive clearing (`MILL_HSM_ADAPTIVE`) with helical ramp entry, geometric Rest Machining (`MILL_REST_MACHINING`), Adaptive Plunge Roughing (`MILL_PLUNGE_ROUGH`), Trochoidal Slot Milling (`MILL_TROCHOIDAL_SLOT`, `G02`/`G03` constant engagement), 3D Pencil / Corner Rest Finishing (`MILL_3D_PENCIL`), OpenCAMLib 3D DropCutter/Waterline, Geodesic / Constant-Scallop 3D surface finishing (`MILL_3D_CONSTANT_SCALLOP`), XY `G02`/`G03` arc fitting (`R` & `I/J`), controller smoothing (`G187` / `G05.1` / `G05 P2` / `G131`/`G130` / `CYCLE832` / `M120`/`CYCL DEF 32`), safe retracts (`G53`/`G28`/`SUPA`/`M91`), and 8 clean-room postprocessors (**HAAS**, **Fanuc**, **Sinumerik 840D sl**, **Heidenhain TNC 640**, **Mazak SmoothX/Integrex**, **Okuma OSP-P300**, **Brother Speedio**, **Syntec 22TA/22MA**) with 17 `PostProcessorConfig` presets and declarative YAML/JSON post definitions.
@@ -87,6 +87,7 @@ Generated directly by OpenCAM's Rust `opencam-sim` 3D Dexel engine and headless 
 - **`LatheDexelStock` & `MillDexelStock`**: Polar-radial 3D Dexel (`n_z × n_theta`) and 3-axis Z-Dexel heightmap simulation exporting watertight 3D triangle meshes.
 - **WebAssembly Real-Time Cutting (`frontend/wasm/opencam_sim.wasm`, ~82 KB)**: Compiled directly from Rust (`wasm32-unknown-unknown`) for zero-dependency frame-by-frame progressive 3D material removal inside Three.js at interactive frame rates.
 - **Industrial Collision & Gouge Detection**: `RAPID_IN_STOCK` (`G00` crash), `CHUCK_COLLISION`, `HOLDER_COLLISION` (3D holder vs chuck jaws), and `PART_GOUGE` (Dexel vs target CAD tolerance audit).
+- **Independent NC-to-3D Backplotter & Reverse G-Code Verifier (`opencam/simulation/backplotter.py`, `POST /api/gcode/backplot`)**: Parses raw NC text across all 8 dialects (`haas`, `fanuc`, `sinumerik`, `heidenhain`, `mazak`, `okuma`, `brother`, `syntec`), reconstructs 3D motion frames (`G90`/`G91`, `G17`/`G18`/`G19`, `DIAMON`/`DIAMOF`, polar `G112`/`G12.1`/`TRANSMIT`/`G137`, tilted planes `G68.2`/`CYCLE800`/`PLANE SPATIAL` + `CYCL DEF 7.0`), validates `R`/`CR=` & `I/J/K` arcs (`chord <= 2*R + 1e-3`), builds optional Rust Dexel 3D removal meshes, cross-checks backplotted geometry against source CLData (`compare_backplot_to_toolpath`), and supports direct `.nc`/`.mpf`/`.eia`/`.min`/`.h` upload in Studio UI.
 - **Fast Rust G-Code Verifier**: Streaming parser checking syntax, tape delimiters, `M30`, modal polar balance (`G112`/`G113`, `G12.1`/`G13.1`, `TRANSMIT`/`TRAFOOF`), coolant balance (`M08`/`M09`), and axis limits.
 
 ### 4. Clean-Room CNC Postprocessors

@@ -103,6 +103,15 @@ class PostDefinitionRequest(BaseModel):
     definition: Optional[dict[str, Any]] = None
 
 
+class BackplotRequest(BaseModel):
+    gcode: str
+    dialect: str = "auto"
+    machine_key: Optional[str] = None
+    include_mesh: bool = True
+    arc_subdiv_deg: float = Field(default=15.0, ge=2.0, le=90.0)
+    stock_bounds: Optional[dict[str, float]] = None
+
+
 def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
     svc = OpenCAMService(workspace_dir=workspace_dir)
     mcp_srv = OpenCAMMCPServer(svc)
@@ -281,11 +290,60 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
     def api_postprocessor_presets() -> dict[str, dict[str, Any]]:
         return svc.list_post_config_presets()
 
+    @app.post("/api/gcode/backplot")
+    def api_backplot_gcode(req: BackplotRequest) -> dict[str, Any]:
+        """Independently parse raw NC G-code text, reconstruct 3D toolpath frames, validate arcs & build optional Dexel mesh."""
+        if not req.gcode or not req.gcode.strip():
+            raise HTTPException(status_code=422, detail="Empty G-code text provided for backplotting")
+        from opencam.models.machines import get_machine_profile
+        from opencam.simulation import backplot_gcode
+
+        machine = None
+        if req.machine_key:
+            try:
+                machine = get_machine_profile(req.machine_key)
+            except KeyError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+        try:
+            res = backplot_gcode(
+                req.gcode,
+                dialect=req.dialect,
+                machine=machine,
+                include_mesh=req.include_mesh,
+                arc_subdiv_deg=req.arc_subdiv_deg,
+                stock_bounds=req.stock_bounds,
+            )
+            return res.model_dump()
+        except (ValueError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     @app.post("/api/parts/upload")
     async def api_upload_part(file: UploadFile = File(...)) -> dict[str, Any]:
         suffix = Path(file.filename or "part.step").suffix.lower()
+        nc_exts = {".nc", ".mpf", ".eia", ".min", ".h"}
+        if suffix in nc_exts:
+            raw_bytes = await file.read()
+            gcode_text = raw_bytes.decode("utf-8", errors="replace")
+            if not gcode_text.strip():
+                raise HTTPException(status_code=422, detail="Uploaded NC file is empty")
+            ext_dialect = {
+                ".mpf": "sinumerik",
+                ".h": "heidenhain",
+                ".eia": "mazak",
+                ".min": "okuma",
+                ".nc": "auto",
+            }.get(suffix, "auto")
+            from opencam.simulation import backplot_gcode
+
+            bp = backplot_gcode(gcode_text, dialect=ext_dialect, include_mesh=True)
+            return {
+                "kind": "gcode_backplot",
+                "filename": Path(file.filename or "program.nc").name,
+                "gcode": gcode_text,
+                "backplot": bp.model_dump(),
+            }
         if suffix not in {".step", ".stp", ".stl", ".obj", ".ply", ".dxf", ".stcp"}:
-            raise HTTPException(status_code=400, detail=f"Unsupported CAD format '{suffix}'")
+            raise HTTPException(status_code=400, detail=f"Unsupported CAD/NC format '{suffix}'")
         dest = svc.workspace_dir / f"upload_{uuid.uuid4().hex[:8]}_{Path(file.filename or 'part').name}"
         with dest.open("wb") as fh:
             shutil.copyfileobj(file.file, fh)

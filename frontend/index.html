@@ -33,9 +33,9 @@
         <option value="pocket_plate">2.5D/3D Pocket Plate (3-Axis Mill)</option>
       </select>
       <button id="btnGenerate" class="btn btn-primary">Load Part</button>
-      <label class="btn btn-ghost file-btn">
-        Upload CAD
-        <input id="fileUpload" type="file" accept=".step,.stp,.stl,.obj,.dxf,.stcp" hidden />
+      <label class="btn btn-ghost file-btn" title="Upload STEP/STL/OBJ/DXF/STCP or NC G-Code (.nc/.mpf/.eia/.min/.h) for 3D Backplot">
+        Upload CAD / NC
+        <input id="fileUpload" type="file" accept=".step,.stp,.stl,.obj,.dxf,.stcp,.nc,.mpf,.eia,.min,.h" hidden />
       </label>
 
       <span class="sep"></span>
@@ -251,6 +251,7 @@
             <li>GET  /api/projects/{id}/multichannel/{setup_id}/gantt</li>
             <li>GET  /api/projects/{id}/setup-sheet?lang=en|ru&amp;paper=a4_portrait|a4_landscape</li>
             <li>GET  /api/projects/{id}/gcode</li>
+            <li>POST /api/gcode/backplot</li>
             <li>POST /api/batch</li>
           </ul>
           <h4>Model Context Protocol (MCP)</h4>
