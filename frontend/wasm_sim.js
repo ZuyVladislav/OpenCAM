@@ -10,6 +10,9 @@ export class WasmStockSimulator {
     this.appliedFrame = -1;
     this.appliedTimeSec = -1;
     this._hadPartialTimeStep = false;
+    this._cachedSchedule = null;
+    this._appliedAlpha = null;
+    this._timeIndex = 0;
     this.config = null;
   }
 
@@ -34,6 +37,8 @@ export class WasmStockSimulator {
     this.appliedFrame = -1;
     this.appliedTimeSec = -1;
     this._hadPartialTimeStep = false;
+    this._appliedAlpha = null;
+    this._timeIndex = 0;
   }
 
   initLathe(cfg) {
@@ -52,6 +57,8 @@ export class WasmStockSimulator {
     this.appliedFrame = -1;
     this.appliedTimeSec = -1;
     this._hadPartialTimeStep = false;
+    this._appliedAlpha = null;
+    this._timeIndex = 0;
   }
 
   initMill(cfg) {
@@ -71,34 +78,43 @@ export class WasmStockSimulator {
     this.appliedFrame = -1;
     this.appliedTimeSec = -1;
     this._hadPartialTimeStep = false;
+    this._appliedAlpha = null;
+    this._timeIndex = 0;
   }
 
-  _applySingleFrame(f, prev, frac = 1.0) {
-    const a = Math.max(0.0, Math.min(1.0, frac));
-    const tx = prev.x + (f.x - prev.x) * a;
-    const ty = prev.y + (f.y - prev.y) * a;
-    const tz = prev.z + (f.z - prev.z) * a;
-    const tc = (prev.c || prev.y || 0) + ((f.c || f.y || 0) - (prev.c || prev.y || 0)) * a;
+  _applySingleFrame(f, prev, frac = 1.0, startFrac = 0.0) {
+    const a0 = Math.max(0.0, Math.min(1.0, startFrac));
+    const a1 = Math.max(a0, Math.min(1.0, frac));
+    if (a1 <= a0 + 1e-9 && a0 > 0.0) return;
+    const sx = prev.x + (f.x - prev.x) * a0;
+    const sy = prev.y + (f.y - prev.y) * a0;
+    const sz = prev.z + (f.z - prev.z) * a0;
+    const sc = (prev.c || prev.y || 0) + ((f.c || f.y || 0) - (prev.c || prev.y || 0)) * a0;
+    const tx = prev.x + (f.x - prev.x) * a1;
+    const ty = prev.y + (f.y - prev.y) * a1;
+    const tz = prev.z + (f.z - prev.z) * a1;
+    const tc = (prev.c || prev.y || 0) + ((f.c || f.y || 0) - (prev.c || prev.y || 0)) * a1;
     const isRapid = f.motion === "rapid" ? 1 : 0;
 
     if (this.mode === "lathe") {
       const chuck = this.config.chuckZLimit ?? -55.0;
       if (f.motion === "drill") {
         const zTop = Math.max(this.config.zMax, 2.0);
-        const zCur = zTop + (f.z - zTop) * a;
+        const zStart = zTop + (f.z - zTop) * a0;
+        const zCur = zTop + (f.z - zTop) * a1;
         this.exports.wasm_lathe_drill(
           this.handle,
-          zTop,
-          zCur,
+          Math.max(zStart, zCur),
+          Math.min(zStart, zCur),
           f.tool_radius || 2.5,
           f.tip_angle_deg || 118.0
         );
       } else if (f.is_polar) {
         this.exports.wasm_lathe_polar_mill(
           this.handle,
-          prev.x,
-          prev.c || prev.y || 0,
-          prev.z,
+          sx,
+          sc,
+          sz,
           tx,
           tc,
           tz,
@@ -109,8 +125,8 @@ export class WasmStockSimulator {
       } else {
         this.exports.wasm_lathe_turn(
           this.handle,
-          prev.x,
-          prev.z,
+          sx,
+          sz,
           tx,
           tz,
           f.nose_radius || 0.4,
@@ -122,9 +138,9 @@ export class WasmStockSimulator {
     } else if (this.mode === "mill") {
       this.exports.wasm_mill_cut(
         this.handle,
-        prev.x,
-        prev.y,
-        prev.z,
+        sx,
+        sy,
+        sz,
         tx,
         ty,
         tz,
@@ -135,14 +151,15 @@ export class WasmStockSimulator {
     }
   }
 
-  /**
-   * Synchronize Rust WASM Dexel stock removal to exact dual-turret cycle time `tSec`,
-   * honoring real event durations, per-channel history (CH1/CH2), and WAITM sync barriers.
-   */
-  stepToTime(frames, tSec, frameTimings = null) {
-    if (!this.handle || !frames || !frames.length) return null;
-    const targetT = Math.max(0.0, Number(tSec || 0));
-
+  _getOrBuildSchedule(frames, frameTimings) {
+    if (
+      this._cachedSchedule &&
+      this._cachedSchedule.frames === frames &&
+      this._cachedSchedule.frameTimings === frameTimings &&
+      this._cachedSchedule.length === frames.length
+    ) {
+      return this._cachedSchedule;
+    }
     // Build per-(channel, op_id) predecessor links so interleaved CH1/CH2 moves never cross-contaminate
     const lastByChanOp = new Map();
     const prevList = new Array(frames.length);
@@ -158,33 +175,62 @@ export class WasmStockSimulator {
       const tEnd = timing != null ? Number(timing.tEnd) : Number(f.t_sec ?? tStart);
       items[i] = { idx: i, tStart, tEnd };
     }
-
     // Order chronologically by completion time so both turrets remove stock in exact cycle sequence
     items.sort((a, b) => (a.tEnd - b.tEnd) || (a.tStart - b.tStart) || (a.idx - b.idx));
+    this._cachedSchedule = { frames, frameTimings, length: frames.length, prevList, items };
+    return this._cachedSchedule;
+  }
 
-    // Rewind cleanly when scrubbing backward or after a partial mid-cut interpolation
-    if (targetT < this.appliedTimeSec || this._hadPartialTimeStep || this.appliedTimeSec < 0) {
+  /**
+   * Synchronize Rust WASM Dexel stock removal to exact dual-turret cycle time `tSec`,
+   * honoring real event durations, per-channel history (CH1/CH2), and WAITM sync barriers.
+   * Uses incremental forward slicing [prevAlpha -> nextAlpha] for O(1) amortized playback ticks.
+   */
+  stepToTime(frames, tSec, frameTimings = null) {
+    if (!this.handle || !frames || !frames.length) return null;
+    const targetT = Math.max(0.0, Number(tSec || 0));
+    const sched = this._getOrBuildSchedule(frames, frameTimings);
+    const { prevList, items } = sched;
+
+    // Rewind cleanly only when scrubbing backward or on initial call after a reset/mode switch
+    const needReset =
+      targetT < this.appliedTimeSec - 1e-9 ||
+      this.appliedTimeSec < 0 ||
+      !this._appliedAlpha ||
+      this._appliedAlpha.length !== items.length;
+    if (needReset) {
       if (this.mode === "lathe") this.initLathe(this.config);
       else this.initMill(this.config);
+      this._appliedAlpha = new Float64Array(items.length);
+      this._timeIndex = 0;
     }
 
-    const prevAppliedT = this.appliedTimeSec;
+    const applied = this._appliedAlpha;
     let hadPartial = false;
-    for (let k = 0; k < items.length; k++) {
+    // Advance index past items that are already 100% applied
+    while (this._timeIndex < items.length && applied[this._timeIndex] >= 1.0 - 1e-9) {
+      this._timeIndex++;
+    }
+
+    for (let k = this._timeIndex; k < items.length; k++) {
+      const prevA = applied[k];
+      if (prevA >= 1.0 - 1e-9) continue;
       const { idx, tStart, tEnd } = items[k];
       if (tStart > targetT + 1e-6) {
         // Still waiting at a WAITM barrier or scheduled later
         continue;
       }
       if (tEnd <= targetT + 1e-6) {
-        if (tEnd > prevAppliedT - 1e-6) {
-          this._applySingleFrame(frames[idx], prevList[idx], 1.0);
-        }
+        this._applySingleFrame(frames[idx], prevList[idx], 1.0, prevA);
+        applied[k] = 1.0;
       } else {
-        // Active in-progress cut at exact time targetT
+        // Active in-progress cut at exact time targetT (incremental slice [prevA -> alpha])
         const span = Math.max(tEnd - tStart, 1e-6);
-        const alpha = Math.max(0.0, Math.min(1.0, (targetT - tStart) / span));
-        this._applySingleFrame(frames[idx], prevList[idx], alpha);
+        const alpha = Math.max(prevA, Math.min(1.0, (targetT - tStart) / span));
+        if (alpha > prevA + 1e-6 || prevA === 0.0) {
+          this._applySingleFrame(frames[idx], prevList[idx], alpha, prevA);
+          applied[k] = alpha;
+        }
         hadPartial = true;
       }
     }

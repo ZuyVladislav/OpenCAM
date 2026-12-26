@@ -171,7 +171,11 @@ class BrotherPostProcessor(PostProcessor):
             tnum = b.tool_number or 1
             toff = b.tool_offset or tnum
             if is_mill:
-                ctx.lines.append("G53 G00 Z0.")
+                if ctx.config.retract_mode == "G28":
+                    ctx.lines.append("G91 G28 Z0.")
+                    ctx.lines.append("G90")
+                else:
+                    ctx.lines.append("G53 G00 Z0.")
                 ctx.lines.append(f"G100 T{tnum:02d} M06")
                 if b.comment:
                     ctx.lines.append(f"({sanitize_comment(b.comment)})")
@@ -294,7 +298,10 @@ class BrotherPostProcessor(PostProcessor):
                 parts.append(f"Y{fmt_num(b.y)}")
             parts.extend([f"Z{fmt_num(dc.z_bottom)}", f"R{fmt_num(dc.r_plane)}", f"F{fmt_num(dc.feed)}"])
             if g_cyc == "G83":
-                parts.append(f"Q{fmt_num(dc.peck_q)}")
+                if ctx.config.drill_q_unit == "micron":
+                    parts.append(f"Q{int(round(dc.peck_q * 1000))}")
+                else:
+                    parts.append(f"Q{fmt_num(dc.peck_q)}")
             if b.coolant == CoolantMode.FLOOD and not ctx.coolant_on:
                 parts.append("M08")
                 ctx.coolant_on = True
@@ -440,14 +447,22 @@ class BrotherPostProcessor(PostProcessor):
                 ctx.modal_c = cv
 
         if m in {MotionType.ARC_CW, MotionType.ARC_CCW}:
-            if ctx.config.arc_format == "IJ" and (b.i is not None or b.j is not None):
+            in_g18 = not is_mill and not ctx.polar_active and not ctx.tilted_plane_active
+            has_ijk = b.i is not None or b.j is not None or (in_g18 and b.k is not None)
+            if ctx.config.arc_format == "IJ" and has_ijk:
                 words.append(f"I{fmt_num(b.i or 0.0)}")
-                words.append(f"J{fmt_num(b.j or 0.0)}")
+                if in_g18:
+                    words.append(f"K{fmt_num(b.k or 0.0)}")
+                else:
+                    words.append(f"J{fmt_num(b.j or 0.0)}")
             elif b.r is not None:
                 words.append(f"R{fmt_num(b.r)}")
-            elif b.i is not None or b.j is not None:
+            elif has_ijk:
                 words.append(f"I{fmt_num(b.i or 0.0)}")
-                words.append(f"J{fmt_num(b.j or 0.0)}")
+                if in_g18:
+                    words.append(f"K{fmt_num(b.k or 0.0)}")
+                else:
+                    words.append(f"J{fmt_num(b.j or 0.0)}")
 
         if b.feed is not None and m != MotionType.RAPID:
             fv = round(b.feed, 3)

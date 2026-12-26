@@ -391,6 +391,34 @@ def _map_global_point_and_normal(
     return (round(-gx, 3), round(gy, 3), round(min_z - gz, 3)), (round(-nx, 6), round(ny, 6), round(-nz, 6))
 
 
+def _remap_tilted_contour_2d(
+    contour_2d: list[tuple[float, float]],
+    glob_normal: tuple[float, float, float],
+    loc_normal: tuple[float, float, float],
+    origin_is_max_z: bool,
+) -> list[list[float]]:
+    """Re-project a global tilted-plane 2D contour into the setup-local tilted_plane_basis(loc_normal)."""
+    if not contour_2d:
+        return []
+    if origin_is_max_z:
+        return [[round(float(u), 3), round(float(v), 3)] for u, v in contour_2d]
+    from opencam.postprocessors.base import tilted_plane_basis
+
+    u_g, v_g, _ = tilted_plane_basis(glob_normal)
+    u_l, v_l, _ = tilted_plane_basis(loc_normal)
+    out: list[list[float]] = []
+    for lu, lv in contour_2d:
+        dx = lu * u_g[0] + lv * v_g[0]
+        dy = lu * u_g[1] + lv * v_g[1]
+        dz = lu * u_g[2] + lv * v_g[2]
+        # 180-deg flip about Y axis maps (dx, dy, dz) -> (-dx, dy, -dz)
+        rx, ry, rz = -dx, dy, -dz
+        nu = rx * u_l[0] + ry * u_l[1] + rz * u_l[2]
+        nv = rx * v_l[0] + ry * v_l[1] + rz * v_l[2]
+        out.append([round(nu, 3), round(nv, 3)])
+    return out
+
+
 def build_auto_project(
     analysis: PartAnalysis,
     part_file: Optional[str] = None,
@@ -719,19 +747,29 @@ def build_auto_project(
             loc_orig, loc_norm = _map_global_point_and_normal(
                 tp_feat.origin, tp_feat.normal, u1_at_max_z, analysis.min_z, analysis.max_z
             )
-            if loc_orig[2] >= z_u1_limit - 1.0:
+            # Feature is accessible in Setup 1 only if within Z reach AND facing forward (+Z, not toward chuck)
+            if loc_orig[2] >= z_u1_limit - 1.0 and loc_norm[2] >= -0.05:
+                feat_depth = round(max(1.0, tp_feat.depth), 3)
+                # Offset plane origin outward by +depth along normal so z_local=-depth lands ON the finished CAD face (0 gouge!)
+                top_orig = [
+                    round(loc_orig[0] + feat_depth * loc_norm[0], 3),
+                    round(loc_orig[1] + feat_depth * loc_norm[1], 3),
+                    round(loc_orig[2] + feat_depth * loc_norm[2], 3),
+                ]
                 b_params: dict[str, Any] = {
                     "feature_type": "flat",
-                    "plane_origin": list(loc_orig),
+                    "plane_origin": top_orig,
                     "plane_normal": list(loc_norm),
                     "width": round(max(4.0, tp_feat.width), 3),
                     "length": round(max(4.0, tp_feat.length), 3),
-                    "depth": round(max(1.0, tp_feat.depth), 3),
-                    "z_step": round(min(1.5, max(0.5, tp_feat.depth)), 3),
+                    "depth": feat_depth,
+                    "z_step": round(min(1.5, max(0.5, feat_depth)), 3),
                     "clearance": 12.0,
                 }
                 if len(tp_feat.contour_2d) >= 3:
-                    b_params["contour"] = [list(pt) for pt in tp_feat.contour_2d]
+                    b_params["contour"] = _remap_tilted_contour_2d(
+                        tp_feat.contour_2d, tp_feat.normal, loc_norm, u1_at_max_z
+                    )
                 u1_ops.append(
                     OperationSpec(
                         id=f"u1_op{op_idx:02d}_baxis_flat_{p_idx}",
@@ -749,7 +787,7 @@ def build_auto_project(
             loc_orig, loc_norm = _map_global_point_and_normal(
                 (th_feat.x, th_feat.y, th_feat.z), th_feat.axis, u1_at_max_z, analysis.min_z, analysis.max_z
             )
-            if loc_orig[2] >= z_u1_limit - 1.0:
+            if loc_orig[2] >= z_u1_limit - 1.0 and loc_norm[2] >= -0.05:
                 drill_tid = "T01_DRILL_5" if th_feat.diameter <= 10.0 else "T02_DRILL_18"
                 u1_ops.append(
                     OperationSpec(
@@ -997,18 +1035,28 @@ def build_auto_project(
                 loc_orig, loc_norm = _map_global_point_and_normal(
                     tp_feat.origin, tp_feat.normal, u2_at_max_z, analysis.min_z, analysis.max_z
                 )
+                if loc_norm[2] < -0.05 or loc_orig[2] < z_u2_limit - 1.0:
+                    continue
+                feat_depth = round(max(1.0, tp_feat.depth), 3)
+                top_orig = [
+                    round(loc_orig[0] + feat_depth * loc_norm[0], 3),
+                    round(loc_orig[1] + feat_depth * loc_norm[1], 3),
+                    round(loc_orig[2] + feat_depth * loc_norm[2], 3),
+                ]
                 b_params2: dict[str, Any] = {
                     "feature_type": "flat",
-                    "plane_origin": list(loc_orig),
+                    "plane_origin": top_orig,
                     "plane_normal": list(loc_norm),
                     "width": round(max(4.0, tp_feat.width), 3),
                     "length": round(max(4.0, tp_feat.length), 3),
-                    "depth": round(max(1.0, tp_feat.depth), 3),
-                    "z_step": round(min(1.5, max(0.5, tp_feat.depth)), 3),
+                    "depth": feat_depth,
+                    "z_step": round(min(1.5, max(0.5, feat_depth)), 3),
                     "clearance": 12.0,
                 }
                 if len(tp_feat.contour_2d) >= 3:
-                    b_params2["contour"] = [list(pt) for pt in tp_feat.contour_2d]
+                    b_params2["contour"] = _remap_tilted_contour_2d(
+                        tp_feat.contour_2d, tp_feat.normal, loc_norm, u2_at_max_z
+                    )
                 u2_ops.append(
                     OperationSpec(
                         id=f"u2_op{idx2:02d}_baxis_flat_{p_idx}",
@@ -1024,6 +1072,8 @@ def build_auto_project(
                 loc_orig, loc_norm = _map_global_point_and_normal(
                     (th_feat.x, th_feat.y, th_feat.z), th_feat.axis, u2_at_max_z, analysis.min_z, analysis.max_z
                 )
+                if loc_norm[2] < -0.05 or loc_orig[2] < z_u2_limit - 1.0:
+                    continue
                 drill_tid = "T01_DRILL_5" if th_feat.diameter <= 10.0 else "T02_DRILL_18"
                 u2_ops.append(
                     OperationSpec(

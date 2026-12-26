@@ -846,15 +846,19 @@ def generate_trochoidal_slot_toolpath(
     smoothing_tol = float(params.get("smoothing_tolerance", 0.015))
 
     warnings: list[str] = []
-    loop_r = (slot_width - tool.diameter) / 2.0
-    if loop_r < 0.35:
+    raw_loop_r = (slot_width - tool.diameter) / 2.0
+    straight_fallback = False
+    if raw_loop_r < 0.25:
+        straight_fallback = True
+        loop_r = 0.0
         warnings.append(
-            f"Slot width ({slot_width:g} mm) is too close to tool diameter ({tool.diameter:g} mm) for true trochoidal arcs; "
-            "clamped loop radius to 0.35 mm."
+            f"Slot width ({slot_width:g} mm) is too close to tool diameter ({tool.diameter:g} mm) for trochoidal arcs; "
+            "falling back to gouge-free multi-pass centerline slotting without exceeding slot width."
         )
-        loop_r = 0.35
-    default_ae = max(0.35, min(tool.diameter * 0.16, loop_r * 0.65))
-    ae = max(0.25, min(loop_r * 1.2, float(params.get("radial_engagement_mm", round(default_ae, 3)))))
+    else:
+        loop_r = raw_loop_r
+    default_ae = max(0.35, min(tool.diameter * 0.16, max(loop_r * 0.65, 0.35)))
+    ae = max(0.25, min(max(loop_r * 1.2, 0.5), float(params.get("radial_engagement_mm", round(default_ae, 3)))))
 
     cond = op.cutting or compute_cutting_conditions(tool, setup.stock.material, tool.diameter)
     ramp_feed = round(cond.feed_per_min * 0.55, 1)
@@ -862,7 +866,7 @@ def generate_trochoidal_slot_toolpath(
     reposition_feed = round(cut_feed * 1.8, 1)
 
     # Sample centerline points at uniform trochoidal step ae along multi-segment polyline
-    samples: list[tuple[float, float, float, float]] = []  # (cx, cy, tx, ty)
+    samples: list[tuple[float, float, float, float, int]] = []  # (cx, cy, tx, ty, seg_i)
     for seg_i in range(len(path) - 1):
         p0, p1 = path[seg_i], path[seg_i + 1]
         dx, dy = p1[0] - p0[0], p1[1] - p0[1]
@@ -871,15 +875,19 @@ def generate_trochoidal_slot_toolpath(
             continue
         tx, ty = dx / seg_len, dy / seg_len
         n_steps = max(1, int(math.ceil(seg_len / ae)))
-        start_k = 0 if seg_i == 0 else 1
+        start_k = 0 if not samples else 1
         for k in range(start_k, n_steps + 1):
             frac = k / n_steps
-            samples.append((p0[0] + frac * dx, p0[1] + frac * dy, tx, ty))
+            samples.append((p0[0] + frac * dx, p0[1] + frac * dy, tx, ty, seg_i))
 
+    if not samples:
+        warnings.append("Trochoidal slot path is degenerate (zero length); no cutting motion generated.")
+
+    eff_z_step = min(z_step, max(0.5, tool.diameter * 0.4)) if straight_fallback else z_step
     z_levels: list[float] = []
     cz = z_top
-    while cz - z_step > z_bottom + 1e-4:
-        cz = round(cz - z_step, 3)
+    while cz - eff_z_step > z_bottom + 1e-4:
+        cz = round(cz - eff_z_step, 3)
         z_levels.append(cz)
     z_levels.append(round(z_bottom, 3))
 
@@ -912,68 +920,156 @@ def generate_trochoidal_slot_toolpath(
         )
     )
 
+    if not samples:
+        blocks.append(ToolpathBlock(motion=MotionType.SMOOTHING_OFF))
+        tp = OperationToolpath(
+            operation_id=op.id,
+            operation_name=op.name,
+            operation_kind=op.kind.value,
+            tool_id=tool.id,
+            tool_number=tool.number,
+            tool_offset=tool.offset,
+            tool_comment=tool.comment or tool.name,
+            live_tool=True,
+            blocks=blocks,
+            warnings=warnings,
+        )
+        tp.recompute_metrics()
+        return tp
+
     first_cut = True
     prev_z = z_top
-    for zl in z_levels:
-        cx0, cy0, tx0, ty0 = samples[0]
-        # Safe helical entry at slot start
-        _emit_helical_ramp_entry(
-            blocks,
-            cx=cx0,
-            cy=cy0,
-            helix_r=min(loop_r, tool_r * 0.6),
-            z_start=prev_z,
-            z_target=zl,
-            z_safe=z_safe,
-            ramp_angle_deg=ramp_angle_deg,
-            ramp_feed=ramp_feed,
-            coolant_first=first_cut,
-        )
-        first_cut = False
-
-        # Position onto start of first CCW trochoidal cutting semicircle (-normal * loop_r)
-        nx0, ny0 = -ty0, tx0
-        sx0 = round(cx0 - nx0 * loop_r, 3)
-        sy0 = round(cy0 - ny0 * loop_r, 3)
-        blocks.append(ToolpathBlock(motion=MotionType.LINEAR, x=sx0, y=sy0, z=round(zl, 3), feed=cut_feed, live_tool=True))
-
-        for s_idx, (cx, cy, tx, ty) in enumerate(samples):
-            # Left-hand normal (-ty, tx): CCW semicircle from -n -> +t -> +n is climb milling along +t!
-            nx, ny = -ty, tx
-            p_start_x = round(cx - nx * loop_r, 3)
-            p_start_y = round(cy - ny * loop_r, 3)
-            p_end_x = round(cx + nx * loop_r, 3)
-            p_end_y = round(cy + ny * loop_r, 3)
-
-            if s_idx > 0:
+    if straight_fallback:
+        # Gouge-free centerline multi-pass slotting when slot_width ~= tool.diameter
+        for zl in z_levels:
+            cx0, cy0 = round(samples[0][0], 3), round(samples[0][1], 3)
+            blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=round(z_safe, 3), live_tool=True))
+            blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=cx0, y=cy0, live_tool=True))
+            blocks.append(
+                ToolpathBlock(
+                    motion=MotionType.RAPID,
+                    z=round(min(z_safe, prev_z + 2.0), 3),
+                    coolant=CoolantMode.FLOOD if first_cut else None,
+                    live_tool=True,
+                )
+            )
+            blocks.append(
+                ToolpathBlock(
+                    motion=MotionType.LINEAR,
+                    x=cx0,
+                    y=cy0,
+                    z=round(zl, 3),
+                    feed=round(cond.plunge_feed_per_min, 1),
+                    live_tool=True,
+                )
+            )
+            first_cut = False
+            for k_idx, (cx, cy, _, _, _) in enumerate(samples[1:]):
                 blocks.append(
                     ToolpathBlock(
                         motion=MotionType.LINEAR,
-                        x=p_start_x,
-                        y=p_start_y,
+                        x=round(cx, 3),
+                        y=round(cy, 3),
                         z=round(zl, 3),
+                        feed=round(cond.feed_per_min, 1) if k_idx == 0 else None,
+                        live_tool=True,
+                    )
+                )
+            blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=round(z_safe, 3), live_tool=True))
+            prev_z = zl
+    else:
+        for zl in z_levels:
+            cx0, cy0, tx0, ty0, _ = samples[0]
+            # Safe helical entry at slot start
+            _emit_helical_ramp_entry(
+                blocks,
+                cx=cx0,
+                cy=cy0,
+                helix_r=min(loop_r, tool_r * 0.6),
+                z_start=prev_z,
+                z_target=zl,
+                z_safe=z_safe,
+                ramp_angle_deg=ramp_angle_deg,
+                ramp_feed=ramp_feed,
+                coolant_first=first_cut,
+            )
+            first_cut = False
+
+            # Position onto start of first CCW trochoidal cutting semicircle (-normal * loop_r)
+            nx0, ny0 = -ty0, tx0
+            sx0 = round(cx0 - nx0 * loop_r, 3)
+            sy0 = round(cy0 - ny0 * loop_r, 3)
+            blocks.append(ToolpathBlock(motion=MotionType.LINEAR, x=sx0, y=sy0, z=round(zl, 3), feed=cut_feed, live_tool=True))
+
+            prev_t = (tx0, ty0)
+            for s_idx, (cx, cy, tx, ty, _) in enumerate(samples):
+                # Left-hand normal (-ty, tx): CCW quarter arcs (-n -> +t -> +n) give climb milling with chord=sqrt(2)*R << 2*R
+                nx, ny = -ty, tx
+                c_x, c_y = round(cx, 3), round(cy, 3)
+                p_start_x = round(cx - nx * loop_r, 3)
+                p_start_y = round(cy - ny * loop_r, 3)
+                p_front_x = round(cx + tx * loop_r, 3)
+                p_front_y = round(cy + ty * loop_r, 3)
+                p_end_x = round(cx + nx * loop_r, 3)
+                p_end_y = round(cy + ny * loop_r, 3)
+                p_back_x = round(cx - tx * loop_r, 3)
+                p_back_y = round(cy - ty * loop_r, 3)
+
+                if s_idx > 0:
+                    dot_dir = prev_t[0] * tx + prev_t[1] * ty
+                    if dot_dir < 0.965:
+                        # Direction change at multi-segment corner: transition safely through cleared slot center
+                        blocks.append(
+                            ToolpathBlock(
+                                motion=MotionType.LINEAR,
+                                x=c_x,
+                                y=c_y,
+                                z=round(zl + trochoid_lift, 3),
+                                feed=reposition_feed,
+                                live_tool=True,
+                            )
+                        )
+                    blocks.append(
+                        ToolpathBlock(
+                            motion=MotionType.LINEAR,
+                            x=p_start_x,
+                            y=p_start_y,
+                            z=round(zl, 3),
+                            feed=cut_feed,
+                            live_tool=True,
+                        )
+                    )
+                prev_t = (tx, ty)
+
+                # Active climb-cutting semicircle split into two 90-deg CCW arcs (G03) -> guaranteed chord < 2*R in R & IJ modes
+                blocks.append(
+                    ToolpathBlock(
+                        motion=MotionType.ARC_CCW,
+                        x=p_front_x,
+                        y=p_front_y,
+                        r=round(loop_r, 3),
+                        i=round(c_x - p_start_x, 3),
+                        j=round(c_y - p_start_y, 3),
+                        feed=cut_feed,
+                        live_tool=True,
+                    )
+                )
+                blocks.append(
+                    ToolpathBlock(
+                        motion=MotionType.ARC_CCW,
+                        x=p_end_x,
+                        y=p_end_y,
+                        r=round(loop_r, 3),
+                        i=round(c_x - p_front_x, 3),
+                        j=round(c_y - p_front_y, 3),
                         feed=cut_feed,
                         live_tool=True,
                     )
                 )
 
-            # Active climb-cutting semicircle (G03 CCW) across the front of the slot
-            blocks.append(
-                ToolpathBlock(
-                    motion=MotionType.ARC_CCW,
-                    x=p_end_x,
-                    y=p_end_y,
-                    r=round(loop_r, 3),
-                    i=round(cx - p_start_x, 3),
-                    j=round(cy - p_start_y, 3),
-                    feed=cut_feed,
-                    live_tool=True,
-                )
-            )
-
-            # Micro-lift and high-speed return semicircle (G03 CCW) through cleared slot center
-            if s_idx < len(samples) - 1:
-                if trochoid_lift > 0.02:
+                # Micro-lift and high-speed return semicircle (two 90-deg G03 arcs) through cleared slot center
+                ret_feed = reposition_feed if s_idx < len(samples) - 1 else cut_feed
+                if s_idx < len(samples) - 1 and trochoid_lift > 0.02:
                     blocks.append(
                         ToolpathBlock(
                             motion=MotionType.LINEAR,
@@ -985,32 +1081,30 @@ def generate_trochoidal_slot_toolpath(
                 blocks.append(
                     ToolpathBlock(
                         motion=MotionType.ARC_CCW,
-                        x=p_start_x,
-                        y=p_start_y,
+                        x=p_back_x,
+                        y=p_back_y,
                         r=round(loop_r, 3),
-                        i=round(cx - p_end_x, 3),
-                        j=round(cy - p_end_y, 3),
-                        feed=reposition_feed,
+                        i=round(c_x - p_end_x, 3),
+                        j=round(c_y - p_end_y, 3),
+                        feed=ret_feed,
                         live_tool=True,
                     )
                 )
-            else:
-                # Close final semicircle cleanly at slot end wall
                 blocks.append(
                     ToolpathBlock(
                         motion=MotionType.ARC_CCW,
                         x=p_start_x,
                         y=p_start_y,
                         r=round(loop_r, 3),
-                        i=round(cx - p_end_x, 3),
-                        j=round(cy - p_end_y, 3),
-                        feed=cut_feed,
+                        i=round(c_x - p_back_x, 3),
+                        j=round(c_y - p_back_y, 3),
+                        feed=ret_feed,
                         live_tool=True,
                     )
                 )
 
-        blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=round(z_safe, 3), live_tool=True))
-        prev_z = zl
+            blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=round(z_safe, 3), live_tool=True))
+            prev_z = zl
 
     blocks.append(ToolpathBlock(motion=MotionType.SMOOTHING_OFF))
 
@@ -1063,16 +1157,18 @@ def _drop_cutter_guard_z(
         bdc.run()
         return [float(pt.z) for pt in bdc.getCLPoints()]
 
-    # Pure NumPy fallback: sample triangle vertices + centroids inside tool_r footprint
+    # Pure NumPy fallback: sample triangle vertices + centroids strictly inside tool_r footprint
     verts = np.asarray(mesh.vertices, dtype=np.float64)
     tris = verts[np.asarray(mesh.faces, dtype=np.int64)]
     sample_pts = np.vstack([verts, tris.mean(axis=1)])
     sx, sy, sz = sample_pts[:, 0], sample_pts[:, 1], sample_pts[:, 2]
+    r_inner = max(tool_r - 1e-3, 1e-4)
+    r2_inner = r_inner * r_inner
     r2 = tool_r * tool_r
     out_z: list[float] = []
     for px, py in xy_points:
         d2 = (sx - px) ** 2 + (sy - py) ** 2
-        mask = d2 <= r2
+        mask = d2 < r2_inner
         if not np.any(mask):
             out_z.append(float(z_floor))
             continue
@@ -1084,34 +1180,40 @@ def _drop_cutter_guard_z(
     return out_z
 
 
-def detect_concave_pencil_chains(
+def _detect_concave_pencil_chains_detailed(
     mesh: trimesh.Trimesh,
     prev_tool_radius: float,
-    concave_angle_min_deg: float = 12.0,
+    concave_angle_min_deg: float = 5.0,
     z_min_limit: Optional[float] = None,
-) -> list[list[tuple[np.ndarray, np.ndarray]]]:
-    """Identify concave 3D mesh edges/valleys where curvature radius < prev_tool_radius and chain them into polylines.
+) -> tuple[
+    list[list[tuple[int, np.ndarray, np.ndarray, float]]],
+    dict[int, list[tuple[np.ndarray, float, np.ndarray, np.ndarray]]],
+]:
+    """Detect concave 3D mesh edges (fillet R < prev_tool_radius) with dihedral geometry for exact contact offsetting.
 
-    Returns a list of chains; each chain is a list of `(vertex_xyz, bisector_normal)` tuples.
+    Returns:
+      - chains of `(vertex_id, vertex_xyz, bisector_unit, cos_half_angle)`
+      - per-vertex list of incident `(bisector_unit, cos_half_angle, na, nb)` constraints for exact corner mitering.
     """
     if mesh is None or len(mesh.faces) == 0:
-        return []
+        return [], {}
 
     adj_pairs = np.asarray(mesh.face_adjacency)
     if len(adj_pairs) == 0:
-        return []
+        return [], {}
     adj_edges = np.asarray(mesh.face_adjacency_edges)
     adj_angles = np.asarray(mesh.face_adjacency_angles)
     adj_convex = np.asarray(mesh.face_adjacency_convex)
     normals = np.asarray(mesh.face_normals, dtype=np.float64)
-    centroids = np.asarray(mesh.triangles_center, dtype=np.float64)
     verts = np.asarray(mesh.vertices, dtype=np.float64)
+    faces = np.asarray(mesh.faces, dtype=np.int64)
 
     min_ang_rad = math.radians(max(2.0, concave_angle_min_deg))
     z_cut_min = float(mesh.bounds[0][2]) - 1e-3 if z_min_limit is None else float(z_min_limit) - 1e-3
 
-    # Map vertex index -> incident concave edges [(other_vid, bisector_normal)]
-    concave_segments: list[tuple[int, int, np.ndarray]] = []
+    # (v0, v1, bisector_unit, cos_half_angle)
+    concave_segments: list[tuple[int, int, np.ndarray, float]] = []
+    vertex_constraints: dict[int, list[tuple[np.ndarray, float, np.ndarray, np.ndarray]]] = {}
     for k in range(len(adj_pairs)):
         if adj_convex[k]:
             continue
@@ -1128,12 +1230,29 @@ def detect_concave_pencil_chains(
         if max(p0[2], p1[2]) < z_cut_min:
             continue
 
-        # Estimate local fillet radius from adjacent face span & dihedral angle:
-        # Sharp crease (large angle, small adjacent span) -> R_est << prev_tool_radius
-        c_dist = float(np.linalg.norm(centroids[f_b] - centroids[f_a]))
-        half_tan = math.tan(max(0.05, min(math.pi * 0.48, 0.5 * ang)))
-        # For a true sharp crease (ang >= 45 deg), R_est = 0; for faceted fillets, R_est ~= (c_dist/2) / tan(ang/2)
-        local_r_est = 0.0 if ang >= math.radians(45.0) else (0.5 * c_dist) / half_tan
+        # Exact perpendicular fillet strip width from opposite triangle vertices (invariant to triangle elongation L!)
+        e_vec = p1 - p0
+        e_len = float(np.linalg.norm(e_vec))
+        if e_len < 1e-6:
+            continue
+        e_unit = e_vec / e_len
+
+        def _opp_perp_height(face_idx: int) -> float:
+            tri = faces[face_idx]
+            for vid in tri:
+                iv = int(vid)
+                if iv != v0 and iv != v1:
+                    rel = verts[iv] - p0
+                    perp = rel - float(np.dot(rel, e_unit)) * e_unit
+                    return float(np.linalg.norm(perp))
+            return 0.0
+
+        h_a = _opp_perp_height(f_a)
+        h_b = _opp_perp_height(f_b)
+        w_strip = 0.5 * (h_a + h_b) if (h_a > 1e-6 and h_b > 1e-6) else max(h_a, h_b)
+        half_sin = math.sin(max(0.015, min(math.pi * 0.49, 0.5 * ang)))
+        # For a sharp crease (ang >= 45 deg), R_est = 0; for faceted cylindrical fillets, R = (w_strip / 2) / sin(ang / 2)
+        local_r_est = 0.0 if ang >= math.radians(45.0) else (0.5 * w_strip) / half_sin
         if local_r_est >= prev_tool_radius - 1e-3:
             continue
 
@@ -1146,30 +1265,38 @@ def detect_concave_pencil_chains(
         if bis[2] < 0.0:
             bis = np.array([bis[0], bis[1], max(0.05, abs(bis[2]))], dtype=np.float64)
             bis /= float(np.linalg.norm(bis))
-        concave_segments.append((v0, v1, bis))
+        cos_half = max(0.35, min(1.0, math.cos(0.5 * ang)))
+        concave_segments.append((v0, v1, bis, cos_half))
+        vertex_constraints.setdefault(v0, []).append((bis, cos_half, na, nb))
+        vertex_constraints.setdefault(v1, []).append((bis, cos_half, na, nb))
 
     if not concave_segments:
-        return []
+        return [], {}
 
     # Build adjacency graph of concave edges and trace maximal smooth chains
     adj_map: dict[int, list[int]] = {}
-    for s_idx, (v0, v1, _) in enumerate(concave_segments):
+    for s_idx, (v0, v1, _, _) in enumerate(concave_segments):
         adj_map.setdefault(v0, []).append(s_idx)
         adj_map.setdefault(v1, []).append(s_idx)
 
     used = [False] * len(concave_segments)
-    chains: list[list[tuple[np.ndarray, np.ndarray]]] = []
+    chains: list[list[tuple[int, np.ndarray, np.ndarray, float]]] = []
 
-    def _extend_from(curr_v: int, prev_dir: Optional[np.ndarray], out_pts: list[tuple[np.ndarray, np.ndarray]]) -> None:
+    def _extend_from(
+        curr_v: int,
+        prev_dir: Optional[np.ndarray],
+        out_pts: list[tuple[int, np.ndarray, np.ndarray, float]],
+    ) -> None:
         while True:
             best_si = -1
             best_next_v = -1
             best_score = -2.0
             best_bis: Optional[np.ndarray] = None
+            best_ch = 1.0
             for si in adj_map.get(curr_v, []):
                 if used[si]:
                     continue
-                u0, u1, bis = concave_segments[si]
+                u0, u1, bis, ch = concave_segments[si]
                 nv = u1 if u0 == curr_v else u0
                 dvec = verts[nv] - verts[curr_v]
                 dlen = float(np.linalg.norm(dvec))
@@ -1183,12 +1310,13 @@ def detect_concave_pencil_chains(
                     best_si = si
                     best_next_v = nv
                     best_bis = bis
+                    best_ch = ch
             if best_si < 0 or best_bis is None:
                 break
             used[best_si] = True
             dvec = verts[best_next_v] - verts[curr_v]
             prev_dir = dvec / (float(np.linalg.norm(dvec)) or 1.0)
-            out_pts.append((verts[best_next_v].copy(), best_bis.copy()))
+            out_pts.append((best_next_v, verts[best_next_v].copy(), best_bis.copy(), best_ch))
             curr_v = best_next_v
 
     # Prefer starting from degree-1 chain endpoints first
@@ -1199,23 +1327,108 @@ def detect_concave_pencil_chains(
     for si in seed_order:
         if used[si]:
             continue
-        v0, v1, bis = concave_segments[si]
+        v0, v1, bis, ch = concave_segments[si]
         used[si] = True
         d01 = verts[v1] - verts[v0]
         dlen = float(np.linalg.norm(d01))
         if dlen < 1e-6:
             continue
         dunit = d01 / dlen
-        fwd: list[tuple[np.ndarray, np.ndarray]] = [(verts[v0].copy(), bis.copy()), (verts[v1].copy(), bis.copy())]
+        fwd: list[tuple[int, np.ndarray, np.ndarray, float]] = [
+            (v0, verts[v0].copy(), bis.copy(), ch),
+            (v1, verts[v1].copy(), bis.copy(), ch),
+        ]
         _extend_from(v1, dunit, fwd)
-        bwd: list[tuple[np.ndarray, np.ndarray]] = []
+        bwd: list[tuple[int, np.ndarray, np.ndarray, float]] = []
         _extend_from(v0, -dunit, bwd)
         bwd.reverse()
         chain = bwd + fwd
         if len(chain) >= 2:
             chains.append(chain)
 
-    return chains
+    return chains, vertex_constraints
+
+
+def detect_concave_pencil_chains(
+    mesh: trimesh.Trimesh,
+    prev_tool_radius: float,
+    concave_angle_min_deg: float = 5.0,
+    z_min_limit: Optional[float] = None,
+) -> list[list[tuple[np.ndarray, np.ndarray]]]:
+    """Identify concave 3D mesh edges/valleys where curvature radius < prev_tool_radius and chain them into polylines.
+
+    Returns a list of chains; each chain is a list of `(vertex_xyz, bisector_normal)` tuples.
+    """
+    detailed, _ = _detect_concave_pencil_chains_detailed(
+        mesh,
+        prev_tool_radius=prev_tool_radius,
+        concave_angle_min_deg=concave_angle_min_deg,
+        z_min_limit=z_min_limit,
+    )
+    return [[(pt, bis) for _, pt, bis, _ in chain] for chain in detailed]
+
+
+def _compute_pencil_vertex_offset(
+    constraints: list[tuple[np.ndarray, float, np.ndarray, np.ndarray]],
+    eff_r: float,
+    is_ball: bool,
+) -> tuple[float, float, float]:
+    """Compute exact gouge-free (dx, dy, dz_tip_offset) for a vertex touching 1 or more concave wall/floor edges."""
+    r_pad = eff_r + 0.005  # 5 um clearance prevents false wall hits at exact tangent boundary
+    if not constraints:
+        return (0.0, 0.0, 0.0)
+
+    # Deduplicate distinct XY wall push directions so corners (e.g., 90-deg pocket corners) miter cleanly
+    xy_reqs: list[tuple[np.ndarray, float]] = []
+    dz_offsets: list[float] = []
+    for bis, cos_half, na, nb in constraints:
+        if is_ball:
+            shift = bis * (r_pad / cos_half)
+            dz_offsets.append(float(shift[2] - eff_r))
+            h_vec = np.array([float(shift[0]), float(shift[1])], dtype=np.float64)
+            h_len = float(np.linalg.norm(h_vec))
+            if h_len > 1e-4:
+                h_dir = h_vec / h_len
+                if not any(float(np.dot(h_dir, d)) > 0.96 for d, _ in xy_reqs):
+                    xy_reqs.append((h_dir, h_len))
+        else:
+            dz_offsets.append(0.0)
+            # For a flat cylindrical endmill, every non-horizontal incident face imposes dot(delta_xy, n_xy_unit) >= r_pad
+            for nf in (na, nb):
+                nxy = np.array([float(nf[0]), float(nf[1])], dtype=np.float64)
+                nl = float(np.linalg.norm(nxy))
+                if nl > 0.15:
+                    h_dir = nxy / nl
+                    if not any(float(np.dot(h_dir, d)) > 0.96 for d, _ in xy_reqs):
+                        xy_reqs.append((h_dir, r_pad))
+
+    dz_off = max(dz_offsets) if dz_offsets else 0.0
+    if not xy_reqs:
+        return (0.0, 0.0, dz_off)
+    if len(xy_reqs) == 1:
+        d0, m0 = xy_reqs[0]
+        return (float(d0[0] * m0), float(d0[1] * m0), dz_off)
+
+    # Solve exact 2D miter intersection of the two strongest wall constraints: dot(delta, d0) = m0, dot(delta, d1) = m1
+    d0, m0 = xy_reqs[0]
+    d1, m1 = xy_reqs[1]
+    det = float(d0[0] * d1[1] - d0[1] * d1[0])
+    if abs(det) > 0.15:
+        dx = float((m0 * d1[1] - m1 * d0[1]) / det)
+        dy = float((d0[0] * m1 - d1[0] * m0) / det)
+        # Clamp extreme acute-corner miter spikes
+        mag = math.hypot(dx, dy)
+        max_mag = r_pad * 2.5
+        if mag > max_mag:
+            dx *= max_mag / mag
+            dy *= max_mag / mag
+        return (dx, dy, dz_off)
+
+    avg = d0 * m0 + d1 * m1
+    al = float(np.linalg.norm(avg))
+    if al > 1e-6:
+        avg = (avg / al) * max(m0, m1)
+    return (float(avg[0]), float(avg[1]), dz_off)
 
 
 def _build_default_concave_pocket_mesh(setup: SetupSpec) -> trimesh.Trimesh:
@@ -1274,7 +1487,7 @@ def generate_3d_pencil_toolpath(
     tool_r = max(tool.diameter / 2.0, 0.25)
     prev_tool_d = float(params.get("prev_tool_diameter", max(tool.diameter * 2.0, 12.0)))
     prev_tool_r = prev_tool_d / 2.0
-    concave_angle_min_deg = float(params.get("concave_angle_min_deg", 12.0))
+    concave_angle_min_deg = float(params.get("concave_angle_min_deg", 5.0))
     sampling = max(0.3, float(params.get("sampling", 1.0)))
     stock_to_leave = float(params.get("stock_to_leave", 0.0))
     z_top_mesh = float(work_mesh.bounds[1][2])
@@ -1285,7 +1498,7 @@ def generate_3d_pencil_toolpath(
     fit_arcs = bool(params.get("fit_arcs", True))
     is_ball = tool.category.value == "ballmill"
 
-    chains = detect_concave_pencil_chains(
+    chains, vertex_constraints = _detect_concave_pencil_chains_detailed(
         work_mesh,
         prev_tool_radius=prev_tool_r,
         concave_angle_min_deg=concave_angle_min_deg,
@@ -1328,30 +1541,36 @@ def generate_3d_pencil_toolpath(
         )
     )
 
-    # Discretize each concave valley chain, offset by tool radius along bisector, and apply gouge-free DropCutter guard
+    # Discretize each concave valley chain, apply exact dihedral/corner miter offset, and apply gouge-free DropCutter guard
     eff_r = tool_r + stock_to_leave
     sampled_chains: list[list[tuple[float, float, float]]] = []
     for chain in chains:
+        # Compute exact gouge-free offset tip position for each vertex in the chain
+        offset_pts: list[np.ndarray] = []
+        for vid, pt, bis, cos_half in chain:
+            cons = vertex_constraints.get(vid) or [(bis, cos_half, bis, bis)]
+            dx, dy, dz_off = _compute_pencil_vertex_offset(cons, eff_r=eff_r, is_ball=is_ball)
+            z_tip = max(z_min_limit, float(pt[2] + stock_to_leave + dz_off))
+            offset_pts.append(np.array([float(pt[0] + dx), float(pt[1] + dy), z_tip], dtype=np.float64))
+
         dense_xy: list[tuple[float, float]] = []
         bisector_z: list[float] = []
-        for idx in range(len(chain) - 1):
-            p0, b0 = chain[idx]
-            p1, b1 = chain[idx + 1]
+        for idx in range(len(offset_pts) - 1):
+            p0 = offset_pts[idx]
+            p1 = offset_pts[idx + 1]
             seg_len = float(np.linalg.norm(p1 - p0))
+            if seg_len < 1e-4:
+                if idx == 0 and not dense_xy:
+                    dense_xy.append((float(p0[0]), float(p0[1])))
+                    bisector_z.append(float(p0[2]))
+                continue
             n_sub = max(1, int(math.ceil(seg_len / sampling)))
-            start_s = 0 if idx == 0 else 1
+            start_s = 0 if not dense_xy else 1
             for s in range(start_s, n_sub + 1):
                 t = s / n_sub
-                pt = p0 + t * (p1 - p0)
-                bis = b0 + t * (b1 - b0)
-                bl = float(np.linalg.norm(bis))
-                if bl > 1e-6:
-                    bis = bis / bl
-                # Ball/endmill contact offset along concave bisector
-                c_pos = pt + bis * eff_r
-                z_tip_bis = float(c_pos[2] - tool_r) if is_ball else float(pt[2] + stock_to_leave)
+                c_pos = p0 + t * (p1 - p0)
                 dense_xy.append((float(c_pos[0]), float(c_pos[1])))
-                bisector_z.append(max(z_min_limit, z_tip_bis))
+                bisector_z.append(max(z_min_limit, float(c_pos[2])))
 
         if len(dense_xy) < 2:
             continue

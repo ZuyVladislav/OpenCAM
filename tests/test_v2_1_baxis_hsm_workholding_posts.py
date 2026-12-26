@@ -10,6 +10,7 @@ from __future__ import annotations
 import math
 from pathlib import Path
 
+import numpy as np
 import pytest
 import trimesh
 
@@ -22,6 +23,7 @@ from opencam.cam import (
     generate_trochoidal_slot_toolpath,
 )
 from opencam.geometry.analyzer import (
+    HAS_OCP,
     DetectedCylinder,
     DetectedThread,
     PartAnalysis,
@@ -30,9 +32,11 @@ from opencam.geometry.analyzer import (
 )
 from opencam.geometry.loader import load_part
 from opencam.models.cldata import (
+    CycleDrillData,
     CycleTapData,
     MotionType,
     OperationToolpath,
+    SetupToolpath,
     SpindleMode,
     ToolpathBlock,
 )
@@ -343,7 +347,15 @@ def test_3d_pencil_corner_rest_finishing_dexel_and_voxel_gouge_free() -> None:
     tp = stp.operations[0]
     cut_pts = [b for b in tp.blocks if b.motion == MotionType.LINEAR and b.x is not None and b.y is not None]
     assert len(cut_pts) >= 10, f"Expected concave valley pencil passes, got {len(cut_pts)}"
-    assert all((b.z is None or b.z >= 15.9) for b in cut_pts), "Pencil toolpath gouged below pocket floor Z=16!"
+    cut_zs = [b.z for b in cut_pts if b.z is not None]
+    assert all(z >= 15.95 for z in cut_zs), "Pencil toolpath gouged below pocket floor Z=16!"
+    assert min(cut_zs) <= 16.05, f"Pencil toolpath stayed above pocket floor Z=16 (min Z={min(cut_zs):.3f})!"
+
+    # Small flat endmill must also reach pocket floor Z=16 without floating at top deck Z=24
+    flat_em = min((t for t in tools if t.category == ToolCategory.ENDMILL), key=lambda t: t.diameter)
+    tp_flat = generate_3d_pencil_toolpath(setup.operations[0], setup, flat_em)
+    flat_zs = [b.z for b in tp_flat.blocks if b.motion == MotionType.LINEAR and b.z is not None]
+    assert flat_zs and min(flat_zs) <= 16.05 and all(z >= 15.95 for z in flat_zs)
 
     # Verify 0 collisions in MillDexelStock
     sim_dexel = simulate_setup(setup, stp, proj, mach, include_mesh=False, use_volumetric_ipw=False)
@@ -715,3 +727,247 @@ def test_studio_ui_and_registries_expose_brother_and_syntec() -> None:
     assert "mill_plunge_rough" in state_js
     assert "mill_trochoidal_slot" in state_js
     assert "mill_3d_pencil" in state_js
+
+
+# ---------------------------------------------------------------------------
+# 5. Deep Regression Tests (Review Hardening for v2.1)
+# ---------------------------------------------------------------------------
+
+
+def test_3d_pencil_detects_elongated_smooth_fillet_regardless_of_triangle_length() -> None:
+    """Verify fillet curvature radius estimation uses perpendicular triangle height, not centroid-to-centroid distance."""
+    r_fillet = 2.5
+    length = 60.0
+    n_seg = 12  # 7.5 deg/segment (typical fine OCCT tessellation)
+    profile = [(0.0, 15.0)]
+    for i in range(n_seg + 1):
+        th = (math.pi * 0.5) * (i / n_seg)
+        profile.append((r_fillet - r_fillet * math.cos(th), r_fillet - r_fillet * math.sin(th)))
+    profile.append((15.0, 0.0))
+
+    verts: list[list[float]] = []
+    faces: list[list[int]] = []
+    for px, pz in profile:
+        verts.append([px, 0.0, pz])
+        verts.append([px, length, pz])
+    for k in range(len(profile) - 1):
+        a0, a1 = 2 * k, 2 * k + 1
+        b0, b1 = 2 * (k + 1), 2 * (k + 1) + 1
+        faces.append([a0, b0, b1])
+        faces.append([a0, b1, a1])
+
+    mesh = trimesh.Trimesh(vertices=np.array(verts), faces=np.array(faces), process=True)
+    if float(np.mean(mesh.face_normals[:, 0] + mesh.face_normals[:, 2])) < 0.0:
+        mesh.invert()
+
+    # R=2.5 mm < prev_tool_radius=6.0 mm -> must detect all concave valley edges
+    chains = detect_concave_pencil_chains(mesh, prev_tool_radius=6.0)
+    assert len(chains) >= n_seg - 1, f"Expected smooth R2.5 fillet chains, got {len(chains)}"
+    # R=2.5 mm > prev_tool_radius=2.0 mm -> must NOT trigger false corner rest passes
+    chains_small_prev = detect_concave_pencil_chains(mesh, prev_tool_radius=2.0)
+    assert len(chains_small_prev) == 0
+
+
+def test_trochoidal_slot_arc_chord_safety_narrow_slot_and_degenerate_path() -> None:
+    setup = SetupSpec(
+        id="s_tr_hard",
+        name="Trochoidal Hardening",
+        program_number=6201,
+        wcs=WorkpieceCoordinateSystem(code="G54", origin_z=0.0, part_z_length=20.0),
+        stock=StockSpec(kind=StockKind.BOX, width=100.0, depth=80.0, height=20.0),
+        operations=[],
+    )
+    em10 = ToolSpec(id="T10", number=10, offset=10, name="EM10", category=ToolCategory.ENDMILL, diameter=10.0)
+
+    # 1. Angled L-shaped multi-segment slot: every arc must satisfy chord <= 2*R strictly (90-deg quarter arcs)
+    op_ang = OperationSpec(
+        id="tr_ang",
+        name="Angled L-Slot",
+        kind=OperationKind.MILL_TROCHOIDAL_SLOT,
+        tool_id="T10",
+        params={"path": [(0.0, 0.0), (24.575, 17.207), (10.0, 38.0)], "slot_width": 17.0, "z_top": 20.0, "z_bottom": 12.0},
+    )
+    tp_ang = generate_trochoidal_slot_toolpath(op_ang, setup, em10)
+    arc_cnt = 0
+    troch_arc_cnt = 0
+    px, py = 0.0, 0.0
+    for b in tp_ang.blocks:
+        if b.motion in {MotionType.ARC_CW, MotionType.ARC_CCW} and b.x is not None and b.y is not None and b.r is not None:
+            arc_cnt += 1
+            chord = math.hypot(b.x - px, b.y - py)
+            assert chord <= 2.0 * b.r + 1e-6, f"Invalid arc chord={chord:.6f} > 2*R={2*b.r:.6f}"
+            if b.z is None and abs(b.r - 3.5) < 1e-3:
+                troch_arc_cnt += 1
+                assert chord <= 1.5 * b.r, f"Trochoidal quarter-arc chord={chord:.6f} unexpectedly near 2*R={2*b.r:.6f}"
+        if b.x is not None:
+            px = b.x
+        if b.y is not None:
+            py = b.y
+    assert arc_cnt >= 20 and troch_arc_cnt >= 20
+
+    # 2. Narrow slot (slot_width == tool.diameter): must NOT inflate loop_r and gouge slot walls
+    op_nar = OperationSpec(
+        id="tr_nar",
+        name="Exact Width Slot",
+        kind=OperationKind.MILL_TROCHOIDAL_SLOT,
+        tool_id="T10",
+        params={"path": [(-20.0, 0.0), (20.0, 0.0)], "slot_width": 10.0, "z_top": 20.0, "z_bottom": 14.0},
+    )
+    tp_nar = generate_trochoidal_slot_toolpath(op_nar, setup, em10)
+    assert tp_nar.warnings
+    assert max((abs(b.y) for b in tp_nar.blocks if b.y is not None), default=0.0) <= 1e-6
+
+    # 3. Degenerate zero-length path: graceful warning, no IndexError
+    op_deg = OperationSpec(
+        id="tr_deg",
+        name="Degenerate",
+        kind=OperationKind.MILL_TROCHOIDAL_SLOT,
+        tool_id="T10",
+        params={"path": [(5.0, 5.0), (5.0, 5.0)], "slot_width": 16.0},
+    )
+    tp_deg = generate_trochoidal_slot_toolpath(op_deg, setup, em10)
+    assert tp_deg.warnings
+
+
+def test_baxis_afr_filters_hole_bottom_and_auto_plan_avoids_flat_gouge_and_back_facing_ops(tmp_path: Path) -> None:
+    if not HAS_OCP:
+        pytest.skip("OpenCASCADE (OCP) not available")
+
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_Transform
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox, BRepPrimAPI_MakeCylinder
+    from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt, gp_Trsf, gp_Vec
+    from OCP.STEPControl import STEPControl_AsIs, STEPControl_Writer
+
+    # Cylinder spanning z in [-40, +40] (non-zero min_z) with a 45-deg flat + blind 6mm hole drilled into the flat
+    cyl = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(0.0, 0.0, -40.0), gp_Dir(0.0, 0.0, 1.0)), 25.0, 80.0).Shape()
+    cut_box = BRepPrimAPI_MakeBox(
+        gp_Ax2(gp_Pnt(18.0, 0.0, 22.0), gp_Dir(0.70710678, 0.0, 0.70710678), gp_Dir(0.0, 1.0, 0.0)),
+        40.0,
+        40.0,
+        40.0,
+    ).Shape()
+    tr = gp_Trsf()
+    tr.SetTranslation(gp_Vec(0.0, -20.0, 0.0).Added(gp_Vec(-0.70710678, 0.0, 0.70710678).Multiplied(-20.0)))
+    cut_box = BRepBuilderAPI_Transform(cut_box, tr, True).Shape()
+    part_s = BRepAlgoAPI_Cut(cyl, cut_box).Shape()
+    hole_ax = gp_Ax2(gp_Pnt(18.0 - 0.7071 * 12.0, 0.0, 22.0 - 0.7071 * 12.0), gp_Dir(0.70710678, 0.0, 0.70710678))
+    part_s = BRepAlgoAPI_Cut(part_s, BRepPrimAPI_MakeCylinder(hole_ax, 3.0, 20.0).Shape()).Shape()
+
+    step_path = tmp_path / "baxis_flat_with_blind_hole.step"
+    writer = STEPControl_Writer()
+    writer.Transfer(part_s, STEPControl_AsIs)
+    writer.Write(str(step_path))
+
+    loaded = load_part(str(step_path))
+    analysis = analyze_part(loaded)
+
+    assert len(analysis.tilted_holes) == 1
+    # Flat bottom of the D6 blind hole (~28.27 mm^2) must NOT appear as a milled tilted plane!
+    assert all(p.area > 50.0 for p in analysis.tilted_planes), (
+        f"Blind hole bottom leaked into tilted_planes: {analysis.tilted_planes}"
+    )
+
+    proj = build_auto_project(analysis, part_file=str(step_path), machine_key="mazak_integrex_i200")
+    u1_baxis = [op for op in proj.setups[0].operations if op.kind == OperationKind.MILLTURN_BAXIS_FEATURE]
+    # No back-facing (chuck-side) plane normal (nz < -0.05) should be scheduled on Setup 1
+    for op in u1_baxis:
+        nrm = op.params["plane_normal"]
+        assert nrm[2] >= -0.05, f"Back-facing B-axis op scheduled in Setup 1: {op.name} normal={nrm}"
+
+    # Verify flat plane_origin is offset OUTWARD by +depth along normal so z_local=-depth lands ON finished CAD face
+    flat_ops = [op for op in u1_baxis if op.params.get("feature_type") == "flat"]
+    assert len(flat_ops) == 1
+    fop = flat_ops[0]
+    depth = float(fop.params["depth"])
+    orig = np.array(fop.params["plane_origin"], dtype=np.float64)
+    nrm = np.array(fop.params["plane_normal"], dtype=np.float64)
+    final_cut_center = orig - depth * nrm
+    front_plane = next(p for p in analysis.tilted_planes if p.normal[2] > 0.5)
+    expected_loc = np.array([front_plane.origin[0], front_plane.origin[1], front_plane.origin[2] - analysis.max_z])
+    assert float(np.linalg.norm(final_cut_center - expected_loc)) < 0.05, (
+        f"Final cut plane {final_cut_center} missed finished CAD face {expected_loc}!"
+    )
+
+
+def test_brother_syntec_fanuc_g18_ik_arcs_mill_g84_feed_and_drill_q_unit() -> None:
+    lathe_m = get_machine_profile("syntec_22ta_turnmill")
+    mill_m = get_machine_profile("brother_speedio_s700")
+
+    # 1. G18 turning arc in IJ mode must emit I & K (NOT J0.)
+    g18_tp = SetupToolpath(
+        setup_id="s_g18",
+        setup_name="G18 Arcs",
+        program_number=8101,
+        operations=[
+            OperationToolpath(
+                operation_id="op1",
+                operation_name="OD Arc",
+                operation_kind="lathe_od_finish",
+                tool_id="T1",
+                tool_number=1,
+                tool_offset=1,
+                blocks=[
+                    ToolpathBlock(motion=MotionType.TOOL_CHANGE, tool_number=1, tool_offset=1, live_tool=False),
+                    ToolpathBlock(motion=MotionType.RAPID, x=10.0, z=2.0),
+                    ToolpathBlock(motion=MotionType.LINEAR, x=10.0, z=0.0, feed=0.15),
+                    ToolpathBlock(motion=MotionType.ARC_CW, x=12.0, z=-2.0, r=2.0, i=2.0, k=-0.5, feed=0.15),
+                ],
+            )
+        ],
+    )
+    for key in ("brother", "syntec"):
+        nc_ij = get_postprocessor(key).post_process(g18_tp, lathe_m, config=PostProcessorConfig(arc_format="IJ"))
+        arc_lines = [ln for ln in nc_ij.splitlines() if "G02 " in ln]
+        assert arc_lines and "K-0.5" in arc_lines[0] and "J" not in arc_lines[0], f"{key} bad G18 arc: {arc_lines}"
+
+    # 2. Syntec mill G84 in G94 (mm/min) must emit F = pitch * rpm, and drill_q_unit switches mm vs micron
+    mill_tp = SetupToolpath(
+        setup_id="s_mill_tap",
+        setup_name="Mill Tap & Drill",
+        program_number=8102,
+        operations=[
+            OperationToolpath(
+                operation_id="op1",
+                operation_name="Drill & Tap",
+                operation_kind="mill_drill",
+                tool_id="T1",
+                tool_number=1,
+                tool_offset=1,
+                live_tool=True,
+                blocks=[
+                    ToolpathBlock(motion=MotionType.TOOL_CHANGE, tool_number=1, tool_offset=1, live_tool=True),
+                    ToolpathBlock(
+                        motion=MotionType.DRILL_CYCLE,
+                        x=10.0,
+                        y=10.0,
+                        z=-20.0,
+                        drill_cycle=CycleDrillData(z_bottom=-20.0, r_plane=2.0, peck_q=5.0, feed=180.0, retract_mode="chip_breaking"),
+                    ),
+                    ToolpathBlock(
+                        motion=MotionType.TAP_CYCLE,
+                        x=10.0,
+                        y=10.0,
+                        z=-15.0,
+                        tap_cycle=CycleTapData(z_bottom=-15.0, r_plane=2.0, pitch=1.25, rpm=800, right_hand=True),
+                    ),
+                ],
+            )
+        ],
+    )
+    syn_mm = get_postprocessor("syntec").post_process(mill_tp, mill_m, config=PostProcessorConfig(drill_q_unit="mm"))
+    syn_um = get_postprocessor("syntec").post_process(mill_tp, mill_m, config=PostProcessorConfig(drill_q_unit="micron"))
+    assert "G84 X10. Y10. Z-15. R2. F1000." in syn_mm
+    assert "Q5." in syn_mm and "Q5000" in syn_um
+
+    fan_mm = get_postprocessor("fanuc").post_process(mill_tp, mill_m, config=PostProcessorConfig(drill_q_unit="mm"))
+    assert "Q5." in fan_mm
+
+    # 3. Brother mill TOOL_CHANGE respects retract_mode="G28"
+    bro_g28 = get_postprocessor("brother").post_process(mill_tp, mill_m, config=PostProcessorConfig(retract_mode="G28"))
+    assert "G91 G28 Z0." in bro_g28 and "G53 G00 Z0." not in bro_g28
+
+    # 4. WASM incremental schedule caching in wasm_sim.js
+    root = Path(__file__).resolve().parents[1]
+    wasm_js = (root / "frontend" / "wasm_sim.js").read_text(encoding="utf-8")
+    assert "_getOrBuildSchedule(" in wasm_js and "_appliedAlpha" in wasm_js

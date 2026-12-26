@@ -299,7 +299,10 @@ class FanucPostProcessor(PostProcessor):
                 parts.append(f"Y{fmt_num(b.y)}")
             parts.extend([f"Z{fmt_num(dc.z_bottom)}", f"R{fmt_num(dc.r_plane)}", f"F{fmt_num(dc.feed)}"])
             if g_cyc == "G83":
-                parts.append(f"Q{int(round(dc.peck_q * 1000))}")  # Fanuc Q in microns
+                if ctx.config.drill_q_unit == "mm":
+                    parts.append(f"Q{fmt_num(dc.peck_q)}")
+                else:
+                    parts.append(f"Q{int(round(dc.peck_q * 1000))}")  # Fanuc Q in microns by default
             if b.coolant == CoolantMode.FLOOD and not ctx.coolant_on:
                 parts.append("M08")
                 ctx.coolant_on = True

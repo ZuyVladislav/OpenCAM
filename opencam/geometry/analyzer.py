@@ -15,7 +15,7 @@ try:
     from OCP.BRepAdaptor import BRepAdaptor_Curve, BRepAdaptor_Surface
     from OCP.BRepBndLib import BRepBndLib
     from OCP.BRepGProp import BRepGProp
-    from OCP.BRepTools import BRepTools_WireExplorer
+    from OCP.BRepTools import BRepTools, BRepTools_WireExplorer
     from OCP.GCPnts import GCPnts_UniformDeflection
     from OCP.GeomAbs import (
         GeomAbs_Cone,
@@ -1451,6 +1451,8 @@ def _detect_tilted_baxis_features(
     max_outer_radius: float = 0.0,
     min_tilt_deg: float = 15.0,
     max_tilt_deg: float = 75.0,
+    z_min: float | None = None,
+    z_max: float | None = None,
 ) -> tuple[list[DetectedTiltedHole], list[DetectedTiltedPlane]]:
     """Detect angled holes and angled flat pockets/flats (15..75 deg to Z) directly on OpenCASCADE B-Rep faces."""
     if not HAS_OCP or shape is None:
@@ -1559,12 +1561,26 @@ def _detect_tilted_baxis_features(
 
                 wire_count = 0
                 outer_pts_3d: list[tuple[float, float, float]] = []
+                # Use OpenCASCADE OuterWire_s so an inner circular hole wire (many tessellated vertices)
+                # never overrides a 4-vertex rectangular outer flat/pocket boundary!
+                try:
+                    outer_wire = BRepTools.OuterWire_s(face)
+                    outer_pts_3d = _sample_wire_polyline_3d(outer_wire, face, deflection=0.05)
+                except Exception:
+                    outer_pts_3d = []
+                best_area_2d = -1.0
                 w_exp = TopExp_Explorer(face, TopAbs_WIRE)
                 while w_exp.More():
                     wire_count += 1
-                    pts3 = _sample_wire_polyline_3d(_as_wire(w_exp.Current()), face, deflection=0.05)
-                    if len(pts3) > len(outer_pts_3d):
-                        outer_pts_3d = pts3
+                    if len(outer_pts_3d) < 3:
+                        pts3 = _sample_wire_polyline_3d(_as_wire(w_exp.Current()), face, deflection=0.05)
+                        if len(pts3) >= 3:
+                            u_tmp = [float(np.dot(np.array(p) - origin_v, u_ax)) for p in pts3]
+                            v_tmp = [float(np.dot(np.array(p) - origin_v, v_ax)) for p in pts3]
+                            a2d = (max(u_tmp) - min(u_tmp)) * (max(v_tmp) - min(v_tmp))
+                            if a2d > best_area_2d:
+                                best_area_2d = a2d
+                                outer_pts_3d = pts3
                     w_exp.Next()
 
                 if len(outer_pts_3d) >= 3:
@@ -1640,8 +1656,22 @@ def _detect_tilted_baxis_features(
         pt_hi = m["loc"] + m["s_hi"] * m["axis"]
         r_lo = math.hypot(float(pt_lo[0]), float(pt_lo[1]))
         r_hi = math.hypot(float(pt_hi[0]), float(pt_hi[1]))
-        # Choose entry point as the end nearer the outer cylindrical surface (larger radial distance)
-        if r_hi > r_lo + 0.05 or (abs(r_hi - r_lo) <= 0.05 and float(pt_hi[2]) >= float(pt_lo[2])):
+        # Choose entry point as the open exterior end (outer face or outer cylinder surface)
+        hi_on_end = (z_max is not None and abs(float(pt_hi[2]) - z_max) < 0.8) or (
+            z_min is not None and abs(float(pt_hi[2]) - z_min) < 0.8
+        )
+        lo_on_end = (z_max is not None and abs(float(pt_lo[2]) - z_max) < 0.8) or (
+            z_min is not None and abs(float(pt_lo[2]) - z_min) < 0.8
+        )
+        hi_on_od = max_outer_radius > 0.0 and (max_outer_radius - r_hi) <= max(m["radius"] * 1.2, 2.0)
+        lo_on_od = max_outer_radius > 0.0 and (max_outer_radius - r_lo) <= max(m["radius"] * 1.2, 2.0)
+        if (hi_on_end or hi_on_od) and not (lo_on_end or lo_on_od):
+            entry_pt = pt_hi
+            axis_out = m["axis"]
+        elif (lo_on_end or lo_on_od) and not (hi_on_end or hi_on_od):
+            entry_pt = pt_lo
+            axis_out = -m["axis"]
+        elif r_hi > r_lo + 0.05 or (abs(r_hi - r_lo) <= 0.05 and float(pt_hi[2]) >= float(pt_lo[2])):
             entry_pt = pt_hi
             axis_out = m["axis"]
         else:
@@ -1662,10 +1692,28 @@ def _detect_tilted_baxis_features(
             )
         )
 
+    # Filter out flat blind-hole bottoms belonging to detected tilted holes so they are not planned as separate milled flats
+    def _is_hole_bottom_plane(p: dict[str, Any]) -> bool:
+        n = p["normal"]
+        o = p["origin"]
+        for th in tilted_holes:
+            h_ax = np.array(th.axis, dtype=np.float64)
+            if abs(float(np.dot(n, h_ax))) < 0.985:
+                continue
+            h_r = th.diameter * 0.5
+            if p["area"] > math.pi * (h_r * 1.25) ** 2 + 1.0:
+                continue
+            h_bot = np.array([th.x, th.y, th.z], dtype=np.float64) - th.depth * h_ax
+            if float(np.linalg.norm(o - h_bot)) <= max(h_r * 1.2, 2.0):
+                return True
+        return False
+
     # Deduplicate coplanar split tilted planes
     tilted_planes: list[DetectedTiltedPlane] = []
     dedup_planes: list[dict[str, Any]] = []
     for p in sorted(raw_planes, key=lambda x: x["area"], reverse=True):
+        if _is_hole_bottom_plane(p):
+            continue
         is_dup = False
         for d in dedup_planes:
             if float(np.dot(d["normal"], p["normal"])) > 0.995:
@@ -1731,7 +1779,12 @@ def analyze_part(loaded: LoadedPart) -> PartAnalysis:
             ext_max = max((c.diameter for c in cylinders if not c.is_internal), default=0.0)
             hex_max = max((h.circumscribed_diameter for h in hex_features), default=0.0)
             max_od = round(max(max_od, ext_max, hex_max), 3)
-        tilted_holes, tilted_planes = _detect_tilted_baxis_features(loaded.shape, max_outer_radius=max_od / 2.0)
+        tilted_holes, tilted_planes = _detect_tilted_baxis_features(
+            loaded.shape,
+            max_outer_radius=max_od / 2.0,
+            z_min=z_min,
+            z_max=z_max,
+        )
 
     grooves, threads = _detect_grooves_and_threads(cylinders, hex_features, z_min, z_max)
 
