@@ -17,6 +17,8 @@ from pydantic import BaseModel, Field, ValidationError
 from opencam import __version__
 from opencam.mcp import OpenCAMMCPServer, create_mcp_router
 from opencam.models import (
+    CostParameters,
+    FeedOptimizerConfig,
     HolderSpec,
     MachineProfile,
     MaterialSpec,
@@ -53,6 +55,8 @@ class PlanProjectRequest(BaseModel):
     use_g76: bool = False
     use_tnrc: bool = False
     program_base: int = 2021
+    optimize_feedrates: bool = False
+    feed_optimization: Optional[FeedOptimizerConfig] = None
 
 
 class FaceOperationRequest(BaseModel):
@@ -110,6 +114,8 @@ class BackplotRequest(BaseModel):
     include_mesh: bool = True
     arc_subdiv_deg: float = Field(default=15.0, ge=2.0, le=90.0)
     stock_bounds: Optional[dict[str, float]] = None
+    max_call_depth: int = Field(default=16, ge=1, le=64)
+    max_expanded_blocks: int = Field(default=50000, ge=100, le=500000)
 
 
 def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
@@ -312,6 +318,8 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
                 include_mesh=req.include_mesh,
                 arc_subdiv_deg=req.arc_subdiv_deg,
                 stock_bounds=req.stock_bounds,
+                max_call_depth=req.max_call_depth,
+                max_expanded_blocks=req.max_expanded_blocks,
             )
             return res.model_dump()
         except (ValueError, ValidationError) as exc:
@@ -385,6 +393,8 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
                 use_g76=req.use_g76,
                 use_tnrc=req.use_tnrc,
                 program_base=req.program_base,
+                optimize_feedrates=req.optimize_feedrates,
+                feed_optimization=req.feed_optimization,
             ).model_dump()
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -468,6 +478,49 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
         except (ValueError, ValidationError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    @app.put("/api/projects/{project_id}/feed-optimization")
+    def api_update_feed_optimization(project_id: str, config: FeedOptimizerConfig) -> dict[str, Any]:
+        try:
+            return svc.update_feed_optimization(project_id, config).model_dump()
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.get("/api/projects/{project_id}/economics")
+    def api_project_economics(
+        project_id: str,
+        batch_size: int = Query(default=100, ge=1, le=1_000_000),
+        machine_hourly_rate: float = Query(default=65.0, gt=0.0),
+        setup_hourly_rate: float = Query(default=55.0, gt=0.0),
+        setup_time_min_per_setup: float = Query(default=25.0, ge=0.0),
+        part_load_unload_sec: float = Query(default=18.0, ge=0.0),
+        tool_change_time_sec: float = Query(default=5.0, ge=0.0),
+        material_price_per_kg: Optional[float] = Query(default=None, gt=0.0),
+        scrap_allowance_pct: float = Query(default=2.0, ge=0.0, le=50.0),
+        currency: str = Query(default="USD"),
+        setup_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        try:
+            params = CostParameters(
+                batch_size=batch_size,
+                machine_hourly_rate=machine_hourly_rate,
+                setup_hourly_rate=setup_hourly_rate,
+                setup_time_min_per_setup=setup_time_min_per_setup,
+                part_load_unload_sec=part_load_unload_sec,
+                tool_change_time_sec=tool_change_time_sec,
+                material_price_per_kg=material_price_per_kg,
+                scrap_allowance_pct=scrap_allowance_pct,
+                currency=currency,
+            )
+            return svc.get_manufacturing_economics(
+                project_id, cost_params=params, setup_id=setup_id
+            ).model_dump()
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     @app.get("/api/projects/{project_id}/setup-sheet", response_model=None)
     def api_setup_sheet(
         project_id: str,
@@ -475,10 +528,21 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
         setup_id: Optional[str] = None,
         lang: str = Query(default="en"),
         paper: str = Query(default="a4_landscape"),
+        batch_size: int = Query(default=100, ge=1, le=1_000_000),
+        machine_hourly_rate: float = Query(default=65.0, gt=0.0),
     ) -> Any:
         try:
+            c_params = CostParameters(
+                batch_size=batch_size,
+                machine_hourly_rate=machine_hourly_rate,
+            )
             res = svc.generate_setup_sheet(
-                project_id, fmt=fmt, setup_id=setup_id, lang=lang, paper=paper
+                project_id,
+                fmt=fmt,
+                setup_id=setup_id,
+                lang=lang,
+                paper=paper,
+                cost_params=c_params,
             )
             if isinstance(res, str):
                 return HTMLResponse(content=res)

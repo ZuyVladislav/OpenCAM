@@ -77,6 +77,7 @@
       <label class="chk"><input type="checkbox" id="chkG71" /> G71</label>
       <label class="chk"><input type="checkbox" id="chkG76" /> G76</label>
       <label class="chk"><input type="checkbox" id="chkTnrc" /> G42</label>
+      <label class="chk" title="Intelligent Feedrate Optimization (Corner Deceleration, Small-Arc & Air-Cut Control)"><input type="checkbox" id="chkFeedOpt" /> Feed Opt</label>
 
       <button id="btnRecalc" class="btn btn-accent">Calculate &amp; Sim</button>
       <button id="btnUndo" class="btn btn-ghost" disabled title="Undo (Ctrl+Z)">&#8630; Undo</button>
@@ -249,6 +250,8 @@
             <li>POST /api/projects/{id}/calculate</li>
             <li>POST /api/projects/{id}/simulate</li>
             <li>GET  /api/projects/{id}/multichannel/{setup_id}/gantt</li>
+            <li>PUT  /api/projects/{id}/feed-optimization</li>
+            <li>GET  /api/projects/{id}/economics?batch_size=100&amp;machine_hourly_rate=65</li>
             <li>GET  /api/projects/{id}/setup-sheet?lang=en|ru&amp;paper=a4_portrait|a4_landscape</li>
             <li>GET  /api/projects/{id}/gcode</li>
             <li>POST /api/gcode/backplot</li>

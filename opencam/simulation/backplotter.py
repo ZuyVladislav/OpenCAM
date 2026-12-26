@@ -87,7 +87,10 @@ class BackplotResult(BaseModel):
     is_mill_3axis: bool = False
     line_count: int = 0
     motion_blocks: int = 0
+    subprogram_calls: int = 0
+    expanded_blocks: int = 0
     tool_changes: list[dict[str, Any]] = Field(default_factory=list)
+    detected_tools: dict[int, dict[str, Any]] = Field(default_factory=dict)
     cycles_detected: list[str] = Field(default_factory=list)
     arcs_count: int = 0
     arcs: list[BackplotArcInfo] = Field(default_factory=list)
@@ -523,6 +526,146 @@ def _strip_iso_comments(raw: str, dialect: str = "fanuc") -> str:
     return s.strip()
 
 
+def _extract_comment_text(raw: str, dialect: str = "fanuc") -> str:
+    """Extract human/CAM comment fragments from an NC block (parentheses and/or semicolon)."""
+    parts: list[str] = []
+    if dialect != "sinumerik" and dialect != "heidenhain":
+        for m in _PAREN_COMMENT_RE.finditer(raw):
+            inner = m.group(0)[1:-1].strip()
+            if inner:
+                parts.append(inner)
+    if ";" in raw:
+        semi = raw.split(";", 1)[1].strip()
+        if semi:
+            parts.append(semi)
+    return " ".join(parts).strip()
+
+
+_TOOL_HINT_BALL_RE = re.compile(r"\b(?:BALL(?:NOSE|MILL)?|SPHER\w*|СФЕР\w*)\b", re.IGNORECASE)
+_TOOL_HINT_DRILL_RE = re.compile(r"\b(?:DRILL|SPOT\s*DRILL|CENTER\s*DRILL|CORE\s*DRILL|СВЕРЛ\w*)\b", re.IGNORECASE)
+_TOOL_HINT_TURNING_RE = re.compile(
+    r"\b(?:CNMG|VNMG|DNMG|WNMG|CCMT|DCMT|VCMT|TNMG|SNMG|GROOV\w*|PARTING|THREAD\w*|ROUGH\s+OD|FINISH\s+OD|BORING)\b",
+    re.IGNORECASE,
+)
+_TOOL_HINT_TNUM_RE = re.compile(r"\b(?:TOOL(?:\s+CALL|\s+DEF)?|T)\s*0*(\d{1,4})\b", re.IGNORECASE)
+_TOOL_HINT_DIA_EXPLICIT_RE = re.compile(r"(?:DIA(?:M(?:ETER)?)?|Ø|∅)\s*[=:]?\s*(\d+(?:\.\d+)?)", re.IGNORECASE)
+_TOOL_HINT_D_SHORT_RE = re.compile(r"(?<![A-Z0-9])D\s*[=:]?\s*(\d+(?:\.\d+)?)(?!\s*DEG)\b", re.IGNORECASE)
+_TOOL_HINT_MM_RE = re.compile(r"\b(\d+(?:\.\d+)?)\s*MM\b", re.IGNORECASE)
+_TOOL_HINT_NOSE_EXPLICIT_RE = re.compile(
+    r"\b(?:RE|CR|NR|NOSE\s*R(?:AD(?:IUS)?)?|CORNER\s*R(?:AD(?:IUS)?)?)\s*[=:]?\s*(\d+(?:\.\d+)?)",
+    re.IGNORECASE,
+)
+_TOOL_HINT_R_SHORT_RE = re.compile(r"(?<![A-Z0-9])R\s*[=:]?\s*(\d+(?:\.\d+)?)\b", re.IGNORECASE)
+_TOOL_HINT_TIP_ANGLE_RE = re.compile(r"\b(\d{2,3}(?:\.\d+)?)\s*(?:DEG|°)", re.IGNORECASE)
+
+
+def _parse_tool_hint_from_comment(comment: str) -> dict[str, Any]:
+    """Parse tool diameter, nose radius, ball/drill flags, and tip angle from shop-floor NC comments."""
+    if not comment or not comment.strip():
+        return {}
+    text = comment.strip()
+    hint: dict[str, Any] = {}
+
+    is_ball = bool(_TOOL_HINT_BALL_RE.search(text))
+    is_drill = bool(_TOOL_HINT_DRILL_RE.search(text))
+    is_turning = bool(_TOOL_HINT_TURNING_RE.search(text))
+    if is_ball:
+        hint["is_ball"] = True
+    if is_drill:
+        hint["is_drill"] = True
+
+    diam: Optional[float] = None
+    for rx in (_TOOL_HINT_DIA_EXPLICIT_RE, _TOOL_HINT_D_SHORT_RE, _TOOL_HINT_MM_RE):
+        m = rx.search(text)
+        if m:
+            val = float(m.group(1))
+            if 0.1 <= val <= 500.0:
+                diam = val
+                break
+
+    nose_r: Optional[float] = None
+    m_re = _TOOL_HINT_NOSE_EXPLICIT_RE.search(text)
+    if m_re:
+        val = float(m_re.group(1))
+        if 0.02 <= val <= 50.0:
+            nose_r = val
+    else:
+        m_r = _TOOL_HINT_R_SHORT_RE.search(text)
+        if m_r:
+            val = float(m_r.group(1))
+            if 0.02 <= val <= 50.0:
+                if is_ball and diam is None:
+                    diam = round(2.0 * val, 4)
+                    nose_r = val
+                elif diam is None and not is_turning and not is_drill and val >= 1.0:
+                    # Ambiguous standalone R in a milling comment can be corner radius if small or tool radius
+                    nose_r = val
+                else:
+                    nose_r = val
+
+    if diam is not None:
+        hint["diameter_mm"] = round(diam, 4)
+        hint["tool_radius_mm"] = round(diam * 0.5, 4)
+    if nose_r is not None:
+        hint["nose_radius_mm"] = round(nose_r, 4)
+
+    m_ang = _TOOL_HINT_TIP_ANGLE_RE.search(text)
+    if m_ang:
+        ang = float(m_ang.group(1))
+        if 30.0 <= ang <= 170.0:
+            hint["tip_angle_deg"] = round(ang, 2)
+
+    if hint:
+        hint["source_comment"] = text
+    return hint
+
+
+def _merge_tool_hint(base: dict[str, Any], extra: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(base)
+    for k, v in extra.items():
+        if v is not None:
+            merged[k] = v
+    return merged
+
+
+def _extract_tool_hints_from_lines(raw_lines: list[str], dialect: str) -> dict[int, dict[str, Any]]:
+    """Pre-scan NC comments & Heidenhain TOOL DEF blocks to map tool numbers to real tool geometry."""
+    hints: dict[int, dict[str, Any]] = {}
+    for raw in raw_lines:
+        if dialect == "heidenhain":
+            body = re.sub(r"^\s*\d+\s+", "", raw).strip()
+            code_u = body.split(";", 1)[0].upper().strip()
+            m_td = re.match(r"^TOOL\s+DEF\s+(\d+)\b", code_u)
+            if m_td:
+                tnum = int(m_td.group(1))
+                td_hint: dict[str, Any] = {}
+                m_r = re.search(r"\bR([+-]?\d+(?:\.\d*)?)", code_u)
+                if m_r:
+                    rad = abs(float(m_r.group(1)))
+                    if 0.05 <= rad <= 250.0:
+                        td_hint["tool_radius_mm"] = round(rad, 4)
+                        td_hint["diameter_mm"] = round(rad * 2.0, 4)
+                c_hint = _parse_tool_hint_from_comment(_extract_comment_text(raw, dialect="heidenhain"))
+                combined = _merge_tool_hint(td_hint, c_hint)
+                if combined:
+                    hints[tnum] = _merge_tool_hint(hints.get(tnum, {}), combined)
+                continue
+
+        comment = _extract_comment_text(raw, dialect=dialect)
+        if not comment:
+            continue
+        parsed = _parse_tool_hint_from_comment(comment)
+        if not parsed:
+            continue
+        m_t = _TOOL_HINT_TNUM_RE.search(comment)
+        if m_t:
+            t_raw = int(m_t.group(1))
+            tnum = t_raw // 100 if t_raw >= 100 else t_raw
+            if tnum > 0:
+                hints[tnum] = _merge_tool_hint(hints.get(tnum, {}), parsed)
+    return hints
+
+
 def _parse_iso_words(code: str) -> list[tuple[str, float]]:
     out: list[tuple[str, float]] = []
     for m in _ISO_WORD_RE.finditer(code.upper()):
@@ -530,12 +673,86 @@ def _parse_iso_words(code: str) -> list[tuple[str, float]]:
     return out
 
 
+def _index_iso_programs(
+    raw_lines: list[str],
+    dialect: str,
+) -> tuple[list[tuple[int, str]], dict[int, list[tuple[int, str]]], dict[int, int]]:
+    """Split ISO NC file into main program sequence, Oxxxx subprogram table, and N-line index."""
+    all_indexed: list[tuple[int, str]] = [(idx + 1, ln) for idx, ln in enumerate(raw_lines)]
+    subprogs: dict[int, list[tuple[int, str]]] = {}
+    n_to_idx: dict[int, int] = {}
+
+    o_headers: list[tuple[int, int]] = []  # (0-based line idx, program_number)
+    for idx, raw in enumerate(raw_lines):
+        code = _strip_iso_comments(raw, dialect=dialect).upper()
+        if not code or code.startswith("%"):
+            continue
+        m_o = re.match(r"^O0*(\d+)\b", code)
+        if m_o:
+            o_headers.append((idx, int(m_o.group(1))))
+        m_n = re.match(r"^N0*(\d+)\b", code)
+        if m_n:
+            n_num = int(m_n.group(1))
+            if n_num not in n_to_idx:
+                n_to_idx[n_num] = idx
+
+    if not o_headers:
+        return all_indexed, subprogs, n_to_idx
+
+    # Build sections bounded by O-headers
+    sections: list[tuple[int, int, int, bool]] = []  # (o_num, start_idx, end_idx, has_m30)
+    for si, (start_i, o_num) in enumerate(o_headers):
+        end_i = o_headers[si + 1][0] if (si + 1) < len(o_headers) else len(raw_lines)
+        has_m30 = False
+        for k in range(start_i + 1, end_i):
+            c = _strip_iso_comments(raw_lines[k], dialect=dialect).upper()
+            if re.search(r"\bM0?[23]0?\b", c) and re.search(r"\b(?:M30|M02|M2)\b", c):
+                has_m30 = True
+                break
+        sections.append((o_num, start_i, end_i, has_m30))
+
+    # Register every Oxxxx section in subprogs (excluding header line itself)
+    for o_num, start_i, end_i, _ in sections:
+        body: list[tuple[int, str]] = []
+        for k in range(start_i + 1, end_i):
+            c = _strip_iso_comments(raw_lines[k], dialect=dialect).upper()
+            if c.startswith("%"):
+                break
+            body.append((k + 1, raw_lines[k]))
+        subprogs[o_num] = body
+
+    # If there is executable code BEFORE the first O-header (e.g. headerless main + trailing O1000 subprogram)
+    first_o_idx = o_headers[0][0]
+    pre_has_code = any(
+        bool(_strip_iso_comments(raw_lines[k], dialect=dialect))
+        and not _strip_iso_comments(raw_lines[k], dialect=dialect).startswith("%")
+        for k in range(first_o_idx)
+    )
+    if pre_has_code:
+        main_lines = all_indexed[:first_o_idx]
+    elif len(sections) == 1:
+        main_lines = all_indexed
+    else:
+        # Pick the first section with M30/M02 as main, else the first O-section
+        main_sec = next((s for s in sections if s[3]), sections[0])
+        main_lines = all_indexed[main_sec[1] : main_sec[2]]
+
+    return main_lines, subprogs, n_to_idx
+
+
 def _backplot_heidenhain(
     gcode: str,
     machine: Optional[MachineProfile] = None,
     arc_subdiv_deg: float = 15.0,
+    max_call_depth: int = 16,
+    max_expanded_blocks: int = 50000,
 ) -> BackplotResult:
-    """Backplot Heidenhain TNC 640 / iTNC 530 Klartext programs into 3D frames."""
+    """Backplot Heidenhain TNC 640 / iTNC 530 Klartext programs into 3D frames.
+
+    Supports LBL n .. LBL 0 subprograms (including named labels and inline section repeats
+    via CALL LBL n REP m) with recursion/expansion guards, CYCL DEF 7.0 datum shifts,
+    PLANE SPATIAL, polar LP/CP, and automatic tool geometry parsing from TOOL DEF / comments.
+    """
     raw_lines = gcode.splitlines()
     issues: list[BackplotIssue] = []
     arcs: list[BackplotArcInfo] = []
@@ -545,9 +762,44 @@ def _backplot_heidenhain(
     all_pts: list[tuple[float, float, float]] = []
     cut_pts: list[tuple[float, float, float]] = []
 
+    tool_hints = _extract_tool_hints_from_lines(raw_lines, dialect="heidenhain")
+    detected_tools: dict[int, dict[str, Any]] = {k: dict(v) for k, v in tool_hints.items()}
+
+    # Pre-scan LBL n .. LBL 0 subprograms
+    all_indexed: list[tuple[int, str]] = [(idx + 1, ln) for idx, ln in enumerate(raw_lines)]
+    sub_bodies: dict[str, list[tuple[int, str]]] = {}
+    lbl_def_re = re.compile(r'^LBL\s+("[^"]+"|\d+)\s*$')
+    call_lbl_re = re.compile(r'^CALL\s+LBL\s+("[^"]+"|\d+)(?:\s+(REP)(?:\s*(\d+))?)?\b')
+
+    open_lbl_key: Optional[str] = None
+    open_lbl_buf: list[tuple[int, str]] = []
+    for ln_no, raw in all_indexed:
+        body = re.sub(r"^\s*\d+\s+", "", raw).strip()
+        code = body.split(";", 1)[0].rstrip("~").strip().upper()
+        if not code:
+            continue
+        m_ld = lbl_def_re.match(code)
+        if m_ld:
+            key = m_ld.group(1)
+            if key == "0":
+                if open_lbl_key is not None:
+                    sub_bodies[open_lbl_key] = list(open_lbl_buf)
+                    open_lbl_key = None
+                    open_lbl_buf = []
+            else:
+                open_lbl_key = key
+                open_lbl_buf = []
+            continue
+        if open_lbl_key is not None:
+            open_lbl_buf.append((ln_no, raw))
+
     cur = (0.0, 0.0, 0.0)
     cur_a, cur_b, cur_c = 0.0, 0.0, 0.0
     cur_tool = 1
+    cur_tool_radius = 4.0
+    cur_nose_radius = 0.4
+    cur_is_ball = False
+    cur_tip_angle = 118.0
     spindle_axis = "Z"
     cur_rpm = 0.0
     cur_feed = 0.0
@@ -559,6 +811,24 @@ def _backplot_heidenhain(
     active_cycle: Optional[str] = None
     q_params: dict[int, float] = {}
     motion_blocks = 0
+    subprogram_calls = 0
+    expanded_blocks = 0
+    aborted = False
+
+    def _apply_tool_hint(tnum: int, line_comment: str = "") -> None:
+        nonlocal cur_tool_radius, cur_nose_radius, cur_is_ball, cur_tip_angle
+        base = detected_tools.get(tnum, {})
+        extra = _parse_tool_hint_from_comment(line_comment)
+        merged = _merge_tool_hint(base, extra)
+        if merged:
+            detected_tools[tnum] = merged
+        cur_tool_radius = float(merged.get("tool_radius_mm", 4.0))
+        cur_nose_radius = float(merged.get("nose_radius_mm", 0.4))
+        cur_is_ball = bool(merged.get("is_ball", False))
+        cur_tip_angle = float(merged.get("tip_angle_deg", 118.0))
+
+    if 1 in detected_tools:
+        _apply_tool_hint(1)
 
     def _hh_plane() -> str:
         if spindle_axis == "Y":
@@ -566,6 +836,17 @@ def _backplot_heidenhain(
         if spindle_axis == "X":
             return "G19"
         return "G17"
+
+    def _hh_world_pt(local_pt: tuple[float, float, float]) -> tuple[float, float, float]:
+        if tilted_active:
+            return _transform_point(local_pt, True, tilt_origin, tilt_mat)
+        if datum_shift[0] != 0.0 or datum_shift[1] != 0.0 or datum_shift[2] != 0.0:
+            return (
+                round(local_pt[0] + datum_shift[0], 4),
+                round(local_pt[1] + datum_shift[1], 4),
+                round(local_pt[2] + datum_shift[2], 4),
+            )
+        return local_pt
 
     def _apply_hh_coords(text_u: str) -> tuple[tuple[float, float, float], bool]:
         nonlocal cur_a, cur_b, cur_c
@@ -600,8 +881,8 @@ def _backplot_heidenhain(
         surf = q_params.get(203, 0.0)
         z_r = surf + r_pl
         z_bot = surf - abs(depth) if depth < 0 else surf - depth
-        p_top = _transform_point((cur[0], cur[1], z_r), tilted_active, tilt_origin, tilt_mat)
-        p_bot = _transform_point((cur[0], cur[1], z_bot), tilted_active, tilt_origin, tilt_mat)
+        p_top = _hh_world_pt((cur[0], cur[1], z_r))
+        p_bot = _hh_world_pt((cur[0], cur[1], z_bot))
         _emit_frame("rapid", p_top, line_no, is_cut=False)
         _emit_frame("drill" if active_cycle == "CYCL200" else "tap", p_bot, line_no, is_cut=True)
         _emit_frame("rapid", p_top, line_no, is_cut=False)
@@ -623,7 +904,10 @@ def _backplot_heidenhain(
                 op_name=f"NC Tool T{cur_tool:02d}",
                 tool_number=cur_tool,
                 live_tool=True,
-                tool_radius=4.0,
+                tool_radius=cur_tool_radius,
+                nose_radius=cur_nose_radius,
+                is_ball=cur_is_ball,
+                tip_angle_deg=cur_tip_angle,
                 motion=motion,
                 x=round(world_pt[0], 4),
                 y=round(world_pt[1], 4),
@@ -640,255 +924,368 @@ def _backplot_heidenhain(
             )
         )
 
-    for line_no, raw in enumerate(raw_lines, start=1):
-        body = re.sub(r"^\s*\d+\s+", "", raw).strip()
-        if not body or body.startswith(";"):
-            continue
-        code = body.split(";", 1)[0].rstrip("~").strip()
-        if not code:
-            continue
-        upper = code.upper()
+    def _exec_hh_sequence(seq: list[tuple[int, str]], depth: int) -> None:
+        nonlocal cur, cur_tool, spindle_axis, cur_rpm, cur_feed, cc_center
+        nonlocal tilted_active, tilt_origin, tilt_mat, active_cycle, q_params
+        nonlocal motion_blocks, subprogram_calls, expanded_blocks, aborted
 
-        if re.search(r"\b(?:NAN|INF)\b", upper):
-            issues.append(BackplotIssue(severity="error", line=line_no, code="NAN_VALUE", message="NaN/Inf detected"))
-            continue
+        inline_lbl_pos: dict[str, int] = {}
 
-        if upper.startswith(("BEGIN PGM", "END PGM", "BLK FORM", "STOP", "M30", "M02", "M2")):
-            continue
+        for seq_idx, (line_no, raw) in enumerate(seq):
+            if aborted:
+                return
+            expanded_blocks += 1
+            if expanded_blocks > max_expanded_blocks:
+                issues.append(
+                    BackplotIssue(
+                        severity="error",
+                        line=line_no,
+                        code="MAX_EXPANDED_BLOCKS_EXCEEDED",
+                        message=(
+                            f"Exceeded maximum expanded NC block limit ({max_expanded_blocks}) "
+                            f"— possible infinite loop or excessive REP count"
+                        ),
+                    )
+                )
+                aborted = True
+                return
 
-        m_tc = re.match(r"TOOL\s+CALL\s+(\d+)(?:\s+([XYZ]))?(?:.*?S([+-]?\d+(?:\.\d*)?))?", upper)
-        if m_tc:
-            cur_tool = int(m_tc.group(1))
-            if m_tc.group(2):
-                spindle_axis = m_tc.group(2)
-            if m_tc.group(3):
-                cur_rpm = float(m_tc.group(3))
-            tool_changes.append({"line": line_no, "tool": cur_tool, "rpm": cur_rpm})
-            continue
-
-        if "CYCL DEF 7.0" in upper:
-            cycles.add("CYCL7")
-            continue
-        if re.match(r"CYCL\s+DEF\s+7\.[123]\b", upper):
-            coords = {ax: float(val) for ax, val in _HH_COORD_RE.findall(upper)}
-            if "X" in coords:
-                datum_shift[0] = coords["X"]
-            if "Y" in coords:
-                datum_shift[1] = coords["Y"]
-            if "Z" in coords:
-                datum_shift[2] = coords["Z"]
-            if tilted_active:
-                tilt_origin = (datum_shift[0], datum_shift[1], datum_shift[2])
-            continue
-
-        if "PLANE SPATIAL" in upper:
-            params = {k: float(v) for k, v in _HH_PARAM_RE.findall(upper)}
-            rx = params.get("SPA", 0.0)
-            ry = params.get("SPB", 0.0)
-            rz = params.get("SPC", 0.0)
-            tilt_mat = _mat_from_zyx(rz, ry, rx)
-            tilt_origin = (datum_shift[0], datum_shift[1], datum_shift[2])
-            tilted_active = True
-            cycles.add("PLANE")
-            continue
-
-        if "PLANE RESET" in upper:
-            tilted_active = False
-            tilt_mat = np.eye(3, dtype=np.float64)
-            tilt_origin = (datum_shift[0], datum_shift[1], datum_shift[2])
-            continue
-
-        if "FUNCTION TCPM" in upper:
-            cycles.add("TCPM")
-            continue
-        if "FUNCTION RESET TCPM" in upper:
-            continue
-
-        if "CYCL DEF 200" in upper:
-            active_cycle = "CYCL200"
-            cycles.add("CYCL200")
-            q_params = {}
-            continue
-        if "CYCL DEF 207" in upper:
-            active_cycle = "CYCL207"
-            cycles.add("CYCL207")
-            q_params = {}
-            continue
-        if "CYCL DEF 32" in upper:
-            cycles.add("CYCL32")
-            continue
-
-        # Collect Q parameters on continuation lines
-        q_hits = re.findall(r"\bQ(\d+)\s*=\s*([+-]?\d+(?:\.\d*)?|\.\d+)", upper)
-        if q_hits:
-            for qk, qv in q_hits:
-                q_params[int(qk)] = float(qv)
-            continue
-
-        if "CYCL CALL" in upper and active_cycle:
-            _exec_active_cycle(line_no)
-            continue
-
-        # CC X.. Y.. (or CC alone) arc center
-        if upper == "CC" or upper.startswith("CC "):
-            cc_pt, _ = _apply_hh_coords(upper)
-            cc_center = (cc_pt[0], cc_pt[1])
-            continue
-
-        # Machine-coordinate safety retract M91/M92 — skip from cutting geometry
-        is_mach_retract = bool(re.search(r"\bM9[12]\b", upper))
-        has_m99 = bool(re.search(r"\bM99\b", upper))
-
-        # Polar linear move: LP PR.. PA.. [Z..|IZ..]
-        if re.match(r"^LP\s+", upper):
-            if is_mach_retract:
+            body = re.sub(r"^\s*\d+\s+", "", raw).strip()
+            if not body or body.startswith(";"):
                 continue
-            params = {k: float(v) for k, v in _HH_PARAM_RE.findall(upper)}
-            if "PR" in params or "PA" in params:
-                cx, cy = cc_center if cc_center is not None else (cur[0], cur[1])
-                pr = params.get("PR", math.hypot(cur[0] - cx, cur[1] - cy))
-                pa_rad = math.radians(params.get("PA", math.degrees(math.atan2(cur[1] - cy, cur[0] - cx))))
-                z_pt, _ = _apply_hh_coords(upper)
-                nx = cx + pr * math.cos(pa_rad)
-                ny = cy + pr * math.sin(pa_rad)
-                nz = z_pt[2]
+            code = body.split(";", 1)[0].rstrip("~").strip()
+            if not code:
+                continue
+            upper = code.upper()
+
+            if re.search(r"\b(?:NAN|INF)\b", upper):
+                issues.append(BackplotIssue(severity="error", line=line_no, code="NAN_VALUE", message="NaN/Inf detected"))
+                continue
+
+            if upper.startswith(("BEGIN PGM", "BLK FORM")):
+                continue
+
+            if upper.startswith(("END PGM", "M30", "M02", "M2")) or re.match(r"^STOP\s+M(?:30|0?2)\b", upper):
+                return
+
+            if upper == "STOP":
+                continue
+
+            if upper.startswith("TOOL DEF"):
+                continue
+
+            # LBL definition / LBL 0 end-of-subprogram
+            m_ld = lbl_def_re.match(upper)
+            if m_ld:
+                lbl_k = m_ld.group(1)
+                if lbl_k == "0":
+                    if depth > 0:
+                        return
+                    continue
+                inline_lbl_pos[lbl_k] = seq_idx + 1
+                continue
+
+            # CALL LBL n [REP [m]]
+            m_call = call_lbl_re.match(upper)
+            if m_call:
+                cycles.add("CALL_LBL")
+                lbl_k = m_call.group(1)
+                has_rep = m_call.group(2) is not None
+                rep_str = m_call.group(3)
+                if depth >= max_call_depth:
+                    issues.append(
+                        BackplotIssue(
+                            severity="error",
+                            line=line_no,
+                            code="SUBPROGRAM_RECURSION_LIMIT",
+                            message=f"Heidenhain CALL LBL {lbl_k} exceeded max call depth ({max_call_depth})",
+                        )
+                    )
+                    aborted = True
+                    return
+                if has_rep and rep_str is None and lbl_k in inline_lbl_pos:
+                    issues.append(
+                        BackplotIssue(
+                            severity="error",
+                            line=line_no,
+                            code="SUBPROGRAM_RECURSION_LIMIT",
+                            message=f"Unbounded infinite repeat 'CALL LBL {lbl_k} REP' without count",
+                        )
+                    )
+                    aborted = True
+                    return
+
+                if lbl_k in sub_bodies:
+                    reps = int(rep_str) if (rep_str is not None and int(rep_str) > 0) else 1
+                    for _ in range(reps):
+                        if aborted:
+                            return
+                        subprogram_calls += 1
+                        _exec_hh_sequence(sub_bodies[lbl_k], depth + 1)
+                elif lbl_k in inline_lbl_pos and inline_lbl_pos[lbl_k] <= seq_idx:
+                    reps = int(rep_str) if rep_str is not None else 1
+                    repeat_slice = seq[inline_lbl_pos[lbl_k] : seq_idx]
+                    for _ in range(reps):
+                        if aborted:
+                            return
+                        subprogram_calls += 1
+                        _exec_hh_sequence(repeat_slice, depth + 1)
+                else:
+                    issues.append(
+                        BackplotIssue(
+                            severity="warning",
+                            line=line_no,
+                            code="SUBPROGRAM_NOT_FOUND",
+                            message=f"Heidenhain target LBL {lbl_k} not found in program",
+                        )
+                    )
+                continue
+
+            m_tc = re.match(r"TOOL\s+CALL\s+(\d+)(?:\s+([XYZ]))?(?:.*?S([+-]?\d+(?:\.\d*)?))?", upper)
+            if m_tc:
+                cur_tool = int(m_tc.group(1))
+                if m_tc.group(2):
+                    spindle_axis = m_tc.group(2)
+                if m_tc.group(3):
+                    cur_rpm = float(m_tc.group(3))
+                _apply_tool_hint(cur_tool, _extract_comment_text(raw, dialect="heidenhain"))
+                tc_entry: dict[str, Any] = {
+                    "line": line_no,
+                    "tool": cur_tool,
+                    "rpm": cur_rpm,
+                    "tool_radius_mm": cur_tool_radius,
+                    "nose_radius_mm": cur_nose_radius,
+                }
+                if cur_tool in detected_tools and "diameter_mm" in detected_tools[cur_tool]:
+                    tc_entry["diameter_mm"] = detected_tools[cur_tool]["diameter_mm"]
+                tool_changes.append(tc_entry)
+                continue
+
+            if "CYCL DEF 7.0" in upper:
+                cycles.add("CYCL7")
+                continue
+            if re.match(r"CYCL\s+DEF\s+7\.[123]\b", upper):
+                coords = {ax: float(val) for ax, val in _HH_COORD_RE.findall(upper)}
+                if "X" in coords:
+                    datum_shift[0] = coords["X"]
+                if "Y" in coords:
+                    datum_shift[1] = coords["Y"]
+                if "Z" in coords:
+                    datum_shift[2] = coords["Z"]
+                if tilted_active:
+                    tilt_origin = (datum_shift[0], datum_shift[1], datum_shift[2])
+                continue
+
+            if "PLANE SPATIAL" in upper:
+                params = {k: float(v) for k, v in _HH_PARAM_RE.findall(upper)}
+                rx = params.get("SPA", 0.0)
+                ry = params.get("SPB", 0.0)
+                rz = params.get("SPC", 0.0)
+                tilt_mat = _mat_from_zyx(rz, ry, rx)
+                tilt_origin = (datum_shift[0], datum_shift[1], datum_shift[2])
+                tilted_active = True
+                cycles.add("PLANE")
+                continue
+
+            if "PLANE RESET" in upper:
+                tilted_active = False
+                tilt_mat = np.eye(3, dtype=np.float64)
+                tilt_origin = (datum_shift[0], datum_shift[1], datum_shift[2])
+                continue
+
+            if "FUNCTION TCPM" in upper:
+                cycles.add("TCPM")
+                continue
+            if "FUNCTION RESET TCPM" in upper:
+                continue
+
+            if "CYCL DEF 200" in upper:
+                active_cycle = "CYCL200"
+                cycles.add("CYCL200")
+                q_params = {}
+                continue
+            if "CYCL DEF 207" in upper:
+                active_cycle = "CYCL207"
+                cycles.add("CYCL207")
+                q_params = {}
+                continue
+            if "CYCL DEF 32" in upper:
+                cycles.add("CYCL32")
+                continue
+
+            # Collect Q parameters on continuation lines
+            q_hits = re.findall(r"\bQ(\d+)\s*=\s*([+-]?\d+(?:\.\d*)?|\.\d+)", upper)
+            if q_hits:
+                for qk, qv in q_hits:
+                    q_params[int(qk)] = float(qv)
+                continue
+
+            if "CYCL CALL" in upper and active_cycle:
+                _exec_active_cycle(line_no)
+                continue
+
+            # CC X.. Y.. (or CC alone) arc center
+            if upper == "CC" or upper.startswith("CC "):
+                cc_pt, _ = _apply_hh_coords(upper)
+                cc_center = (cc_pt[0], cc_pt[1])
+                continue
+
+            # Machine-coordinate safety retract M91/M92 — skip from cutting geometry
+            is_mach_retract = bool(re.search(r"\bM9[12]\b", upper))
+            has_m99 = bool(re.search(r"\bM99\b", upper))
+
+            # Polar linear move: LP PR.. PA.. [Z..|IZ..]
+            if re.match(r"^LP\s+", upper):
+                if is_mach_retract:
+                    continue
+                params = {k: float(v) for k, v in _HH_PARAM_RE.findall(upper)}
+                if "PR" in params or "PA" in params:
+                    cx, cy = cc_center if cc_center is not None else (cur[0], cur[1])
+                    pr = params.get("PR", math.hypot(cur[0] - cx, cur[1] - cy))
+                    pa_rad = math.radians(params.get("PA", math.degrees(math.atan2(cur[1] - cy, cur[0] - cx))))
+                    z_pt, _ = _apply_hh_coords(upper)
+                    nx = cx + pr * math.cos(pa_rad)
+                    ny = cy + pr * math.sin(pa_rad)
+                    nz = z_pt[2]
+                    motion_blocks += 1
+                    is_rapid = "FMAX" in upper
+                    m_f = re.search(r"\bF(\d+(?:\.\d*)?)", upper)
+                    if m_f and not is_rapid:
+                        cur_feed = float(m_f.group(1))
+                    cur = (round(nx, 4), round(ny, 4), round(nz, 4))
+                    wpt = _hh_world_pt(cur)
+                    _emit_frame("rapid" if is_rapid else "linear", wpt, line_no, is_cut=(not is_rapid))
+                    if has_m99 and active_cycle:
+                        _exec_active_cycle(line_no)
+                continue
+
+            # Polar circular / helical arc: CP IPA.. [Z..|IZ..] DR+/DR-
+            if re.match(r"^CP\s+", upper):
+                params = {k: float(v) for k, v in _HH_PARAM_RE.findall(upper)}
+                if "IPA" in params or "PA" in params:
+                    cx, cy = cc_center if cc_center is not None else (0.0, 0.0)
+                    r_cur = math.hypot(cur[0] - cx, cur[1] - cy)
+                    m_f = re.search(r"\bF(\d+(?:\.\d*)?)", upper)
+                    if m_f:
+                        cur_feed = float(m_f.group(1))
+                    z_pt, _ = _apply_hh_coords(upper)
+                    nz = z_pt[2]
+                    if "IPA" in params:
+                        ipa = params["IPA"]
+                        if "DR-" in upper:
+                            cw = True
+                            sweep_deg = abs(ipa)
+                        elif "DR+" in upper:
+                            cw = False
+                            sweep_deg = abs(ipa)
+                        else:
+                            cw = ipa < 0.0
+                            sweep_deg = abs(ipa)
+                        sweep_rad = math.radians(-sweep_deg if cw else sweep_deg)
+                    else:
+                        ang0 = math.atan2(cur[1] - cy, cur[0] - cx)
+                        ang1 = math.radians(params["PA"])
+                        cw = "DR-" in upper
+                        sweep_rad = ang1 - ang0
+                        if cw and sweep_rad >= 0.0:
+                            sweep_rad -= 2.0 * math.pi
+                        elif (not cw) and sweep_rad <= 0.0:
+                            sweep_rad += 2.0 * math.pi
+                        sweep_deg = abs(math.degrees(sweep_rad))
+
+                    motion_blocks += 1
+                    if r_cur < 1e-5:
+                        issues.append(
+                            BackplotIssue(
+                                severity="error",
+                                line=line_no,
+                                code="ARC_ZERO_RADIUS",
+                                message="Heidenhain CP polar arc has zero radius from CC center",
+                            )
+                        )
+                        continue
+                    ang0 = math.atan2(cur[1] - cy, cur[0] - cx)
+                    step_deg = max(2.0, min(90.0, arc_subdiv_deg))
+                    n_seg = max(2, int(math.ceil(max(sweep_deg, 1.0) / step_deg)))
+                    end_pt = (
+                        round(cx + r_cur * math.cos(ang0 + sweep_rad), 4),
+                        round(cy + r_cur * math.sin(ang0 + sweep_rad), 4),
+                        round(nz, 4),
+                    )
+                    chord = math.hypot(end_pt[0] - cur[0], end_pt[1] - cur[1])
+                    arc_info = BackplotArcInfo(
+                        line=line_no,
+                        plane="G17",
+                        cw=cw,
+                        start=cur,
+                        end=end_pt,
+                        center=(round(cx, 4), round(cy, 4), round(0.5 * (cur[2] + nz), 4)),
+                        radius=round(r_cur, 4),
+                        chord=round(chord, 4),
+                        sweep_deg=round(sweep_deg, 2),
+                        valid=True,
+                    )
+                    arcs.append(arc_info)
+                    m_lbl = "arc_cw" if cw else "arc_ccw"
+                    for k in range(1, n_seg + 1):
+                        frac = k / n_seg
+                        ang = ang0 + sweep_rad * frac
+                        ap = (
+                            round(cx + r_cur * math.cos(ang), 4),
+                            round(cy + r_cur * math.sin(ang), 4),
+                            round(cur[2] + (nz - cur[2]) * frac, 4),
+                        )
+                        _emit_frame(m_lbl, _hh_world_pt(ap), line_no, is_cut=True)
+                    cur = end_pt
+                continue
+
+            # Arc CR (radius format) or C (center from CC)
+            if re.match(r"^(?:CR|C)\s+", upper):
+                motion_blocks += 1
+                end_pt, _ = _apply_hh_coords(upper)
+                m_f = re.search(r"\bF(\d+(?:\.\d*)?)", upper)
+                if m_f:
+                    cur_feed = float(m_f.group(1))
+                cw = "DR-" in upper
+                if upper.startswith("CR "):
+                    m_r = re.search(r"\bR([+-]?\d+(?:\.\d*)?|\.\d+)", upper)
+                    r_val = float(m_r.group(1)) if m_r else None
+                    plane = _hh_plane()
+                    arc_pts, arc_info, issue = _interpolate_arc_3d(
+                        cur, end_pt, plane=plane, cw=cw, line_no=line_no, r_val=r_val, subdiv_deg=arc_subdiv_deg
+                    )
+                else:
+                    arc_pts, arc_info, issue = _interpolate_arc_3d(
+                        cur, end_pt, plane=_hh_plane(), cw=cw, line_no=line_no, center_abs_uv=cc_center, subdiv_deg=arc_subdiv_deg
+                    )
+                arcs.append(arc_info)
+                if issue:
+                    issues.append(issue)
+                m_lbl = "arc_cw" if cw else "arc_ccw"
+                for ap in arc_pts:
+                    _emit_frame(m_lbl, _hh_world_pt(ap), line_no, is_cut=True)
+                cur = end_pt
+                continue
+
+            # Linear / Rapid move L
+            if re.match(r"^L\s+", upper):
+                next_pt, has_coords = _apply_hh_coords(upper)
+                if not has_coords:
+                    continue
+                if is_mach_retract:
+                    continue
                 motion_blocks += 1
                 is_rapid = "FMAX" in upper
                 m_f = re.search(r"\bF(\d+(?:\.\d*)?)", upper)
                 if m_f and not is_rapid:
                     cur_feed = float(m_f.group(1))
-                cur = (round(nx, 4), round(ny, 4), round(nz, 4))
-                wpt = _transform_point(cur, tilted_active, tilt_origin, tilt_mat)
+                cur = next_pt
+                wpt = _hh_world_pt(cur)
                 _emit_frame("rapid" if is_rapid else "linear", wpt, line_no, is_cut=(not is_rapid))
                 if has_m99 and active_cycle:
                     _exec_active_cycle(line_no)
-            continue
 
-        # Polar circular / helical arc: CP IPA.. [Z..|IZ..] DR+/DR-
-        if re.match(r"^CP\s+", upper):
-            params = {k: float(v) for k, v in _HH_PARAM_RE.findall(upper)}
-            if "IPA" in params or "PA" in params:
-                cx, cy = cc_center if cc_center is not None else (0.0, 0.0)
-                r_cur = math.hypot(cur[0] - cx, cur[1] - cy)
-                m_f = re.search(r"\bF(\d+(?:\.\d*)?)", upper)
-                if m_f:
-                    cur_feed = float(m_f.group(1))
-                z_pt, _ = _apply_hh_coords(upper)
-                nz = z_pt[2]
-                if "IPA" in params:
-                    ipa = params["IPA"]
-                    if "DR-" in upper:
-                        cw = True
-                        sweep_deg = abs(ipa)
-                    elif "DR+" in upper:
-                        cw = False
-                        sweep_deg = abs(ipa)
-                    else:
-                        cw = ipa < 0.0
-                        sweep_deg = abs(ipa)
-                    sweep_rad = math.radians(-sweep_deg if cw else sweep_deg)
-                else:
-                    ang0 = math.atan2(cur[1] - cy, cur[0] - cx)
-                    ang1 = math.radians(params["PA"])
-                    cw = "DR-" in upper
-                    sweep_rad = ang1 - ang0
-                    if cw and sweep_rad >= 0.0:
-                        sweep_rad -= 2.0 * math.pi
-                    elif (not cw) and sweep_rad <= 0.0:
-                        sweep_rad += 2.0 * math.pi
-                    sweep_deg = abs(math.degrees(sweep_rad))
-
-                motion_blocks += 1
-                if r_cur < 1e-5:
-                    issues.append(
-                        BackplotIssue(
-                            severity="error",
-                            line=line_no,
-                            code="ARC_ZERO_RADIUS",
-                            message="Heidenhain CP polar arc has zero radius from CC center",
-                        )
-                    )
-                    continue
-                ang0 = math.atan2(cur[1] - cy, cur[0] - cx)
-                step_deg = max(2.0, min(90.0, arc_subdiv_deg))
-                n_seg = max(2, int(math.ceil(max(sweep_deg, 1.0) / step_deg)))
-                end_pt = (
-                    round(cx + r_cur * math.cos(ang0 + sweep_rad), 4),
-                    round(cy + r_cur * math.sin(ang0 + sweep_rad), 4),
-                    round(nz, 4),
-                )
-                chord = math.hypot(end_pt[0] - cur[0], end_pt[1] - cur[1])
-                arc_info = BackplotArcInfo(
-                    line=line_no,
-                    plane="G17",
-                    cw=cw,
-                    start=cur,
-                    end=end_pt,
-                    center=(round(cx, 4), round(cy, 4), round(0.5 * (cur[2] + nz), 4)),
-                    radius=round(r_cur, 4),
-                    chord=round(chord, 4),
-                    sweep_deg=round(sweep_deg, 2),
-                    valid=True,
-                )
-                arcs.append(arc_info)
-                m_lbl = "arc_cw" if cw else "arc_ccw"
-                for k in range(1, n_seg + 1):
-                    frac = k / n_seg
-                    ang = ang0 + sweep_rad * frac
-                    ap = (
-                        round(cx + r_cur * math.cos(ang), 4),
-                        round(cy + r_cur * math.sin(ang), 4),
-                        round(cur[2] + (nz - cur[2]) * frac, 4),
-                    )
-                    _emit_frame(m_lbl, _transform_point(ap, tilted_active, tilt_origin, tilt_mat), line_no, is_cut=True)
-                cur = end_pt
-            continue
-
-        # Arc CR (radius format) or C (center from CC)
-        if re.match(r"^(?:CR|C)\s+", upper):
-            motion_blocks += 1
-            end_pt, _ = _apply_hh_coords(upper)
-            m_f = re.search(r"\bF(\d+(?:\.\d*)?)", upper)
-            if m_f:
-                cur_feed = float(m_f.group(1))
-            cw = "DR-" in upper
-            if upper.startswith("CR "):
-                m_r = re.search(r"\bR([+-]?\d+(?:\.\d*)?|\.\d+)", upper)
-                r_val = float(m_r.group(1)) if m_r else None
-                plane = _hh_plane()
-                arc_pts, arc_info, issue = _interpolate_arc_3d(
-                    cur, end_pt, plane=plane, cw=cw, line_no=line_no, r_val=r_val, subdiv_deg=arc_subdiv_deg
-                )
-            else:
-                arc_pts, arc_info, issue = _interpolate_arc_3d(
-                    cur, end_pt, plane=_hh_plane(), cw=cw, line_no=line_no, center_abs_uv=cc_center, subdiv_deg=arc_subdiv_deg
-                )
-            arcs.append(arc_info)
-            if issue:
-                issues.append(issue)
-            m_lbl = "arc_cw" if cw else "arc_ccw"
-            for ap in arc_pts:
-                _emit_frame(m_lbl, _transform_point(ap, tilted_active, tilt_origin, tilt_mat), line_no, is_cut=True)
-            cur = end_pt
-            continue
-
-        # Linear / Rapid move L
-        if re.match(r"^L\s+", upper):
-            next_pt, has_coords = _apply_hh_coords(upper)
-            if not has_coords:
-                continue
-            if is_mach_retract:
-                continue
-            motion_blocks += 1
-            is_rapid = "FMAX" in upper
-            m_f = re.search(r"\bF(\d+(?:\.\d*)?)", upper)
-            if m_f and not is_rapid:
-                cur_feed = float(m_f.group(1))
-            cur = next_pt
-            wpt = _transform_point(cur, tilted_active, tilt_origin, tilt_mat)
-            _emit_frame("rapid" if is_rapid else "linear", wpt, line_no, is_cut=(not is_rapid))
-            if has_m99 and active_cycle:
-                _exec_active_cycle(line_no)
+    _exec_hh_sequence(all_indexed, depth=0)
 
     has_err = any(i.severity == "error" for i in issues)
     return BackplotResult(
@@ -897,7 +1294,10 @@ def _backplot_heidenhain(
         is_mill_3axis=True,
         line_count=len(raw_lines),
         motion_blocks=motion_blocks,
+        subprogram_calls=subprogram_calls,
+        expanded_blocks=expanded_blocks,
         tool_changes=tool_changes,
+        detected_tools=detected_tools,
         cycles_detected=sorted(cycles),
         arcs_count=len(arcs),
         arcs=arcs,
@@ -913,9 +1313,19 @@ def _backplot_iso(
     dialect: str,
     machine: Optional[MachineProfile] = None,
     arc_subdiv_deg: float = 15.0,
+    max_call_depth: int = 16,
+    max_expanded_blocks: int = 50000,
 ) -> BackplotResult:
-    """Backplot ISO G-code (HAAS, Fanuc, Sinumerik, Mazak, Okuma, Brother, Syntec) into 3D frames."""
+    """Backplot ISO G-code (HAAS, Fanuc, Sinumerik, Mazak, Okuma, Brother, Syntec) into 3D frames.
+
+    Supports M98 P.. L.. / Oxxxx..M99 & HAAS M97 P.. L.. subprograms with recursion/expansion guards,
+    G70 P.. Q.. finish contour replay, G52 & G92 local work offsets, and automatic tool diameter /
+    nose-radius extraction from shop-floor comments.
+    """
     raw_lines = gcode.splitlines()
+    all_indexed: list[tuple[int, str]] = [(idx + 1, ln) for idx, ln in enumerate(raw_lines)]
+    main_lines, subprogs, n_to_idx = _index_iso_programs(raw_lines, dialect=dialect)
+
     issues: list[BackplotIssue] = []
     arcs: list[BackplotArcInfo] = []
     frames: list[SimulationFrame] = []
@@ -923,6 +1333,9 @@ def _backplot_iso(
     cycles: set[str] = set()
     all_pts: list[tuple[float, float, float]] = []
     cut_pts: list[tuple[float, float, float]] = []
+
+    tool_hints = _extract_tool_hints_from_lines(raw_lines, dialect=dialect)
+    detected_tools: dict[int, dict[str, Any]] = {k: dict(v) for k, v in tool_hints.items()}
 
     is_lathe_diam_default = _infer_is_lathe_program(gcode, dialect, machine)
     is_mill = not is_lathe_diam_default
@@ -939,6 +1352,8 @@ def _backplot_iso(
     tilted_active = False
     tilt_origin = (0.0, 0.0, 0.0)
     tilt_mat = np.eye(3, dtype=np.float64)
+    g52_offset = [0.0, 0.0, 0.0]
+    g92_offset = [0.0, 0.0, 0.0]
     canned_drill_g: Optional[int] = None  # 81, 82, 83, 84, 74
     canned_r_plane: float = 2.0
     canned_z_bottom: float = -10.0
@@ -951,7 +1366,6 @@ def _backplot_iso(
     okuma_lap_labels: set[int] = set()
     in_okuma_lap_contour = False
 
-    # Pre-scan Okuma G85 labels & Fanuc/HAAS G71 P.. Q.. blocks
     for raw in raw_lines:
         clean = _strip_iso_comments(raw, dialect=dialect).upper()
         if not clean:
@@ -963,10 +1377,40 @@ def _backplot_iso(
     cur_x, cur_y, cur_z = 0.0, 0.0, 0.0
     cur_a, cur_b, cur_c = 0.0, 0.0, 0.0
     cur_tool = 1
+    cur_tool_radius: Optional[float] = None
+    cur_nose_radius: float = 0.4
+    cur_is_ball: bool = False
+    cur_tip_angle: float = 118.0
     cur_rpm = 0.0
     cur_feed = 0.0
     has_pos = False
     motion_blocks = 0
+    subprogram_calls = 0
+    expanded_blocks = 0
+    aborted = False
+
+    def _apply_tool_hint(tnum: int, line_no: int, line_comment: str = "") -> dict[str, Any]:
+        nonlocal cur_tool_radius, cur_nose_radius, cur_is_ball, cur_tip_angle
+        base = detected_tools.get(tnum, {})
+        extra = _parse_tool_hint_from_comment(line_comment)
+        # If no inline comment on T-line and no pre-scanned hint, check immediately preceding pure-comment line
+        if not extra and not base and line_no >= 2:
+            prev_raw = raw_lines[line_no - 2]
+            if not _strip_iso_comments(prev_raw, dialect=dialect):
+                prev_c = _extract_comment_text(prev_raw, dialect=dialect)
+                if prev_c and not _TOOL_HINT_TNUM_RE.search(prev_c):
+                    extra = _parse_tool_hint_from_comment(prev_c)
+        merged = _merge_tool_hint(base, extra)
+        if merged:
+            detected_tools[tnum] = merged
+        cur_tool_radius = float(merged["tool_radius_mm"]) if "tool_radius_mm" in merged else None
+        cur_nose_radius = float(merged.get("nose_radius_mm", 0.4))
+        cur_is_ball = bool(merged.get("is_ball", False))
+        cur_tip_angle = float(merged.get("tip_angle_deg", 118.0))
+        return merged
+
+    if 1 in detected_tools:
+        _apply_tool_hint(1, 1)
 
     def _active_x_divisor() -> float:
         if is_mill or tilted_active:
@@ -974,6 +1418,13 @@ def _backplot_iso(
         if polar_active and polar_uses_radial_x:
             return 1.0
         return 2.0 if diam_mode else 1.0
+
+    def _active_offset() -> tuple[float, float, float]:
+        return (
+            g52_offset[0] + g92_offset[0],
+            g52_offset[1] + g92_offset[1],
+            g52_offset[2] + g92_offset[2],
+        )
 
     def _emit_frame(
         motion: str,
@@ -988,15 +1439,19 @@ def _backplot_iso(
             cut_pts.append(wpt)
         n_vec = tilt_mat[:, 2] if tilted_active else np.array([0.0, 0.0, 1.0])
         c_out = round(local_pt[1], 4) if (is_polar_frame and not is_mill) else round(cur_c, 3)
+        is_live_like = is_mill or is_polar_frame or tilted_active
+        eff_tool_r = cur_tool_radius if cur_tool_radius is not None else (4.0 if is_live_like else 0.4)
         frames.append(
             SimulationFrame(
                 op_id=f"nc_T{cur_tool:02d}",
                 op_name=f"NC Tool T{cur_tool:02d}",
                 tool_number=cur_tool,
-                live_tool=(is_mill or is_polar_frame or tilted_active),
+                live_tool=is_live_like,
                 is_polar=is_polar_frame,
-                tool_radius=4.0 if (is_mill or is_polar_frame or tilted_active) else 0.4,
-                nose_radius=0.4,
+                tool_radius=eff_tool_r,
+                nose_radius=cur_nose_radius,
+                is_ball=cur_is_ball,
+                tip_angle_deg=cur_tip_angle,
                 motion=motion,
                 x=round(wpt[0], 4),
                 y=round(wpt[1], 4),
@@ -1013,509 +1468,731 @@ def _backplot_iso(
             )
         )
 
-    for line_no, raw in enumerate(raw_lines, start=1):
-        code = _strip_iso_comments(raw, dialect=dialect)
-        if not code or code.startswith("%"):
-            continue
-        upper = code.upper()
+    def _exec_iso_sequence(
+        seq: list[tuple[int, str]],
+        depth: int,
+        stop_on_m99: bool = False,
+    ) -> None:
+        nonlocal diam_mode, plane, abs_mode, modal_motion, polar_active, polar_uses_radial_x
+        nonlocal tilted_active, tilt_origin, tilt_mat
+        nonlocal canned_drill_g, canned_r_plane, canned_z_bottom, canned_retract_mode
+        nonlocal canned_init_z, canned_r_inc, canned_z_inc, in_okuma_lap_contour
+        nonlocal cur_x, cur_y, cur_z, cur_a, cur_b, cur_c, cur_tool, cur_rpm, cur_feed
+        nonlocal has_pos, motion_blocks, subprogram_calls, expanded_blocks, aborted
 
-        if re.search(r"\b(?:NAN|INF)\b", upper):
-            issues.append(BackplotIssue(severity="error", line=line_no, code="NAN_VALUE", message="NaN/Inf in NC block"))
-            continue
+        for line_no, raw in seq:
+            if aborted:
+                return
+            expanded_blocks += 1
+            if expanded_blocks > max_expanded_blocks:
+                issues.append(
+                    BackplotIssue(
+                        severity="error",
+                        line=line_no,
+                        code="MAX_EXPANDED_BLOCKS_EXCEEDED",
+                        message=(
+                            f"Exceeded maximum expanded NC block limit ({max_expanded_blocks}) "
+                            f"— possible infinite subprogram loop"
+                        ),
+                    )
+                )
+                aborted = True
+                return
 
-        # Program number Oxxxx on its own
-        if re.match(r"^O\d+\s*$", upper):
-            continue
+            code = _strip_iso_comments(raw, dialect=dialect)
+            if not code or code.startswith("%"):
+                continue
+            upper = code.upper()
 
-        # Extract optional leading line number Nxxx
-        line_n_label: Optional[int] = None
-        m_n = re.match(r"^N(\d+)\s*", upper)
-        if m_n:
-            line_n_label = int(m_n.group(1))
-            upper = upper[m_n.end():].strip()
+            if re.search(r"\b(?:NAN|INF)\b", upper):
+                issues.append(BackplotIssue(severity="error", line=line_no, code="NAN_VALUE", message="NaN/Inf in NC block"))
+                continue
+
+            # Program number Oxxxx on its own
+            if re.match(r"^O\d+\s*$", upper):
+                continue
+
+            # Extract optional leading line number Nxxx
+            line_n_label: Optional[int] = None
+            m_n = re.match(r"^N(\d+)\s*", upper)
+            if m_n:
+                line_n_label = int(m_n.group(1))
+                upper = upper[m_n.end():].strip()
+                if not upper:
+                    continue
+
+            # Sinumerik keywords & cycles
+            if re.search(r"\bDIAMON\b", upper):
+                diam_mode = True
+                cycles.add("DIAMON")
+                upper = re.sub(r"\bDIAMON\b", "", upper).strip()
+            if re.search(r"\bDIAMOF\b", upper):
+                diam_mode = False
+                cycles.add("DIAMOF")
+                upper = re.sub(r"\bDIAMOF\b", "", upper).strip()
+
+            if re.search(r"\bTRANSMIT\b", upper):
+                polar_active = True
+                polar_uses_radial_x = not diam_mode
+                plane = "G17"
+                cycles.add("TRANSMIT")
+                upper = re.sub(r"\bTRANSMIT\b", "", upper).strip()
+            if re.search(r"\bTRAFOOF\b", upper):
+                if polar_active:
+                    polar_active = False
+                    polar_uses_radial_x = False
+                    if not is_mill:
+                        cur_y = 0.0
+                        plane = "G18"
+                upper = re.sub(r"\bTRAFOOF\b", "", upper).strip()
+            if re.search(r"\bTRAORI\b", upper):
+                cycles.add("TRAORI")
+                upper = re.sub(r"\bTRAORI\b", "", upper).strip()
             if not upper:
                 continue
 
-        # Sinumerik keywords & cycles
-        if re.search(r"\bDIAMON\b", upper):
-            diam_mode = True
-            cycles.add("DIAMON")
-            upper = re.sub(r"\bDIAMON\b", "", upper).strip()
-        if re.search(r"\bDIAMOF\b", upper):
-            diam_mode = False
-            cycles.add("DIAMOF")
-            upper = re.sub(r"\bDIAMOF\b", "", upper).strip()
+            # Sinumerik CYCLE800(...)
+            m_c800 = re.search(r"CYCLE800\s*\(([^)]*)\)", upper)
+            if m_c800:
+                arg_str = m_c800.group(1).strip()
+                cycles.add("CYCLE800")
+                if not arg_str:
+                    tilted_active = False
+                    tilt_mat = np.eye(3, dtype=np.float64)
+                    tilt_origin = (0.0, 0.0, 0.0)
+                else:
+                    parts = [p.strip().strip('"') for p in arg_str.split(",")]
+                    if len(parts) >= 10:
+                        try:
+                            ox, oy, oz = float(parts[4]), float(parts[5]), float(parts[6])
+                            rz, ry, rx = float(parts[7]), float(parts[8]), float(parts[9])
+                            tilt_origin = (ox, oy, oz)
+                            tilt_mat = _mat_from_zyx(rz, ry, rx)
+                            tilted_active = True
+                            cur_x, cur_y, cur_z = 0.0, 0.0, 15.0
+                            has_pos = True
+                        except ValueError:
+                            pass
+                continue
 
-        if re.search(r"\bTRANSMIT\b", upper):
-            polar_active = True
-            polar_uses_radial_x = not diam_mode
-            plane = "G17"
-            cycles.add("TRANSMIT")
-            upper = re.sub(r"\bTRANSMIT\b", "", upper).strip()
-        if re.search(r"\bTRAFOOF\b", upper):
-            if polar_active:
-                polar_active = False
-                polar_uses_radial_x = False
-                if not is_mill:
-                    cur_y = 0.0
-                    plane = "G18"
-            upper = re.sub(r"\bTRAFOOF\b", "", upper).strip()
-        if re.search(r"\bTRAORI\b", upper):
-            cycles.add("TRAORI")
-            upper = re.sub(r"\bTRAORI\b", "", upper).strip()
-        if not upper:
-            continue
-
-        # Sinumerik CYCLE800(...)
-        m_c800 = re.search(r"CYCLE800\s*\(([^)]*)\)", upper)
-        if m_c800:
-            arg_str = m_c800.group(1).strip()
-            cycles.add("CYCLE800")
-            if not arg_str:
-                tilted_active = False
-                tilt_mat = np.eye(3, dtype=np.float64)
-                tilt_origin = (0.0, 0.0, 0.0)
-            else:
-                parts = [p.strip().strip('"') for p in arg_str.split(",")]
-                # CYCLE800(1,"TABLE",100000,57,ox,oy,oz,rz,ry,rx,...)
-                if len(parts) >= 10:
+            # Sinumerik CYCLE83(RTP, RFP, SDIS, DP, ...)
+            m_c83 = re.search(r"CYCLE83\s*\(([^)]*)\)", upper)
+            if m_c83:
+                cycles.add("CYCLE83")
+                parts = [p.strip() for p in m_c83.group(1).split(",")]
+                if len(parts) >= 4:
                     try:
-                        ox, oy, oz = float(parts[4]), float(parts[5]), float(parts[6])
-                        rz, ry, rx = float(parts[7]), float(parts[8]), float(parts[9])
-                        tilt_origin = (ox, oy, oz)
-                        tilt_mat = _mat_from_zyx(rz, ry, rx)
-                        tilted_active = True
-                        cur_x, cur_y, cur_z = 0.0, 0.0, 15.0
+                        rtp = float(parts[0])
+                        dp = float(parts[3])
+                        motion_blocks += 1
+                        hx = cur_x if (is_mill or tilted_active) else 0.0
+                        hy = cur_y if (is_mill or tilted_active) else 0.0
+                        _emit_frame("rapid", (hx, hy, rtp), line_no, is_cut=False)
+                        _emit_frame("drill", (hx, hy, dp), line_no, is_cut=True)
+                        _emit_frame("rapid", (hx, hy, rtp), line_no, is_cut=False)
+                        cur_x, cur_y, cur_z = hx, hy, rtp
                         has_pos = True
                     except ValueError:
                         pass
-            continue
+                continue
 
-        # Sinumerik CYCLE83(RTP, RFP, SDIS, DP, ...)
-        m_c83 = re.search(r"CYCLE83\s*\(([^)]*)\)", upper)
-        if m_c83:
-            cycles.add("CYCLE83")
-            parts = [p.strip() for p in m_c83.group(1).split(",")]
-            if len(parts) >= 4:
-                try:
-                    rtp = float(parts[0])
-                    dp = float(parts[3])
-                    motion_blocks += 1
-                    hx = cur_x if (is_mill or tilted_active) else 0.0
-                    hy = cur_y if (is_mill or tilted_active) else 0.0
-                    _emit_frame("rapid", (hx, hy, rtp), line_no, is_cut=False)
-                    _emit_frame("drill", (hx, hy, dp), line_no, is_cut=True)
-                    _emit_frame("rapid", (hx, hy, rtp), line_no, is_cut=False)
-                    cur_x, cur_y, cur_z = hx, hy, rtp
-                    has_pos = True
-                except ValueError:
-                    pass
-            continue
+            # Sinumerik CYCLE84(RTP, RFP, SDIS, DP, ...)
+            m_c84 = re.search(r"CYCLE84\s*\(([^)]*)\)", upper)
+            if m_c84:
+                cycles.add("CYCLE84")
+                parts = [p.strip() for p in m_c84.group(1).split(",")]
+                if len(parts) >= 4:
+                    try:
+                        rtp = float(parts[0])
+                        dp = float(parts[3])
+                        motion_blocks += 1
+                        hx = cur_x if (is_mill or tilted_active) else 0.0
+                        hy = cur_y if (is_mill or tilted_active) else 0.0
+                        _emit_frame("rapid", (hx, hy, rtp), line_no, is_cut=False)
+                        _emit_frame("tap", (hx, hy, dp), line_no, is_cut=True)
+                        _emit_frame("rapid", (hx, hy, rtp), line_no, is_cut=False)
+                        cur_x, cur_y, cur_z = hx, hy, rtp
+                        has_pos = True
+                    except ValueError:
+                        pass
+                continue
 
-        # Sinumerik CYCLE84(RTP, RFP, SDIS, DP, ...)
-        m_c84 = re.search(r"CYCLE84\s*\(([^)]*)\)", upper)
-        if m_c84:
-            cycles.add("CYCLE84")
-            parts = [p.strip() for p in m_c84.group(1).split(",")]
-            if len(parts) >= 4:
-                try:
-                    rtp = float(parts[0])
-                    dp = float(parts[3])
-                    motion_blocks += 1
-                    hx = cur_x if (is_mill or tilted_active) else 0.0
-                    hy = cur_y if (is_mill or tilted_active) else 0.0
-                    _emit_frame("rapid", (hx, hy, rtp), line_no, is_cut=False)
-                    _emit_frame("tap", (hx, hy, dp), line_no, is_cut=True)
-                    _emit_frame("rapid", (hx, hy, rtp), line_no, is_cut=False)
-                    cur_x, cur_y, cur_z = hx, hy, rtp
-                    has_pos = True
-                except ValueError:
-                    pass
-            continue
+            # Sinumerik CYCLE97(PIT, MPIT, SPL, FPL, DM1, DM2, ..., TDEP, ...)
+            m_c97 = re.search(r"CYCLE97\s*\(([^)]*)\)", upper)
+            if m_c97:
+                cycles.add("CYCLE97")
+                parts = [p.strip() for p in m_c97.group(1).split(",")]
+                if len(parts) >= 9:
+                    try:
+                        z_start = float(parts[2])
+                        z_end = float(parts[3])
+                        dm = float(parts[4])
+                        tdep = float(parts[8])
+                        r_min = max(0.0, dm / 2.0 - tdep)
+                        motion_blocks += 1
+                        _emit_frame("rapid", (r_min, 0.0, z_start), line_no, is_cut=False)
+                        _emit_frame("thread", (r_min, 0.0, z_end), line_no, is_cut=True)
+                        cur_x, cur_z = r_min, z_end
+                        has_pos = True
+                    except ValueError:
+                        pass
+                continue
 
-        # Sinumerik CYCLE97(PIT, MPIT, SPL, FPL, DM1, DM2, ..., TDEP, ...)
-        m_c97 = re.search(r"CYCLE97\s*\(([^)]*)\)", upper)
-        if m_c97:
-            cycles.add("CYCLE97")
-            parts = [p.strip() for p in m_c97.group(1).split(",")]
-            if len(parts) >= 9:
-                try:
-                    z_start = float(parts[2])
-                    z_end = float(parts[3])
-                    dm = float(parts[4])
-                    tdep = float(parts[8])
-                    r_min = max(0.0, dm / 2.0 - tdep)
-                    motion_blocks += 1
-                    _emit_frame("rapid", (r_min, 0.0, z_start), line_no, is_cut=False)
-                    _emit_frame("thread", (r_min, 0.0, z_end), line_no, is_cut=True)
-                    cur_x, cur_z = r_min, z_end
-                    has_pos = True
-                except ValueError:
-                    pass
-            continue
+            if re.search(r"\bCYCLE832\b", upper):
+                cycles.add("CYCLE832")
+                continue
 
-        if re.search(r"\bCYCLE832\b", upper):
-            cycles.add("CYCLE832")
-            continue
+            if re.search(r"\b(?:COUPDEF|COUPON|COUPOF|WAITM|SETMS|LIMS|SPOS)\b", upper):
+                m_spos = re.search(r"\bSPOS\s*=\s*([+-]?\d+(?:\.\d*)?)", upper)
+                if m_spos:
+                    cur_c = float(m_spos.group(1))
+                continue
 
-        if re.search(r"\b(?:COUPDEF|COUPON|COUPOF|WAITM|SETMS|LIMS|SPOS)\b", upper):
-            m_spos = re.search(r"\bSPOS\s*=\s*([+-]?\d+(?:\.\d*)?)", upper)
-            if m_spos:
-                cur_c = float(m_spos.group(1))
-            continue
+            # Sinumerik tool change T="T1"
+            m_st = re.search(r'T\s*=\s*"?T?(\d+)"?', upper)
+            if m_st and not re.search(r"\bG0?[0123]\b", upper):
+                cur_tool = int(m_st.group(1))
+                hint = _apply_tool_hint(cur_tool, line_no, _extract_comment_text(raw, dialect=dialect))
+                tc_rec: dict[str, Any] = {"line": line_no, "tool": cur_tool, "nose_radius_mm": cur_nose_radius}
+                if "diameter_mm" in hint:
+                    tc_rec["diameter_mm"] = hint["diameter_mm"]
+                    tc_rec["tool_radius_mm"] = hint["tool_radius_mm"]
+                tool_changes.append(tc_rec)
+                continue
 
-        # Sinumerik tool change T="T1"
-        m_st = re.search(r'T\s*=\s*"?T?(\d+)"?', upper)
-        if m_st and not re.search(r"\bG0?[0123]\b", upper):
-            cur_tool = int(m_st.group(1))
-            tool_changes.append({"line": line_no, "tool": cur_tool})
-            continue
+            # Machine-coordinate safety retract SUPA / G53 / G28 / G30
+            if re.search(r"\bSUPA\b", upper):
+                continue
 
-        # Machine-coordinate safety retract SUPA / G53 / G28 / G30
-        if re.search(r"\bSUPA\b", upper):
-            continue
+            # Parse all letter-value words on this ISO line
+            words = _parse_iso_words(upper)
+            if not words:
+                continue
 
-        # Parse all letter-value words on this ISO line
-        words = _parse_iso_words(upper)
-        if not words:
-            continue
+            g_vals = [v for k, v in words if k == "G"]
+            m_vals = [int(round(v)) for k, v in words if k == "M"]
+            word_map: dict[str, float] = {}
+            for k, v in words:
+                if k not in {"G", "M"}:
+                    word_map[k] = v
 
-        g_vals = [v for k, v in words if k == "G"]
-        m_vals = [int(round(v)) for k, v in words if k == "M"]
-        word_map: dict[str, float] = {}
-        for k, v in words:
-            if k not in {"G", "M"}:
-                word_map[k] = v
+            # Update spindle / feed / tool
+            if "S" in word_map:
+                cur_rpm = word_map["S"]
+            if "F" in word_map and not any(
+                (dialect != "sinumerik" and (abs(g - 71.0) < 1e-6 or abs(g - 72.0) < 1e-6))
+                or abs(g - 76.0) < 1e-6
+                or abs(g - 85.0) < 1e-6
+                for g in g_vals
+            ):
+                cur_feed = word_map["F"]
+            if "T" in word_map:
+                t_raw = int(round(word_map["T"]))
+                t_num = t_raw // 100 if t_raw >= 100 else t_raw
+                if t_num > 0:
+                    cur_tool = t_num
+                    hint = _apply_tool_hint(cur_tool, line_no, _extract_comment_text(raw, dialect=dialect))
+                    tc_rec = {"line": line_no, "tool": cur_tool, "nose_radius_mm": cur_nose_radius}
+                    if "diameter_mm" in hint:
+                        tc_rec["diameter_mm"] = hint["diameter_mm"]
+                        tc_rec["tool_radius_mm"] = hint["tool_radius_mm"]
+                    tool_changes.append(tc_rec)
 
-        # Update spindle / feed / tool
-        if "S" in word_map:
-            cur_rpm = word_map["S"]
-        if "F" in word_map and not any(
-            (dialect != "sinumerik" and abs(g - 71.0) < 1e-6)
-            or abs(g - 76.0) < 1e-6
-            or abs(g - 85.0) < 1e-6
-            for g in g_vals
-        ):
-            cur_feed = word_map["F"]
-        if "T" in word_map:
-            t_raw = int(round(word_map["T"]))
-            t_num = t_raw // 100 if t_raw >= 100 else t_raw
-            if t_num > 0:
-                cur_tool = t_num
-                tool_changes.append({"line": line_no, "tool": cur_tool})
+            # Subprogram return M99
+            if 99 in m_vals:
+                if stop_on_m99 or depth > 0:
+                    return
+                # At top level M99 ends linear scan (do not fall through into trailing subprograms)
+                return
 
-        # Handle Okuma LAP contour marker: N100 G81 .. G80
-        if line_n_label is not None and line_n_label in okuma_lap_labels and any(abs(g - 81.0) < 1e-6 for g in g_vals):
-            in_okuma_lap_contour = True
-            cycles.add("G85_LAP")
-            continue
-        if in_okuma_lap_contour and any(abs(g - 80.0) < 1e-6 for g in g_vals):
-            in_okuma_lap_contour = False
-            continue
+            # Subprogram call M98 P.. [L..] (Fanuc/HAAS/Mazak/Okuma/Syntec/Brother)
+            if 98 in m_vals:
+                cycles.add("M98")
+                m_p_raw = re.search(r"\bP\s*0*(\d+)", upper)
+                if m_p_raw is None or "P" not in word_map:
+                    issues.append(
+                        BackplotIssue(
+                            severity="error",
+                            line=line_no,
+                            code="M98_MISSING_P",
+                            message="M98 subprogram call missing P target program number",
+                        )
+                    )
+                    continue
+                p_digits = re.search(r"\bP\s*(\d+)", upper)
+                p_str = p_digits.group(1) if p_digits else str(int(round(word_map["P"])))
+                prog_num = int(round(word_map["P"]))
+                reps = int(round(word_map["L"])) if "L" in word_map else 1
 
-        # Track non-motion modal G-codes
-        has_g53 = any(abs(g - 53.0) < 1e-6 for g in g_vals)
-        has_g28 = any(abs(g - 28.0) < 1e-6 or abs(g - 30.0) < 1e-6 for g in g_vals)
+                # Support Fanuc packed Plllpppp format (e.g. M98 P00031000 => L3 O1000) when L is omitted
+                if "L" not in word_map and prog_num not in subprogs and len(p_str) >= 5:
+                    cand_prog = int(p_str[-4:])
+                    cand_reps = int(p_str[:-4])
+                    if cand_prog in subprogs and cand_reps >= 1:
+                        prog_num = cand_prog
+                        reps = cand_reps
 
-        for g in g_vals:
-            if abs(g - 90.0) < 1e-6:
-                abs_mode = True
-            elif abs(g - 91.0) < 1e-6:
-                abs_mode = False
-            elif abs(g - 98.0) < 1e-6:
-                canned_retract_mode = 98
-            elif abs(g - 99.0) < 1e-6:
-                canned_retract_mode = 99
-            elif abs(g - 17.0) < 1e-6:
-                plane = "G17"
-            elif abs(g - 18.0) < 1e-6:
-                plane = "G18"
-            elif abs(g - 19.0) < 1e-6:
-                plane = "G19"
-            elif abs(g - 112.0) < 1e-6:
-                polar_active = True
-                polar_uses_radial_x = True  # HAAS G112 always programs X in radius!
-                plane = "G17"
-                cycles.add("G112")
-            elif abs(g - 113.0) < 1e-6:
-                polar_active = False
-                polar_uses_radial_x = False
-                if not is_mill:
-                    cur_y = 0.0
+                if reps <= 0:
+                    continue
+                if prog_num not in subprogs:
+                    issues.append(
+                        BackplotIssue(
+                            severity="warning",
+                            line=line_no,
+                            code="SUBPROGRAM_NOT_FOUND",
+                            message=f"Subprogram O{prog_num:04d} called by M98 was not found in NC file",
+                        )
+                    )
+                    continue
+                if depth >= max_call_depth:
+                    issues.append(
+                        BackplotIssue(
+                            severity="error",
+                            line=line_no,
+                            code="SUBPROGRAM_RECURSION_LIMIT",
+                            message=f"M98 P{prog_num} exceeded maximum subprogram nesting depth ({max_call_depth})",
+                        )
+                    )
+                    aborted = True
+                    return
+                for _ in range(reps):
+                    if aborted:
+                        return
+                    subprogram_calls += 1
+                    _exec_iso_sequence(subprogs[prog_num], depth + 1, stop_on_m99=True)
+                continue
+
+            # HAAS local subprogram call M97 P.. [L..] -> N.. .. M99
+            if 97 in m_vals:
+                cycles.add("M97")
+                if "P" not in word_map:
+                    continue
+                target_n = int(round(word_map["P"]))
+                reps = int(round(word_map.get("L", 1.0)))
+                if reps <= 0:
+                    continue
+                if target_n not in n_to_idx:
+                    issues.append(
+                        BackplotIssue(
+                            severity="warning",
+                            line=line_no,
+                            code="SUBPROGRAM_NOT_FOUND",
+                            message=f"Local subprogram N{target_n} called by M97 was not found in NC file",
+                        )
+                    )
+                    continue
+                if depth >= max_call_depth:
+                    issues.append(
+                        BackplotIssue(
+                            severity="error",
+                            line=line_no,
+                            code="SUBPROGRAM_RECURSION_LIMIT",
+                            message=f"M97 P{target_n} exceeded maximum subprogram nesting depth ({max_call_depth})",
+                        )
+                    )
+                    aborted = True
+                    return
+                local_slice = all_indexed[n_to_idx[target_n] :]
+                for _ in range(reps):
+                    if aborted:
+                        return
+                    subprogram_calls += 1
+                    _exec_iso_sequence(local_slice, depth + 1, stop_on_m99=True)
+                continue
+
+            # Program end M30 / M02 — halt execution so trailing Oxxxx subprograms do not run twice
+            if 30 in m_vals or 2 in m_vals:
+                return
+
+            # Handle Okuma LAP contour marker: N100 G81 .. G80
+            if line_n_label is not None and line_n_label in okuma_lap_labels and any(abs(g - 81.0) < 1e-6 for g in g_vals):
+                in_okuma_lap_contour = True
+                cycles.add("G85_LAP")
+                continue
+            if in_okuma_lap_contour and any(abs(g - 80.0) < 1e-6 for g in g_vals):
+                in_okuma_lap_contour = False
+                continue
+
+            # Track non-motion modal G-codes
+            has_g53 = any(abs(g - 53.0) < 1e-6 for g in g_vals)
+            has_g28 = any(abs(g - 28.0) < 1e-6 or abs(g - 30.0) < 1e-6 for g in g_vals)
+
+            for g in g_vals:
+                if abs(g - 90.0) < 1e-6:
+                    abs_mode = True
+                elif abs(g - 91.0) < 1e-6:
+                    abs_mode = False
+                elif abs(g - 98.0) < 1e-6:
+                    canned_retract_mode = 98
+                elif abs(g - 99.0) < 1e-6:
+                    canned_retract_mode = 99
+                elif abs(g - 17.0) < 1e-6:
+                    plane = "G17"
+                elif abs(g - 18.0) < 1e-6:
                     plane = "G18"
-            elif abs(g - 12.1) < 1e-6:
-                polar_active = True
-                polar_uses_radial_x = False  # Fanuc/Mazak/Syntec/Brother G12.1 keeps diameter X on lathe
-                plane = "G17"
-                cycles.add("G12.1")
-            elif abs(g - 13.1) < 1e-6:
-                polar_active = False
-                polar_uses_radial_x = False
-                if not is_mill:
-                    cur_y = 0.0
-                    plane = "G18"
-            elif abs(g - 137.0) < 1e-6:
-                polar_active = True
-                polar_uses_radial_x = False  # Okuma G137 keeps diameter X on lathe
-                plane = "G17"
-                cycles.add("G137")
-            elif abs(g - 136.0) < 1e-6:
-                polar_active = False
-                polar_uses_radial_x = False
-                if not is_mill:
-                    cur_y = 0.0
-                    plane = "G18"
-            elif abs(g - 80.0) < 1e-6:
-                canned_drill_g = None
-            elif abs(g - 69.0) < 1e-6:
-                tilted_active = False
-                tilt_mat = np.eye(3, dtype=np.float64)
-                tilt_origin = (0.0, 0.0, 0.0)
-            elif abs(g - 41.0) < 1e-6:
-                cycles.add("G41")
-            elif abs(g - 42.0) < 1e-6:
-                cycles.add("G42")
-            elif abs(g - 187.0) < 1e-6:
-                cycles.add("G187")
-            elif abs(g - 5.1) < 1e-6:
-                cycles.add("G05.1")
-            elif abs(g - 43.4) < 1e-6:
-                cycles.add("G43.4")
-            elif abs(g - 234.0) < 1e-6:
-                cycles.add("G234")
-            elif abs(g - 169.0) < 1e-6:
-                cycles.add("G169")
-            elif abs(g - 53.1) < 1e-6:
-                cycles.add("G53.1")
-            elif abs(g - 85.0) < 1e-6:
-                cycles.add("G85")
+                elif abs(g - 19.0) < 1e-6:
+                    plane = "G19"
+                elif abs(g - 112.0) < 1e-6:
+                    polar_active = True
+                    polar_uses_radial_x = True  # HAAS G112 always programs X in radius!
+                    plane = "G17"
+                    cycles.add("G112")
+                elif abs(g - 113.0) < 1e-6:
+                    polar_active = False
+                    polar_uses_radial_x = False
+                    if not is_mill:
+                        cur_y = 0.0
+                        plane = "G18"
+                elif abs(g - 12.1) < 1e-6:
+                    polar_active = True
+                    polar_uses_radial_x = False  # Fanuc/Mazak/Syntec/Brother G12.1 keeps diameter X on lathe
+                    plane = "G17"
+                    cycles.add("G12.1")
+                elif abs(g - 13.1) < 1e-6:
+                    polar_active = False
+                    polar_uses_radial_x = False
+                    if not is_mill:
+                        cur_y = 0.0
+                        plane = "G18"
+                elif abs(g - 137.0) < 1e-6:
+                    polar_active = True
+                    polar_uses_radial_x = False  # Okuma G137 keeps diameter X on lathe
+                    plane = "G17"
+                    cycles.add("G137")
+                elif abs(g - 136.0) < 1e-6:
+                    polar_active = False
+                    polar_uses_radial_x = False
+                    if not is_mill:
+                        cur_y = 0.0
+                        plane = "G18"
+                elif abs(g - 80.0) < 1e-6:
+                    canned_drill_g = None
+                elif abs(g - 69.0) < 1e-6:
+                    tilted_active = False
+                    tilt_mat = np.eye(3, dtype=np.float64)
+                    tilt_origin = (0.0, 0.0, 0.0)
+                elif abs(g - 41.0) < 1e-6:
+                    cycles.add("G41")
+                elif abs(g - 42.0) < 1e-6:
+                    cycles.add("G42")
+                elif abs(g - 187.0) < 1e-6:
+                    cycles.add("G187")
+                elif abs(g - 5.1) < 1e-6:
+                    cycles.add("G05.1")
+                elif abs(g - 43.4) < 1e-6:
+                    cycles.add("G43.4")
+                elif abs(g - 234.0) < 1e-6:
+                    cycles.add("G234")
+                elif abs(g - 169.0) < 1e-6:
+                    cycles.add("G169")
+                elif abs(g - 53.1) < 1e-6:
+                    cycles.add("G53.1")
+                elif abs(g - 85.0) < 1e-6:
+                    cycles.add("G85")
 
-        # Update modal Group 01 motion (G00/G01/G02/G03/G32/G33) before G53/G28 skip;
-        # per ISO 6983, any Group 01 motion automatically cancels an active canned drill cycle.
-        motion_g_hit: Optional[int] = None
-        for g in g_vals:
-            gi = int(round(g))
-            if abs(g - gi) < 1e-6 and gi in {0, 1, 2, 3, 32, 33}:
-                motion_g_hit = gi
-                canned_drill_g = None
-                if gi in {0, 1, 2, 3}:
-                    modal_motion = gi
-                if gi in {32, 33}:
-                    cycles.add(f"G{gi}")
-
-        # 3+2 Tilted Working Plane: G68.2 X.. Y.. Z.. I.. J.. K..
-        if any(abs(g - 68.2) < 1e-6 for g in g_vals):
-            cycles.add("G68.2")
-            ox = word_map.get("X", 0.0)
-            oy = word_map.get("Y", 0.0)
-            oz = word_map.get("Z", 0.0)
-            ia = word_map.get("I", 0.0)
-            jb = word_map.get("J", 0.0)
-            kc = word_map.get("K", 0.0)
-            tilt_origin = (ox, oy, oz)
-            tilt_mat = _mat_from_zxz(ia, jb, kc)
-            tilted_active = True
-            cur_x, cur_y, cur_z = 0.0, 0.0, 15.0
-            has_pos = True
-            continue
-
-        # Skip machine-coordinate retracts (G53 / G28 / G30) from cutting geometry
-        if has_g53 or has_g28:
-            continue
-
-        # Skip dwell (G04), coordinate preset (G50/G92), G85 call, and Fanuc G70 finish cycle
-        # (In Sinumerik, G70/G71 are inch/metric unit codes and must NOT discard motion on the block!)
-        if any(
-            abs(g - 4.0) < 1e-6
-            or abs(g - 50.0) < 1e-6
-            or abs(g - 92.0) < 1e-6
-            or abs(g - 85.0) < 1e-6
-            or (dialect != "sinumerik" and abs(g - 70.0) < 1e-6)
-            for g in g_vals
-        ):
-            continue
-
-        # Handle G71 (Fanuc/HAAS rough cycle or Okuma compound threading cycle; NOT Sinumerik metric G71)
-        if dialect != "sinumerik" and any(abs(g - 71.0) < 1e-6 for g in g_vals):
-            cycles.add("G71")
-            if dialect == "okuma" and "X" in word_map and "Z" in word_map:
+            # Local Coordinate System Shift: G52 X.. Y.. Z.. (cancel with G52 X0 Y0 Z0)
+            if any(abs(g - 52.0) < 1e-6 for g in g_vals):
+                cycles.add("G52")
                 x_div = _active_x_divisor()
-                tx = word_map["X"] / x_div
-                tz = word_map["Z"]
-                motion_blocks += 1
-                _emit_frame("thread", (tx, 0.0, tz), line_no, is_cut=True)
-                cur_x, cur_z = tx, tz
+                if "X" in word_map:
+                    g52_offset[0] = word_map["X"] / x_div
+                if "Y" in word_map:
+                    g52_offset[1] = word_map["Y"]
+                if "Z" in word_map:
+                    g52_offset[2] = word_map["Z"]
+                continue
+
+            # Cancel G92 offset (G92.1)
+            if any(abs(g - 92.1) < 1e-6 for g in g_vals):
+                g92_offset[0] = 0.0
+                g92_offset[1] = 0.0
+                g92_offset[2] = 0.0
+                continue
+
+            # Work Coordinate System Preset G92 X.. Y.. Z.. (or Fanuc lathe Type A G92 X.. Z.. F.. threading)
+            if any(abs(g - 92.0) < 1e-6 for g in g_vals):
+                if (not is_mill) and "F" in word_map and ("X" in word_map or "Z" in word_map):
+                    cycles.add("G92_THREAD")
+                    x_div = _active_x_divisor()
+                    ox, _, oz = _active_offset()
+                    tx = (word_map["X"] / x_div + ox) if "X" in word_map else cur_x
+                    tz = (word_map["Z"] + oz) if "Z" in word_map else cur_z
+                    motion_blocks += 1
+                    _emit_frame("thread", (tx, 0.0, tz), line_no, is_cut=True)
+                    cur_x, cur_z = tx, tz
+                    has_pos = True
+                    continue
+                if any(ax in word_map for ax in ("X", "Y", "Z")):
+                    cycles.add("G92")
+                    x_div = _active_x_divisor()
+                    if "X" in word_map:
+                        g92_offset[0] = cur_x - (word_map["X"] / x_div) - g52_offset[0]
+                    if "Y" in word_map:
+                        g92_offset[1] = cur_y - word_map["Y"] - g52_offset[1]
+                    if "Z" in word_map:
+                        g92_offset[2] = cur_z - word_map["Z"] - g52_offset[2]
+                continue
+
+            # Update modal Group 01 motion (G00/G01/G02/G03/G32/G33) before G53/G28 skip;
+            # per ISO 6983, any Group 01 motion automatically cancels an active canned drill cycle.
+            motion_g_hit: Optional[int] = None
+            for g in g_vals:
+                gi = int(round(g))
+                if abs(g - gi) < 1e-6 and gi in {0, 1, 2, 3, 32, 33}:
+                    motion_g_hit = gi
+                    canned_drill_g = None
+                    if gi in {0, 1, 2, 3}:
+                        modal_motion = gi
+                    if gi in {32, 33}:
+                        cycles.add(f"G{gi}")
+
+            # 3+2 Tilted Working Plane: G68.2 X.. Y.. Z.. I.. J.. K..
+            if any(abs(g - 68.2) < 1e-6 for g in g_vals):
+                cycles.add("G68.2")
+                ox = word_map.get("X", 0.0)
+                oy = word_map.get("Y", 0.0)
+                oz = word_map.get("Z", 0.0)
+                ia = word_map.get("I", 0.0)
+                jb = word_map.get("J", 0.0)
+                kc = word_map.get("K", 0.0)
+                tilt_origin = (ox, oy, oz)
+                tilt_mat = _mat_from_zxz(ia, jb, kc)
+                tilted_active = True
+                cur_x, cur_y, cur_z = 0.0, 0.0, 15.0
                 has_pos = True
-            # For Fanuc/HAAS/Mazak/Brother/Syntec G71, the contour N{P}..N{Q} blocks follow inline
-            # and are parsed directly as actual motions!
-            continue
+                continue
 
-        # Handle 2-block G76 threading cycle
-        if any(abs(g - 76.0) < 1e-6 for g in g_vals):
-            cycles.add("G76")
-            if "X" in word_map and "Z" in word_map:
-                x_div = _active_x_divisor()
-                tx = word_map["X"] / x_div
-                tz = word_map["Z"]
-                motion_blocks += 1
-                _emit_frame("thread", (tx, 0.0, tz), line_no, is_cut=True)
-                cur_x, cur_z = tx, tz
-                has_pos = True
-            continue
+            # Skip machine-coordinate retracts (G53 / G28 / G30) from cutting geometry
+            if has_g53 or has_g28:
+                continue
 
-        # Canned drilling / tapping cycles: G81, G82, G83, G84, G74
-        drill_g_hit = next(
-            (int(round(g)) for g in g_vals if int(round(g)) in {81, 82, 83, 84, 74} and abs(g - round(g)) < 1e-6),
-            None,
-        )
-        if drill_g_hit is not None:
-            if canned_drill_g is None:
-                canned_init_z = cur_z
-            canned_drill_g = drill_g_hit
-            cycles.add(f"G{drill_g_hit}")
-            x_div = _active_x_divisor()
-            if abs_mode:
-                if "R" in word_map:
-                    canned_r_plane = word_map["R"]
-                if "Z" in word_map:
-                    canned_z_bottom = word_map["Z"]
-                hx = (word_map["X"] / x_div) if "X" in word_map else (cur_x if (is_mill or tilted_active) else 0.0)
-                hy = word_map["Y"] if "Y" in word_map else (cur_y if (is_mill or tilted_active) else 0.0)
-                r_abs = canned_r_plane
-                z_bot = canned_z_bottom
-            else:
-                if "R" in word_map:
-                    canned_r_inc = word_map["R"]
-                if "Z" in word_map:
-                    canned_z_inc = word_map["Z"]
-                hx = cur_x + (word_map["X"] / x_div if "X" in word_map else 0.0)
-                hy = cur_y + (word_map["Y"] if "Y" in word_map else 0.0)
-                r_abs = canned_init_z + canned_r_inc
-                z_bot = r_abs + canned_z_inc
-                canned_r_plane = r_abs
-                canned_z_bottom = z_bot
-            z_ret = canned_init_z if (canned_retract_mode == 98 and (is_mill or tilted_active) and has_pos) else r_abs
-            motion_blocks += 1
-            _emit_frame("rapid", (hx, hy, r_abs), line_no, is_cut=False)
-            _emit_frame("tap" if drill_g_hit in {84, 74} else "drill", (hx, hy, z_bot), line_no, is_cut=True)
-            _emit_frame("rapid", (hx, hy, z_ret), line_no, is_cut=False)
-            cur_x, cur_y, cur_z = hx, hy, z_ret
-            has_pos = True
-            continue
+            # Skip dwell (G04), spindle clamp (G50), and Okuma G85 call header
+            if any(
+                abs(g - 4.0) < 1e-6
+                or abs(g - 50.0) < 1e-6
+                or abs(g - 85.0) < 1e-6
+                for g in g_vals
+            ):
+                continue
 
-        # Repeat active modal canned drill cycle on pure XY positioning lines
-        if canned_drill_g is not None and motion_g_hit is None and ("X" in word_map or "Y" in word_map):
-            x_div = _active_x_divisor()
-            if abs_mode:
-                hx = (word_map["X"] / x_div) if "X" in word_map else cur_x
-                hy = word_map["Y"] if "Y" in word_map else cur_y
-                r_abs = word_map.get("R", canned_r_plane)
-                z_bot = word_map.get("Z", canned_z_bottom)
-            else:
-                hx = cur_x + (word_map["X"] / x_div if "X" in word_map else 0.0)
-                hy = cur_y + (word_map["Y"] if "Y" in word_map else 0.0)
-                if "R" in word_map:
-                    canned_r_inc = word_map["R"]
-                if "Z" in word_map:
-                    canned_z_inc = word_map["Z"]
-                r_abs = canned_init_z + canned_r_inc
-                z_bot = r_abs + canned_z_inc
-            z_ret = canned_init_z if (canned_retract_mode == 98 and (is_mill or tilted_active) and has_pos) else r_abs
-            motion_blocks += 1
-            _emit_frame("rapid", (hx, hy, r_abs), line_no, is_cut=False)
-            _emit_frame("tap" if canned_drill_g in {84, 74} else "drill", (hx, hy, z_bot), line_no, is_cut=True)
-            _emit_frame("rapid", (hx, hy, z_ret), line_no, is_cut=False)
-            cur_x, cur_y, cur_z = hx, hy, z_ret
-            has_pos = True
-            continue
+            # Handle Fanuc/HAAS/Mazak/Syntec/Brother G70 P.. Q.. finishing cycle (NOT Sinumerik inch G70!)
+            if dialect != "sinumerik" and any(abs(g - 70.0) < 1e-6 for g in g_vals):
+                cycles.add("G70")
+                if "P" in word_map and "Q" in word_map:
+                    p_n = int(round(word_map["P"]))
+                    q_n = int(round(word_map["Q"]))
+                    if p_n in n_to_idx and q_n in n_to_idx and n_to_idx[p_n] <= n_to_idx[q_n]:
+                        if depth >= max_call_depth:
+                            issues.append(
+                                BackplotIssue(
+                                    severity="error",
+                                    line=line_no,
+                                    code="SUBPROGRAM_RECURSION_LIMIT",
+                                    message=f"G70 P{p_n} Q{q_n} exceeded maximum nesting depth ({max_call_depth})",
+                                )
+                            )
+                            aborted = True
+                            return
+                        contour_slice = all_indexed[n_to_idx[p_n] : n_to_idx[q_n] + 1]
+                        subprogram_calls += 1
+                        _exec_iso_sequence(contour_slice, depth + 1, stop_on_m99=True)
+                    else:
+                        issues.append(
+                            BackplotIssue(
+                                severity="error",
+                                line=line_no,
+                                code="G70_CONTOUR_NOT_FOUND",
+                                message=f"G70 contour range N{p_n}..N{q_n} not found or invalid order",
+                            )
+                        )
+                continue
 
-        # Check if any axis coordinate or arc parameter is present
-        axis_keys = {"X", "Y", "Z", "U", "W", "A", "B", "C", "CR", "R", "I", "J", "K"}
-        if not (axis_keys & set(word_map.keys())):
-            continue
-        # Ignore standalone G43/G43.4/G43.5 H.. Z.. tool length offset only if no motion & no Z
-        if any(abs(g - 43.0) < 1e-6 for g in g_vals) and motion_g_hit is None and "Z" not in word_map:
-            continue
-        # Ignore pure spindle/M-code lines with unrelated words (e.g. M30)
-        if 30 in m_vals or 2 in m_vals:
-            continue
+            # Handle G71 / G72 (Fanuc/HAAS rough cycle or Okuma compound threading cycle; NOT Sinumerik metric G71)
+            if dialect != "sinumerik" and any(abs(g - 71.0) < 1e-6 or abs(g - 72.0) < 1e-6 for g in g_vals):
+                is_g72 = any(abs(g - 72.0) < 1e-6 for g in g_vals)
+                cycles.add("G72" if is_g72 else "G71")
+                if not is_g72 and dialect == "okuma" and "X" in word_map and "Z" in word_map:
+                    x_div = _active_x_divisor()
+                    ox, _, oz = _active_offset()
+                    tx = word_map["X"] / x_div + ox
+                    tz = word_map["Z"] + oz
+                    motion_blocks += 1
+                    _emit_frame("thread", (tx, 0.0, tz), line_no, is_cut=True)
+                    cur_x, cur_z = tx, tz
+                    has_pos = True
+                # For Fanuc/HAAS/Mazak/Brother/Syntec G71/G72, the contour N{P}..N{Q} blocks follow inline
+                # and are parsed directly as actual motions!
+                continue
 
-        active_g = motion_g_hit if motion_g_hit is not None else modal_motion
-        x_div = _active_x_divisor()
+            # Handle 2-block G76 threading cycle
+            if any(abs(g - 76.0) < 1e-6 for g in g_vals):
+                cycles.add("G76")
+                if "X" in word_map and "Z" in word_map:
+                    x_div = _active_x_divisor()
+                    ox, _, oz = _active_offset()
+                    tx = word_map["X"] / x_div + ox
+                    tz = word_map["Z"] + oz
+                    motion_blocks += 1
+                    _emit_frame("thread", (tx, 0.0, tz), line_no, is_cut=True)
+                    cur_x, cur_z = tx, tz
+                    has_pos = True
+                continue
 
-        # Compute target position in active local coordinate system
-        nx, ny, nz = cur_x, cur_y, cur_z
-        if "X" in word_map:
-            xv = word_map["X"] / x_div
-            nx = xv if abs_mode else (cur_x + xv)
-        elif "U" in word_map and not is_mill:
-            nx = cur_x + (word_map["U"] / x_div)
-
-        if "Y" in word_map:
-            yv = word_map["Y"]
-            ny = yv if abs_mode else (cur_y + yv)
-
-        if "Z" in word_map:
-            zv = word_map["Z"]
-            nz = zv if abs_mode else (cur_z + zv)
-        elif "W" in word_map and not is_mill:
-            nz = cur_z + word_map["W"]
-
-        if "A" in word_map:
-            cur_a = word_map["A"] if abs_mode else (cur_a + word_map["A"])
-        if "B" in word_map:
-            cur_b = word_map["B"] if abs_mode else (cur_b + word_map["B"])
-        if "C" in word_map:
-            cv = word_map["C"]
-            cur_c = cv if abs_mode else (cur_c + cv)
-            # In G112 / G12.1 / G137 polar mode, C is the virtual Cartesian Y axis (mm)
-            if polar_active and "Y" not in word_map:
-                ny = cur_c
-
-        start_pt = (cur_x, cur_y, cur_z)
-        end_pt = (nx, ny, nz)
-
-        if active_g in {2, 3}:
-            motion_blocks += 1
-            cw = active_g == 2
-            r_val = word_map.get("CR", word_map.get("R"))
-            ijk_rel: Optional[tuple[Optional[float], Optional[float], Optional[float]]] = None
-            if r_val is None and any(k in word_map for k in ("I", "J", "K")):
-                ijk_rel = (word_map.get("I"), word_map.get("J"), word_map.get("K"))
-            if not has_pos:
-                start_pt = end_pt
-            arc_pts, arc_info, issue = _interpolate_arc_3d(
-                start_pt,
-                end_pt,
-                plane=plane,
-                cw=cw,
-                line_no=line_no,
-                r_val=r_val,
-                ijk_rel=ijk_rel,
-                subdiv_deg=arc_subdiv_deg,
+            # Canned drilling / tapping cycles: G81, G82, G83, G84, G74
+            drill_g_hit = next(
+                (int(round(g)) for g in g_vals if int(round(g)) in {81, 82, 83, 84, 74} and abs(g - round(g)) < 1e-6),
+                None,
             )
-            arcs.append(arc_info)
-            if issue:
-                issues.append(issue)
-            m_lbl = "arc_cw" if cw else "arc_ccw"
-            for ap in arc_pts:
-                _emit_frame(m_lbl, ap, line_no, is_cut=True, is_polar_frame=polar_active)
-            cur_x, cur_y, cur_z = end_pt
-            has_pos = True
-        else:
-            motion_blocks += 1
-            if active_g == 0:
-                m_lbl = "rapid"
-                is_cut = False
-            elif active_g in {32, 33}:
-                m_lbl = "thread"
-                is_cut = True
+            if drill_g_hit is not None:
+                if canned_drill_g is None:
+                    canned_init_z = cur_z
+                canned_drill_g = drill_g_hit
+                cycles.add(f"G{drill_g_hit}")
+                x_div = _active_x_divisor()
+                ox, oy, oz = _active_offset()
+                if abs_mode:
+                    if "R" in word_map:
+                        canned_r_plane = word_map["R"] + oz
+                    if "Z" in word_map:
+                        canned_z_bottom = word_map["Z"] + oz
+                    hx = (word_map["X"] / x_div + ox) if "X" in word_map else (cur_x if (is_mill or tilted_active) else ox)
+                    hy = (word_map["Y"] + oy) if "Y" in word_map else (cur_y if (is_mill or tilted_active) else oy)
+                    r_abs = canned_r_plane
+                    z_bot = canned_z_bottom
+                else:
+                    if "R" in word_map:
+                        canned_r_inc = word_map["R"]
+                    if "Z" in word_map:
+                        canned_z_inc = word_map["Z"]
+                    hx = cur_x + (word_map["X"] / x_div if "X" in word_map else 0.0)
+                    hy = cur_y + (word_map["Y"] if "Y" in word_map else 0.0)
+                    r_abs = canned_init_z + canned_r_inc
+                    z_bot = r_abs + canned_z_inc
+                    canned_r_plane = r_abs
+                    canned_z_bottom = z_bot
+                z_ret = canned_init_z if (canned_retract_mode == 98 and (is_mill or tilted_active) and has_pos) else r_abs
+                motion_blocks += 1
+                _emit_frame("rapid", (hx, hy, r_abs), line_no, is_cut=False)
+                _emit_frame("tap" if drill_g_hit in {84, 74} else "drill", (hx, hy, z_bot), line_no, is_cut=True)
+                _emit_frame("rapid", (hx, hy, z_ret), line_no, is_cut=False)
+                cur_x, cur_y, cur_z = hx, hy, z_ret
+                has_pos = True
+                continue
+
+            # Repeat active modal canned drill cycle on pure XY positioning lines
+            if canned_drill_g is not None and motion_g_hit is None and ("X" in word_map or "Y" in word_map):
+                x_div = _active_x_divisor()
+                ox, oy, oz = _active_offset()
+                if abs_mode:
+                    hx = (word_map["X"] / x_div + ox) if "X" in word_map else cur_x
+                    hy = (word_map["Y"] + oy) if "Y" in word_map else cur_y
+                    r_abs = (word_map["R"] + oz) if "R" in word_map else canned_r_plane
+                    z_bot = (word_map["Z"] + oz) if "Z" in word_map else canned_z_bottom
+                else:
+                    hx = cur_x + (word_map["X"] / x_div if "X" in word_map else 0.0)
+                    hy = cur_y + (word_map["Y"] if "Y" in word_map else 0.0)
+                    if "R" in word_map:
+                        canned_r_inc = word_map["R"]
+                    if "Z" in word_map:
+                        canned_z_inc = word_map["Z"]
+                    r_abs = canned_init_z + canned_r_inc
+                    z_bot = r_abs + canned_z_inc
+                z_ret = canned_init_z if (canned_retract_mode == 98 and (is_mill or tilted_active) and has_pos) else r_abs
+                motion_blocks += 1
+                _emit_frame("rapid", (hx, hy, r_abs), line_no, is_cut=False)
+                _emit_frame("tap" if canned_drill_g in {84, 74} else "drill", (hx, hy, z_bot), line_no, is_cut=True)
+                _emit_frame("rapid", (hx, hy, z_ret), line_no, is_cut=False)
+                cur_x, cur_y, cur_z = hx, hy, z_ret
+                has_pos = True
+                continue
+
+            # Check if any axis coordinate or arc parameter is present
+            axis_keys = {"X", "Y", "Z", "U", "W", "A", "B", "C", "CR", "R", "I", "J", "K"}
+            if not (axis_keys & set(word_map.keys())):
+                continue
+            # Ignore standalone G43/G43.4/G43.5 H.. Z.. tool length offset only if no motion & no Z
+            if any(abs(g - 43.0) < 1e-6 for g in g_vals) and motion_g_hit is None and "Z" not in word_map:
+                continue
+
+            active_g = motion_g_hit if motion_g_hit is not None else modal_motion
+            x_div = _active_x_divisor()
+            ox, oy, oz = _active_offset()
+
+            # Compute target position in active WCS (with G52/G92 shifts applied in G90)
+            nx, ny, nz = cur_x, cur_y, cur_z
+            if "X" in word_map:
+                xv = word_map["X"] / x_div
+                nx = (xv + ox) if abs_mode else (cur_x + xv)
+            elif "U" in word_map and not is_mill:
+                nx = cur_x + (word_map["U"] / x_div)
+
+            if "Y" in word_map:
+                yv = word_map["Y"]
+                ny = (yv + oy) if abs_mode else (cur_y + yv)
+
+            if "Z" in word_map:
+                zv = word_map["Z"]
+                nz = (zv + oz) if abs_mode else (cur_z + zv)
+            elif "W" in word_map and not is_mill:
+                nz = cur_z + word_map["W"]
+
+            if "A" in word_map:
+                cur_a = word_map["A"] if abs_mode else (cur_a + word_map["A"])
+            if "B" in word_map:
+                cur_b = word_map["B"] if abs_mode else (cur_b + word_map["B"])
+            if "C" in word_map:
+                cv = word_map["C"]
+                cur_c = cv if abs_mode else (cur_c + cv)
+                # In G112 / G12.1 / G137 polar mode, C is the virtual Cartesian Y axis (mm)
+                if polar_active and "Y" not in word_map:
+                    ny = cur_c + oy
+
+            start_pt = (cur_x, cur_y, cur_z)
+            end_pt = (nx, ny, nz)
+
+            if active_g in {2, 3}:
+                motion_blocks += 1
+                cw = active_g == 2
+                r_val = word_map.get("CR", word_map.get("R"))
+                ijk_rel: Optional[tuple[Optional[float], Optional[float], Optional[float]]] = None
+                if r_val is None and any(k in word_map for k in ("I", "J", "K")):
+                    ijk_rel = (word_map.get("I"), word_map.get("J"), word_map.get("K"))
+                if not has_pos:
+                    start_pt = end_pt
+                arc_pts, arc_info, issue = _interpolate_arc_3d(
+                    start_pt,
+                    end_pt,
+                    plane=plane,
+                    cw=cw,
+                    line_no=line_no,
+                    r_val=r_val,
+                    ijk_rel=ijk_rel,
+                    subdiv_deg=arc_subdiv_deg,
+                )
+                arcs.append(arc_info)
+                if issue:
+                    issues.append(issue)
+                m_lbl = "arc_cw" if cw else "arc_ccw"
+                for ap in arc_pts:
+                    _emit_frame(m_lbl, ap, line_no, is_cut=True, is_polar_frame=polar_active)
+                cur_x, cur_y, cur_z = end_pt
+                has_pos = True
             else:
-                m_lbl = "linear"
-                is_cut = True
-            _emit_frame(m_lbl, end_pt, line_no, is_cut=is_cut, is_polar_frame=polar_active)
-            cur_x, cur_y, cur_z = end_pt
-            has_pos = True
+                motion_blocks += 1
+                if active_g == 0:
+                    m_lbl = "rapid"
+                    is_cut = False
+                elif active_g in {32, 33}:
+                    m_lbl = "thread"
+                    is_cut = True
+                else:
+                    m_lbl = "linear"
+                    is_cut = True
+                _emit_frame(m_lbl, end_pt, line_no, is_cut=is_cut, is_polar_frame=polar_active)
+                cur_x, cur_y, cur_z = end_pt
+                has_pos = True
+
+    _exec_iso_sequence(main_lines, depth=0, stop_on_m99=False)
 
     has_err = any(i.severity == "error" for i in issues)
     return BackplotResult(
@@ -1524,7 +2201,10 @@ def _backplot_iso(
         is_mill_3axis=is_mill,
         line_count=len(raw_lines),
         motion_blocks=motion_blocks,
+        subprogram_calls=subprogram_calls,
+        expanded_blocks=expanded_blocks,
         tool_changes=tool_changes,
+        detected_tools=detected_tools,
         cycles_detected=sorted(cycles),
         arcs_count=len(arcs),
         arcs=arcs,
@@ -1627,6 +2307,8 @@ def backplot_gcode(
     include_mesh: bool = False,
     arc_subdiv_deg: float = 15.0,
     stock_bounds: Optional[dict[str, float]] = None,
+    max_call_depth: int = 16,
+    max_expanded_blocks: int = 50000,
 ) -> BackplotResult:
     """Parse raw NC text independently and reconstruct 3D toolpath, arc checks, and optional Dexel mesh."""
     d_norm = dialect.strip().lower() if dialect else "auto"
@@ -1639,9 +2321,22 @@ def backplot_gcode(
         )
 
     if d_norm == "heidenhain":
-        res = _backplot_heidenhain(gcode, machine=machine, arc_subdiv_deg=arc_subdiv_deg)
+        res = _backplot_heidenhain(
+            gcode,
+            machine=machine,
+            arc_subdiv_deg=arc_subdiv_deg,
+            max_call_depth=max_call_depth,
+            max_expanded_blocks=max_expanded_blocks,
+        )
     else:
-        res = _backplot_iso(gcode, dialect=d_norm, machine=machine, arc_subdiv_deg=arc_subdiv_deg)
+        res = _backplot_iso(
+            gcode,
+            dialect=d_norm,
+            machine=machine,
+            arc_subdiv_deg=arc_subdiv_deg,
+            max_call_depth=max_call_depth,
+            max_expanded_blocks=max_expanded_blocks,
+        )
 
     if include_mesh:
         _build_backplot_dexel_mesh(res, stock_bounds=stock_bounds)

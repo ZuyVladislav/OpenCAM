@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 
 from opencam import __version__
 from opencam.models.cldata import SetupToolpath
+from opencam.models.economics import CostParameters, estimate_manufacturing_economics
 from opencam.models.machines import MachineProfile, get_machine_profile
 from opencam.models.materials import MaterialSpec, get_material
 from opencam.models.project import OperationSpec, ProjectSpec, SetupSpec, StockKind
@@ -134,6 +135,7 @@ class SetupSheetData(BaseModel):
     setups: list[SetupSheetSetupData] = Field(default_factory=list)
     pmi: Optional[dict[str, Any]] = None
     workholding_plan: Optional[dict[str, Any]] = None
+    economics: Optional[dict[str, Any]] = None
 
 
 _VALID_LANGS = {"en", "ru"}
@@ -244,6 +246,23 @@ _I18N: dict[str, dict[str, str]] = {
         "um_unit": "um",
         "feed_min_unit": "mm/min",
         "feed_rev_unit": "mm/rev",
+        "econ_section": "Taylor Tool Life & Part Manufacturing Cost Estimate",
+        "econ_batch": "Batch Size / Total Batch Time",
+        "econ_stock_mass": "Stock Mass / Material Price",
+        "econ_cost_part": "Cost per Part",
+        "econ_cost_batch": "Total Batch Cost",
+        "econ_breakdown": "Cost Breakdown (Machine / Material / Tooling / Setup)",
+        "econ_col_tool": "Tool",
+        "econ_col_cut_s": "Cut / Part (s)",
+        "econ_col_life": "Taylor Life T (min)",
+        "econ_col_wear": "Wear / Part (%)",
+        "econ_col_parts_edge": "Parts / Edge",
+        "econ_col_edges_batch": "Edges (Batch)",
+        "econ_col_cost_part": "Tool Cost / Part",
+        "pcs_unit": "pcs",
+        "hrs_unit": "h",
+        "kg_unit": "kg",
+        "min_unit": "min",
     },
     "ru": {
         "doc_title_prefix": "Ведомость наладки",
@@ -349,6 +368,23 @@ _I18N: dict[str, dict[str, str]] = {
         "um_unit": "мкм",
         "feed_min_unit": "мм/мин",
         "feed_rev_unit": "мм/об",
+        "econ_section": "Стойкость инструмента (Тейлор) и себестоимость обработки",
+        "econ_batch": "Партия / Время на партию",
+        "econ_stock_mass": "Масса заготовки / Цена материала",
+        "econ_cost_part": "Себестоимость 1 детали",
+        "econ_cost_batch": "Себестоимость партии",
+        "econ_breakdown": "Структура затрат (Станок / Материал / Инструмент / Переналадка)",
+        "econ_col_tool": "Инструмент",
+        "econ_col_cut_s": "Рез / дет. (с)",
+        "econ_col_life": "Стойкость T (мин)",
+        "econ_col_wear": "Износ / дет. (%)",
+        "econ_col_parts_edge": "Дет. / кромку",
+        "econ_col_edges_batch": "Кромок на партию",
+        "econ_col_cost_part": "Инструмент / дет.",
+        "pcs_unit": "шт",
+        "hrs_unit": "ч",
+        "kg_unit": "кг",
+        "min_unit": "мин",
     },
 }
 
@@ -468,6 +504,7 @@ def build_setup_sheet_data(
     holders: Optional[Mapping[str, HolderSpec]] = None,
     lang: str = "en",
     paper: str = "a4_landscape",
+    cost_params: Optional[CostParameters] = None,
 ) -> SetupSheetData:
     """Build structured JSON-serializable setup sheet model from project state."""
     l_norm, p_norm = _validate_lang_paper(lang, paper)
@@ -616,6 +653,18 @@ def build_setup_sheet_data(
     if not (isinstance(wh_plan, dict) and wh_plan.get("setups")):
         wh_plan = None
 
+    econ_dict: Optional[dict[str, Any]] = None
+    if selected_setups:
+        econ_rep = estimate_manufacturing_economics(
+            project,
+            toolpaths,
+            params=cost_params,
+            setup_id=setup_id,
+            machine=mach,
+            materials=materials,
+        )
+        econ_dict = econ_rep.model_dump()
+
     return SetupSheetData(
         lang=l_norm,
         paper=p_norm,
@@ -636,6 +685,7 @@ def build_setup_sheet_data(
         setups=setup_rows,
         pmi=pmi_summary,
         workholding_plan=wh_plan,
+        economics=econ_dict,
     )
 
 
@@ -807,6 +857,87 @@ def _render_workholding_section_html(wh: Optional[dict[str, Any]], tr: Mapping[s
     """
 
 
+def _render_economics_section_html(econ: Optional[dict[str, Any]], tr: Mapping[str, str]) -> str:
+    if not econ:
+        return ""
+    cur = _esc(econ.get("currency", "USD"))
+    batch_sz = int(econ.get("batch_size", 1))
+    batch_h = float(econ.get("total_batch_time_hours", 0.0))
+    mass_kg = float(econ.get("stock_mass_kg", 0.0))
+    mat_price = float(econ.get("material_price_per_kg", 0.0))
+    cost_part = float(econ.get("total_cost_per_part", 0.0))
+    cost_batch = float(econ.get("total_batch_cost", 0.0))
+    c_mach = float(econ.get("machine_cost_per_part", 0.0))
+    c_mat = float(econ.get("material_cost_per_part", 0.0))
+    c_tool = float(econ.get("tooling_cost_per_part", 0.0))
+    c_setup = float(econ.get("setup_cost_per_part", 0.0))
+    bd = econ.get("cost_breakdown_pct") or {}
+
+    tool_rows_html: list[str] = []
+    for t in (econ.get("tools") or []):
+        if not isinstance(t, dict):
+            continue
+        ppe = int(t.get("parts_per_edge", 0))
+        ppe_str = ">9999" if ppe >= 9999 else str(ppe)
+        tool_rows_html.append(
+            f"""
+            <tr>
+              <td class="mono">{_esc(t.get('tool_code', ''))} — {_esc(t.get('tool_name', ''))}</td>
+              <td class="num">{float(t.get('total_cutting_time_sec_per_part', 0.0)):.1f}</td>
+              <td class="num">{float(t.get('effective_tool_life_min', 0.0)):.1f}</td>
+              <td class="num">{float(t.get('edge_wear_pct_per_part', 0.0)):.2f}%</td>
+              <td class="num"><strong>{_esc(ppe_str)}</strong></td>
+              <td class="num">{int(t.get('edges_needed_for_batch', 0))}</td>
+              <td class="num">{float(t.get('tool_cost_per_part', 0.0)):.3f} {cur}</td>
+            </tr>"""
+        )
+
+    tools_tbl = ""
+    if tool_rows_html:
+        tools_tbl = f"""
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>{_esc(tr['econ_col_tool'])}</th>
+              <th class="num">{_esc(tr['econ_col_cut_s'])}</th>
+              <th class="num">{_esc(tr['econ_col_life'])}</th>
+              <th class="num">{_esc(tr['econ_col_wear'])}</th>
+              <th class="num">{_esc(tr['econ_col_parts_edge'])}</th>
+              <th class="num">{_esc(tr['econ_col_edges_batch'])}</th>
+              <th class="num">{_esc(tr['econ_col_cost_part'])}</th>
+            </tr>
+          </thead>
+          <tbody>
+            {"".join(tool_rows_html)}
+          </tbody>
+        </table>"""
+
+    return f"""
+    <h2>{_esc(tr['econ_section'])}</h2>
+    <table class="meta-table">
+      <tbody>
+        <tr>
+          <th>{_esc(tr['econ_batch'])}</th>
+          <td>{batch_sz} {_esc(tr['pcs_unit'])} / {batch_h:.2f} {_esc(tr['hrs_unit'])}</td>
+          <th>{_esc(tr['econ_stock_mass'])}</th>
+          <td>{mass_kg:.3f} {_esc(tr['kg_unit'])} @ {mat_price:.2f} {cur}/{_esc(tr['kg_unit'])}</td>
+        </tr>
+        <tr>
+          <th>{_esc(tr['econ_cost_part'])}</th>
+          <td><strong>{cost_part:.2f} {cur}</strong></td>
+          <th>{_esc(tr['econ_cost_batch'])}</th>
+          <td><strong>{cost_batch:.2f} {cur}</strong> ({batch_sz} {_esc(tr['pcs_unit'])})</td>
+        </tr>
+        <tr>
+          <th>{_esc(tr['econ_breakdown'])}</th>
+          <td colspan="3" class="mono">{c_mach:.2f} ({bd.get('machine', 0)}%) / {c_mat:.2f} ({bd.get('material', 0)}%) / {c_tool:.2f} ({bd.get('tooling', 0)}%) / {c_setup:.2f} ({bd.get('setup', 0)}%) {cur}</td>
+        </tr>
+      </tbody>
+    </table>
+    {tools_tbl}
+    """
+
+
 def generate_setup_sheet_html(
     project: ProjectSpec,
     toolpaths: Mapping[str, SetupToolpath],
@@ -819,6 +950,7 @@ def generate_setup_sheet_html(
     holders: Optional[Mapping[str, HolderSpec]] = None,
     lang: str = "en",
     paper: str = "a4_landscape",
+    cost_params: Optional[CostParameters] = None,
 ) -> str:
     """Render a strict classic B&W printable CNC Setup Sheet HTML document."""
     l_norm, p_norm = _validate_lang_paper(lang, paper)
@@ -840,6 +972,7 @@ def generate_setup_sheet_html(
         holders=holders,
         lang=l_norm,
         paper=p_norm,
+        cost_params=cost_params,
     )
 
     tool_rows_html = "\n".join(
@@ -984,6 +1117,7 @@ def generate_setup_sheet_html(
 
     pmi_html = _render_pmi_section_html(data.pmi, tr)
     wh_html = _render_workholding_section_html(data.workholding_plan, tr)
+    econ_html = _render_economics_section_html(data.economics, tr)
 
     return f"""<!DOCTYPE html>
 <html lang="{_esc(l_norm)}">
@@ -1213,6 +1347,8 @@ def generate_setup_sheet_html(
     </table>
 
     {"".join(setups_detail_html)}
+
+    {econ_html}
 
     <table class="sign-grid">
       <tbody>

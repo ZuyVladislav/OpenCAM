@@ -10,6 +10,7 @@ from opencam.models.cldata import OperationToolpath, SetupToolpath
 from opencam.models.machines import MachineProfile, get_machine_profile
 from opencam.models.project import OperationKind, OperationSpec, ProjectSpec, SetupSpec
 
+from .feed_optimizer import optimize_operation_feedrates, optimize_setup_feedrates
 from .five_axis import (
     generate_3plus2_indexed_toolpath,
     generate_5axis_surface_toolpath,
@@ -56,9 +57,34 @@ def calculate_operation(
     mesh: Optional[trimesh.Trimesh] = None,
     same_tool_as_prev: bool = False,
     machine_profile: Optional[MachineProfile] = None,
+    apply_feed_opt: bool = True,
 ) -> OperationToolpath:
     """Compute CLData toolpath for a single CAM operation."""
     tool = project.get_tool(op.tool_id)
+    tp = _calculate_operation_raw(
+        op,
+        setup,
+        project,
+        tool=tool,
+        mesh=mesh,
+        same_tool_as_prev=same_tool_as_prev,
+        machine_profile=machine_profile,
+    )
+    if apply_feed_opt and project.feed_optimization.enabled:
+        optimize_operation_feedrates(tp, tool, project.feed_optimization, setup=setup)
+    return tp
+
+
+def _calculate_operation_raw(
+    op: OperationSpec,
+    setup: SetupSpec,
+    project: ProjectSpec,
+    *,
+    tool,
+    mesh: Optional[trimesh.Trimesh] = None,
+    same_tool_as_prev: bool = False,
+    machine_profile: Optional[MachineProfile] = None,
+) -> OperationToolpath:
     k = op.kind
 
     if k == OperationKind.LATHE_FACE:
@@ -149,16 +175,25 @@ def calculate_setup(
             continue
         same_tool = prev_tool_id == op.tool_id
         tp = calculate_operation(
-            op, setup, project, mesh=mesh, same_tool_as_prev=same_tool, machine_profile=machine_profile
+            op,
+            setup,
+            project,
+            mesh=mesh,
+            same_tool_as_prev=same_tool,
+            machine_profile=machine_profile,
+            apply_feed_opt=False,
         )
         ops_tp.append(tp)
         prev_tool_id = op.tool_id
-    return SetupToolpath(
+    stp = SetupToolpath(
         setup_id=setup.id,
         setup_name=setup.name,
         program_number=setup.program_number,
         operations=ops_tp,
     )
+    if project.feed_optimization.enabled:
+        optimize_setup_feedrates(stp, setup, project)
+    return stp
 
 
 def calculate_project(

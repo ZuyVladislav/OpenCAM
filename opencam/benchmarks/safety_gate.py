@@ -16,7 +16,7 @@ from typing import Any, Optional
 
 from pydantic import BaseModel, Field
 
-from opencam.cam import build_auto_project, calculate_project
+from opencam.cam import FeedOptimizerConfig, build_auto_project, calculate_project
 from opencam.geometry import (
     BushingParams,
     FittingParams,
@@ -449,6 +449,7 @@ def _generate_case_step(spec: SafetyGateCaseSpec, step_path: Path) -> Path:
 def run_safety_gate(
     out_dir: str | Path,
     cases: Optional[list[SafetyGateCaseSpec]] = None,
+    optimize_feedrates: bool = False,
 ) -> SafetyGateReport:
     """Execute the full Industrial Safety Gate across all STEP benchmark parts."""
     t0_all = time.perf_counter()
@@ -669,6 +670,8 @@ def run_safety_gate(
         machine = get_machine_profile(spec.machine_key)
         post = get_postprocessor(spec.postprocessor)
         p_cfg = PostProcessorConfig(**spec.post_config) if spec.post_config else PostProcessorConfig()
+        if optimize_feedrates:
+            proj.feed_optimization = FeedOptimizerConfig(enabled=True)
         tps = calculate_project(proj, mesh=loaded.mesh)
 
         all_gcode_valid = True
