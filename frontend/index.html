@@ -134,6 +134,7 @@
           <label><input type="checkbox" id="visTool" checked /> Tool</label>
           <label title="Gouge / In-Tolerance / Rest Stock Deviation Colormap"><input type="checkbox" id="chkGougeMap" /> Gouge Map</label>
           <label title="Real-time WebAssembly Rust Dexel cutting"><input type="checkbox" id="chkLiveCut" checked /> Live Cut</label>
+          <label id="lblMachineWorld" title="5-Axis Machine-World Preview: rotate part, stock, vise &amp; toolpaths with trunnion table while spindle stays vertical"><input type="checkbox" id="chkMachineWorld" disabled /> Machine World</label>
         </div>
       </div>
 
@@ -265,6 +266,13 @@
             <li>Streamable HTTP: POST /mcp</li>
             <li>Health: GET /mcp/health</li>
             <li>CLI stdio: opencam-mcp --transport stdio</li>
+            <li>Tools: cam_import_step, cam_plan_operations, cam_generate_toolpath, cam_simulate, cam_postprocess, cam_backplot_gcode, cam_estimate_economics, cam_generate_setup_sheet, cam_nest_project, cam_apply_template, cam_batch_variants</li>
+          </ul>
+          <h4>CLI Subcommands</h4>
+          <ul>
+            <li>opencam backplot &lt;nc_file&gt; --dialect auto</li>
+            <li>opencam setup-sheet &lt;step_file&gt; --out sheet.html --lang en|ru --currency USD</li>
+            <li>opencam nest &lt;step_file&gt; --count 4 --mode multi_wcs --out out/nest</li>
           </ul>
         </div>
       </div>

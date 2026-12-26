@@ -10,10 +10,12 @@ import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { OP_LABELS, apiJson, state } from "./state.js";
 
 let scene, camera, renderer, controls, container;
-let grpPart, grpEdges, grpHighlight, grpStock, grpChuck, grpSubSpindle, grpPaths, grpTool, grpToolCh2, grpCollisionMarker;
+let workpiecePivot, workpiecePlatter, workpieceLocalOffset;
+let grpPart, grpEdges, grpHighlight, grpStock, grpVise, grpChuck, grpSubSpindle, grpPaths, grpTool, grpToolCh2, grpCollisionMarker;
 let trunnionCradlePivot = null;
 let trunnionPlatterGroup = null;
 let trunnionKinematics = "NONE";
+let trunnionPivotZ = -38;
 let raycaster, pointerNdc, pointerDownPos = null;
 let onFrameChangedCallback = null;
 let onOperationAddedCallback = null;
@@ -64,6 +66,82 @@ function applyPartSetupTransform(obj, sim) {
   }
 }
 
+export function trunnionWorldTransform(x, y, z, aDeg = 0, bDeg = 0, cDeg = 0, pivotZ = -38, kinematics = "AC_TABLE") {
+  // Exact 1-to-1 JS counterpart of opencam.simulation.kinematics.trunnion_world_transform:
+  // rel = (x, y, z - pivotZ) -> Rz(-C) -> Rx(-A) [AC_TABLE] or Ry(-B) [BC_TABLE] -> + (0, 0, pivotZ)
+  const relX = Number(x || 0);
+  const relY = Number(y || 0);
+  const relZ = Number(z || 0) - Number(pivotZ || 0);
+
+  const cRad = (-Number(cDeg || 0) * Math.PI) / 180;
+  const cc = Math.cos(cRad);
+  const sc = Math.sin(cRad);
+  const cx = cc * relX - sc * relY;
+  const cy = sc * relX + cc * relY;
+  const cz = relZ;
+
+  let tx = cx;
+  let ty = cy;
+  let tz = cz;
+  if (kinematics === "AC_TABLE") {
+    const aRad = (-Number(aDeg || 0) * Math.PI) / 180;
+    const ca = Math.cos(aRad);
+    const sa = Math.sin(aRad);
+    ty = ca * cy - sa * cz;
+    tz = sa * cy + ca * cz;
+  } else if (kinematics === "BC_TABLE") {
+    const bRad = (-Number(bDeg || 0) * Math.PI) / 180;
+    const cb = Math.cos(bRad);
+    const sb = Math.sin(bRad);
+    tx = cb * cx + sb * cz;
+    tz = -sb * cx + cb * cz;
+  }
+  return { x: tx, y: ty, z: tz + Number(pivotZ || 0) };
+}
+
+function _isMachineWorldSupported() {
+  return Boolean(
+    trunnionCradlePivot &&
+    state.simPayload?.is_5axis &&
+    (trunnionKinematics === "AC_TABLE" || trunnionKinematics === "BC_TABLE" || trunnionKinematics === "BC_HEAD_TABLE")
+  );
+}
+
+function _resetWorkpieceTransform() {
+  if (!workpiecePivot || !workpiecePlatter || !workpieceLocalOffset) return;
+  workpiecePivot.position.set(0, 0, 0);
+  workpiecePivot.rotation.set(0, 0, 0);
+  workpiecePlatter.rotation.set(0, 0, 0);
+  workpieceLocalOffset.position.set(0, 0, 0);
+}
+
+function _syncMachineWorldControl() {
+  const chk = document.getElementById("chkMachineWorld");
+  const lbl = document.getElementById("lblMachineWorld");
+  const supported = _isMachineWorldSupported();
+  if (!supported) {
+    state.machineWorldMode = false;
+  }
+  if (chk) {
+    chk.disabled = !supported;
+    chk.checked = supported && Boolean(state.machineWorldMode);
+  }
+  if (lbl) {
+    lbl.style.opacity = supported ? "1" : "0.45";
+  }
+}
+
+export function setMachineWorldMode(enabled) {
+  const supported = _isMachineWorldSupported();
+  state.machineWorldMode = supported ? Boolean(enabled) : false;
+  _syncMachineWorldControl();
+  if (state.simPayload?.frames?.length) {
+    updatePlaybackFrame(state.frameIdx || 0);
+  } else {
+    _resetWorkpieceTransform();
+  }
+}
+
 export function initViewport({ onFrameChanged, onOperationAdded, onBeforeMutate, onRollbackMutate, onCollisionMarkerClick }) {
   onFrameChangedCallback = onFrameChanged;
   onOperationAddedCallback = onOperationAdded;
@@ -98,27 +176,44 @@ export function initViewport({ onFrameChanged, onOperationAdded, onBeforeMutate,
   scene.add(gridHelper);
   scene.add(new THREE.AxesHelper(35));
 
+  workpiecePivot = new THREE.Group();
+  workpiecePivot.name = "workpiecePivot";
+  workpiecePlatter = new THREE.Group();
+  workpiecePlatter.name = "workpiecePlatter";
+  workpieceLocalOffset = new THREE.Group();
+  workpieceLocalOffset.name = "workpieceLocalOffset";
+  workpiecePivot.add(workpiecePlatter);
+  workpiecePlatter.add(workpieceLocalOffset);
+
   grpPart = new THREE.Group();
   grpEdges = new THREE.Group();
   grpHighlight = new THREE.Group();
   grpStock = new THREE.Group();
+  grpVise = new THREE.Group();
   grpChuck = new THREE.Group();
   grpSubSpindle = new THREE.Group();
   grpPaths = new THREE.Group();
   grpTool = new THREE.Group();
   grpToolCh2 = new THREE.Group();
   grpCollisionMarker = new THREE.Group();
-  scene.add(
+
+  // Workpiece-frame geometry rotates together on the 5-axis trunnion in Machine World mode
+  workpieceLocalOffset.add(
     grpPart,
     grpEdges,
     grpHighlight,
     grpStock,
+    grpVise,
+    grpPaths,
+    grpCollisionMarker
+  );
+
+  scene.add(
+    workpiecePivot,
     grpChuck,
     grpSubSpindle,
-    grpPaths,
     grpTool,
-    grpToolCh2,
-    grpCollisionMarker
+    grpToolCh2
   );
 
   raycaster = new THREE.Raycaster();
@@ -185,6 +280,7 @@ export function setCameraPreset(mode) {
 export function setLayerVisibility(layer, visible) {
   if (layer === "chuck") {
     if (grpChuck) grpChuck.visible = visible;
+    if (grpVise) grpVise.visible = visible;
     if (grpSubSpindle) grpSubSpindle.visible = visible;
     return;
   }
@@ -204,10 +300,12 @@ export function setLayerVisibility(layer, visible) {
 
 function buildMachineFixtures(zFace = -58, outerDiam = 110, asm = null) {
   clearGroup(grpChuck);
+  clearGroup(grpVise);
   clearGroup(grpSubSpindle);
   trunnionCradlePivot = null;
   trunnionPlatterGroup = null;
   trunnionKinematics = asm?.five_axis_kinematics || "NONE";
+  trunnionPivotZ = asm?.trunnion_pivot_z ?? -38;
   const bodyMat = new THREE.MeshStandardMaterial({ color: 0x334155, metalness: 0.75, roughness: 0.35 });
   const jawMat = new THREE.MeshStandardMaterial({ color: 0x64748b, metalness: 0.85, roughness: 0.25 });
   const accentMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, metalness: 0.7, roughness: 0.4 });
@@ -225,7 +323,7 @@ function buildMachineFixtures(zFace = -58, outerDiam = 110, asm = null) {
         0.5 * (bx.bmin[1] + bx.bmax[1]),
         0.5 * (bx.bmin[2] + bx.bmax[2])
       );
-      grpChuck.add(m);
+      grpVise.add(m);
     }
     if (asm.has_trunnion) {
       const platterR = (asm.trunnion_diameter || 200) / 2;
@@ -478,7 +576,22 @@ export function highlightCollisionPoint(collision, focusCamera = true) {
   grpCollisionMarker.add(sphere, ring, cross);
 
   if (focusCamera && controls) {
-    controls.target.set(cx, cy, cz);
+    if (state.machineWorldMode && _isMachineWorldSupported() && state.simPayload?.frames?.length) {
+      const cf = state.simPayload.frames[state.frameIdx || 0] || {};
+      const wm = trunnionWorldTransform(
+        cx,
+        cy,
+        cz,
+        Number(cf.a || 0),
+        Number(cf.b || 0),
+        Number(cf.c || 0),
+        trunnionPivotZ,
+        trunnionKinematics
+      );
+      controls.target.set(wm.x, wm.y, wm.z);
+    } else {
+      controls.target.set(cx, cy, cz);
+    }
     controls.update();
   }
 }
@@ -810,6 +923,7 @@ export function renderSceneGeometry() {
   if (polarPts.length) grpPaths.add(new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(polarPts), new THREE.LineBasicMaterial({ color: 0xc084fc })));
 
   buildToolVisual(sim.is_mill_3axis, asm);
+  _syncMachineWorldControl();
   renderSliderCollisionMarkers();
   state.frameIdx = 0;
   updatePlaybackFrame(0);
@@ -1034,24 +1148,22 @@ export function updatePlaybackFrame(idx) {
   let dualKf = null;
   let activeDualTimeSec = 0;
   if (hasDualTimeline && !_suppressGanttSync) {
+    _resetWorkpieceTransform();
     activeDualTimeSec = Number(dualTimings?.[clamped]?.tEnd ?? 0);
     dualKf = updateDualTurretAtTime(activeDualTimeSec);
   } else if (hasDualTimeline && _suppressGanttSync) {
+    _resetWorkpieceTransform();
     activeDualTimeSec = Number(state.ganttTimeSec ?? dualTimings?.[clamped]?.tEnd ?? 0);
   } else if (!hasDualTimeline) {
-    grpTool.position.set(f.x, f.y, f.z);
-    if (state.simPayload.is_5axis && (f.ax != null || f.ay != null || f.az != null)) {
-      const tAxis = new THREE.Vector3(f.ax || 0, f.ay || 0, f.az != null ? f.az : 1).normalize();
-      grpTool.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), tAxis);
-    } else {
-      grpTool.quaternion.identity();
-    }
+    const aDeg = Number(f.a || 0);
+    const bDeg = Number(f.b || 0);
+    const cDeg = Number(f.c || 0);
+    const aRad = (aDeg * Math.PI) / 180;
+    const bRad = (bDeg * Math.PI) / 180;
+    const cRad = (cDeg * Math.PI) / 180;
 
     // Dynamically animate 5-axis trunnion cradle (A/B tilt) & rotary platter (C rotation)
     if (trunnionCradlePivot) {
-      const aRad = (Number(f.a || 0) * Math.PI) / 180;
-      const bRad = (Number(f.b || 0) * Math.PI) / 180;
-      const cRad = (Number(f.c || 0) * Math.PI) / 180;
       if (trunnionKinematics === "BC_TABLE") {
         trunnionCradlePivot.rotation.set(0, -bRad, 0);
       } else if (trunnionKinematics === "AC_TABLE") {
@@ -1063,19 +1175,80 @@ export function updatePlaybackFrame(idx) {
       if (trunnionPlatterGroup) {
         trunnionPlatterGroup.rotation.set(0, 0, -cRad);
       }
+    }
+
+    const isMachineWorld = Boolean(state.machineWorldMode && _isMachineWorldSupported());
+    if (isMachineWorld) {
+      // Machine-World 5-Axis Preview: rotate part, edges, stock, vise & toolpaths with rotary table
+      workpiecePivot.position.set(0, 0, trunnionPivotZ);
+      workpieceLocalOffset.position.set(0, 0, -trunnionPivotZ);
+      if (trunnionKinematics === "BC_TABLE") {
+        workpiecePivot.rotation.set(0, -bRad, 0);
+      } else if (trunnionKinematics === "AC_TABLE") {
+        workpiecePivot.rotation.set(-aRad, 0, 0);
+      } else {
+        workpiecePivot.rotation.set(0, 0, 0);
+      }
+      workpiecePlatter.rotation.set(0, 0, -cRad);
+
+      const pm = trunnionWorldTransform(f.x, f.y, f.z, aDeg, bDeg, cDeg, trunnionPivotZ, trunnionKinematics);
+      grpTool.position.set(pm.x, pm.y, pm.z);
+      if (trunnionKinematics === "AC_TABLE" || trunnionKinematics === "BC_TABLE") {
+        // Tilting-table 5-axis machine: physical spindle stays strictly vertical (+Z)
+        grpTool.quaternion.identity();
+      } else {
+        // BC_HEAD_TABLE: rotary table turns by -C around Z; spindle head tilts by B in machine world
+        const tAxis = new THREE.Vector3(f.ax || 0, f.ay || 0, f.az != null ? f.az : 1).normalize();
+        tAxis.applyAxisAngle(new THREE.Vector3(0, 0, 1), -cRad).normalize();
+        grpTool.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), tAxis);
+      }
+    } else {
+      // Workpiece Frame (default): part/stock/vise stay stationary for exact B-Rep picking; tool vector rotates
+      _resetWorkpieceTransform();
+      grpTool.position.set(f.x, f.y, f.z);
+      if (state.simPayload.is_5axis && (f.ax != null || f.ay != null || f.az != null)) {
+        const tAxis = new THREE.Vector3(f.ax || 0, f.ay || 0, f.az != null ? f.az : 1).normalize();
+        grpTool.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), tAxis);
+      } else {
+        grpTool.quaternion.identity();
+      }
+    }
+
+    if (trunnionCradlePivot) {
+      const toolAxisW = new THREE.Vector3(0, 0, 1).applyQuaternion(grpTool.quaternion);
       window.__opencamTrunnionState = {
         active: true,
+        machineWorld: isMachineWorld,
         kinematics: trunnionKinematics,
+        pivotZ: Number(trunnionPivotZ),
         frameIdx: clamped,
-        aDeg: Number(f.a || 0),
-        bDeg: Number(f.b || 0),
-        cDeg: Number(f.c || 0),
+        aDeg,
+        bDeg,
+        cDeg,
         cradleRotX: Number(trunnionCradlePivot.rotation.x.toFixed(6)),
         cradleRotY: Number(trunnionCradlePivot.rotation.y.toFixed(6)),
         platterRotZ: trunnionPlatterGroup ? Number(trunnionPlatterGroup.rotation.z.toFixed(6)) : 0,
+        workpiecePivotRotX: Number(workpiecePivot.rotation.x.toFixed(6)),
+        workpiecePivotRotY: Number(workpiecePivot.rotation.y.toFixed(6)),
+        workpiecePlatterRotZ: Number(workpiecePlatter.rotation.z.toFixed(6)),
+        toolWorldPos: [
+          Number(grpTool.position.x.toFixed(3)),
+          Number(grpTool.position.y.toFixed(3)),
+          Number(grpTool.position.z.toFixed(3)),
+        ],
+        toolAxisWorld: [
+          Number(toolAxisW.x.toFixed(5)),
+          Number(toolAxisW.y.toFixed(5)),
+          Number(toolAxisW.z.toFixed(5)),
+        ],
       };
     } else {
-      window.__opencamTrunnionState = { active: false, kinematics: trunnionKinematics, frameIdx: clamped };
+      window.__opencamTrunnionState = {
+        active: false,
+        machineWorld: false,
+        kinematics: trunnionKinematics,
+        frameIdx: clamped,
+      };
     }
   }
 

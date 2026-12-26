@@ -300,6 +300,9 @@ export function renderSetupConfigPanel() {
       <div class="form-row">
         <select id="tplSelect" style="width:100%">${tplOpts || '<option value="">No templates</option>'}</select>
       </div>
+      <div class="form-row" style="margin-bottom:6px">
+        <label title="Adapt template Z-levels, pocket boundaries, hole patterns, and turning diameters to the loaded part's AFR geometry"><input id="chkTplAdaptGeom" type="checkbox" ${state.tplAdaptGeometry !== false ? "checked" : ""} style="width:auto;margin-right:4px" />Adapt to Part Geometry</label>
+      </div>
       <div class="tpl-actions">
         <button id="btnApplyTemplate" type="button" class="btn btn-primary">Apply Template</button>
         <button id="btnDeleteTemplate" type="button" class="mini-btn" title="Delete selected template">Delete</button>
@@ -401,10 +404,16 @@ export function renderSetupConfigPanel() {
     }
   });
 
+  document.getElementById("chkTplAdaptGeom")?.addEventListener("change", (e) => {
+    state.tplAdaptGeometry = Boolean(e.target.checked);
+  });
+
   document.getElementById("btnApplyTemplate")?.addEventListener("click", async () => {
     if (!state.projectId) return;
     const tplId = document.getElementById("tplSelect")?.value;
     if (!tplId) return;
+    const adaptGeometry = Boolean(document.getElementById("chkTplAdaptGeom")?.checked ?? true);
+    state.tplAdaptGeometry = adaptGeometry;
     let pushed = false;
     try {
       onBeforeMutateFn?.(`Apply template ${tplId}`);
@@ -415,19 +424,23 @@ export function renderSetupConfigPanel() {
         body: JSON.stringify({
           setup_id: state.activeSetupId,
           replace_operations: true,
+          adapt_geometry: adaptGeometry,
         }),
       });
       state.project = res.project;
       state.selectedOpId = null;
       state.nestingResult = null;
       await onSelectSetupFn?.(state.activeSetupId);
+      const adaptSuffix = res.geometry_adapted
+        ? `, AFR adapted (${(res.adapted_fields || []).length})`
+        : (!adaptGeometry ? ", raw geometry" : "");
       const warnSuffix =
         Array.isArray(res.warnings) && res.warnings.length > 0
           ? ` | Warnings (${res.warnings.length}): ${res.warnings[0]}`
           : "";
       window.dispatchEvent(
         new CustomEvent("opencam:toast", {
-          detail: `Applied '${res.template_name}' (${res.operations_applied} ops, Kienzle -> ${res.target_material})${warnSuffix}`,
+          detail: `Applied '${res.template_name}' (${res.operations_applied} ops, Kienzle -> ${res.target_material}${adaptSuffix})${warnSuffix}`,
         })
       );
     } catch (err) {

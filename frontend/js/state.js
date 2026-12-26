@@ -22,6 +22,8 @@ export const state = {
   econMachineRate: 65,
   econCurrency: "USD",
   templates: [],
+  tplAdaptGeometry: true,
+  machineWorldMode: false,
   nestingResult: null,
   nestCfg: {
     part_count: 4,

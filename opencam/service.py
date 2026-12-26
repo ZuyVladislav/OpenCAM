@@ -92,8 +92,10 @@ from opencam.postprocessors import (
 )
 from opencam.reports import SetupSheetData, build_setup_sheet_data, generate_setup_sheet_html
 from opencam.simulation import (
+    BackplotResult,
     DualTurretGanttResult,
     SimulationResult,
+    backplot_gcode,
     bind_frames_to_gcode_lines,
     render_simulation_snapshot,
     simulate_dual_turret_gantt,
@@ -512,6 +514,35 @@ class OpenCAMService:
             cfg,
             project_id=project_id,
             post_config=post_cfg,
+        )
+
+    def backplot_gcode(
+        self,
+        gcode: str,
+        *,
+        dialect: str = "auto",
+        machine_key: Optional[str] = None,
+        include_mesh: bool = False,
+        arc_subdiv_deg: float = 15.0,
+        stock_bounds: Optional[dict[str, float]] = None,
+        max_call_depth: int = 16,
+        max_expanded_blocks: int = 50000,
+        reset_g52_on_wcs_change: bool = False,
+    ) -> BackplotResult:
+        """Independently parse raw NC G-code text, reconstruct 3D toolpath frames, validate arcs & build optional mesh."""
+        if not gcode or not gcode.strip():
+            raise ValueError("Empty G-code text provided for backplotting")
+        machine = self._resolve_machine(machine_key) if machine_key else None
+        return backplot_gcode(
+            gcode,
+            dialect=dialect,
+            machine=machine,
+            include_mesh=include_mesh,
+            arc_subdiv_deg=arc_subdiv_deg,
+            stock_bounds=stock_bounds,
+            max_call_depth=max_call_depth,
+            max_expanded_blocks=max_expanded_blocks,
+            reset_g52_on_wcs_change=reset_g52_on_wcs_change,
         )
 
     def _resolve_postprocessor(self, post_key: str) -> tuple[PostProcessor, str]:
