@@ -578,6 +578,149 @@ def _resolve_effective_z_safe(
     return round(requested_z_safe, 3), None
 
 
+def _arc_xy_extrema(
+    x0: float,
+    y0: float,
+    x1: float,
+    y1: float,
+    i_off: float,
+    j_off: float,
+    is_cw: bool,
+) -> list[tuple[float, float]]:
+    """Return cardinal extrema points along an XY circular arc (if lying inside the swept angle)."""
+    cx = x0 + i_off
+    cy = y0 + j_off
+    r = math.hypot(i_off, j_off)
+    if r < 1e-6:
+        return []
+    a0 = math.atan2(y0 - cy, x0 - cx) % (2.0 * math.pi)
+    a1 = math.atan2(y1 - cy, x1 - cx) % (2.0 * math.pi)
+    full_circle = math.hypot(x1 - x0, y1 - y0) < 1e-4
+
+    pts: list[tuple[float, float]] = []
+    for k, card in enumerate((0.0, 0.5 * math.pi, math.pi, 1.5 * math.pi)):
+        if full_circle:
+            inside = True
+        elif is_cw:
+            sweep = (a0 - a1) % (2.0 * math.pi)
+            dist = (a0 - card) % (2.0 * math.pi)
+            inside = dist <= sweep + 1e-6
+        else:
+            sweep = (a1 - a0) % (2.0 * math.pi)
+            dist = (card - a0) % (2.0 * math.pi)
+            inside = dist <= sweep + 1e-6
+        if inside:
+            if k == 0:
+                pts.append((cx + r, cy))
+            elif k == 1:
+                pts.append((cx, cy + r))
+            elif k == 2:
+                pts.append((cx - r, cy))
+            else:
+                pts.append((cx, cy - r))
+    return pts
+
+
+def _compute_toolpath_xy_center(
+    setup_tp: SetupToolpath,
+    part_width_mm: Optional[float] = None,
+    part_depth_mm: Optional[float] = None,
+) -> tuple[float, float]:
+    """Compute geometric XY centering pivot (cx, cy) for non-centered single_wcs toolpaths.
+
+    When a toolpath already sits within the centered part box [-pw/2..+pw/2, -pd/2..+pd/2]
+    (e.g. a symmetric part or a localized feature/hole offset inside a centered part), the
+    origin (0, 0) is preserved. When coordinates extend outside the centered half-extents
+    (e.g. a [0..W, 0..D] DXF/contour origin at the lower-left corner), the actual bounding-box
+    center (cx, cy) is returned so 0/90/180/270 deg rotations stay strictly inside the sheet.
+    """
+    cut_xs: list[float] = []
+    cut_ys: list[float] = []
+    all_xs: list[float] = []
+    all_ys: list[float] = []
+
+    cut_motions = {
+        MotionType.LINEAR,
+        MotionType.ARC_CW,
+        MotionType.ARC_CCW,
+        MotionType.DRILL_CYCLE,
+        MotionType.TAP_CYCLE,
+        MotionType.TILTED_PLANE_ON,
+    }
+    xy_motions = cut_motions | {MotionType.RAPID}
+
+    for op in setup_tp.operations:
+        cur_x: Optional[float] = None
+        cur_y: Optional[float] = None
+        for b in op.blocks:
+            m = b.motion
+            if m not in xy_motions:
+                continue
+            prev_x, prev_y = cur_x, cur_y
+            if b.x is not None:
+                cur_x = float(b.x)
+            if b.y is not None:
+                cur_y = float(b.y)
+            if cur_x is None and cur_y is None:
+                continue
+            if cur_x is not None:
+                all_xs.append(cur_x)
+                if m in cut_motions:
+                    cut_xs.append(cur_x)
+            if cur_y is not None:
+                all_ys.append(cur_y)
+                if m in cut_motions:
+                    cut_ys.append(cur_y)
+            if (
+                m in {MotionType.ARC_CW, MotionType.ARC_CCW}
+                and prev_x is not None
+                and prev_y is not None
+                and cur_x is not None
+                and cur_y is not None
+                and (b.i is not None or b.j is not None)
+            ):
+                for ex, ey in _arc_xy_extrema(
+                    prev_x,
+                    prev_y,
+                    cur_x,
+                    cur_y,
+                    float(b.i or 0.0),
+                    float(b.j or 0.0),
+                    is_cw=(m == MotionType.ARC_CW),
+                ):
+                    cut_xs.append(ex)
+                    cut_ys.append(ey)
+                    all_xs.append(ex)
+                    all_ys.append(ey)
+
+    xs = cut_xs if cut_xs else all_xs
+    ys = cut_ys if cut_ys else all_ys
+    if not xs or not ys:
+        return (0.0, 0.0)
+
+    min_x, max_x = min(xs), max(xs)
+    min_y, max_y = min(ys), max(ys)
+    cx = 0.5 * (min_x + max_x)
+    cy = 0.5 * (min_y + max_y)
+
+    # Check per axis whether coordinates exceed the centered part half-extent
+    if part_width_mm is not None and part_width_mm > 0.0:
+        half_w = 0.5 * part_width_mm
+        non_centered_x = (min_x < -half_w - 1e-3) or (max_x > half_w + 1e-3)
+    else:
+        non_centered_x = (max_x - min_x) > 1e-3 and abs(cx) > 1e-4
+
+    if part_depth_mm is not None and part_depth_mm > 0.0:
+        half_d = 0.5 * part_depth_mm
+        non_centered_y = (min_y < -half_d - 1e-3) or (max_y > half_d + 1e-3)
+    else:
+        non_centered_y = (max_y - min_y) > 1e-3 and abs(cy) > 1e-4
+
+    px = round(cx, 4) if (non_centered_x and abs(cx) >= 1e-4) else 0.0
+    py = round(cy, 4) if (non_centered_y and abs(cy) >= 1e-4) else 0.0
+    return (px, py)
+
+
 def _transform_blocks_for_placement(
     blocks: list[ToolpathBlock],
     placement: NestedPlacement,
@@ -588,10 +731,12 @@ def _transform_blocks_for_placement(
     emit_wcs_block: bool,
     is_mill: bool,
     strip_end_stops: bool = False,
+    source_center_xy: tuple[float, float] = (0.0, 0.0),
 ) -> list[ToolpathBlock]:
     """Transform an operation's CLData blocks for one nested station with safe Z retract & WCS shift."""
     dx = placement.center_x_mm if output_mode == "single_wcs" else 0.0
     dy = placement.center_y_mm if output_mode == "single_wcs" else 0.0
+    pivot_x, pivot_y = source_center_xy if output_mode == "single_wcs" else (0.0, 0.0)
     rot = placement.rotation_deg % 360
 
     out: list[ToolpathBlock] = []
@@ -618,8 +763,10 @@ def _transform_blocks_for_placement(
         # First station for this tool: emit WCS switch right after TOOL_CHANGE (or before if none)
         out.append(ToolpathBlock(motion=MotionType.COMMENT, comment=part_tag))
 
-    cur_x = 0.0
-    cur_y = 0.0
+    # Initialize modal XY to the first explicit X/Y in this operation (falling back to source pivot)
+    # so partial-axis leading moves on non-centered paths never drag coordinates toward (0, 0).
+    cur_x = next((float(b.x) for b in blocks if b.x is not None), pivot_x)
+    cur_y = next((float(b.y) for b in blocks if b.y is not None), pivot_y)
     tool_change_seen = False
     wcs_emitted = skip_tool_setup and emit_wcs_block
     last_feed: Optional[float] = None
@@ -685,7 +832,7 @@ def _transform_blocks_for_placement(
             MotionType.TAP_CYCLE,
             MotionType.TILTED_PLANE_ON,
         }:
-            rx, ry = _rot2d(cur_x, cur_y, rot)
+            rx, ry = _rot2d(cur_x - pivot_x, cur_y - pivot_y, rot)
             upd["x"] = round(rx + dx, 4)
             upd["y"] = round(ry + dy, 4)
 
@@ -775,6 +922,16 @@ def build_nested_setup_toolpath(
 
     nested_ops: list[OperationToolpath] = []
     emit_wcs = cfg.output_mode == "multi_wcs"
+    unrot_pw: Optional[float] = None
+    unrot_pd: Optional[float] = None
+    if placements:
+        p0 = placements[0]
+        unrot_pw, unrot_pd = _rotated_dims(p0.width_mm, p0.depth_mm, p0.rotation_deg)
+    source_center_xy = (
+        _compute_toolpath_xy_center(setup_tp, part_width_mm=unrot_pw, part_depth_mm=unrot_pd)
+        if (is_mill and cfg.output_mode == "single_wcs")
+        else (0.0, 0.0)
+    )
     tc_actual = 0
 
     if cfg.consolidate_tools:
@@ -797,6 +954,7 @@ def build_nested_setup_toolpath(
                         emit_wcs_block=(emit_wcs and op_in_stage_idx == 0),
                         is_mill=is_mill,
                         strip_end_stops=(not is_last_block_of_stage),
+                        source_center_xy=source_center_xy,
                     )
                     n_op = OperationToolpath(
                         operation_id=f"{op.operation_id}_p{placement.index}",
@@ -840,6 +998,7 @@ def build_nested_setup_toolpath(
                     emit_wcs_block=(emit_wcs and op_idx == 0),
                     is_mill=is_mill,
                     strip_end_stops=next_reuses_tool,
+                    source_center_xy=source_center_xy,
                 )
                 n_op = OperationToolpath(
                     operation_id=f"{op.operation_id}_p{placement.index}",

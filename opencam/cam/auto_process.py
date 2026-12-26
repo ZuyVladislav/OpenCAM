@@ -437,7 +437,7 @@ def build_auto_project(
     post = postprocessor or machine.default_postprocessor
 
     if machine.kind == MachineKind.MILL_5AXIS:
-        return _build_5axis_mill_project(analysis, part_file, machine_key, post, program_base)
+        return _build_5axis_mill_project(analysis, part_file, machine_key, post, program_base, machine=machine)
 
     if not analysis.is_rotational or machine.kind == MachineKind.MILL_3AXIS:
         return _build_3axis_mill_project(analysis, part_file, machine_key, post, program_base)
@@ -1249,19 +1249,48 @@ def _build_3axis_mill_project(
     )
 
 
+def _build_3plus2_face_contour(tp_feat: Any, scale: float = 0.68) -> list[list[float]]:
+    """Build a clean inset 2D contour in tilted-plane (u, v) coordinates strictly inside the face boundary."""
+    raw = getattr(tp_feat, "contour_2d", None) or []
+    if len(raw) >= 3:
+        # Remove closing duplicate vertex if present so generate_3plus2_indexed_toolpath closes cleanly
+        pts = [(float(p[0]), float(p[1])) for p in raw]
+        if len(pts) >= 4 and math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) < 1e-3:
+            pts = pts[:-1]
+        if len(pts) >= 3:
+            cu = sum(p[0] for p in pts) / len(pts)
+            cv = sum(p[1] for p in pts) / len(pts)
+            inset: list[list[float]] = []
+            for pu, pv in pts:
+                nu = round(cu + (pu - cu) * scale, 3)
+                nv = round(cv + (pv - cv) * scale, 3)
+                if not inset or math.hypot(nu - inset[-1][0], nv - inset[-1][1]) > 0.2:
+                    inset.append([nu, nv])
+            if len(inset) >= 3:
+                return inset
+    hw = round(max(4.0, min(float(tp_feat.width) * 0.34, 24.0)), 3)
+    hl = round(max(4.0, min(float(tp_feat.length) * 0.34, 24.0)), 3)
+    return [[-hw, -hl], [hw, -hl], [hw, hl], [-hw, hl]]
+
+
 def _build_5axis_mill_project(
     analysis: PartAnalysis,
     part_file: Optional[str],
     machine_key: str,
     postprocessor: str,
     program_base: int,
+    machine: Optional[MachineProfile] = None,
 ) -> ProjectSpec:
+    from opencam.cam.five_axis import solve_5axis_ik_within_limits
+
+    mach = machine if machine is not None else get_machine_profile(machine_key)
     tools = default_mill_tool_library()
     w = round(max(60.0, analysis.max_outer_diameter * 1.15), 1)
     d = round(max(60.0, w), 1)
     h = round(max(25.0, analysis.total_length), 1)
     z_top = round(analysis.max_z, 3)
     z_safe = round(z_top + 25.0, 3)
+    world_z_safe = round(z_top + 32.0, 3)
 
     pmi = analysis.pmi
     pmi_fine = bool(
@@ -1272,25 +1301,109 @@ def _build_5axis_mill_project(
             or (pmi.tightest_tolerance_mm is not None and pmi.tightest_tolerance_mm <= 0.05)
         )
     )
-    ops = [
+
+    ops: list[OperationSpec] = []
+    op_num = 1
+
+    # Auto 3+2 Multi-Face STEP Indexing: plan indexed tilted-plane operations from AFR tilted_planes & tilted_holes
+    reachable_planes: list[Any] = []
+    for tp_feat in analysis.tilted_planes:
+        nx, ny, nz = float(tp_feat.normal[0]), float(tp_feat.normal[1]), float(tp_feat.normal[2])
+        if nz < 0.05:
+            continue
+        _, _, _, ok_lim = solve_5axis_ik_within_limits((nx, ny, nz), mach)
+        if ok_lim:
+            reachable_planes.append(tp_feat)
+    reachable_planes.sort(key=lambda p: (round(float(p.c_angle_deg), 1), round(float(p.tilt_angle_deg), 1)))
+
+    reachable_holes: list[Any] = []
+    for th_feat in analysis.tilted_holes:
+        ax, ay, az = float(th_feat.axis[0]), float(th_feat.axis[1]), float(th_feat.axis[2])
+        if az < 0.05:
+            continue
+        _, _, _, ok_lim = solve_5axis_ik_within_limits((ax, ay, az), mach)
+        if ok_lim:
+            reachable_holes.append(th_feat)
+    reachable_holes.sort(key=lambda h_f: (round(float(h_f.c_angle_deg), 1), round(float(h_f.tilt_angle_deg), 1)))
+
+    for f_idx, tp_feat in enumerate(reachable_planes, start=1):
+        face_contour = _build_3plus2_face_contour(tp_feat)
+        ops.append(
+            OperationSpec(
+                id=f"m5_op{op_num:02d}_3plus2_face{f_idx}",
+                name=(
+                    f"{op_num:02d} 3+2 Indexed Face #{f_idx} "
+                    f"({tp_feat.tilt_angle_deg:g}deg, C{tp_feat.c_angle_deg:g}deg)"
+                ),
+                kind=OperationKind.MILL_3PLUS2_INDEXED,
+                tool_id="M02_ENDMILL_12",
+                params={
+                    "feature_type": "contour",
+                    "plane_normal": [round(float(v), 6) for v in tp_feat.normal],
+                    "plane_origin": [round(float(v), 3) for v in tp_feat.origin],
+                    "contour": face_contour,
+                    "z_top": 2.0,
+                    "z_bottom": 0.0,
+                    "z_step": 1.0 if pmi_fine else 2.0,
+                    "z_safe": 20.0,
+                    "world_z_safe": world_z_safe,
+                },
+            )
+        )
+        op_num += 1
+
+    for h_idx, th_feat in enumerate(reachable_holes, start=1):
+        ops.append(
+            OperationSpec(
+                id=f"m5_op{op_num:02d}_3plus2_hole{h_idx}",
+                name=(
+                    f"{op_num:02d} 3+2 Indexed Angled Hole #{h_idx} "
+                    f"D{th_feat.diameter:g} ({th_feat.tilt_angle_deg:g}deg)"
+                ),
+                kind=OperationKind.MILL_3PLUS2_INDEXED,
+                tool_id="M04_DRILL_8",
+                params={
+                    "feature_type": "drill",
+                    "use_canned_cycle": True,
+                    "plane_normal": [round(float(v), 6) for v in th_feat.axis],
+                    "plane_origin": [round(float(th_feat.x), 3), round(float(th_feat.y), 3), round(float(th_feat.z), 3)],
+                    "hole_depth": round(max(2.0, float(th_feat.depth)), 3),
+                    "r_plane": 3.0,
+                    "peck_q": round(min(4.0, max(1.5, float(th_feat.diameter) * 0.7)), 2),
+                    "z_safe": 20.0,
+                    "world_z_safe": world_z_safe,
+                },
+            )
+        )
+        op_num += 1
+
+    # Fallback single tilted pocket when no explicit angled faces/holes were detected (e.g. impeller cone)
+    has_indexed_features = bool(ops)
+    if not has_indexed_features:
+        ops.append(
+            OperationSpec(
+                id=f"m5_op{op_num:02d}_3plus2",
+                name=f"{op_num:02d} 3+2 Indexed Tilted Plane Pocket",
+                kind=OperationKind.MILL_3PLUS2_INDEXED,
+                tool_id="M02_ENDMILL_12",
+                params={
+                    "plane_normal": [0.0, 0.5, 0.866025],
+                    "plane_origin": [0.0, 0.0, round(z_top, 2)],
+                    "contour": [(-12.0, -12.0), (12.0, -12.0), (12.0, 12.0), (-12.0, 12.0)],
+                    "z_top": 2.0,
+                    "z_bottom": 0.0,
+                    "z_step": 2.0,
+                    "z_safe": 24.0,
+                    "world_z_safe": world_z_safe,
+                },
+            )
+        )
+        op_num += 1
+
+    ops.append(
         OperationSpec(
-            id="m5_op01_3plus2",
-            name="01 3+2 Indexed Tilted Plane Pocket",
-            kind=OperationKind.MILL_3PLUS2_INDEXED,
-            tool_id="M02_ENDMILL_12",
-            params={
-                "plane_normal": [0.0, 0.5, 0.866025],
-                "plane_origin": [0.0, 0.0, round(h * 0.65, 2)],
-                "contour": [(-12.0, -12.0), (12.0, -12.0), (12.0, 12.0), (-12.0, 12.0)],
-                "z_top": 0.0,
-                "z_bottom": -4.0,
-                "z_step": 2.0,
-                "z_safe": 18.0,
-            },
-        ),
-        OperationSpec(
-            id="m5_op02_surface_rtcp",
-            name="02 5-Axis Simultaneous RTCP Surface Finish",
+            id=f"m5_op{op_num:02d}_surface_rtcp",
+            name=f"{op_num:02d} 5-Axis Simultaneous RTCP Surface Finish",
             kind=OperationKind.MILL_5AXIS_SURFACE,
             tool_id="M03_BALL_6",
             params={
@@ -1300,34 +1413,49 @@ def _build_5axis_mill_project(
                 "v_steps": 12 if pmi_fine else 8,
                 "dome_radius": round(min(w, d) * 0.35, 2),
                 "dome_height": round(min(12.0, h * 0.35), 2),
-                "z_base": round(z_top - min(12.0, h * 0.35), 2),
+                "z_base": round(z_top, 2) if (has_indexed_features and not analysis.cones) else round(z_top - min(12.0, h * 0.35), 2),
                 "z_safe": z_safe,
             },
-        ),
-        OperationSpec(
-            id="m5_op03_swarf",
-            name="03 5-Axis Swarf Flank Milling",
-            kind=OperationKind.MILL_5AXIS_SWARF,
-            tool_id="M02_ENDMILL_12",
-            params={
-                "steps": 36 if pmi_fine else 24,
-                "bottom_radius": round(min(w, d) * 0.34, 2),
-                "top_radius": round(min(w, d) * 0.25, 2),
-                "z_bottom": round(analysis.min_z + 4.0, 2),
-                "z_top": round(z_top - 2.0, 2),
-                "z_safe": z_safe,
-            },
-        ),
-    ]
+        )
+    )
+    op_num += 1
+
+    if (not has_indexed_features) or bool(analysis.cones):
+        ops.append(
+            OperationSpec(
+                id=f"m5_op{op_num:02d}_swarf",
+                name=f"{op_num:02d} 5-Axis Swarf Flank Milling",
+                kind=OperationKind.MILL_5AXIS_SWARF,
+                tool_id="M02_ENDMILL_12",
+                params={
+                    "steps": 36 if pmi_fine else 24,
+                    "bottom_radius": round(min(w, d) * 0.34, 2),
+                    "top_radius": round(min(w, d) * 0.25, 2),
+                    "z_bottom": round(analysis.min_z + 4.0, 2),
+                    "z_top": round(z_top - 2.0, 2),
+                    "z_safe": z_safe,
+                },
+            )
+        )
     setup = SetupSpec(
         id="setup_1",
-        name="Setup 1 (5-Axis Simultaneous RTCP)",
+        name="Setup 1 (5-Axis 3+2 Indexed & Simultaneous RTCP)",
         program_number=program_base,
         wcs=WorkpieceCoordinateSystem(code="G54", origin_z=analysis.min_z, part_z_length=h),
         stock=StockSpec(kind=StockKind.BOX, width=w + 6.0, depth=d + 6.0, height=h),
         operations=ops,
     )
-    meta_5x: dict[str, Any] = {}
+    meta_5x: dict[str, Any] = {
+        "afr_summary": {
+            "total_length": analysis.total_length,
+            "max_od": analysis.max_outer_diameter,
+            "tilted_planes": len(analysis.tilted_planes),
+            "tilted_holes": len(analysis.tilted_holes),
+            "indexed_3plus2_faces": len(reachable_planes),
+            "indexed_3plus2_holes": len(reachable_holes),
+            "pmi_detected": bool(pmi and pmi.has_pmi),
+        }
+    }
     if pmi and pmi.has_pmi:
         meta_5x["pmi_summary"] = pmi.model_dump()
     return ProjectSpec(

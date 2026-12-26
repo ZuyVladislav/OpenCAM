@@ -125,6 +125,7 @@ class ApplyTemplateRequest(BaseModel):
     setup_id: Optional[str] = None
     replace_operations: bool = True
     material_override: Optional[str] = None
+    adapt_geometry: bool = True
 
 
 def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
@@ -545,6 +546,7 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
                 setup_id=r.setup_id,
                 replace_operations=r.replace_operations,
                 material_override=r.material_override,
+                adapt_geometry=r.adapt_geometry,
             ).model_dump()
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc

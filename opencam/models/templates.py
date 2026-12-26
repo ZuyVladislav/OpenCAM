@@ -10,16 +10,17 @@ target project's workpiece material and machine limits.
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 from datetime import datetime, timezone
-from typing import Any, Literal, Optional
+from typing import TYPE_CHECKING, Any, Literal, Optional
 
 from pydantic import BaseModel, Field
 
 from opencam.models.cldata import FeedOptimizerConfig
 from opencam.models.machines import MachineProfile
 from opencam.models.materials import MaterialSpec, get_material
-from opencam.models.project import OperationKind, OperationSpec, ProjectSpec, SetupSpec
+from opencam.models.project import OperationKind, OperationSpec, ProjectSpec, SetupSpec, StockKind
 from opencam.models.tools import (
     ToolCategory,
     ToolSpec,
@@ -27,6 +28,9 @@ from opencam.models.tools import (
     default_mill_tool_library,
     default_turnmill_tool_library,
 )
+
+if TYPE_CHECKING:
+    from opencam.geometry.analyzer import PartAnalysis
 
 
 class TemplateOperationSpec(BaseModel):
@@ -91,6 +95,8 @@ class ApplyTemplateResult(BaseModel):
     source_material: str
     target_material: str
     operations_applied: int
+    geometry_adapted: bool = False
+    adapted_fields: list[str] = Field(default_factory=list)
     tools_added: list[str] = Field(default_factory=list)
     recalculated_regimes: list[TemplateRegimeSummary] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
@@ -484,6 +490,394 @@ def _resolve_or_add_tool(
     raise ValueError(f"Cannot resolve tool '{t_op.tool_id}' for template operation '{t_op.name}'")
 
 
+def _to_setup_local_z(z_global: float, origin_is_max_z: bool, min_z: float, max_z: float) -> float:
+    return round(z_global - max_z, 3) if origin_is_max_z else round(min_z - z_global, 3)
+
+
+def _extract_afr_turning_profile(
+    analysis: Any,
+    origin_is_max_z: bool,
+    z_limit_abs: float,
+) -> list[Any]:
+    """Convert PartAnalysis.outer_profile into setup-local [radius, z] / arc dicts clipped to z_limit_abs."""
+    raw = getattr(analysis, "outer_profile", None) or []
+    if not raw:
+        return []
+    min_z = float(analysis.min_z)
+    max_z = float(analysis.max_z)
+    if len(raw) == 1:
+        lz = _to_setup_local_z(float(raw[0].z), origin_is_max_z, min_z, max_z)
+        return [[round(float(raw[0].radius), 3), lz]] if lz >= z_limit_abs - 0.05 else []
+
+    segs: list[dict[str, Any]] = []
+    for i in range(len(raw) - 1):
+        pa = raw[i]
+        pb = raw[i + 1]
+        za = _to_setup_local_z(float(pa.z), origin_is_max_z, min_z, max_z)
+        zb = _to_setup_local_z(float(pb.z), origin_is_max_z, min_z, max_z)
+        ra = round(float(pa.radius), 3)
+        rb = round(float(pb.radius), 3)
+        segs.append({"ra": ra, "za": za, "rb": rb, "zb": zb})
+
+    if segs[0]["za"] < segs[-1]["zb"]:
+        segs = [{"ra": s["rb"], "za": s["zb"], "rb": s["ra"], "zb": s["za"]} for s in reversed(segs)]
+
+    cleaned: list[list[float]] = []
+    for seg in segs:
+        ra, za, rb, zb = seg["ra"], seg["za"], seg["rb"], seg["zb"]
+        if za < z_limit_abs - 1e-4 and zb < z_limit_abs - 1e-4:
+            continue
+        if za >= z_limit_abs - 1e-4 and zb < z_limit_abs - 1e-4:
+            t = (za - z_limit_abs) / max(za - zb, 1e-9)
+            rb = round(ra + t * (rb - ra), 3)
+            zb = round(z_limit_abs, 3)
+        elif zb >= z_limit_abs - 1e-4 and za < z_limit_abs - 1e-4:
+            t = (zb - z_limit_abs) / max(zb - za, 1e-9)
+            ra = round(rb + t * (ra - rb), 3)
+            za = round(z_limit_abs, 3)
+
+        if not cleaned or abs(ra - cleaned[-1][0]) > 0.002 or abs(za - cleaned[-1][1]) > 0.002:
+            cleaned.append([ra, za])
+        if abs(rb - cleaned[-1][0]) > 0.002 or abs(zb - cleaned[-1][1]) > 0.002:
+            cleaned.append([rb, zb])
+
+    return cleaned
+
+
+def _scale_polygon_2d(
+    poly: list[Any],
+    *,
+    src_cx: float,
+    src_cy: float,
+    scale_x: float,
+    scale_y: float,
+    dst_cx: float,
+    dst_cy: float,
+) -> list[list[float]]:
+    out: list[list[float]] = []
+    for pt in poly:
+        if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+            nx = dst_cx + (float(pt[0]) - src_cx) * scale_x
+            ny = dst_cy + (float(pt[1]) - src_cy) * scale_y
+            out.append([round(nx, 3), round(ny, 3)])
+    return out
+
+
+def _adapt_template_operations_to_afr(
+    template: ProcessTemplateSpec,
+    setup: SetupSpec,
+    analysis: Any,
+    part_bbox: Optional[tuple[tuple[float, float, float], tuple[float, float, float]]] = None,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Adapt geometric parameters of template operations to real AFR PartAnalysis dimensions.
+
+    Returns (adapted_params_per_op, adapted_field_names).
+    """
+    adapted_list: list[dict[str, Any]] = [dict(op.params or {}) for op in template.operations]
+    adapted_fields: set[str] = set()
+
+    # --- Compute rotational / turning reference dimensions ---
+    length = max(float(getattr(analysis, "total_length", 0.0) or 0.0), 10.0)
+    min_z = float(getattr(analysis, "min_z", 0.0) or 0.0)
+    max_z = float(getattr(analysis, "max_z", length) or length)
+    max_od = max(float(getattr(analysis, "max_outer_diameter", 0.0) or 0.0), 6.0)
+    rec_stock_d = max(
+        float(getattr(analysis, "recommended_stock_diameter", 0.0) or 0.0),
+        float(setup.stock.diameter or 0.0),
+        max_od,
+    )
+    hex_features = list(getattr(analysis, "hex_features", None) or [])
+    threads = list(getattr(analysis, "threads", None) or [])
+    grooves = list(getattr(analysis, "grooves", None) or [])
+    holes = list(getattr(analysis, "holes", None) or [])
+    tilted_holes = list(getattr(analysis, "tilted_holes", None) or [])
+    tilted_planes = list(getattr(analysis, "tilted_planes", None) or [])
+
+    if setup.stock.kind == StockKind.HEX_BAR and hex_features:
+        cut_stock_r = round(float(hex_features[0].circumscribed_diameter) * 0.5, 3)
+    elif setup.stock.kind == StockKind.HEX_BAR:
+        cut_stock_r = round((float(setup.stock.diameter) * 0.5) / math.cos(math.pi / 6.0), 3)
+    else:
+        cut_stock_r = round(rec_stock_d * 0.5, 3)
+
+    origin_is_max_z = bool(setup.wcs.flipped)
+    chuck_limit = float(setup.wcs.chuck_z_limit)
+    if hex_features:
+        hf = hex_features[0]
+        ha = _to_setup_local_z(float(hf.z_start), origin_is_max_z, min_z, max_z)
+        hb = _to_setup_local_z(float(hf.z_end), origin_is_max_z, min_z, max_z)
+        hex_hi, hex_lo = max(ha, hb), min(ha, hb)
+        z_min_limit_target = round(hex_hi - 0.5, 3) if hex_hi < -4.0 else round(hex_lo - 0.5, 3)
+    else:
+        z_min_limit_target = round(-length * 0.72, 3)
+    z_min_limit_target = round(max(z_min_limit_target, chuck_limit + 2.5), 3)
+    if z_min_limit_target >= -1.0:
+        z_min_limit_target = round(max(-length * 0.65, chuck_limit + 2.5), 3)
+
+    afr_profile = _extract_afr_turning_profile(analysis, origin_is_max_z, z_min_limit_target)
+
+    # --- Compute milling 2D/Z reference dimensions across all milling ops in the template ---
+    if part_bbox is not None:
+        bmin, bmax = part_bbox
+        part_w = max(float(bmax[0] - bmin[0]), 12.0)
+        part_d = max(float(bmax[1] - bmin[1]), 12.0)
+        part_cx = 0.5 * float(bmin[0] + bmax[0])
+        part_cy = 0.5 * float(bmin[1] + bmax[1])
+        mill_z_top = round(float(bmax[2]), 3)
+        mill_z_min = round(float(bmin[2]), 3)
+        part_h = max(float(bmax[2] - bmin[2]), 4.0)
+    else:
+        part_w = max(float(setup.stock.width) - 4.0, max_od * 0.78, 20.0)
+        part_d = max(float(setup.stock.depth) - 4.0, part_w * 0.8, 20.0)
+        part_cx, part_cy = 0.0, 0.0
+        mill_z_top = round(max_z, 3)
+        mill_z_min = round(min_z, 3)
+        part_h = max(length, float(setup.stock.height), 4.0)
+
+    # Measure template's original milling XY and Z envelope to preserve nested proportions between operations
+    mill_2d_kinds = {
+        OperationKind.MILL_2D_CONTOUR,
+        OperationKind.MILL_2D_POCKET,
+        OperationKind.MILL_HSM_ADAPTIVE,
+        OperationKind.MILL_PLUNGE_ROUGH,
+        OperationKind.MILL_REST_MACHINING,
+        OperationKind.MILL_TROCHOIDAL_SLOT,
+    }
+    tpl_poly_xs: list[float] = []
+    tpl_poly_ys: list[float] = []
+    tpl_z_tops: list[float] = []
+    tpl_z_bots: list[float] = []
+    for t_op in template.operations:
+        if t_op.kind not in mill_2d_kinds:
+            continue
+        p = t_op.params or {}
+        for pkey in ("boundary", "contour"):
+            pts = p.get(pkey)
+            if isinstance(pts, list) and len(pts) >= 3:
+                for pt in pts:
+                    if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                        tpl_poly_xs.append(float(pt[0]))
+                        tpl_poly_ys.append(float(pt[1]))
+        if isinstance(p.get("z_top"), (int, float)):
+            tpl_z_tops.append(float(p["z_top"]))
+        if isinstance(p.get("z_bottom"), (int, float)):
+            tpl_z_bots.append(float(p["z_bottom"]))
+
+    has_mill_polys = bool(tpl_poly_xs and tpl_poly_ys)
+    if has_mill_polys:
+        tpl_cx = 0.5 * (min(tpl_poly_xs) + max(tpl_poly_xs))
+        tpl_cy = 0.5 * (min(tpl_poly_ys) + max(tpl_poly_ys))
+        tpl_w = max(max(tpl_poly_xs) - min(tpl_poly_xs), 1.0)
+        tpl_d = max(max(tpl_poly_ys) - min(tpl_poly_ys), 1.0)
+        target_w = max(8.0, part_w * 0.72)
+        target_d = max(8.0, part_d * 0.72)
+        mill_sx = target_w / tpl_w
+        mill_sy = target_d / tpl_d
+    else:
+        tpl_cx = tpl_cy = 0.0
+        mill_sx = mill_sy = 1.0
+
+    has_mill_z = bool(tpl_z_tops and tpl_z_bots)
+    if has_mill_z:
+        tpl_z_hi = max(tpl_z_tops)
+        tpl_z_lo = min(tpl_z_bots)
+        tpl_z_span = max(tpl_z_hi - tpl_z_lo, 1.0)
+        # Preserve safe bottom wall >= 1.5 mm above part bottom
+        target_depth = min(max(part_h * 0.75, 2.0), max(part_h - 1.5, 1.5))
+    else:
+        tpl_z_hi = mill_z_top
+        tpl_z_span = max(part_h * 0.75, 1.0)
+        target_depth = tpl_z_span
+
+    def _map_mill_z(z_val: float) -> float:
+        frac = max(0.0, min(1.0, (tpl_z_hi - z_val) / tpl_z_span))
+        mapped = mill_z_top - frac * target_depth
+        return round(max(mill_z_min + 1.0, min(mill_z_top, mapped)), 3)
+
+    for idx, t_op in enumerate(template.operations):
+        p = adapted_list[idx]
+        kind = t_op.kind
+
+        if kind == OperationKind.LATHE_FACE:
+            p["stock_radius"] = cut_stock_r
+            adapted_fields.add("stock_radius")
+
+        elif kind in {OperationKind.LATHE_OD_ROUGH, OperationKind.LATHE_OD_FINISH}:
+            p["stock_radius"] = cut_stock_r
+            adapted_fields.add("stock_radius")
+            if len(afr_profile) >= 2:
+                p["profile"] = afr_profile
+                adapted_fields.add("profile")
+            elif isinstance(p.get("profile"), list) and len(p["profile"]) >= 2:
+                raw_prof = p["profile"]
+                rs = [float(pt["r"]) if isinstance(pt, dict) else float(pt[0]) for pt in raw_prof]
+                zs = [float(pt["z"]) if isinstance(pt, dict) else float(pt[1]) for pt in raw_prof]
+                r_max_tpl = max(rs) if rs else 1.0
+                z_min_tpl = min(zs) if zs else -1.0
+                r_scale = (max_od * 0.5) / max(r_max_tpl, 1e-3)
+                z_scale = z_min_limit_target / min(z_min_tpl, -1e-3)
+                scaled_prof: list[list[float]] = []
+                for pt in raw_prof:
+                    pr = float(pt["r"]) if isinstance(pt, dict) else float(pt[0])
+                    pz = float(pt["z"]) if isinstance(pt, dict) else float(pt[1])
+                    scaled_prof.append([round(max(1.0, pr * r_scale), 3), round(pz * z_scale, 3)])
+                p["profile"] = scaled_prof
+                adapted_fields.add("profile")
+            p["z_min_limit"] = z_min_limit_target
+            adapted_fields.add("z_min_limit")
+
+        elif kind == OperationKind.LATHE_OD_GROOVE:
+            p["stock_radius"] = cut_stock_r
+            adapted_fields.add("stock_radius")
+            matched_g = None
+            for g in grooves:
+                ga = _to_setup_local_z(float(g.z_start), origin_is_max_z, min_z, max_z)
+                gb = _to_setup_local_z(float(g.z_end), origin_is_max_z, min_z, max_z)
+                if min(ga, gb) >= chuck_limit + 2.0 and max(ga, gb) <= 0.5:
+                    matched_g = (max(ga, gb), min(ga, gb), g)
+                    break
+            if matched_g is not None:
+                g_hi, g_lo, g = matched_g
+                p["z_start"] = g_hi
+                p["z_end"] = g_lo
+                p["outer_diameter"] = round(float(g.shoulder_diameter), 3)
+                p["bottom_diameter"] = round(float(g.bottom_diameter), 3)
+                adapted_fields.update({"z_start", "z_end", "outer_diameter", "bottom_diameter"})
+            else:
+                ref_od = round(float(threads[0].nominal_diameter), 3) if threads else round(max_od, 3)
+                tpl_od = float(p.get("outer_diameter", ref_od) or ref_od)
+                tpl_bd = float(p.get("bottom_diameter", ref_od - 2.4) or (ref_od - 2.4))
+                radial_drop = max(1.0, min(ref_od * 0.2, tpl_od - tpl_bd))
+                p["outer_diameter"] = ref_od
+                p["bottom_diameter"] = round(max(4.0, ref_od - radial_drop), 3)
+                cur_ze = float(p.get("z_end", z_min_limit_target))
+                if cur_ze < z_min_limit_target:
+                    gw = max(2.0, abs(float(p.get("z_start", cur_ze + 2.5)) - cur_ze))
+                    p["z_end"] = round(z_min_limit_target + 0.5, 3)
+                    p["z_start"] = round(min(-1.0, p["z_end"] + gw), 3)
+                adapted_fields.update({"outer_diameter", "bottom_diameter"})
+
+        elif kind == OperationKind.LATHE_OD_THREAD:
+            if threads:
+                th = threads[0]
+                ta = _to_setup_local_z(float(th.z_start), origin_is_max_z, min_z, max_z)
+                tb = _to_setup_local_z(float(th.z_end), origin_is_max_z, min_z, max_z)
+                th_z_end = round(max(min(ta, tb), chuck_limit + 2.5), 3)
+                p["major_diameter"] = round(float(th.nominal_diameter), 3)
+                p["pitch"] = round(float(th.pitch), 3)
+                p["z_end"] = th_z_end
+                adapted_fields.update({"major_diameter", "pitch", "z_end"})
+            else:
+                p["major_diameter"] = round(min(float(p.get("major_diameter", max_od)), max_od), 3)
+                if float(p.get("z_end", -16.0)) < z_min_limit_target:
+                    p["z_end"] = round(z_min_limit_target + 1.0, 3)
+                adapted_fields.add("major_diameter")
+
+        elif kind == OperationKind.MILLTURN_HEX_C_AXIS:
+            p["stock_diameter"] = round(cut_stock_r * 2.0, 3)
+            adapted_fields.add("stock_diameter")
+            if hex_features:
+                hf = hex_features[0]
+                ha = _to_setup_local_z(float(hf.z_start), origin_is_max_z, min_z, max_z)
+                hb = _to_setup_local_z(float(hf.z_end), origin_is_max_z, min_z, max_z)
+                h_hi = round(max(ha, hb), 3)
+                h_lo = round(max(min(ha, hb), chuck_limit + 2.0), 3)
+                p["across_flats"] = round(float(hf.across_flats), 3)
+                p["z_top"] = h_hi
+                p["z_bottom"] = h_lo
+                if "z_start" in p:
+                    p["z_start"] = h_hi
+                if "z_end" in p:
+                    p["z_end"] = h_lo
+                p["phase_angle_deg"] = round(float(hf.phase_angle_deg) % 60.0, 3)
+                adapted_fields.update({"across_flats", "z_bottom"})
+            else:
+                safe_af = round(min(float(p.get("across_flats", max_od * 0.8)), cut_stock_r * 2.0 * 0.85), 3)
+                p["across_flats"] = max(6.0, safe_af)
+                adapted_fields.add("across_flats")
+
+        elif kind == OperationKind.LATHE_DRILL:
+            axial_holes = [h for h in holes if h.is_axial]
+            if axial_holes:
+                h = max(axial_holes, key=lambda x: x.depth)
+                if h.is_through:
+                    p["z_bottom"] = round(-(length + 3.0), 3)
+                else:
+                    ha = _to_setup_local_z(float(h.z_start), origin_is_max_z, min_z, max_z)
+                    hb = _to_setup_local_z(float(h.z_end), origin_is_max_z, min_z, max_z)
+                    p["z_bottom"] = round(min(ha, hb), 3)
+                adapted_fields.add("z_bottom")
+
+        elif kind == OperationKind.MILLTURN_BAXIS_FEATURE:
+            ftype = str(p.get("feature_type", "drill")).lower()
+            if ftype == "drill" and tilted_holes:
+                th = tilted_holes[0]
+                loc_z = _to_setup_local_z(float(th.z), origin_is_max_z, min_z, max_z)
+                ox = float(th.x) if origin_is_max_z else -float(th.x)
+                nx = float(th.axis[0]) if origin_is_max_z else -float(th.axis[0])
+                nz = float(th.axis[2]) if origin_is_max_z else -float(th.axis[2])
+                p["plane_origin"] = [round(ox, 3), round(float(th.y), 3), loc_z]
+                p["plane_normal"] = [round(nx, 6), round(float(th.axis[1]), 6), round(nz, 6)]
+                p["hole_depth"] = round(max(2.0, float(th.depth)), 3)
+                adapted_fields.update({"plane_origin", "plane_normal", "hole_depth"})
+            elif ftype == "flat" and tilted_planes:
+                tp = tilted_planes[0]
+                loc_z = _to_setup_local_z(float(tp.origin[2]), origin_is_max_z, min_z, max_z)
+                ox = float(tp.origin[0]) if origin_is_max_z else -float(tp.origin[0])
+                nx = float(tp.normal[0]) if origin_is_max_z else -float(tp.normal[0])
+                nz = float(tp.normal[2]) if origin_is_max_z else -float(tp.normal[2])
+                p["plane_origin"] = [round(ox, 3), round(float(tp.origin[1]), 3), loc_z]
+                p["plane_normal"] = [round(nx, 6), round(float(tp.normal[1]), 6), round(nz, 6)]
+                p["width"] = round(max(4.0, float(tp.width)), 3)
+                p["length"] = round(max(4.0, float(tp.length)), 3)
+                adapted_fields.update({"plane_origin", "plane_normal"})
+            elif isinstance(p.get("plane_origin"), list) and len(p["plane_origin"]) == 3:
+                orig = list(p["plane_origin"])
+                orig[0] = round(min(float(orig[0]), max_od * 0.5), 3)
+                orig[2] = round(max(z_min_limit_target + 3.0, min(-4.0, float(orig[2]))), 3)
+                p["plane_origin"] = orig
+                adapted_fields.add("plane_origin")
+
+        elif kind in mill_2d_kinds:
+            if has_mill_polys:
+                for pkey in ("boundary", "contour"):
+                    pts = p.get(pkey)
+                    if isinstance(pts, list) and len(pts) >= 3:
+                        p[pkey] = _scale_polygon_2d(
+                            pts,
+                            src_cx=tpl_cx,
+                            src_cy=tpl_cy,
+                            scale_x=mill_sx,
+                            scale_y=mill_sy,
+                            dst_cx=part_cx,
+                            dst_cy=part_cy,
+                        )
+                        adapted_fields.add(pkey)
+            if has_mill_z:
+                if isinstance(p.get("z_top"), (int, float)):
+                    p["z_top"] = _map_mill_z(float(p["z_top"]))
+                if isinstance(p.get("z_bottom"), (int, float)):
+                    p["z_bottom"] = _map_mill_z(float(p["z_bottom"]))
+                    adapted_fields.add("z_bottom")
+                if isinstance(p.get("z_top"), (int, float)) and isinstance(p.get("z_bottom"), (int, float)):
+                    if p["z_bottom"] >= p["z_top"] - 0.5:
+                        p["z_bottom"] = round(max(mill_z_min + 0.5, float(p["z_top"]) - 2.0), 3)
+                    depth_cut = float(p["z_top"]) - float(p["z_bottom"])
+                    if isinstance(p.get("z_step"), (int, float)) and float(p["z_step"]) > depth_cut:
+                        p["z_step"] = round(max(0.5, depth_cut), 3)
+                p["z_safe"] = round(mill_z_top + 20.0, 3)
+
+        elif kind == OperationKind.MILL_3PLUS2_INDEXED and tilted_planes:
+            tp = tilted_planes[0]
+            p["plane_origin"] = [round(float(v), 3) for v in tp.origin]
+            p["plane_normal"] = [round(float(v), 6) for v in tp.normal]
+            if len(tp.contour_2d) >= 3:
+                p["contour"] = [[round(float(u) * 0.78, 3), round(float(v) * 0.78, 3)] for u, v in tp.contour_2d]
+            adapted_fields.update({"plane_origin", "plane_normal"})
+
+    return adapted_list, sorted(adapted_fields)
+
+
 def apply_template_to_setup(
     project: ProjectSpec,
     setup: SetupSpec,
@@ -492,8 +886,12 @@ def apply_template_to_setup(
     *,
     material_spec: Optional[MaterialSpec] = None,
     replace_operations: bool = True,
+    analysis: Optional["PartAnalysis"] = None,
+    part_bbox: Optional[tuple[tuple[float, float, float], tuple[float, float, float]]] = None,
+    adapt_geometry: bool = True,
+    adapted_fields_out: Optional[list[str]] = None,
 ) -> tuple[list[OperationSpec], list[str], list[TemplateRegimeSummary], list[str]]:
-    """Apply a ProcessTemplateSpec to a project setup with automatic Kienzle cutting recalculation.
+    """Apply a ProcessTemplateSpec to a project setup with automatic Kienzle cutting & AFR geometry recalculation.
 
     Returns (applied_ops, added_tool_ids, recalculated_regimes, warnings).
     """
@@ -510,10 +908,19 @@ def apply_template_to_setup(
             f"applied to machine '{machine.key}' ({machine.kind.value})."
         )
 
+    adapted_params_list: Optional[list[dict[str, Any]]] = None
+    if adapt_geometry and analysis is not None:
+        adapted_params_list, adapted_names = _adapt_template_operations_to_afr(
+            template, setup, analysis, part_bbox=part_bbox
+        )
+        if adapted_fields_out is not None:
+            adapted_fields_out.extend(adapted_names)
+
     existing_ids = set() if replace_operations else {o.id for o in setup.operations}
     seq_start = 1 if replace_operations else (len(setup.operations) + 1)
 
-    for idx, t_op in enumerate(template.operations, start=seq_start):
+    for op_i, t_op in enumerate(template.operations):
+        idx = seq_start + op_i
         tool = _resolve_or_add_tool(project, t_op, tpl_tools_by_id, added_tool_ids)
         ap_mm = _estimate_ap_mm(t_op)
 
@@ -543,7 +950,11 @@ def apply_template_to_setup(
             op_id = f"tpl_{template.id}_{idx:02d}"
         existing_ids.add(op_id)
 
-        params_copy = dict(t_op.params or {})
+        params_copy = (
+            dict(adapted_params_list[op_i])
+            if adapted_params_list is not None
+            else dict(t_op.params or {})
+        )
         # Harmonize max_rpm in params if present
         if "max_rpm" in params_copy:
             params_copy["max_rpm"] = max_rpm

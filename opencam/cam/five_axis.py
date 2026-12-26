@@ -1047,18 +1047,20 @@ def generate_3plus2_indexed_toolpath(
     machine: MachineProfile,
     same_tool_as_prev: bool = False,
 ) -> OperationToolpath:
-    """3+2 indexed 5-axis machining on a tilted working plane (G68.2+G53.1 / CYCLE800)."""
+    """3+2 indexed 5-axis machining on a tilted working plane (G68.2+G53.1 / CYCLE800 / PLANE SPATIAL)."""
     params = op.params
     normal = params.get("plane_normal", [0.0, 0.5, 0.866025])
     origin = params.get("plane_origin", [0.0, 0.0, 20.0])
-    contour = [(float(p[0]), float(p[1])) for p in params.get("contour", [(-12, -12), (12, -12), (12, 12), (-12, 12)])]
-    z_top = float(params.get("z_top", 0.0))
-    z_bottom = float(params.get("z_bottom", -4.0))
-    z_step = float(params.get("z_step", 2.0))
+    feature_type = str(params.get("feature_type", "contour")).strip().lower()
     z_safe = float(params.get("z_safe", 15.0))
+    world_z_safe_raw = params.get("world_z_safe")
+    world_z_safe = float(world_z_safe_raw) if world_z_safe_raw is not None else None
 
-    a_deg, b_deg, c_deg = solve_5axis_ik((float(normal[0]), float(normal[1]), float(normal[2])), machine.five_axis_kinematics)
-    cond = op.cutting or compute_cutting_conditions(tool, setup.stock.material, tool.diameter, max_rpm=machine.spindle_max_rpm)
+    nx_n, ny_n, nz_n = _normalize_vec3((float(normal[0]), float(normal[1]), float(normal[2])))
+    a_deg, b_deg, c_deg, _ = solve_5axis_ik_within_limits((nx_n, ny_n, nz_n), machine)
+    cond = op.cutting or compute_cutting_conditions(
+        tool, setup.stock.material, tool.diameter, max_rpm=machine.spindle_max_rpm
+    )
 
     blocks: list[ToolpathBlock] = [ToolpathBlock(motion=MotionType.COMMENT, comment=op.name)]
     if not same_tool_as_prev:
@@ -1072,6 +1074,10 @@ def generate_3plus2_indexed_toolpath(
                 comment=tool.comment or tool.name,
             )
         )
+    elif world_z_safe is not None:
+        # Inter-plane safe world Z retract before rotary indexing with an already-loaded tool
+        blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=round(world_z_safe, 3), live_tool=True))
+
     blocks.append(
         ToolpathBlock(
             motion=MotionType.SPINDLE,
@@ -1081,6 +1087,9 @@ def generate_3plus2_indexed_toolpath(
             live_tool=True,
         )
     )
+    if world_z_safe is not None and not same_tool_as_prev:
+        blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=round(world_z_safe, 3), live_tool=True))
+
     blocks.append(
         ToolpathBlock(
             motion=MotionType.TILTED_PLANE_ON,
@@ -1090,47 +1099,100 @@ def generate_3plus2_indexed_toolpath(
             a=a_deg,
             b=b_deg,
             c=c_deg,
-            tool_axis=(float(normal[0]), float(normal[1]), float(normal[2])),
+            tool_axis=(round(nx_n, 6), round(ny_n, 6), round(nz_n, 6)),
         )
     )
 
-    closed = contour + [contour[0]]
-    cur_z = z_top
-    z_levels: list[float] = []
-    while cur_z - z_step > z_bottom + 1e-4:
-        cur_z = round(cur_z - z_step, 3)
-        z_levels.append(cur_z)
-    z_levels.append(round(z_bottom, 3))
+    if feature_type == "drill":
+        hole_depth = max(1.0, float(params.get("hole_depth", 12.0)))
+        r_plane = float(params.get("r_plane", 3.0))
+        peck_q = float(params.get("peck_q", max(1.5, min(4.0, tool.diameter * 0.7))))
+        use_canned = bool(params.get("use_canned_cycle", True))
+        holes_xy = params.get("holes_xy") or [(0.0, 0.0)]
+        blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=round(z_safe, 3), live_tool=True))
+        for h_idx, h_pt in enumerate(holes_xy):
+            hx, hy = float(h_pt[0]), float(h_pt[1])
+            blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=round(hx, 3), y=round(hy, 3), live_tool=True))
+            if use_canned:
+                blocks.append(
+                    ToolpathBlock(
+                        motion=MotionType.DRILL_CYCLE,
+                        x=round(hx, 3),
+                        y=round(hy, 3),
+                        z=round(-hole_depth, 3),
+                        live_tool=True,
+                        coolant=CoolantMode.FLOOD if h_idx == 0 else None,
+                        drill_cycle=CycleDrillData(
+                            z_bottom=round(-hole_depth, 3),
+                            r_plane=round(r_plane, 3),
+                            peck_q=round(peck_q, 3),
+                            feed=round(cond.plunge_feed_per_min, 2),
+                            peck=True,
+                        ),
+                    )
+                )
+            else:
+                blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=round(r_plane, 3), live_tool=True))
+                blocks.append(
+                    ToolpathBlock(
+                        motion=MotionType.LINEAR,
+                        z=round(-hole_depth, 3),
+                        feed=cond.plunge_feed_per_min,
+                        live_tool=True,
+                        coolant=CoolantMode.FLOOD if h_idx == 0 else None,
+                    )
+                )
+                blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=round(r_plane, 3), live_tool=True))
+        blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=round(z_safe, 3), live_tool=True))
+    else:
+        contour = [
+            (float(p[0]), float(p[1]))
+            for p in params.get("contour", [(-12, -12), (12, -12), (12, 12), (-12, 12)])
+        ]
+        z_top = float(params.get("z_top", 0.0))
+        z_bottom = float(params.get("z_bottom", -4.0))
+        z_step = max(0.2, float(params.get("z_step", 2.0)))
 
-    p0 = closed[0]
-    blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=z_safe, live_tool=True))
-    blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=p0[0], y=p0[1], live_tool=True))
+        closed = contour + [contour[0]]
+        cur_z = z_top
+        z_levels: list[float] = []
+        while cur_z - z_step > z_bottom + 1e-4:
+            cur_z = round(cur_z - z_step, 3)
+            z_levels.append(cur_z)
+        z_levels.append(round(z_bottom, 3))
 
-    first = True
-    for zl in z_levels:
-        blocks.append(
-            ToolpathBlock(
-                motion=MotionType.LINEAR,
-                z=zl,
-                feed=cond.plunge_feed_per_min,
-                live_tool=True,
-                coolant=CoolantMode.FLOOD if first else None,
-            )
-        )
-        for idx, (px, py) in enumerate(closed[1:]):
+        p0 = closed[0]
+        blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=round(z_safe, 3), live_tool=True))
+        blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=p0[0], y=p0[1], live_tool=True))
+
+        first = True
+        for zl in z_levels:
             blocks.append(
                 ToolpathBlock(
                     motion=MotionType.LINEAR,
-                    x=px,
-                    y=py,
-                    feed=cond.feed_per_min if idx == 0 else None,
+                    z=zl,
+                    feed=cond.plunge_feed_per_min,
                     live_tool=True,
+                    coolant=CoolantMode.FLOOD if first else None,
                 )
             )
-        first = False
+            for idx, (px, py) in enumerate(closed[1:]):
+                blocks.append(
+                    ToolpathBlock(
+                        motion=MotionType.LINEAR,
+                        x=px,
+                        y=py,
+                        feed=cond.feed_per_min if idx == 0 else None,
+                        live_tool=True,
+                    )
+                )
+            first = False
 
-    blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=z_safe, live_tool=True))
+        blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=round(z_safe, 3), live_tool=True))
+
     blocks.append(ToolpathBlock(motion=MotionType.TILTED_PLANE_OFF))
+    if world_z_safe is not None:
+        blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=round(world_z_safe, 3), live_tool=True))
 
     tp = OperationToolpath(
         operation_id=op.id,

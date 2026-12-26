@@ -23,9 +23,12 @@ from .kinematics import (
     MachineKinematicAssembly,
     build_machine_assembly,
     check_kinematic_bvh_collisions,
+    check_trunnion_dynamic_collisions,
     evaluate_tool_assembly_clearance,
     evaluate_tool_assembly_clearances_batch,
     forward_tool_axis,
+    trunnion_cradle_mesh,
+    trunnion_world_transform,
 )
 from .multichannel import (
     DualTurretGanttResult,
@@ -60,6 +63,7 @@ __all__ = [
     "bind_frames_to_gcode_lines",
     "build_machine_assembly",
     "check_kinematic_bvh_collisions",
+    "check_trunnion_dynamic_collisions",
     "compare_backplot_to_toolpath",
     "detect_gcode_dialect",
     "evaluate_tool_assembly_clearance",
@@ -68,4 +72,6 @@ __all__ = [
     "render_simulation_snapshot",
     "simulate_dual_turret_gantt",
     "simulate_setup",
+    "trunnion_cradle_mesh",
+    "trunnion_world_transform",
 ]
