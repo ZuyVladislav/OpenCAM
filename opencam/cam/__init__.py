@@ -4,6 +4,7 @@ from .feed_optimizer import (
     FeedOptimizationStats,
     FeedOptimizerConfig,
     OperationFeedOptSummary,
+    aggregate_feed_optimization_stats,
     optimize_operation_feedrates,
     optimize_setup_feedrates,
 )
@@ -39,6 +40,7 @@ __all__ = [
     "OperationFeedOptSummary",
     "ToolAxisOptimizationConfig",
     "ToolAxisOptimizationReport",
+    "aggregate_feed_optimization_stats",
     "build_auto_project",
     "calculate_operation",
     "calculate_project",

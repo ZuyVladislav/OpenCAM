@@ -21,7 +21,14 @@ import trimesh
 from pydantic import BaseModel, Field
 
 from opencam.batch import BatchReport, BatchVariantSpec, default_25_fitting_variants, run_batch
-from opencam.cam import build_auto_project, calculate_operation, calculate_project, calculate_setup
+from opencam.cam import (
+    aggregate_feed_optimization_stats,
+    build_auto_project,
+    calculate_operation,
+    calculate_project,
+    calculate_setup,
+    optimize_operation_feedrates,
+)
 from opencam.compat import StcpInspectionReport, inspect_stcp, stcp_to_ocam_project
 from opencam.geometry import (
     BRepEdgeInfo,
@@ -1258,7 +1265,14 @@ class OpenCAMService:
             existing_by_id: dict[str, OperationToolpath] = {
                 op_tp.operation_id: op_tp for op_tp in existing_stp.operations
             }
+            existing_fo_by_id = (
+                {s.operation_id: s for s in existing_stp.feed_optimization.per_operation}
+                if existing_stp.feed_optimization is not None
+                else {}
+            )
+            feed_opt_enabled = bool(sess.project.feed_optimization.enabled)
             new_ops_tp: list[OperationToolpath] = []
+            new_fo_summaries = []
             prev_tool_id: Optional[str] = None
             for op in setup.operations:
                 if not op.enabled:
@@ -1272,10 +1286,24 @@ class OpenCAMService:
                         mesh=mesh,
                         same_tool_as_prev=same_tool,
                         machine_profile=mach,
+                        apply_feed_opt=False,
                     )
+                    if feed_opt_enabled:
+                        tool = sess.project.get_tool(op.tool_id)
+                        fo_sum = optimize_operation_feedrates(tp, tool, sess.project.feed_optimization, setup=setup)
+                        new_fo_summaries.append(fo_sum)
                     recalculated_count += 1
                 else:
                     tp = existing_by_id[op.id]
+                    if feed_opt_enabled:
+                        if op.id in existing_fo_by_id:
+                            new_fo_summaries.append(existing_fo_by_id[op.id])
+                        else:
+                            tool = sess.project.get_tool(op.tool_id)
+                            fo_sum = optimize_operation_feedrates(
+                                tp, tool, sess.project.feed_optimization, setup=setup
+                            )
+                            new_fo_summaries.append(fo_sum)
                     reused_count += 1
                 new_ops_tp.append(tp)
                 prev_tool_id = op.tool_id
@@ -1284,6 +1312,11 @@ class OpenCAMService:
                 setup_name=setup.name,
                 program_number=setup.program_number,
                 operations=new_ops_tp,
+                feed_optimization=(
+                    aggregate_feed_optimization_stats(new_fo_summaries, enabled=True)
+                    if feed_opt_enabled
+                    else existing_stp.feed_optimization
+                ),
             )
 
         sess.toolpaths[setup_id] = new_stp

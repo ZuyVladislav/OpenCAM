@@ -201,7 +201,7 @@ def _infer_is_lathe_program(gcode: str, dialect: str, machine: Optional[MachineP
         r"\bCYCLE97\b",
     )
     if dialect != "sinumerik":
-        lathe_tokens = (*lathe_tokens, r"\bG71\b")
+        lathe_tokens = (*lathe_tokens, r"\bG71\b", r"\bG72\b", r"\bG70\s+P\d+\s+Q\d+\b")
     if any(re.search(pat, cleaned) for pat in lathe_tokens):
         return True
     if re.search(r"\bG18\b", cleaned) and not re.search(r"\bG17\b", cleaned):
@@ -547,10 +547,24 @@ _TOOL_HINT_TURNING_RE = re.compile(
     r"\b(?:CNMG|VNMG|DNMG|WNMG|CCMT|DCMT|VCMT|TNMG|SNMG|GROOV\w*|PARTING|THREAD\w*|ROUGH\s+OD|FINISH\s+OD|BORING)\b",
     re.IGNORECASE,
 )
-_TOOL_HINT_TNUM_RE = re.compile(r"\b(?:TOOL(?:\s+CALL|\s+DEF)?|T)\s*0*(\d{1,4})\b", re.IGNORECASE)
+_TOOL_HINT_TNUM_RE = re.compile(r"(?<![A-Z0-9\-])(?:TOOL(?:\s+CALL|\s+DEF)?|T)\s*0*(\d{1,4})\b", re.IGNORECASE)
 _TOOL_HINT_DIA_EXPLICIT_RE = re.compile(r"(?:DIA(?:M(?:ETER)?)?|Ø|∅)\s*[=:]?\s*(\d+(?:\.\d+)?)", re.IGNORECASE)
-_TOOL_HINT_D_SHORT_RE = re.compile(r"(?<![A-Z0-9])D\s*[=:]?\s*(\d+(?:\.\d+)?)(?!\s*DEG)\b", re.IGNORECASE)
+_TOOL_HINT_D_SHORT_RE = re.compile(r"(?<![A-Z0-9])D(\s*[=:]?\s*)(\d+(?:\.\d+)?)(?!\s*DEG)\b", re.IGNORECASE)
 _TOOL_HINT_MM_RE = re.compile(r"\b(\d+(?:\.\d+)?)\s*MM\b", re.IGNORECASE)
+_TOOL_HINT_MM_NON_TOOL_AFTER_RE = re.compile(
+    r"^\s*(?:DEEP|DEPTH|BAR|STOCK|PLATE|BILLET|THICK(?:NESS)?|LONG|LENGTH|STEP|PASS|DOC|AP|AE|WOC|Z\b|OFFSET|RETRACT|CLEARANCE|ALLOWANCE)\b",
+    re.IGNORECASE,
+)
+_TOOL_HINT_MM_NON_TOOL_BEFORE_RE = re.compile(
+    r"\b(?:STOCK|BAR|PLATE|BILLET|DEPTH|DEEP|DOC|AP|AE|STEP|PASS|Z|OFFSET|ALLOWANCE)\s*[:=]?\s*$",
+    re.IGNORECASE,
+)
+_TOOL_HINT_HAS_TOOL_WORD_RE = re.compile(
+    r"\b(?:END\s*MILL|ENDMILL|FLAT\s*MILL|FACE\s*MILL|SLOT\s*MILL|BALL(?:NOSE|MILL)?|BULL\s*NOSE|DRILL|TAP|REAM\w*|CHAMFER|ENGRAV\w*|CUTTER|BORING|MILL|\d+F(?:L)?)\b",
+    re.IGNORECASE,
+)
+_TOOL_HINT_D_OFFSET_CTX_RE = re.compile(r"\b(?:OFFSET|COMP(?:ENSATION)?|CORR(?:ECTOR)?|WEAR)\b", re.IGNORECASE)
+_TOOL_HINT_H_CODE_RE = re.compile(r"(?<![A-Z0-9])H\s*0*\d+\b", re.IGNORECASE)
 _TOOL_HINT_NOSE_EXPLICIT_RE = re.compile(
     r"\b(?:RE|CR|NR|NOSE\s*R(?:AD(?:IUS)?)?|CORNER\s*R(?:AD(?:IUS)?)?)\s*[=:]?\s*(\d+(?:\.\d+)?)",
     re.IGNORECASE,
@@ -574,11 +588,54 @@ def _parse_tool_hint_from_comment(comment: str) -> dict[str, Any]:
     if is_drill:
         hint["is_drill"] = True
 
+    t_match = _TOOL_HINT_TNUM_RE.search(text)
+    t_num_in_comment: Optional[int] = None
+    if t_match:
+        t_raw = int(t_match.group(1))
+        t_num_in_comment = t_raw // 100 if t_raw >= 100 else t_raw
+
     diam: Optional[float] = None
-    for rx in (_TOOL_HINT_DIA_EXPLICIT_RE, _TOOL_HINT_D_SHORT_RE, _TOOL_HINT_MM_RE):
-        m = rx.search(text)
-        if m:
-            val = float(m.group(1))
+    # 1. Explicit DIA / DIAMETER / Ø / ∅ (highest confidence)
+    m_exp = _TOOL_HINT_DIA_EXPLICIT_RE.search(text)
+    if m_exp:
+        val = float(m_exp.group(1))
+        if 0.1 <= val <= 500.0:
+            diam = val
+
+    # 2. Explicit "<N>mm" when not describing stock/depth/stepover geometry
+    if diam is None:
+        has_tool_word = bool(_TOOL_HINT_HAS_TOOL_WORD_RE.search(text))
+        for m_mm in _TOOL_HINT_MM_RE.finditer(text):
+            after = text[m_mm.end() :]
+            before = text[: m_mm.start()]
+            if _TOOL_HINT_MM_NON_TOOL_AFTER_RE.search(after):
+                continue
+            if _TOOL_HINT_MM_NON_TOOL_BEFORE_RE.search(before) and not has_tool_word:
+                continue
+            if not has_tool_word and re.search(r"\b(?:STOCK|BILLET|PLATE|POCKET|DEPTH|DEEP|OP\d+)\b", text, re.IGNORECASE):
+                continue
+            val = float(m_mm.group(1))
+            if 0.1 <= val <= 500.0:
+                diam = val
+                break
+
+    # 3. Short "D10" / "D12.0" / "D=10" (skip cutter-comp register codes like "T01 D01 H01" or "D05 OFFSET")
+    if diam is None:
+        has_h_code = bool(_TOOL_HINT_H_CODE_RE.search(text))
+        has_offset_word = bool(_TOOL_HINT_D_OFFSET_CTX_RE.search(text))
+        for m_d in _TOOL_HINT_D_SHORT_RE.finditer(text):
+            sep, num_str = m_d.group(1), m_d.group(2)
+            has_eq = "=" in sep or ":" in sep
+            has_dot = "." in num_str
+            has_leading_zero = num_str.startswith("0") and not num_str.startswith("0.")
+            val = float(num_str)
+            if not has_eq and not has_dot:
+                if has_offset_word:
+                    continue
+                if has_h_code and (has_leading_zero or (t_num_in_comment is not None and int(val) == t_num_in_comment)):
+                    continue
+                if has_leading_zero and t_num_in_comment is not None and int(val) == t_num_in_comment:
+                    continue
             if 0.1 <= val <= 500.0:
                 diam = val
                 break
@@ -1003,7 +1060,7 @@ def _backplot_heidenhain(
                     )
                     aborted = True
                     return
-                if has_rep and rep_str is None and lbl_k in inline_lbl_pos:
+                if has_rep and rep_str is None and (lbl_k in inline_lbl_pos or lbl_k in sub_bodies):
                     issues.append(
                         BackplotIssue(
                             severity="error",
@@ -1066,12 +1123,19 @@ def _backplot_heidenhain(
                 continue
             if re.match(r"CYCL\s+DEF\s+7\.[123]\b", upper):
                 coords = {ax: float(val) for ax, val in _HH_COORD_RE.findall(upper)}
+                inc_coords = {ax: float(val) for ax, val in _HH_INC_COORD_RE.findall(upper)}
                 if "X" in coords:
                     datum_shift[0] = coords["X"]
+                elif "X" in inc_coords:
+                    datum_shift[0] += inc_coords["X"]
                 if "Y" in coords:
                     datum_shift[1] = coords["Y"]
+                elif "Y" in inc_coords:
+                    datum_shift[1] += inc_coords["Y"]
                 if "Z" in coords:
                     datum_shift[2] = coords["Z"]
+                elif "Z" in inc_coords:
+                    datum_shift[2] += inc_coords["Z"]
                 if tilted_active:
                     tilt_origin = (datum_shift[0], datum_shift[1], datum_shift[2])
                 continue
@@ -1419,12 +1483,17 @@ def _backplot_iso(
             return 1.0
         return 2.0 if diam_mode else 1.0
 
-    def _active_offset() -> tuple[float, float, float]:
+    def _world_offset() -> tuple[float, float, float]:
         return (
             g52_offset[0] + g92_offset[0],
             g52_offset[1] + g92_offset[1],
             g52_offset[2] + g92_offset[2],
         )
+
+    def _active_offset() -> tuple[float, float, float]:
+        if tilted_active:
+            return (0.0, 0.0, 0.0)
+        return _world_offset()
 
     def _emit_frame(
         motion: str,
@@ -1479,6 +1548,15 @@ def _backplot_iso(
         nonlocal canned_init_z, canned_r_inc, canned_z_inc, in_okuma_lap_contour
         nonlocal cur_x, cur_y, cur_z, cur_a, cur_b, cur_c, cur_tool, cur_rpm, cur_feed
         nonlocal has_pos, motion_blocks, subprogram_calls, expanded_blocks, aborted
+
+        seq_n_to_idx: dict[int, int] = {}
+        for s_i, (_, s_raw) in enumerate(seq):
+            s_code = _strip_iso_comments(s_raw, dialect=dialect).upper()
+            m_sn = re.match(r"^N0*(\d+)\b", s_code)
+            if m_sn:
+                sn_num = int(m_sn.group(1))
+                if sn_num not in seq_n_to_idx:
+                    seq_n_to_idx[sn_num] = s_i
 
         for line_no, raw in seq:
             if aborted:
@@ -1566,7 +1644,8 @@ def _backplot_iso(
                         try:
                             ox, oy, oz = float(parts[4]), float(parts[5]), float(parts[6])
                             rz, ry, rx = float(parts[7]), float(parts[8]), float(parts[9])
-                            tilt_origin = (ox, oy, oz)
+                            sh_x, sh_y, sh_z = _world_offset()
+                            tilt_origin = (ox + sh_x, oy + sh_y, oz + sh_z)
                             tilt_mat = _mat_from_zyx(rz, ry, rx)
                             tilted_active = True
                             cur_x, cur_y, cur_z = 0.0, 0.0, 15.0
@@ -1771,7 +1850,11 @@ def _backplot_iso(
                 reps = int(round(word_map.get("L", 1.0)))
                 if reps <= 0:
                     continue
-                if target_n not in n_to_idx:
+                if target_n in seq_n_to_idx:
+                    local_slice = seq[seq_n_to_idx[target_n] :]
+                elif target_n in n_to_idx:
+                    local_slice = all_indexed[n_to_idx[target_n] :]
+                else:
                     issues.append(
                         BackplotIssue(
                             severity="warning",
@@ -1792,7 +1875,6 @@ def _backplot_iso(
                     )
                     aborted = True
                     return
-                local_slice = all_indexed[n_to_idx[target_n] :]
                 for _ in range(reps):
                     if aborted:
                         return
@@ -1955,7 +2037,8 @@ def _backplot_iso(
                 ia = word_map.get("I", 0.0)
                 jb = word_map.get("J", 0.0)
                 kc = word_map.get("K", 0.0)
-                tilt_origin = (ox, oy, oz)
+                sh_x, sh_y, sh_z = _world_offset()
+                tilt_origin = (ox + sh_x, oy + sh_y, oz + sh_z)
                 tilt_mat = _mat_from_zxz(ia, jb, kc)
                 tilted_active = True
                 cur_x, cur_y, cur_z = 0.0, 0.0, 15.0
@@ -1981,7 +2064,12 @@ def _backplot_iso(
                 if "P" in word_map and "Q" in word_map:
                     p_n = int(round(word_map["P"]))
                     q_n = int(round(word_map["Q"]))
-                    if p_n in n_to_idx and q_n in n_to_idx and n_to_idx[p_n] <= n_to_idx[q_n]:
+                    contour_slice: Optional[list[tuple[int, str]]] = None
+                    if p_n in seq_n_to_idx and q_n in seq_n_to_idx and seq_n_to_idx[p_n] <= seq_n_to_idx[q_n]:
+                        contour_slice = seq[seq_n_to_idx[p_n] : seq_n_to_idx[q_n] + 1]
+                    elif p_n in n_to_idx and q_n in n_to_idx and n_to_idx[p_n] <= n_to_idx[q_n]:
+                        contour_slice = all_indexed[n_to_idx[p_n] : n_to_idx[q_n] + 1]
+                    if contour_slice is not None:
                         if depth >= max_call_depth:
                             issues.append(
                                 BackplotIssue(
@@ -1993,7 +2081,6 @@ def _backplot_iso(
                             )
                             aborted = True
                             return
-                        contour_slice = all_indexed[n_to_idx[p_n] : n_to_idx[q_n] + 1]
                         subprogram_calls += 1
                         _exec_iso_sequence(contour_slice, depth + 1, stop_on_m99=True)
                     else:
