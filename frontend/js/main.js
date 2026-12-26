@@ -28,6 +28,7 @@ import {
   renderSceneGeometry,
   setCameraPreset,
   setLayerVisibility,
+  setMachineWorldMode,
   updateDualTurretAtTime,
   updatePlaybackFrame,
 } from "./viewport3d.js";
@@ -740,6 +741,9 @@ document.getElementById("chkGougeMap")?.addEventListener("change", () => {
 });
 document.getElementById("chkLiveCut")?.addEventListener("change", () => {
   if (state.simPayload) renderSceneGeometry();
+});
+document.getElementById("chkMachineWorld")?.addEventListener("change", (e) => {
+  setMachineWorldMode(e.target.checked);
 });
 
 document.querySelectorAll(".rtab").forEach((btn) => {

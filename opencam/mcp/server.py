@@ -10,13 +10,18 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from pathlib import Path
 from typing import Any, Optional
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
+from pydantic import ValidationError
 
 from opencam import __version__
+from opencam.cam import NestingConfig
+from opencam.models import CostParameters
 from opencam.service import OpenCAMService
+from opencam.simulation.backplotter import SUPPORTED_BACKPLOT_DIALECTS
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
 
@@ -58,11 +63,16 @@ def _tool_definitions() -> list[dict[str, Any]]:
                 "properties": {
                     "part_id": {"type": "string", "description": "Part identifier returned by cam_import_step"},
                     "machine_key": {"type": "string", "default": "haas_sl30"},
-                    "postprocessor": {"type": "string", "enum": ["haas", "fanuc", "sinumerik"]},
+                    "postprocessor": {
+                        "type": "string",
+                        "description": "Controller postprocessor key (haas, fanuc, sinumerik, heidenhain, mazak, okuma, brother, syntec, or custom YAML key)",
+                    },
                     "hex_bar_stock": {"type": "boolean", "default": False},
                     "engraving_text": {"type": "string", "default": "OC-2026"},
                     "use_g71": {"type": "boolean", "default": False},
                     "use_g76": {"type": "boolean", "default": False},
+                    "use_tnrc": {"type": "boolean", "default": False},
+                    "optimize_feedrates": {"type": "boolean", "default": False},
                     "program_base": {"type": "integer", "default": 2021},
                 },
                 "required": ["part_id"],
@@ -95,16 +105,126 @@ def _tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "cam_postprocess",
-            "description": "Postprocess CLData into verified CNC G-code (.nc/.mpf) for HAAS, Fanuc, or Sinumerik controllers.",
+            "description": "Postprocess CLData into verified CNC G-code (.nc/.mpf/.eia/.min/.h) for any built-in or declarative YAML controller.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "project_id": {"type": "string"},
                     "setup_id": {"type": "string"},
-                    "postprocessor": {"type": "string", "enum": ["haas", "fanuc", "sinumerik"]},
-                    "out_dir": {"type": "string", "description": "Optional directory to write .nc/.mpf files"},
+                    "postprocessor": {
+                        "type": "string",
+                        "description": "Postprocessor key (haas, fanuc, sinumerik, heidenhain, mazak, okuma, brother, syntec, or custom YAML key)",
+                    },
+                    "out_dir": {"type": "string", "description": "Optional directory to write NC files"},
                 },
                 "required": ["project_id"],
+            },
+        },
+        {
+            "name": "cam_backplot_gcode",
+            "description": "Independently parse raw CNC G-code text or an NC file, reconstruct 3D toolpath frames, expand subprograms, validate arcs, and optionally compute a Rust Dexel stock removal mesh.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "gcode": {"type": "string", "description": "Raw NC G-code program text (provide gcode or file_path)"},
+                    "file_path": {"type": "string", "description": "Optional path to an NC file to read and backplot"},
+                    "dialect": {
+                        "type": "string",
+                        "enum": ["auto", *SUPPORTED_BACKPLOT_DIALECTS],
+                        "default": "auto",
+                    },
+                    "machine_key": {"type": "string", "description": "Optional machine profile key"},
+                    "include_mesh": {"type": "boolean", "default": False},
+                    "arc_subdiv_deg": {"type": "number", "default": 15.0, "minimum": 2.0, "maximum": 90.0},
+                    "max_call_depth": {"type": "integer", "default": 16, "minimum": 1, "maximum": 64},
+                    "max_expanded_blocks": {"type": "integer", "default": 50000, "minimum": 100, "maximum": 500000},
+                    "reset_g52_on_wcs_change": {"type": "boolean", "default": False},
+                },
+            },
+        },
+        {
+            "name": "cam_estimate_economics",
+            "description": "Calculate Extended Taylor tool life (Vc * T^n * f^a * ap^b = C), Palmgren-Miner edge wear, and single-part / batch manufacturing cost report.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_id": {"type": "string"},
+                    "setup_id": {"type": "string", "description": "Optional single setup filter"},
+                    "batch_size": {"type": "integer", "default": 100, "minimum": 1, "maximum": 1000000},
+                    "machine_hourly_rate": {"type": "number", "default": 65.0, "exclusiveMinimum": 0},
+                    "setup_hourly_rate": {"type": "number", "default": 55.0, "exclusiveMinimum": 0},
+                    "setup_time_min_per_setup": {"type": "number", "default": 25.0, "minimum": 0},
+                    "part_load_unload_sec": {"type": "number", "default": 18.0, "minimum": 0},
+                    "tool_change_time_sec": {"type": "number", "default": 5.0, "minimum": 0},
+                    "material_price_per_kg": {"type": "number", "exclusiveMinimum": 0},
+                    "scrap_allowance_pct": {"type": "number", "default": 2.0, "minimum": 0, "maximum": 50},
+                    "currency": {"type": "string", "default": "USD"},
+                    "tool_cost_overrides": {"type": "object"},
+                },
+                "required": ["project_id"],
+            },
+        },
+        {
+            "name": "cam_generate_setup_sheet",
+            "description": "Generate a printable CNC shop-floor setup sheet (HTML or structured JSON) with tool list, WCS, cycle times, and Taylor Economics.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_id": {"type": "string"},
+                    "format": {"type": "string", "enum": ["html", "json"], "default": "html"},
+                    "setup_id": {"type": "string"},
+                    "lang": {"type": "string", "enum": ["en", "ru"], "default": "en"},
+                    "paper": {"type": "string", "enum": ["a4_landscape", "a4_portrait"], "default": "a4_landscape"},
+                    "batch_size": {"type": "integer", "default": 100, "minimum": 1, "maximum": 1000000},
+                    "machine_hourly_rate": {"type": "number", "default": 65.0, "exclusiveMinimum": 0},
+                    "currency": {"type": "string", "default": "USD"},
+                    "out_path": {"type": "string", "description": "Optional output file path to save the setup sheet"},
+                },
+                "required": ["project_id"],
+            },
+        },
+        {
+            "name": "cam_nest_project",
+            "description": "Nest a project setup onto a multi-part fixture plate in single_wcs or multi_wcs mode with tool-change consolidation and NC verification.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_id": {"type": "string"},
+                    "setup_id": {"type": "string"},
+                    "part_count": {"type": "integer", "default": 4, "minimum": 1, "maximum": 64},
+                    "fill_sheet": {"type": "boolean", "default": False},
+                    "sheet_width_mm": {"type": "number", "default": 400.0, "exclusiveMinimum": 0},
+                    "sheet_depth_mm": {"type": "number", "default": 300.0, "exclusiveMinimum": 0},
+                    "margin_x_mm": {"type": "number", "default": 10.0, "minimum": 0},
+                    "margin_y_mm": {"type": "number", "default": 10.0, "minimum": 0},
+                    "clearance_mm": {"type": "number", "default": 12.0, "minimum": 0},
+                    "layout_mode": {"type": "string", "enum": ["grid", "compact_2d"], "default": "grid"},
+                    "allowed_rotations_deg": {"type": "array", "items": {"type": "integer"}},
+                    "output_mode": {"type": "string", "enum": ["single_wcs", "multi_wcs"], "default": "multi_wcs"},
+                    "base_wcs": {"type": "string", "default": "G54"},
+                    "consolidate_tools": {"type": "boolean", "default": True},
+                    "z_safe_mm": {"type": "number", "default": 50.0, "exclusiveMinimum": 0},
+                    "postprocessor": {"type": "string"},
+                    "run_backplot": {"type": "boolean", "default": True},
+                    "out_dir": {"type": "string", "description": "Optional directory to write the nested NC program"},
+                },
+                "required": ["project_id"],
+            },
+        },
+        {
+            "name": "cam_apply_template",
+            "description": "Apply a reusable Machining Knowledge Base process template to a project setup with Kienzle regime recalculation and optional AFR geometry adaptation.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_id": {"type": "string"},
+                    "template_id": {"type": "string"},
+                    "setup_id": {"type": "string"},
+                    "replace_operations": {"type": "boolean", "default": True},
+                    "material_override": {"type": "string"},
+                    "adapt_geometry": {"type": "boolean", "default": True},
+                },
+                "required": ["project_id", "template_id"],
             },
         },
         {
@@ -189,6 +309,11 @@ class OpenCAMMCPServer:
                             "name": "CNC Postprocessors",
                             "mimeType": "application/json",
                         },
+                        {
+                            "uri": "opencam://templates",
+                            "name": "Machining Process Templates",
+                            "mimeType": "application/json",
+                        },
                     ]
                 }
             elif method == "resources/read":
@@ -197,6 +322,8 @@ class OpenCAMMCPServer:
                     text = json.dumps(self.service.list_machines(), indent=2)
                 elif uri == "opencam://postprocessors":
                     text = json.dumps(self.service.list_postprocessors(), indent=2)
+                elif uri == "opencam://templates":
+                    text = json.dumps(self.service.list_library_templates(), indent=2)
                 else:
                     raise ValueError(f"Unknown resource URI: {uri}")
                 result = {"contents": [{"uri": uri, "mimeType": "application/json", "text": text}]}
@@ -219,6 +346,14 @@ class OpenCAMMCPServer:
             if req_id is None:
                 return None
             return {"jsonrpc": "2.0", "id": req_id, "result": result}
+        except (ValueError, ValidationError) as exc:
+            if req_id is None:
+                return None
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": str(exc)},
+            }
         except Exception as exc:
             if req_id is None:
                 return None
@@ -247,6 +382,8 @@ class OpenCAMMCPServer:
                 engraving_text=str(args.get("engraving_text", "OC-2026")),
                 use_g71=bool(args.get("use_g71", False)),
                 use_g76=bool(args.get("use_g76", False)),
+                use_tnrc=bool(args.get("use_tnrc", False)),
+                optimize_feedrates=bool(args.get("optimize_feedrates", False)),
                 program_base=int(args.get("program_base", 2021)),
             ).model_dump()
         if name == "cam_generate_toolpath":
@@ -267,6 +404,156 @@ class OpenCAMMCPServer:
                 setup_id=args.get("setup_id"),
                 postprocessor=args.get("postprocessor"),
                 out_dir=args.get("out_dir"),
+            ).model_dump()
+        if name == "cam_backplot_gcode":
+            gcode_text = args.get("gcode")
+            file_path = args.get("file_path")
+            if (not gcode_text or not str(gcode_text).strip()) and file_path:
+                p = Path(str(file_path))
+                if not p.is_file():
+                    raise ValueError(f"NC file not found: {p}")
+                gcode_text = p.read_text(encoding="utf-8", errors="replace")
+            if not gcode_text or not str(gcode_text).strip():
+                raise ValueError("Provide non-empty 'gcode' text or an existing 'file_path'")
+            return s.backplot_gcode(
+                str(gcode_text),
+                dialect=str(args.get("dialect", "auto")),
+                machine_key=args.get("machine_key"),
+                include_mesh=bool(args.get("include_mesh", False)),
+                arc_subdiv_deg=float(args.get("arc_subdiv_deg", 15.0)),
+                stock_bounds=args.get("stock_bounds"),
+                max_call_depth=int(args.get("max_call_depth", 16)),
+                max_expanded_blocks=int(args.get("max_expanded_blocks", 50000)),
+                reset_g52_on_wcs_change=bool(args.get("reset_g52_on_wcs_change", False)),
+            ).model_dump()
+        if name == "cam_estimate_economics":
+            if "project_id" not in args:
+                raise ValueError("Missing required parameter 'project_id'")
+            cost_fields: dict[str, Any] = {}
+            for key in (
+                "batch_size",
+                "machine_hourly_rate",
+                "setup_hourly_rate",
+                "setup_time_min_per_setup",
+                "part_load_unload_sec",
+                "tool_change_time_sec",
+                "material_price_per_kg",
+                "scrap_allowance_pct",
+                "currency",
+                "tool_cost_overrides",
+            ):
+                if key in args and args[key] is not None:
+                    cost_fields[key] = args[key]
+            if "currency" in cost_fields:
+                cost_fields["currency"] = str(cost_fields["currency"]).strip().upper()
+            cost_params = CostParameters(**cost_fields)
+            return s.get_manufacturing_economics(
+                project_id=str(args["project_id"]),
+                cost_params=cost_params,
+                setup_id=args.get("setup_id"),
+            ).model_dump()
+        if name == "cam_generate_setup_sheet":
+            if "project_id" not in args:
+                raise ValueError("Missing required parameter 'project_id'")
+            fmt = str(args.get("format", "html")).strip().lower()
+            lang = str(args.get("lang", "en")).strip().lower()
+            paper = str(args.get("paper", "a4_landscape")).strip().lower()
+            currency = str(args.get("currency", "USD")).strip().upper()
+            cost_params = CostParameters(
+                batch_size=int(args.get("batch_size", 100)),
+                machine_hourly_rate=float(args.get("machine_hourly_rate", 65.0)),
+                currency=currency,
+            )
+            res = s.generate_setup_sheet(
+                project_id=str(args["project_id"]),
+                fmt=fmt,
+                setup_id=args.get("setup_id"),
+                lang=lang,
+                paper=paper,
+                cost_params=cost_params,
+            )
+            out_file: Optional[str] = None
+            out_path = args.get("out_path")
+            if isinstance(res, str):
+                if out_path:
+                    p_out = Path(str(out_path))
+                    p_out.parent.mkdir(parents=True, exist_ok=True)
+                    p_out.write_text(res, encoding="utf-8")
+                    out_file = str(p_out)
+                return {
+                    "project_id": str(args["project_id"]),
+                    "format": "html",
+                    "lang": lang,
+                    "paper": paper,
+                    "currency": currency,
+                    "output_file": out_file,
+                    "html_length": len(res),
+                    "html": res,
+                }
+            data_dump = res.model_dump()
+            if out_path:
+                p_out = Path(str(out_path))
+                p_out.parent.mkdir(parents=True, exist_ok=True)
+                p_out.write_text(res.model_dump_json(indent=2), encoding="utf-8")
+                out_file = str(p_out)
+            return {
+                "project_id": str(args["project_id"]),
+                "format": "json",
+                "lang": lang,
+                "paper": paper,
+                "currency": currency,
+                "output_file": out_file,
+                "setup_sheet": data_dump,
+            }
+        if name == "cam_nest_project":
+            if "project_id" not in args:
+                raise ValueError("Missing required parameter 'project_id'")
+            cfg_fields: dict[str, Any] = {}
+            for key in (
+                "setup_id",
+                "part_count",
+                "fill_sheet",
+                "sheet_width_mm",
+                "sheet_depth_mm",
+                "margin_x_mm",
+                "margin_y_mm",
+                "clearance_mm",
+                "layout_mode",
+                "allowed_rotations_deg",
+                "output_mode",
+                "base_wcs",
+                "consolidate_tools",
+                "z_safe_mm",
+                "part_width_mm",
+                "part_depth_mm",
+                "tool_change_time_sec",
+                "postprocessor",
+                "run_backplot",
+            ):
+                if key in args and args[key] is not None:
+                    cfg_fields[key] = args[key]
+            cfg = NestingConfig(**cfg_fields)
+            res = s.nest_project(project_id=str(args["project_id"]), config=cfg)
+            payload = res.model_dump()
+            out_dir = args.get("out_dir")
+            if out_dir:
+                proj = s.get_project(str(args["project_id"]))
+                post_obj, _ = s._resolve_postprocessor(cfg.postprocessor or proj.postprocessor)
+                p_out = Path(str(out_dir)) / f"{args['project_id']}_{res.setup_id}_nested{post_obj.file_extension}"
+                p_out.parent.mkdir(parents=True, exist_ok=True)
+                p_out.write_text(res.gcode, encoding="utf-8")
+                payload["output_file"] = str(p_out)
+            return payload
+        if name == "cam_apply_template":
+            if "project_id" not in args or "template_id" not in args:
+                raise ValueError("Missing required parameters 'project_id' and 'template_id'")
+            return s.apply_template(
+                project_id=str(args["project_id"]),
+                template_id=str(args["template_id"]),
+                setup_id=args.get("setup_id"),
+                replace_operations=bool(args.get("replace_operations", True)),
+                material_override=args.get("material_override"),
+                adapt_geometry=bool(args.get("adapt_geometry", True)),
             ).model_dump()
         if name == "cam_batch_variants":
             return s.batch_variants(

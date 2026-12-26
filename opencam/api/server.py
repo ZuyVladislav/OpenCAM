@@ -343,22 +343,11 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
     @app.post("/api/gcode/backplot")
     def api_backplot_gcode(req: BackplotRequest) -> dict[str, Any]:
         """Independently parse raw NC G-code text, reconstruct 3D toolpath frames, validate arcs & build optional Dexel mesh."""
-        if not req.gcode or not req.gcode.strip():
-            raise HTTPException(status_code=422, detail="Empty G-code text provided for backplotting")
-        from opencam.models.machines import get_machine_profile
-        from opencam.simulation import backplot_gcode
-
-        machine = None
-        if req.machine_key:
-            try:
-                machine = get_machine_profile(req.machine_key)
-            except KeyError as exc:
-                raise HTTPException(status_code=404, detail=str(exc)) from exc
         try:
-            res = backplot_gcode(
+            res = svc.backplot_gcode(
                 req.gcode,
                 dialect=req.dialect,
-                machine=machine,
+                machine_key=req.machine_key,
                 include_mesh=req.include_mesh,
                 arc_subdiv_deg=req.arc_subdiv_deg,
                 stock_bounds=req.stock_bounds,
@@ -367,6 +356,8 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
                 reset_g52_on_wcs_change=req.reset_g52_on_wcs_change,
             )
             return res.model_dump()
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
         except (ValueError, ValidationError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -386,9 +377,7 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
                 ".min": "okuma",
                 ".nc": "auto",
             }.get(suffix, "auto")
-            from opencam.simulation import backplot_gcode
-
-            bp = backplot_gcode(gcode_text, dialect=ext_dialect, include_mesh=True)
+            bp = svc.backplot_gcode(gcode_text, dialect=ext_dialect, include_mesh=True)
             return {
                 "kind": "gcode_backplot",
                 "filename": Path(file.filename or "program.nc").name,
