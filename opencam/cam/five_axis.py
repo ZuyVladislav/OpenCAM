@@ -28,7 +28,9 @@ from opencam.simulation.kinematics import (
     boxes_to_mesh,
     build_machine_assembly,
     evaluate_tool_assembly_clearances_batch,
+    evaluate_trunnion_clearances_batch,
     forward_tool_axis,
+    trunnion_cradle_mesh,
 )
 
 
@@ -448,11 +450,21 @@ def optimize_5axis_tool_axes(
 
     fix_bvh = None
     part_bvh = None
+    trunnion_bvh = None
+    check_trunnion = bool(
+        cfg.check_fixture_collisions
+        and assembly.has_trunnion
+        and assembly.five_axis_kinematics in {"AC_TABLE", "BC_TABLE", "BC_HEAD_TABLE"}
+    )
     if HAS_RUST_BVH:
         if cfg.check_fixture_collisions and all_boxes:
             fv, fi = boxes_to_mesh(all_boxes)
             if fi:
                 fix_bvh = _rust_sim.TriangleBvh(fv, fi)
+        if check_trunnion:
+            tv, ti = trunnion_cradle_mesh(assembly)
+            if ti:
+                trunnion_bvh = _rust_sim.TriangleBvh(tv, ti)
         if cfg.check_part_collisions and part_mesh is not None:
             if isinstance(part_mesh, trimesh.Trimesh):
                 pv = np.asarray(part_mesh.vertices, dtype=np.float64).ravel().tolist()
@@ -472,6 +484,7 @@ def optimize_5axis_tool_axes(
         h_len = assembly.holder_length_mm
         h_rad = assembly.holder_radius_mm
         collet_r = None
+    cutter_r = max(0.5, float(tool.diameter) * 0.5)
     head_r = assembly.spindle_head_radius_mm
     head_h = assembly.spindle_head_height_mm
     contact_len = float(swarf_contact_length_mm) if swarf_contact_length_mm is not None else max(8.0, min(flute_len, 24.0))
@@ -482,22 +495,54 @@ def optimize_5axis_tool_axes(
     ) -> list[tuple[bool, float, str]]:
         if not poses:
             return []
-        if fix_bvh is None and part_bvh is None:
+        if fix_bvh is None and part_bvh is None and not check_trunnion:
             return [(False, 0.0, "") for _ in poses]
-        return evaluate_tool_assembly_clearances_batch(
-            poses,
-            fix_bvh=fix_bvh,
-            part_bvh=part_bvh,
+        base_res = (
+            evaluate_tool_assembly_clearances_batch(
+                poses,
+                fix_bvh=fix_bvh,
+                part_bvh=part_bvh,
+                flute_length_mm=flute_len,
+                holder_length_mm=h_len,
+                holder_radius_mm=h_rad,
+                collet_radius_mm=collet_r,
+                spindle_head_radius_mm=head_r,
+                spindle_head_height_mm=head_h,
+                safety_margin_mm=margin,
+                check_part_holder=cfg.check_part_collisions,
+                check_spindle_head=cfg.check_spindle_head,
+            )
+            if (fix_bvh is not None or part_bvh is not None)
+            else [(False, 0.0, "") for _ in poses]
+        )
+        if not check_trunnion:
+            return base_res
+
+        trunnion_poses: list[tuple[tuple[float, float, float], float, float, float]] = []
+        for tip_p, ax_p in poses:
+            a_p, b_p, c_p, _ = solve_5axis_ik_within_limits(ax_p, machine)
+            trunnion_poses.append(
+                (tip_p, float(a_p or 0.0), float(b_p or 0.0), float(c_p or 0.0))
+            )
+        tr_res = evaluate_trunnion_clearances_batch(
+            trunnion_poses,
+            assembly,
+            trunnion_bvh=trunnion_bvh,
+            cutter_radius_mm=cutter_r,
             flute_length_mm=flute_len,
             holder_length_mm=h_len,
             holder_radius_mm=h_rad,
-            collet_radius_mm=collet_r,
-            spindle_head_radius_mm=head_r,
-            spindle_head_height_mm=head_h,
             safety_margin_mm=margin,
-            check_part_holder=cfg.check_part_collisions,
-            check_spindle_head=cfg.check_spindle_head,
         )
+        merged: list[tuple[bool, float, str]] = []
+        for (h1, p1, c1), (h2, p2, c2) in zip(base_res, tr_res):
+            if h1 and h2:
+                merged.append((True, max(p1, p2), c1 if p1 >= p2 else c2))
+            elif h2:
+                merged.append((True, p2, c2))
+            else:
+                merged.append((h1, p1, c1))
+        return merged
 
     # Pre-pass: subdivide long 5-axis motion segments (>10 mm) whenever an intermediate point collides with BVH
     # Uses a single native batch BVH check across all candidate intermediate poses!

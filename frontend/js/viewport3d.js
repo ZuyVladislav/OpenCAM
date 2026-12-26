@@ -235,20 +235,23 @@ function buildMachineFixtures(zFace = -58, outerDiam = 110, asm = null) {
       const yokeD = asm.trunnion_yoke_depth_mm || 36;
       const yokeH = asm.trunnion_yoke_height_mm || 62;
       const yokeZOff = asm.trunnion_yoke_z_offset_mm ?? 8;
-      const isBC = trunnionKinematics === "BC_TABLE" || trunnionKinematics === "BC_HEAD_TABLE";
+      const isBC = trunnionKinematics === "BC_TABLE";
+      const isTiltingTable = trunnionKinematics === "AC_TABLE" || trunnionKinematics === "BC_TABLE";
 
-      // Fixed outboard trunnion support pedestals (stationary on machine bed)
-      for (const side of [-1, 1]) {
-        const pedestal = new THREE.Mesh(
-          new THREE.BoxGeometry(isBC ? 42 : 20, isBC ? 20 : 42, 48),
-          accentMat
-        );
-        if (isBC) {
-          pedestal.position.set(0, side * (platterR + 30), pivotZ - 14);
-        } else {
-          pedestal.position.set(side * (platterR + 30), 0, pivotZ - 14);
+      // Fixed outboard trunnion support pedestals (stationary on machine bed; tilting tables only)
+      if (isTiltingTable) {
+        for (const side of [-1, 1]) {
+          const pedestal = new THREE.Mesh(
+            new THREE.BoxGeometry(isBC ? 42 : 20, isBC ? 20 : 42, 48),
+            accentMat
+          );
+          if (isBC) {
+            pedestal.position.set(0, side * (platterR + 30), pivotZ - 14);
+          } else {
+            pedestal.position.set(side * (platterR + 30), 0, pivotZ - 14);
+          }
+          grpChuck.add(pedestal);
         }
-        grpChuck.add(pedestal);
       }
 
       // Dynamic tilting trunnion cradle pivot (rotates around X for AC_TABLE or Y for BC_TABLE)
@@ -256,26 +259,28 @@ function buildMachineFixtures(zFace = -58, outerDiam = 110, asm = null) {
       trunnionCradlePivot.name = "trunnionCradlePivot";
       trunnionCradlePivot.position.set(0, 0, pivotZ);
 
-      // Cradle bridge beam under platter
-      const bridge = new THREE.Mesh(
-        new THREE.BoxGeometry(isBC ? 32 : (platterR + 14) * 2, isBC ? (platterR + 14) * 2 : 32, 12),
-        bodyMat
-      );
-      bridge.position.set(0, 0, -(platterH + 6));
-      trunnionCradlePivot.add(bridge);
-
-      // Twin tilting cradle yokes (move with A or B tilt)
-      for (const side of [-1, 1]) {
-        const yoke = new THREE.Mesh(
-          new THREE.BoxGeometry(isBC ? yokeD : yokeW, isBC ? yokeW : yokeD, yokeH),
+      if (isTiltingTable) {
+        // Cradle bridge beam under platter
+        const bridge = new THREE.Mesh(
+          new THREE.BoxGeometry(isBC ? 32 : (platterR + 14) * 2, isBC ? (platterR + 14) * 2 : 32, 12),
           bodyMat
         );
-        if (isBC) {
-          yoke.position.set(0, side * (platterR + 14), yokeZOff);
-        } else {
-          yoke.position.set(side * (platterR + 14), 0, yokeZOff);
+        bridge.position.set(0, 0, -(platterH + 6));
+        trunnionCradlePivot.add(bridge);
+
+        // Twin tilting cradle yokes (move with A or B tilt)
+        for (const side of [-1, 1]) {
+          const yoke = new THREE.Mesh(
+            new THREE.BoxGeometry(isBC ? yokeD : yokeW, isBC ? yokeW : yokeD, yokeH),
+            bodyMat
+          );
+          if (isBC) {
+            yoke.position.set(0, side * (platterR + 14), yokeZOff);
+          } else {
+            yoke.position.set(side * (platterR + 14), 0, yokeZOff);
+          }
+          trunnionCradlePivot.add(yoke);
         }
-        trunnionCradlePivot.add(yoke);
       }
 
       // Dynamic C-axis rotary platter group inside cradle (rotates around local Z)
@@ -1047,10 +1052,13 @@ export function updatePlaybackFrame(idx) {
       const aRad = (Number(f.a || 0) * Math.PI) / 180;
       const bRad = (Number(f.b || 0) * Math.PI) / 180;
       const cRad = (Number(f.c || 0) * Math.PI) / 180;
-      if (trunnionKinematics === "BC_TABLE" || trunnionKinematics === "BC_HEAD_TABLE") {
+      if (trunnionKinematics === "BC_TABLE") {
         trunnionCradlePivot.rotation.set(0, -bRad, 0);
-      } else {
+      } else if (trunnionKinematics === "AC_TABLE") {
         trunnionCradlePivot.rotation.set(-aRad, 0, 0);
+      } else {
+        // BC_HEAD_TABLE: spindle head tilts by B, rotary table stays horizontal (C only)
+        trunnionCradlePivot.rotation.set(0, 0, 0);
       }
       if (trunnionPlatterGroup) {
         trunnionPlatterGroup.rotation.set(0, 0, -cRad);
