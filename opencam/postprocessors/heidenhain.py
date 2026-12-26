@@ -213,6 +213,24 @@ class HeidenhainPostProcessor(PostProcessor):
             ctx.lines.append(f"; {sanitize_comment(b.comment)}")
             return cur_feed
 
+        if m == MotionType.WORK_OFFSET and b.wcs_code:
+            raw_wcs = b.wcs_code.strip().upper()
+            ctx.wcs_code = raw_wcs
+            preset_num = 1
+            if raw_wcs.startswith("G54.1"):
+                parts = raw_wcs.split("P")
+                p_idx = int(parts[1].strip()) if len(parts) > 1 and parts[1].strip().isdigit() else 1
+                preset_num = 6 + p_idx
+            elif raw_wcs.startswith("G") and raw_wcs[1:].isdigit():
+                g_num = int(raw_wcs[1:])
+                if 54 <= g_num <= 59:
+                    preset_num = g_num - 53
+            if b.comment:
+                ctx.lines.append(f"; {sanitize_comment(b.comment)}")
+            ctx.lines.append("CYCL DEF 247 DATUM SETTING ~")
+            ctx.lines.append(f"  Q339=+{preset_num} ; DATUM NUMBER ({raw_wcs})")
+            return cur_feed
+
         if m == MotionType.TOOL_CHANGE:
             if not is_first_tool:
                 if ctx.tnrc_active:

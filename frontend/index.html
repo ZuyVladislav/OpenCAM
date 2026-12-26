@@ -251,8 +251,11 @@
             <li>POST /api/projects/{id}/simulate</li>
             <li>GET  /api/projects/{id}/multichannel/{setup_id}/gantt</li>
             <li>PUT  /api/projects/{id}/feed-optimization</li>
-            <li>GET  /api/projects/{id}/economics?batch_size=100&amp;machine_hourly_rate=65</li>
-            <li>GET  /api/projects/{id}/setup-sheet?lang=en|ru&amp;paper=a4_portrait|a4_landscape</li>
+            <li>GET  /api/projects/{id}/economics?batch_size=100&amp;machine_hourly_rate=65&amp;currency=USD</li>
+            <li>POST /api/projects/{id}/nest</li>
+            <li>GET/POST/DELETE /api/libraries/templates</li>
+            <li>POST /api/projects/{id}/apply-template/{template_id}</li>
+            <li>GET  /api/projects/{id}/setup-sheet?lang=en|ru&amp;paper=a4_portrait|a4_landscape&amp;currency=USD</li>
             <li>GET  /api/projects/{id}/gcode</li>
             <li>POST /api/gcode/backplot</li>
             <li>POST /api/batch</li>

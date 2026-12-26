@@ -652,7 +652,8 @@ html, body {
   font-size: 11px;
   color: var(--muted);
 }
-.econ-inputs input {
+.econ-inputs input,
+.econ-inputs select {
   width: 68px;
   background: #0a0f14;
   color: var(--text);
@@ -660,6 +661,50 @@ html, body {
   border-radius: 4px;
   padding: 2px 5px;
   font-size: 11px;
+}
+.econ-inputs select {
+  width: 62px;
+}
+.tpl-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 6px;
+}
+.tpl-actions .btn,
+.tpl-actions .mini-btn {
+  flex: 1;
+}
+.nest-grid-2 {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+.nest-grid-2 label {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 10.5px;
+  color: var(--muted);
+}
+.nest-grid-2 input,
+.nest-grid-2 select {
+  width: 100%;
+  background: #0a0f14;
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 3px 6px;
+  font-size: 11px;
+}
+.nest-svg {
+  width: 100%;
+  height: 145px;
+  display: block;
+  background: #0d141d;
+  border: 1px solid #1e293b;
+  border-radius: 5px;
+  margin: 6px 0;
 }
 .econ-table {
   width: 100%;

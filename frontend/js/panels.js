@@ -17,6 +17,7 @@ let onJumpToGanttTimeFn = null;
 let onBeforeMutateFn = null;
 let onRollbackMutateFn = null;
 let onRefreshEconomicsFn = null;
+let onLoadNestedGCodeFn = null;
 
 function escAttr(str) {
   return String(str ?? "")
@@ -35,6 +36,7 @@ export function initPanels({
   onBeforeMutate,
   onRollbackMutate,
   onRefreshEconomics,
+  onLoadNestedGCode,
 }) {
   onSelectSetupFn = onSelectSetup;
   onSaveProjectFn = onSaveProject;
@@ -44,6 +46,7 @@ export function initPanels({
   onBeforeMutateFn = onBeforeMutate || null;
   onRollbackMutateFn = onRollbackMutate || null;
   onRefreshEconomicsFn = onRefreshEconomics || null;
+  onLoadNestedGCodeFn = onLoadNestedGCode || null;
 }
 
 export function renderAFR() {
@@ -225,6 +228,60 @@ export function renderSetupConfigPanel() {
     }
   };
 
+  const tplOpts = (state.templates || [])
+    .map(
+      (t) =>
+        `<option value="${escAttr(t.id)}">[${escAttr(t.category || "custom")}] ${escAttr(t.name)} (${(t.operations || []).length} ops)</option>`
+    )
+    .join("");
+
+  const renderNestSvg = (nr) => {
+    if (!nr || !nr.placements?.length) return "";
+    const sw = Math.max(10, Number(nr.sheet_width_mm || 400));
+    const sd = Math.max(10, Number(nr.sheet_depth_mm || 300));
+    const pad = 12;
+    const vbW = 300;
+    const vbH = 140;
+    const sc = Math.min((vbW - 2 * pad) / sw, (vbH - 2 * pad) / sd);
+    const ox = (vbW - sw * sc) * 0.5;
+    const oy = (vbH - sd * sc) * 0.5;
+    const rects = nr.placements
+      .map((p) => {
+        const rx = ox + Number(p.origin_x_mm) * sc;
+        const ry = oy + (sd - Number(p.origin_y_mm) - Number(p.depth_mm)) * sc;
+        const rw = Math.max(4, Number(p.width_mm) * sc);
+        const rh = Math.max(4, Number(p.depth_mm) * sc);
+        const lbl = `${p.index}:${p.wcs_code}`;
+        return `
+          <rect x="${rx.toFixed(1)}" y="${ry.toFixed(1)}" width="${rw.toFixed(1)}" height="${rh.toFixed(1)}"
+            fill="#1e3a5f" stroke="#38bdf8" stroke-width="1.2" rx="1.5" />
+          <text x="${(rx + rw * 0.5).toFixed(1)}" y="${(ry + rh * 0.5 + 3).toFixed(1)}"
+            text-anchor="middle" fill="#e2e8f0" font-size="8.5" font-family="monospace">${escAttr(lbl)}</text>`;
+      })
+      .join("");
+    return `
+      <svg class="nest-svg" viewBox="0 0 ${vbW} ${vbH}" role="img" aria-label="Fixture plate nesting layout">
+        <rect x="${ox.toFixed(1)}" y="${oy.toFixed(1)}" width="${(sw * sc).toFixed(1)}" height="${(sd * sc).toFixed(1)}"
+          fill="#0b1220" stroke="#64748b" stroke-dasharray="3 2" stroke-width="1" />
+        ${rects}
+      </svg>`;
+  };
+
+  const renderNestSummaryHtml = (nr) => {
+    if (!nr) return '<div style="color:#8fa1b5;font-size:11px;margin-top:4px">Configure sheet &amp; click Run Nesting to generate consolidated multi-part NC.</div>';
+    const vOk = Boolean(nr.verification?.valid);
+    const bpOk = nr.backplot_valid !== false;
+    return `
+      ${renderNestSvg(nr)}
+      <div class="mono" style="font-size:11px">
+        <div>Placed: <strong>${nr.placed_parts}/${nr.requested_parts}</strong> | Sheet util: <strong>${Number(nr.utilization_pct).toFixed(1)}%</strong></div>
+        <div>Tool changes: <strong>${nr.tool_changes_actual}</strong> (saved <span class="ok-tag">${nr.tool_changes_saved}</span>, ${Number(nr.estimated_time_saved_sec).toFixed(0)}s)</div>
+        <div>Verify: <span class="${vOk ? "ok-tag" : "err-tag"}">${vOk ? "PASS" : "FAIL"}</span> | Backplot: <span class="${bpOk ? "ok-tag" : "err-tag"}">${bpOk ? "PASS" : "FAIL"}</span></div>
+      </div>
+      <button id="btnLoadNestedGCode" type="button" class="mini-btn" style="width:100%;margin-top:6px">Load Nested NC into G-Code Tab</button>
+    `;
+  };
+
   box.innerHTML = `
     <div class="stat-card">
       <div style="font-weight:700;margin-bottom:6px">WCS &amp; Material</div>
@@ -236,7 +293,49 @@ export function renderSetupConfigPanel() {
       <div class="form-row"><label>Stock Kind</label><select id="cfgStockKind">${kindOpts}</select></div>
       <div id="stockDimsFields"></div>
     </div>
-    <button id="btnApplySetup" class="btn btn-accent" style="width:100%">Apply Setup &amp; Recalculate</button>
+    <button id="btnApplySetup" class="btn btn-accent" style="width:100%;margin-bottom:8px">Apply Setup &amp; Recalculate</button>
+
+    <div id="templatesCard" class="stat-card">
+      <div style="font-weight:700;margin-bottom:6px">Process Templates (Knowledge Base)</div>
+      <div class="form-row">
+        <select id="tplSelect" style="width:100%">${tplOpts || '<option value="">No templates</option>'}</select>
+      </div>
+      <div class="tpl-actions">
+        <button id="btnApplyTemplate" type="button" class="btn btn-primary">Apply Template</button>
+        <button id="btnDeleteTemplate" type="button" class="mini-btn" title="Delete selected template">Delete</button>
+      </div>
+      <div class="form-row" style="margin-top:8px;margin-bottom:0">
+        <input id="tplNameInput" type="text" placeholder="New template name..." style="width:100%" />
+        <button id="btnSaveTemplate" type="button" class="mini-btn" style="white-space:nowrap">Save Template</button>
+      </div>
+    </div>
+
+    <div id="nestingCard" class="stat-card">
+      <div style="font-weight:700;margin-bottom:6px">Multi-Part Nesting &amp; Multi-WCS</div>
+      <div class="nest-grid-2">
+        <label class="mono">Parts<input id="nestCount" type="number" min="1" max="64" value="${Number(state.nestCfg?.part_count || 4)}" /></label>
+        <label class="mono">Clearance (mm)<input id="nestClearance" type="number" min="0" max="200" step="1" value="${Number(state.nestCfg?.clearance_mm ?? 12)}" /></label>
+        <label class="mono">Sheet X (mm)<input id="nestSheetW" type="number" min="20" max="5000" step="10" value="${Number(state.nestCfg?.sheet_width_mm || 400)}" /></label>
+        <label class="mono">Sheet Y (mm)<input id="nestSheetD" type="number" min="20" max="5000" step="10" value="${Number(state.nestCfg?.sheet_depth_mm || 300)}" /></label>
+        <label class="mono">Layout
+          <select id="nestLayout">
+            <option value="grid" ${state.nestCfg?.layout_mode === "grid" ? "selected" : ""}>Grid</option>
+            <option value="compact_2d" ${state.nestCfg?.layout_mode === "compact_2d" ? "selected" : ""}>Compact 2D (0/90°)</option>
+          </select>
+        </label>
+        <label class="mono">WCS Mode
+          <select id="nestOutputMode">
+            <option value="multi_wcs" ${state.nestCfg?.output_mode !== "single_wcs" ? "selected" : ""}>Multi-WCS (G54..)</option>
+            <option value="single_wcs" ${state.nestCfg?.output_mode === "single_wcs" ? "selected" : ""}>Single WCS (G54)</option>
+          </select>
+        </label>
+      </div>
+      <div class="form-row" style="margin-bottom:6px">
+        <label><input id="nestConsolidate" type="checkbox" ${state.nestCfg?.consolidate_tools !== false ? "checked" : ""} style="width:auto;margin-right:4px" />Consolidate Tool Changes</label>
+        <button id="btnRunNesting" type="button" class="btn btn-primary">Run Nesting</button>
+      </div>
+      <div id="nestResultBox">${renderNestSummaryHtml(state.nestingResult)}</div>
+    </div>
   `;
 
   renderStockFields(setup.stock.kind);
@@ -274,6 +373,126 @@ export function renderSetupConfigPanel() {
     } catch (err) {
       if (pushed) onRollbackMutateFn?.(false);
       window.dispatchEvent(new CustomEvent("opencam:error", { detail: err?.message || String(err) }));
+    }
+  });
+
+  document.getElementById("btnSaveTemplate")?.addEventListener("click", async () => {
+    if (!state.projectId) return;
+    const nameEl = document.getElementById("tplNameInput");
+    const name = (nameEl?.value || "").trim() || `${state.project?.name || "Shop"} Template`;
+    try {
+      const res = await apiJson("/api/libraries/templates", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          project_id: state.projectId,
+          setup_id: state.activeSetupId,
+          name,
+        }),
+      });
+      state.templates = res.templates || state.templates;
+      renderSetupConfigPanel();
+      const sel = document.getElementById("tplSelect");
+      if (sel && res.template?.id) sel.value = res.template.id;
+      window.dispatchEvent(new CustomEvent("opencam:toast", { detail: `Saved template '${res.template?.name || name}'` }));
+    } catch (err) {
+      window.dispatchEvent(new CustomEvent("opencam:error", { detail: err?.message || String(err) }));
+    }
+  });
+
+  document.getElementById("btnApplyTemplate")?.addEventListener("click", async () => {
+    if (!state.projectId) return;
+    const tplId = document.getElementById("tplSelect")?.value;
+    if (!tplId) return;
+    let pushed = false;
+    try {
+      onBeforeMutateFn?.(`Apply template ${tplId}`);
+      pushed = true;
+      const res = await apiJson(`/api/projects/${state.projectId}/apply-template/${encodeURIComponent(tplId)}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          setup_id: state.activeSetupId,
+          replace_operations: true,
+        }),
+      });
+      state.project = res.project;
+      state.selectedOpId = null;
+      await onSelectSetupFn?.(state.activeSetupId);
+      window.dispatchEvent(
+        new CustomEvent("opencam:toast", {
+          detail: `Applied '${res.template_name}' (${res.operations_applied} ops, Kienzle -> ${res.target_material})`,
+        })
+      );
+    } catch (err) {
+      if (pushed) onRollbackMutateFn?.(false);
+      window.dispatchEvent(new CustomEvent("opencam:error", { detail: err?.message || String(err) }));
+    }
+  });
+
+  document.getElementById("btnDeleteTemplate")?.addEventListener("click", async () => {
+    const tplId = document.getElementById("tplSelect")?.value;
+    if (!tplId) return;
+    try {
+      const updated = await apiJson(`/api/libraries/templates/${encodeURIComponent(tplId)}`, {
+        method: "DELETE",
+      });
+      state.templates = updated || [];
+      renderSetupConfigPanel();
+      window.dispatchEvent(new CustomEvent("opencam:toast", { detail: `Deleted template '${tplId}'` }));
+    } catch (err) {
+      window.dispatchEvent(new CustomEvent("opencam:error", { detail: err?.message || String(err) }));
+    }
+  });
+
+  const bindLoadNested = () => {
+    document.getElementById("btnLoadNestedGCode")?.addEventListener("click", () => {
+      if (state.nestingResult && onLoadNestedGCodeFn) {
+        onLoadNestedGCodeFn(state.nestingResult);
+      }
+    });
+  };
+  bindLoadNested();
+
+  document.getElementById("btnRunNesting")?.addEventListener("click", async () => {
+    if (!state.projectId) return;
+    const btn = document.getElementById("btnRunNesting");
+    btn.disabled = true;
+    btn.textContent = "Nesting...";
+    try {
+      const cfg = {
+        setup_id: state.activeSetupId,
+        part_count: Math.max(1, Math.round(Number(document.getElementById("nestCount")?.value || 4))),
+        sheet_width_mm: Math.max(20, Number(document.getElementById("nestSheetW")?.value || 400)),
+        sheet_depth_mm: Math.max(20, Number(document.getElementById("nestSheetD")?.value || 300)),
+        clearance_mm: Math.max(0, Number(document.getElementById("nestClearance")?.value || 12)),
+        layout_mode: document.getElementById("nestLayout")?.value || "grid",
+        output_mode: document.getElementById("nestOutputMode")?.value || "multi_wcs",
+        consolidate_tools: Boolean(document.getElementById("nestConsolidate")?.checked),
+        postprocessor: document.getElementById("postSelect")?.value || undefined,
+      };
+      state.nestCfg = { ...cfg };
+      const nr = await apiJson(`/api/projects/${state.projectId}/nest`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(cfg),
+      });
+      state.nestingResult = nr;
+      const resEl = document.getElementById("nestResultBox");
+      if (resEl) {
+        resEl.innerHTML = renderNestSummaryHtml(nr);
+        bindLoadNested();
+      }
+      window.dispatchEvent(
+        new CustomEvent("opencam:toast", {
+          detail: `Nested ${nr.placed_parts} parts (${nr.utilization_pct}% util, saved ${nr.tool_changes_saved} TC)`,
+        })
+      );
+    } catch (err) {
+      window.dispatchEvent(new CustomEvent("opencam:error", { detail: err?.message || String(err) }));
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Run Nesting";
     }
   });
 }
@@ -879,7 +1098,11 @@ function _renderFeedOptCard(fo) {
 
 function _renderEconomicsCard(econ) {
   if (!econ) return "";
-  const cur = escAttr(econ.currency || "USD");
+  const curRaw = String(econ.currency || state.econCurrency || "USD").toUpperCase();
+  const cur = escAttr(curRaw);
+  const curOpts = ["USD", "EUR", "RUB"]
+    .map((c) => `<option value="${c}" ${curRaw === c ? "selected" : ""}>${c}</option>`)
+    .join("");
   const bd = econ.cost_breakdown_pct || {};
   const toolsRows = (econ.tools || [])
     .slice(0, 8)
@@ -905,6 +1128,7 @@ function _renderEconomicsCard(econ) {
       <div class="econ-inputs">
         <label class="mono">Batch <input id="econBatchInput" type="number" min="1" max="1000000" step="10" value="${Number(econ.batch_size || state.econBatchSize || 100)}" /></label>
         <label class="mono">Rate/h <input id="econRateInput" type="number" min="1" step="5" value="${Number(state.econMachineRate || 65)}" /></label>
+        <label class="mono">Curr <select id="econCurrencySelect" title="Cost Currency">${curOpts}</select></label>
         <button id="btnRefreshEcon" type="button" class="mini-btn">Recalc</button>
       </div>
       <div class="mono" style="font-size:11px;margin-top:6px">
@@ -1021,15 +1245,22 @@ export function renderSimReport() {
     ${collHtml}
   `;
 
-  box.querySelector("#btnRefreshEcon")?.addEventListener("click", async () => {
+  const triggerEconRefresh = async () => {
     const bVal = Math.max(1, Math.round(Number(box.querySelector("#econBatchInput")?.value || 100)));
     const rVal = Math.max(1, Number(box.querySelector("#econRateInput")?.value || 65));
+    const cVal = String(box.querySelector("#econCurrencySelect")?.value || state.econCurrency || "USD").toUpperCase();
     state.econBatchSize = bVal;
     state.econMachineRate = rVal;
+    state.econCurrency = cVal;
     if (onRefreshEconomicsFn) {
-      await onRefreshEconomicsFn(bVal, rVal);
+      await onRefreshEconomicsFn(bVal, rVal, cVal);
     }
-  });
+  };
+
+  box.querySelector("#btnRefreshEcon")?.addEventListener("click", triggerEconRefresh);
+  box.querySelector("#econCurrencySelect")?.addEventListener("change", triggerEconRefresh);
+  box.querySelector("#econBatchInput")?.addEventListener("change", triggerEconRefresh);
+  box.querySelector("#econRateInput")?.addEventListener("change", triggerEconRefresh);
 
   box.querySelectorAll(".issue-card").forEach((card) => {
     card.addEventListener("click", () => {

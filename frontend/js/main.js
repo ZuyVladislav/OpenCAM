@@ -226,14 +226,21 @@ function updateMaturityBadge() {
   }
 }
 
-async function refreshEconomics(batchSize = state.econBatchSize, machineRate = state.econMachineRate) {
+async function refreshEconomics(
+  batchSize = state.econBatchSize,
+  machineRate = state.econMachineRate,
+  currency = state.econCurrency
+) {
   if (!state.projectId) {
     state.economicsPayload = null;
     return;
   }
+  state.econBatchSize = batchSize;
+  state.econMachineRate = machineRate;
+  state.econCurrency = String(currency || "USD").toUpperCase();
   try {
     state.economicsPayload = await apiJson(
-      `/api/projects/${state.projectId}/economics?batch_size=${encodeURIComponent(batchSize)}&machine_hourly_rate=${encodeURIComponent(machineRate)}`
+      `/api/projects/${state.projectId}/economics?batch_size=${encodeURIComponent(state.econBatchSize)}&machine_hourly_rate=${encodeURIComponent(state.econMachineRate)}&currency=${encodeURIComponent(state.econCurrency)}`
     );
   } catch {
     state.economicsPayload = null;
@@ -266,7 +273,7 @@ async function selectSetup(setupId) {
   }
   try {
     state.economicsPayload = await apiJson(
-      `/api/projects/${state.projectId}/economics?batch_size=${encodeURIComponent(state.econBatchSize)}&machine_hourly_rate=${encodeURIComponent(state.econMachineRate)}`
+      `/api/projects/${state.projectId}/economics?batch_size=${encodeURIComponent(state.econBatchSize)}&machine_hourly_rate=${encodeURIComponent(state.econMachineRate)}&currency=${encodeURIComponent(state.econCurrency)}`
     );
   } catch {
     state.economicsPayload = null;
@@ -337,6 +344,7 @@ async function planAndCalculate(preserveSetupPrefs = false) {
   state.projectId = plan.project_id;
   state.project = plan.project;
   state.selectedOpId = null;
+  state.nestingResult = null;
   state.activeSetupId = plan.project.setups[0]?.id || "setup_1";
   clearHistory();
   updateUndoRedoButtons();
@@ -470,7 +478,7 @@ document.getElementById("btnSetupSheet")?.addEventListener("click", () => {
   const lang = document.getElementById("sheetLangSelect")?.value || "en";
   const paper = document.getElementById("sheetPaperSelect")?.value || "a4_landscape";
   window.open(
-    `/api/projects/${state.projectId}/setup-sheet?format=html&lang=${encodeURIComponent(lang)}&paper=${encodeURIComponent(paper)}&batch_size=${encodeURIComponent(state.econBatchSize)}&machine_hourly_rate=${encodeURIComponent(state.econMachineRate)}`,
+    `/api/projects/${state.projectId}/setup-sheet?format=html&lang=${encodeURIComponent(lang)}&paper=${encodeURIComponent(paper)}&batch_size=${encodeURIComponent(state.econBatchSize)}&machine_hourly_rate=${encodeURIComponent(state.econMachineRate)}&currency=${encodeURIComponent(state.econCurrency)}`,
     "_blank",
     "noopener"
   );
@@ -761,7 +769,22 @@ document.querySelectorAll(".rtab").forEach((btn) => {
     onJumpToGanttTime: (tSec, segMeta) => jumpToGanttTime(tSec, segMeta),
     onBeforeMutate: (label) => recordUndoPoint(label),
     onRollbackMutate: (restore) => rollbackUndoPoint(restore),
-    onRefreshEconomics: (batchSize, machineRate) => runSafe(() => refreshEconomics(batchSize, machineRate)),
+    onRefreshEconomics: (batchSize, machineRate, currency) =>
+      runSafe(() => refreshEconomics(batchSize, machineRate, currency)),
+    onLoadNestedGCode: (nr) => {
+      if (!nr?.gcode) return;
+      renderGCodeListing(
+        nr.gcode,
+        nr.dialect || "iso",
+        {
+          ...(nr.verification || {}),
+          badge: `NESTED ${nr.placed_parts}x ${String(nr.output_mode || "").toUpperCase()}`,
+        },
+        []
+      );
+      document.querySelector('.rtab[data-tab="gcode"]')?.click();
+      showToast(`Loaded nested ${nr.placed_parts}x NC (${nr.tool_changes_actual} TC, saved ${nr.tool_changes_saved})`);
+    },
   });
   updateUndoRedoButtons();
 
@@ -771,13 +794,15 @@ document.querySelectorAll(".rtab").forEach((btn) => {
     console.warn("WASM simulator unavailable, using static mesh:", err);
   }
 
-  const [health, mats, holders] = await Promise.all([
+  const [health, mats, holders, templates] = await Promise.all([
     apiJson("/api/health"),
     apiJson("/api/materials"),
     apiJson("/api/libraries/holders"),
+    apiJson("/api/libraries/templates").catch(() => []),
   ]);
   state.materials = mats;
   state.holders = holders;
+  state.templates = templates || [];
   await refreshPostprocessorSelect();
   document.getElementById("engineStatus").textContent =
     `v${health.version} | ${health.rust_sim_enabled ? "Rust Dexel/BVH" : "Python"}${state.wasmSim ? " + WASM" : ""} | OpenCASCADE + OpenCAMLib`;

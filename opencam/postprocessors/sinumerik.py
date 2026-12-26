@@ -133,6 +133,24 @@ class SinumerikPostProcessor(PostProcessor):
             ctx.lines.append(f"; {sanitize_comment(b.comment)}")
             return
 
+        if m == MotionType.WORK_OFFSET and b.wcs_code:
+            raw_wcs = b.wcs_code.strip().upper()
+            if raw_wcs.startswith("G54.1"):
+                parts = raw_wcs.split("P")
+                p_idx = int(parts[1].strip()) if len(parts) > 1 and parts[1].strip().isdigit() else 1
+                sinu_wcs = f"G{506 + p_idx}"
+            elif raw_wcs == "G58":
+                sinu_wcs = "G505"
+            elif raw_wcs == "G59":
+                sinu_wcs = "G506"
+            else:
+                sinu_wcs = raw_wcs
+            ctx.wcs_code = sinu_wcs
+            if b.comment:
+                ctx.lines.append(f"; {sanitize_comment(b.comment)}")
+            ctx.lines.append(f"G90 {sinu_wcs}")
+            return
+
         if m == MotionType.TOOL_CHANGE:
             if not is_first_tool:
                 if ctx.tnrc_active:
