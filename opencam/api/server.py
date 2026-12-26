@@ -370,14 +370,12 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
             gcode_text = raw_bytes.decode("utf-8", errors="replace")
             if not gcode_text.strip():
                 raise HTTPException(status_code=422, detail="Uploaded NC file is empty")
-            ext_dialect = {
-                ".mpf": "sinumerik",
-                ".h": "heidenhain",
-                ".eia": "mazak",
-                ".min": "okuma",
-                ".nc": "auto",
-            }.get(suffix, "auto")
-            bp = svc.backplot_gcode(gcode_text, dialect=ext_dialect, include_mesh=True)
+            bp = svc.backplot_gcode(
+                gcode_text,
+                dialect="auto",
+                include_mesh=True,
+                filename=file.filename,
+            )
             return {
                 "kind": "gcode_backplot",
                 "filename": Path(file.filename or "program.nc").name,
