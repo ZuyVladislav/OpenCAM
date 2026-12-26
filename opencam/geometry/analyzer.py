@@ -1765,6 +1765,11 @@ def analyze_part(loaded: LoadedPart) -> PartAnalysis:
     chamfers: list[DetectedChamfer] = []
     engravings: list[DetectedEngraving] = []
 
+    # Decide if the part is primarily rotational (lathe/mill-turn) or prismatic (3/5-axis mill)
+    sx, sy, sz = loaded.size
+    xy_ratio = min(sx, sy) / max(sx, sy, 1e-6)
+    is_rotational = False
+
     if loaded.shape is not None and HAS_OCP:
         cylinders, cones, fillets, hex_features, holes = _analyze_brep_faces(loaded.shape, z_min, z_max)
         chamfers = _extract_chamfers(cones)
@@ -1779,23 +1784,21 @@ def analyze_part(loaded: LoadedPart) -> PartAnalysis:
             ext_max = max((c.diameter for c in cylinders if not c.is_internal), default=0.0)
             hex_max = max((h.circumscribed_diameter for h in hex_features), default=0.0)
             max_od = round(max(max_od, ext_max, hex_max), 3)
+        coaxial_ext = [c for c in cylinders if not c.is_internal and c.axis_offset < 0.25]
+        max_coaxial_d = max((c.diameter for c in coaxial_ext), default=0.0)
+        is_rotational = len(hex_features) >= 1 or (
+            len(coaxial_ext) >= 1 and max_coaxial_d >= 0.7 * min(sx, sy) and xy_ratio > 0.90
+        )
         tilted_holes, tilted_planes = _detect_tilted_baxis_features(
             loaded.shape,
             max_outer_radius=max_od / 2.0,
             z_min=z_min,
             z_max=z_max,
+            min_tilt_deg=15.0 if is_rotational else 8.0,
+            max_tilt_deg=75.0 if is_rotational else 85.0,
         )
 
     grooves, threads = _detect_grooves_and_threads(cylinders, hex_features, z_min, z_max)
-
-    # Decide if the part is primarily rotational (lathe/mill-turn) or prismatic (3-axis mill)
-    sx, sy, sz = loaded.size
-    xy_ratio = min(sx, sy) / max(sx, sy, 1e-6)
-    coaxial_ext = [c for c in cylinders if not c.is_internal and c.axis_offset < 0.25]
-    max_coaxial_d = max((c.diameter for c in coaxial_ext), default=0.0)
-    is_rotational = len(hex_features) >= 1 or (
-        len(coaxial_ext) >= 1 and max_coaxial_d >= 0.7 * min(sx, sy) and xy_ratio > 0.90
-    )
 
     rec_stock_d = _round_stock_diameter(max_od)
     rec_stock_len = round(total_len + 22.0, 1)  # +20 mm chuck grip + 2 mm facing allowance

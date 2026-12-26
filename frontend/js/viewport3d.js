@@ -11,6 +11,9 @@ import { OP_LABELS, apiJson, state } from "./state.js";
 
 let scene, camera, renderer, controls, container;
 let grpPart, grpEdges, grpHighlight, grpStock, grpChuck, grpSubSpindle, grpPaths, grpTool, grpToolCh2, grpCollisionMarker;
+let trunnionCradlePivot = null;
+let trunnionPlatterGroup = null;
+let trunnionKinematics = "NONE";
 let raycaster, pointerNdc, pointerDownPos = null;
 let onFrameChangedCallback = null;
 let onOperationAddedCallback = null;
@@ -22,8 +25,12 @@ let _suppressGanttSync = false;
 function clearGroup(g) {
   while (g && g.children.length) {
     const obj = g.children[0];
+    if (obj.children && obj.children.length) clearGroup(obj);
     if (obj.geometry) obj.geometry.dispose();
-    if (obj.material) obj.material.dispose();
+    if (obj.material) {
+      if (Array.isArray(obj.material)) obj.material.forEach((m) => m?.dispose());
+      else obj.material.dispose();
+    }
     g.remove(obj);
   }
 }
@@ -198,9 +205,13 @@ export function setLayerVisibility(layer, visible) {
 function buildMachineFixtures(zFace = -58, outerDiam = 110, asm = null) {
   clearGroup(grpChuck);
   clearGroup(grpSubSpindle);
+  trunnionCradlePivot = null;
+  trunnionPlatterGroup = null;
+  trunnionKinematics = asm?.five_axis_kinematics || "NONE";
   const bodyMat = new THREE.MeshStandardMaterial({ color: 0x334155, metalness: 0.75, roughness: 0.35 });
   const jawMat = new THREE.MeshStandardMaterial({ color: 0x64748b, metalness: 0.85, roughness: 0.25 });
   const accentMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, metalness: 0.7, roughness: 0.4 });
+  const slotMat = new THREE.MeshStandardMaterial({ color: 0x38bdf8, metalness: 0.5, roughness: 0.35 });
   const subJawMat = new THREE.MeshStandardMaterial({ color: 0x10b981, metalness: 0.65, roughness: 0.3 });
 
   if (asm && asm.has_vise) {
@@ -218,15 +229,74 @@ function buildMachineFixtures(zFace = -58, outerDiam = 110, asm = null) {
     }
     if (asm.has_trunnion) {
       const platterR = (asm.trunnion_diameter || 200) / 2;
-      const platter = new THREE.Mesh(new THREE.CylinderGeometry(platterR, platterR, 14, 48), accentMat);
-      platter.rotation.x = Math.PI / 2;
-      platter.position.z = (asm.trunnion_pivot_z || -38) - 7;
-      grpChuck.add(platter);
+      const platterH = asm.trunnion_platter_thickness_mm || 14;
+      const pivotZ = asm.trunnion_pivot_z ?? -38;
+      const yokeW = asm.trunnion_yoke_width_mm || 18;
+      const yokeD = asm.trunnion_yoke_depth_mm || 36;
+      const yokeH = asm.trunnion_yoke_height_mm || 62;
+      const yokeZOff = asm.trunnion_yoke_z_offset_mm ?? 8;
+      const isBC = trunnionKinematics === "BC_TABLE" || trunnionKinematics === "BC_HEAD_TABLE";
+
+      // Fixed outboard trunnion support pedestals (stationary on machine bed)
       for (const side of [-1, 1]) {
-        const yoke = new THREE.Mesh(new THREE.BoxGeometry(18, 36, 62), bodyMat);
-        yoke.position.set(side * (platterR + 14), 0, (asm.trunnion_pivot_z || -38) + 8);
-        grpChuck.add(yoke);
+        const pedestal = new THREE.Mesh(
+          new THREE.BoxGeometry(isBC ? 42 : 20, isBC ? 20 : 42, 48),
+          accentMat
+        );
+        if (isBC) {
+          pedestal.position.set(0, side * (platterR + 30), pivotZ - 14);
+        } else {
+          pedestal.position.set(side * (platterR + 30), 0, pivotZ - 14);
+        }
+        grpChuck.add(pedestal);
       }
+
+      // Dynamic tilting trunnion cradle pivot (rotates around X for AC_TABLE or Y for BC_TABLE)
+      trunnionCradlePivot = new THREE.Group();
+      trunnionCradlePivot.name = "trunnionCradlePivot";
+      trunnionCradlePivot.position.set(0, 0, pivotZ);
+
+      // Cradle bridge beam under platter
+      const bridge = new THREE.Mesh(
+        new THREE.BoxGeometry(isBC ? 32 : (platterR + 14) * 2, isBC ? (platterR + 14) * 2 : 32, 12),
+        bodyMat
+      );
+      bridge.position.set(0, 0, -(platterH + 6));
+      trunnionCradlePivot.add(bridge);
+
+      // Twin tilting cradle yokes (move with A or B tilt)
+      for (const side of [-1, 1]) {
+        const yoke = new THREE.Mesh(
+          new THREE.BoxGeometry(isBC ? yokeD : yokeW, isBC ? yokeW : yokeD, yokeH),
+          bodyMat
+        );
+        if (isBC) {
+          yoke.position.set(0, side * (platterR + 14), yokeZOff);
+        } else {
+          yoke.position.set(side * (platterR + 14), 0, yokeZOff);
+        }
+        trunnionCradlePivot.add(yoke);
+      }
+
+      // Dynamic C-axis rotary platter group inside cradle (rotates around local Z)
+      trunnionPlatterGroup = new THREE.Group();
+      trunnionPlatterGroup.name = "trunnionPlatterGroup";
+      const platter = new THREE.Mesh(new THREE.CylinderGeometry(platterR, platterR, platterH, 48), accentMat);
+      platter.rotation.x = Math.PI / 2;
+      platter.position.z = -platterH * 0.5;
+      trunnionPlatterGroup.add(platter);
+
+      // Cross T-slot grooves & 0-deg index bar so C-axis rotation is clearly visible in 3D
+      const slotX = new THREE.Mesh(new THREE.BoxGeometry(platterR * 1.85, 3.2, 1.4), jawMat);
+      slotX.position.set(0, 0, 0.3);
+      const slotY = new THREE.Mesh(new THREE.BoxGeometry(3.2, platterR * 1.85, 1.4), jawMat);
+      slotY.position.set(0, 0, 0.3);
+      const indexMark = new THREE.Mesh(new THREE.BoxGeometry(platterR * 0.35, 6.0, 2.2), slotMat);
+      indexMark.position.set(platterR * 0.72, 0, 0.6);
+      trunnionPlatterGroup.add(slotX, slotY, indexMark);
+
+      trunnionCradlePivot.add(trunnionPlatterGroup);
+      grpChuck.add(trunnionCradlePivot);
     }
     return;
   }
@@ -970,6 +1040,34 @@ export function updatePlaybackFrame(idx) {
       grpTool.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), tAxis);
     } else {
       grpTool.quaternion.identity();
+    }
+
+    // Dynamically animate 5-axis trunnion cradle (A/B tilt) & rotary platter (C rotation)
+    if (trunnionCradlePivot) {
+      const aRad = (Number(f.a || 0) * Math.PI) / 180;
+      const bRad = (Number(f.b || 0) * Math.PI) / 180;
+      const cRad = (Number(f.c || 0) * Math.PI) / 180;
+      if (trunnionKinematics === "BC_TABLE" || trunnionKinematics === "BC_HEAD_TABLE") {
+        trunnionCradlePivot.rotation.set(0, -bRad, 0);
+      } else {
+        trunnionCradlePivot.rotation.set(-aRad, 0, 0);
+      }
+      if (trunnionPlatterGroup) {
+        trunnionPlatterGroup.rotation.set(0, 0, -cRad);
+      }
+      window.__opencamTrunnionState = {
+        active: true,
+        kinematics: trunnionKinematics,
+        frameIdx: clamped,
+        aDeg: Number(f.a || 0),
+        bDeg: Number(f.b || 0),
+        cDeg: Number(f.c || 0),
+        cradleRotX: Number(trunnionCradlePivot.rotation.x.toFixed(6)),
+        cradleRotY: Number(trunnionCradlePivot.rotation.y.toFixed(6)),
+        platterRotZ: trunnionPlatterGroup ? Number(trunnionPlatterGroup.rotation.z.toFixed(6)) : 0,
+      };
+    } else {
+      window.__opencamTrunnionState = { active: false, kinematics: trunnionKinematics, frameIdx: clamped };
     }
   }
 

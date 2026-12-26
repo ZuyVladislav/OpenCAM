@@ -411,8 +411,9 @@ class OpenCAMService:
         setup_id: Optional[str] = None,
         replace_operations: bool = True,
         material_override: Optional[str] = None,
+        adapt_geometry: bool = True,
     ) -> ApplyTemplateResult:
-        """Apply a saved ProcessTemplateSpec to a project setup with Kienzle cutting recalculation."""
+        """Apply a saved ProcessTemplateSpec to a project setup with Kienzle & AFR geometry recalculation."""
         if project_id not in self._projects:
             raise KeyError(f"Unknown project_id '{project_id}'")
         sess = self._projects[project_id]
@@ -425,8 +426,17 @@ class OpenCAMService:
         if material_override:
             setup.stock.material = material_override.strip().lower()
 
+        part_sess = self._parts.get(sess.part_id) if sess.part_id else None
+        part_analysis = part_sess.analysis if part_sess is not None else None
+        part_bbox = (
+            (part_sess.loaded.bbox_min, part_sess.loaded.bbox_max)
+            if part_sess is not None
+            else None
+        )
+
         machine = self._resolve_machine(sess.project.machine_key)
         target_mat = self._resolve_material(setup.stock.material)
+        adapted_fields: list[str] = []
         applied_ops, added_tools, regimes, warnings = apply_template_to_setup(
             sess.project,
             setup,
@@ -434,6 +444,10 @@ class OpenCAMService:
             machine,
             material_spec=target_mat,
             replace_operations=replace_operations,
+            analysis=part_analysis,
+            part_bbox=part_bbox,
+            adapt_geometry=adapt_geometry,
+            adapted_fields_out=adapted_fields,
         )
 
         # Invalidate cached CLData, simulation & G-code for the mutated setup
@@ -450,11 +464,15 @@ class OpenCAMService:
             source_material=template.default_material,
             target_material=setup.stock.material,
             operations_applied=len(applied_ops),
+            geometry_adapted=bool(adapted_fields),
+            adapted_fields=adapted_fields,
             tools_added=added_tools,
             recalculated_regimes=regimes,
             warnings=warnings,
             project=sess.project,
         )
+
+    apply_process_template = apply_template
 
     def nest_project(
         self,
