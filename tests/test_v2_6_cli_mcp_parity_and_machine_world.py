@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -586,3 +587,140 @@ def test_machine_world_js_transform_matches_python_kinematics_exact() -> None:
             assert math.isclose(axis_m[0], 0.0, abs_tol=1e-4)
             assert math.isclose(axis_m[1], 0.0, abs_tol=1e-4)
             assert math.isclose(axis_m[2], 1.0, abs_tol=1e-4)
+
+
+def test_backplot_auto_dialect_uses_extension_and_okuma_g15(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """CLI & MCP backplot --dialect auto must honor .mpf/.min/.eia/.h extension hints and Okuma G15 Hn."""
+    mpf = tmp_path / "minimal.mpf"
+    mpf.write_text("G90 G54\nT1 D1\nM6\nS3000 M3\nG0 X0 Y0 Z20\nG1 Z-2 F200\nG1 X30 F500\nM30\n", encoding="utf-8")
+
+    okuma_min = tmp_path / "minimal.min"
+    okuma_min.write_text("G90 G15 H1\nT01 M06\nS3000 M03\nG00 X0 Y0 Z20\nG01 Z-2 F200\nG01 X30 F500\nM02\n", encoding="utf-8")
+
+    mazak_eia = tmp_path / "minimal.eia"
+    mazak_eia.write_text("G90 G54\nT01 M06\nS3000 M03\nG00 X0 Y0 Z20\nG01 Z-2 F200\nG01 X30 F500\nM30\n", encoding="utf-8")
+
+    for path, expected_dialect in ((mpf, "sinumerik"), (okuma_min, "okuma"), (mazak_eia, "mazak")):
+        rc = cli.main(["backplot", str(path), "--dialect", "auto"])
+        assert rc == 0
+        out = json.loads(capsys.readouterr().out)
+        assert out["dialect"] == expected_dialect
+        assert out["valid"] is True
+
+    # MCP cam_backplot_gcode with file_path must behave identically
+    svc = OpenCAMService(workspace_dir=tmp_path / "ws")
+    mcp = OpenCAMMCPServer(svc)
+    for path, expected_dialect in ((mpf, "sinumerik"), (okuma_min, "okuma"), (mazak_eia, "mazak")):
+        resp = mcp.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "cam_backplot_gcode", "arguments": {"file_path": str(path), "dialect": "auto"}},
+            }
+        )
+        assert resp is not None and "error" not in resp
+        assert resp["result"]["structuredContent"]["dialect"] == expected_dialect
+
+
+def test_cli_nest_tiny_sheet_does_not_create_empty_out_dir(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    step_file = generate_pocket_plate_step(tmp_path / "plate.step", PocketPlateParams())
+    out_dir = tmp_path / "should_not_exist"
+    rc = cli.main(
+        [
+            "nest",
+            str(step_file),
+            "--count",
+            "4",
+            "--mode",
+            "multi_wcs",
+            "--sheet-width",
+            "50",
+            "--sheet-depth",
+            "50",
+            "--out",
+            str(out_dir),
+        ]
+    )
+    assert rc == 1
+    assert "does not fit" in capsys.readouterr().err.lower()
+    assert not out_dir.exists()
+
+
+def test_mcp_null_optional_params_and_missing_required_params_and_stdio(tmp_path: Path) -> None:
+    """MCP tools must treat JSON null optionals as defaults, reject missing required params with -32602, and work over stdio."""
+    svc = OpenCAMService(workspace_dir=tmp_path / "mcp_null_ws")
+    mcp = OpenCAMMCPServer(svc)
+    part = svc.generate_reference_part("pocket_plate")
+    proj = svc.plan_operations(part.part_id, machine_key="haas_vf2_mill")
+    pid = proj.project_id
+    tpl_id = next(
+        (t["id"] for t in svc.list_library_templates() if "pocket" in t["id"].lower()),
+        svc.list_library_templates()[0]["id"],
+    )
+
+    def call(name: str, arguments: dict) -> dict:
+        resp = mcp.handle_request(
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}}
+        )
+        assert resp is not None
+        return resp
+
+    # 1. JSON null optional parameters must fall back to defaults (no -32000 TypeError!)
+    r_bp = call(
+        "cam_backplot_gcode",
+        {"gcode": "G21 G17 G90\nG00 X0 Y0 Z10\nG01 X20 F500\nM30\n", "dialect": None, "arc_subdiv_deg": None, "max_call_depth": None},
+    )
+    assert "error" not in r_bp, r_bp
+    assert r_bp["result"]["structuredContent"]["valid"] is True
+
+    r_sheet = call(
+        "cam_generate_setup_sheet",
+        {"project_id": pid, "format": None, "lang": None, "paper": None, "batch_size": None, "machine_hourly_rate": None, "currency": None},
+    )
+    assert "error" not in r_sheet, r_sheet
+    assert r_sheet["result"]["structuredContent"]["format"] == "html"
+    assert r_sheet["result"]["structuredContent"]["currency"] == "USD"
+
+    # adapt_geometry=None must preserve default True (not silently flip to False via bool(None))
+    r_tpl = call(
+        "cam_apply_template",
+        {"project_id": pid, "template_id": tpl_id, "adapt_geometry": None, "replace_operations": None},
+    )
+    assert "error" not in r_tpl, r_tpl
+    assert r_tpl["result"]["structuredContent"]["geometry_adapted"] is True
+
+    # 2. Missing required parameters across tools must return JSON-RPC -32602 (not -32000 KeyError)
+    for tool_name in ("cam_import_step", "cam_plan_operations", "cam_generate_toolpath", "cam_simulate", "cam_postprocess", "cam_batch_variants", "cam_inspect_stcp"):
+        err_resp = call(tool_name, {})
+        assert err_resp["error"]["code"] == -32602, f"{tool_name} returned {err_resp}"
+
+    # 3. Live stdio transport smoke check
+    req_line = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "cam_backplot_gcode",
+                "arguments": {"gcode": "G21 G17 G90\nG00 X0 Y0 Z10\nG01 X25 F400\nM30\n"},
+            },
+        }
+    )
+    proc = subprocess.run(
+        [sys.executable, "-m", "opencam.mcp.server", "--transport", "stdio", "--workspace", str(tmp_path / "stdio_ws")],
+        input=req_line + "\n",
+        capture_output=True,
+        text=True,
+        timeout=45,
+        check=True,
+    )
+    lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
+    assert len(lines) == 1
+    parsed = json.loads(lines[0])
+    assert parsed["id"] == 7
+    assert parsed["result"]["structuredContent"]["valid"] is True
