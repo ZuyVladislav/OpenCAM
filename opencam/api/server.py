@@ -530,11 +530,13 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
         paper: str = Query(default="a4_landscape"),
         batch_size: int = Query(default=100, ge=1, le=1_000_000),
         machine_hourly_rate: float = Query(default=65.0, gt=0.0),
+        currency: str = Query(default="USD"),
     ) -> Any:
         try:
             c_params = CostParameters(
                 batch_size=batch_size,
                 machine_hourly_rate=machine_hourly_rate,
+                currency=currency,
             )
             res = svc.generate_setup_sheet(
                 project_id,

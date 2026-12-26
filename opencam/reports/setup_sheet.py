@@ -1267,6 +1267,13 @@ def generate_setup_sheet_html(
         max-width: none;
         padding: 0;
       }}
+      h2, h3 {{
+        page-break-after: avoid;
+        break-after: avoid;
+      }}
+      table.data-table thead, table.meta-table thead {{
+        display: table-header-group;
+      }}
       table.data-table tr {{
         page-break-inside: avoid;
         break-inside: avoid;

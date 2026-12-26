@@ -317,13 +317,15 @@ def estimate_manufacturing_economics(
             total_machining_sec += op_total_sec
 
             # Estimate pure in-cut time (excluding tool change & rapid positioning overhead)
-            if tp and (tp.cutting_length_mm + tp.rapid_length_mm) > 1e-3:
-                cut_ratio = tp.cutting_length_mm / max(tp.cutting_length_mm + tp.rapid_length_mm * 0.15, 1e-3)
-                in_cut_sec = max(0.5, (max(0.0, op_total_sec - 3.0)) * min(1.0, max(0.15, cut_ratio)))
-            elif tp and tp.cutting_length_mm <= 1e-3:
-                in_cut_sec = 0.0
+            if tp is not None:
+                if tp.cutting_length_mm <= 1e-3 or op_total_sec <= 1e-6:
+                    in_cut_sec = 0.0
+                else:
+                    cut_ratio = tp.cutting_length_mm / max(tp.cutting_length_mm + tp.rapid_length_mm * 0.15, 1e-3)
+                    net_motion_sec = (op_total_sec - 3.0) if op_total_sec > 3.0 else op_total_sec
+                    in_cut_sec = min(op_total_sec, max(0.05, net_motion_sec * min(1.0, max(0.15, cut_ratio))))
             else:
-                in_cut_sec = max(0.5, op_total_sec * 0.7)
+                in_cut_sec = max(0.0, op_total_sec * 0.7)
 
             ap_mm = _estimate_op_ap_mm(op)
             ref_d = (
@@ -343,7 +345,12 @@ def estimate_manufacturing_economics(
                     material_spec=mat,
                 )
 
-            feed_for_taylor = cond.fz_mm_tooth if (cond.fz_mm_tooth > 0.0 and tool.live_tool) else cond.feed_per_rev
+            is_milling_tool = tool.live_tool or tool.category in {
+                ToolCategory.ENDMILL,
+                ToolCategory.BALLMILL,
+                ToolCategory.ENGRAVER,
+            }
+            feed_for_taylor = cond.fz_mm_tooth if (cond.fz_mm_tooth > 0.0 and is_milling_tool) else cond.feed_per_rev
             t_min, n_exp, a_exp, b_exp, c_eff = estimate_taylor_tool_life(
                 vc_m_min=cond.surface_speed_m_min,
                 feed_mm=feed_for_taylor,

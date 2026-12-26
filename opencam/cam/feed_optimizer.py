@@ -32,6 +32,14 @@ _SKIP_KINDS = frozenset(
 )
 
 _CUTTING_MOTIONS = frozenset({MotionType.LINEAR, MotionType.ARC_CW, MotionType.ARC_CCW})
+_NON_MOTION_PASS_THROUGH = frozenset(
+    {
+        MotionType.COMMENT,
+        MotionType.DWELL,
+        MotionType.SMOOTHING_ON,
+        MotionType.SMOOTHING_OFF,
+    }
+)
 
 
 @dataclass
@@ -417,12 +425,7 @@ def optimize_operation_feedrates(
             continue
         # Find next cutting block without crossing RAPID / cycles / plane changes
         j = i + 1
-        while j < n_blocks and geoms[j].block.motion in {
-            MotionType.COMMENT,
-            MotionType.DWELL,
-            MotionType.SMOOTHING_ON,
-            MotionType.SMOOTHING_OFF,
-        }:
+        while j < n_blocks and geoms[j].block.motion in _NON_MOTION_PASS_THROUGH:
             j += 1
         if j >= n_blocks:
             continue
@@ -447,11 +450,18 @@ def optimize_operation_feedrates(
             corners_decelerated += 1
             peak_reductions_pct.append((1.0 - ratio) * 100.0)
 
+            pa, pb, pc = prev_rot_by_idx[i]
+            has_uninterpolatable_rotary = (
+                (g_prev.block.a is not None and pa is None)
+                or (g_prev.block.b is not None and pb is None)
+                or ((not g_prev.in_polar) and g_prev.block.c is not None and pc is None)
+            )
             can_split = (
                 g_prev.block.motion == MotionType.LINEAR
                 and g_prev.block.comp_mode is None
                 and g_prev.length > 1.5 * decel_dist
                 and g_prev.block.tool_axis is None
+                and not has_uninterpolatable_rotary
             )
             if can_split:
                 split_corner_ratio[i] = min(split_corner_ratio.get(i, 1.0), ratio)
@@ -474,17 +484,24 @@ def optimize_operation_feedrates(
                 air_cuts_accelerated += 1
             continue
 
-        # Identify contiguous cutting chain neighbors
-        prev_is_rapid = i > 0 and geoms[i - 1].block.motion == MotionType.RAPID
-        next_is_cut = (i + 1) < n_blocks and geoms[i + 1].block.motion in _CUTTING_MOTIONS and not is_air_flag[i + 1]
-        next_is_rapid = (i + 1) < n_blocks and geoms[i + 1].block.motion == MotionType.RAPID
-        prev_is_cut = i > 0 and geoms[i - 1].block.motion in _CUTTING_MOTIONS and not is_air_flag[i - 1]
+        # Identify contiguous cutting chain neighbors (skipping comments/dwells/smoothing markers)
+        p_idx = i - 1
+        while p_idx >= 0 and geoms[p_idx].block.motion in _NON_MOTION_PASS_THROUGH:
+            p_idx -= 1
+        n_idx = i + 1
+        while n_idx < n_blocks and geoms[n_idx].block.motion in _NON_MOTION_PASS_THROUGH:
+            n_idx += 1
+
+        prev_is_rapid = p_idx >= 0 and geoms[p_idx].block.motion == MotionType.RAPID
+        next_is_cut = n_idx < n_blocks and geoms[n_idx].block.motion in _CUTTING_MOTIONS and not is_air_flag[n_idx]
+        next_is_rapid = n_idx < n_blocks and geoms[n_idx].block.motion == MotionType.RAPID
+        prev_is_cut = p_idx >= 0 and geoms[p_idx].block.motion in _CUTTING_MOTIONS and not is_air_flag[p_idx]
 
         # Lead-in: first cutting move right after RAPID (when feed isn't already reduced below following cut).
         # Even if the plunge/entry meets the first contour cut at 90 deg, keep the whole entry smoothly modulated
         # rather than splitting a vertical plunge into fast + slow halves.
         if prev_is_rapid and next_is_cut:
-            next_nom = geoms[i + 1].nominal_feed
+            next_nom = geoms[n_idx].nominal_feed
             if g.nominal_feed >= next_nom * 0.92:
                 lead_ratio = config.lead_in_feed_ratio
                 if i in split_corner_ratio:
@@ -515,13 +532,15 @@ def optimize_operation_feedrates(
 
     for i, g in enumerate(geoms):
         b = g.block
-        if b.feed_mode:
-            emitted_mode = b.feed_mode
         if b.motion not in _CUTTING_MOTIONS:
+            if b.feed_mode:
+                emitted_mode = b.feed_mode
             if b.feed is not None and b.feed > 0.0:
                 emitted_feed = float(b.feed)
             new_blocks.append(b)
             continue
+
+        mode_changed = emitted_mode is not None and emitted_mode != g.feed_mode
 
         if i in split_corner_ratio:
             ratio = split_corner_ratio[i]
@@ -532,14 +551,19 @@ def optimize_operation_feedrates(
                 g.p0[1] + alpha * (g.p1[1] - g.p0[1]),
                 g.p0[2] + alpha * (g.p1[2] - g.p0[2]),
             )
-            head_feed = target_feeds.get(i, g.nominal_feed)
+            head_feed_r = _round_feed(target_feeds.get(i, g.nominal_feed), g.feed_mode)
             tail_feed = _round_feed(g.nominal_feed * ratio, g.feed_mode)
             pa, pb, pc = prev_rot_by_idx[i]
             head_blk = _clone_subsegment_head(b, p_mid, g.p0, g.p1, alpha, g.in_polar, pa, pb, pc)
-            if emitted_feed is None or abs(head_feed - emitted_feed) > 1e-4 or emitted_mode != g.feed_mode:
-                head_blk = head_blk.model_copy(update={"feed": _round_feed(head_feed, g.feed_mode)})
-                emitted_feed = head_blk.feed
-                emitted_mode = g.feed_mode
+            if (
+                emitted_feed is None
+                or abs(head_feed_r - emitted_feed) > 1e-4
+                or mode_changed
+                or (b.feed is not None and abs(float(b.feed) - head_feed_r) > 1e-4)
+            ):
+                head_blk = head_blk.model_copy(update={"feed": head_feed_r})
+                emitted_feed = head_feed_r
+            emitted_mode = g.feed_mode
             new_blocks.append(head_blk)
 
             tail_blk = _clone_subsegment_tail(b, tail_feed, g.p1, g.in_polar)
@@ -550,7 +574,7 @@ def optimize_operation_feedrates(
 
         desired_f = target_feeds.get(i, g.nominal_feed)
         desired_f_r = _round_feed(desired_f, g.feed_mode)
-        if emitted_feed is None or abs(desired_f_r - emitted_feed) > 1e-4 or emitted_mode != g.feed_mode:
+        if emitted_feed is None or abs(desired_f_r - emitted_feed) > 1e-4 or mode_changed:
             new_blocks.append(b.model_copy(update={"feed": desired_f_r}))
             emitted_feed = desired_f_r
             emitted_mode = g.feed_mode
@@ -561,6 +585,7 @@ def optimize_operation_feedrates(
                 emitted_feed = desired_f_r
             else:
                 new_blocks.append(b)
+            emitted_mode = g.feed_mode
 
     op_tp.blocks = new_blocks
     op_tp.recompute_metrics()
@@ -578,6 +603,42 @@ def optimize_operation_feedrates(
         optimized_time_sec=round(opt_time, 2),
         estimated_time_delta_sec=round(opt_time - orig_time, 2),
         peak_engagement_reduction_pct=peak_red,
+    )
+
+
+def aggregate_feed_optimization_stats(
+    op_summaries: list[OperationFeedOptSummary],
+    *,
+    enabled: bool = True,
+) -> FeedOptimizationStats:
+    """Aggregate per-operation feed optimization summaries into setup-level stats."""
+    orig_total = round(sum(s.original_time_sec for s in op_summaries), 2)
+    opt_total = round(sum(s.optimized_time_sec for s in op_summaries), 2)
+    if not enabled:
+        return FeedOptimizationStats(
+            enabled=False,
+            original_time_sec=orig_total,
+            optimized_time_sec=orig_total,
+            estimated_time_delta_sec=0.0,
+        )
+    peak_red = round(max((s.peak_engagement_reduction_pct for s in op_summaries), default=0.0), 1)
+    ops_changed = sum(
+        1
+        for s in op_summaries
+        if (s.corners_decelerated + s.arcs_compensated + s.air_cuts_accelerated + s.lead_moves_modulated) > 0
+    )
+    return FeedOptimizationStats(
+        enabled=True,
+        operations_optimized=ops_changed,
+        corners_decelerated=sum(s.corners_decelerated for s in op_summaries),
+        arcs_compensated=sum(s.arcs_compensated for s in op_summaries),
+        air_cuts_accelerated=sum(s.air_cuts_accelerated for s in op_summaries),
+        lead_moves_modulated=sum(s.lead_moves_modulated for s in op_summaries),
+        original_time_sec=orig_total,
+        optimized_time_sec=opt_total,
+        estimated_time_delta_sec=round(opt_total - orig_total, 2),
+        peak_engagement_reduction_pct=peak_red,
+        per_operation=list(op_summaries),
     )
 
 
@@ -608,28 +669,7 @@ def optimize_setup_feedrates(
             continue
         op_summaries.append(optimize_operation_feedrates(op_tp, tool, cfg, setup=setup))
 
-    orig_total = round(sum(s.original_time_sec for s in op_summaries), 2)
-    opt_total = round(sum(s.optimized_time_sec for s in op_summaries), 2)
-    peak_red = round(max((s.peak_engagement_reduction_pct for s in op_summaries), default=0.0), 1)
-    ops_changed = sum(
-        1
-        for s in op_summaries
-        if (s.corners_decelerated + s.arcs_compensated + s.air_cuts_accelerated + s.lead_moves_modulated) > 0
-    )
-
-    stats = FeedOptimizationStats(
-        enabled=True,
-        operations_optimized=ops_changed,
-        corners_decelerated=sum(s.corners_decelerated for s in op_summaries),
-        arcs_compensated=sum(s.arcs_compensated for s in op_summaries),
-        air_cuts_accelerated=sum(s.air_cuts_accelerated for s in op_summaries),
-        lead_moves_modulated=sum(s.lead_moves_modulated for s in op_summaries),
-        original_time_sec=orig_total,
-        optimized_time_sec=opt_total,
-        estimated_time_delta_sec=round(opt_total - orig_total, 2),
-        peak_engagement_reduction_pct=peak_red,
-        per_operation=op_summaries,
-    )
+    stats = aggregate_feed_optimization_stats(op_summaries, enabled=True)
     setup_tp.feed_optimization = stats
     return stats
 
@@ -638,6 +678,7 @@ __all__ = [
     "FeedOptimizationStats",
     "FeedOptimizerConfig",
     "OperationFeedOptSummary",
+    "aggregate_feed_optimization_stats",
     "optimize_operation_feedrates",
     "optimize_setup_feedrates",
 ]

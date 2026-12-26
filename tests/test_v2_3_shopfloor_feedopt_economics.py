@@ -682,3 +682,253 @@ def test_api_feed_optimization_economics_and_backplot_v2(tmp_path: Path) -> None
     index_html = client.get("/").text
     assert 'id="chkFeedOpt"' in index_html
     assert "/api/projects/{id}/economics" in index_html
+
+    # Setup sheet HTML passes currency through
+    ss_eur = client.get(f"/api/projects/{pid}/setup-sheet?format=html&lang=en&batch_size=250&currency=EUR")
+    assert ss_eur.status_code == 200
+    assert "EUR" in ss_eur.text
+
+
+# ---------------------------------------------------------------------------
+# 5. Edge-Case Hardening Regressions (Backplotter v2, FeedOptimizer, Economics)
+# ---------------------------------------------------------------------------
+def test_backplotter_v2_comment_false_positives_and_subprogram_edge_cases() -> None:
+    """Reject D01/D05 offset registers, 6061-T6 alloy codes, depth comments; handle N-clash, G72, G68.2+G52, HH IX."""
+    # 1. Shop-floor comment false positives (T01 D01 H01 12MM, 6061-T6 50MM BAR, D05 OFFSET, 20MM DEEP)
+    nc_comments = """%
+O1001
+(STOCK: 6061-T6 50MM BAR)
+(OP1 - POCKET 20MM DEEP)
+(T01 D01 H01 12MM FLAT ENDMILL)
+(T05 - 10MM 4F ENDMILL, D05)
+(T02 D02 OFFSET)
+T01 M06
+G90 G54 G17
+G00 X0 Y0 Z10
+G01 Z-2 F200
+G01 X20 Y0 F500
+T05 M06
+G01 X40 Y0 F500
+M30
+%
+"""
+    res_c = backplot_gcode(nc_comments, dialect="fanuc")
+    assert res_c.valid
+    assert 6 not in res_c.detected_tools  # 6061-T6 must NOT register fake T6
+    assert 2 not in res_c.detected_tools or "diameter_mm" not in res_c.detected_tools[2]
+    assert abs(res_c.detected_tools[1]["diameter_mm"] - 12.0) < 1e-3
+    assert abs(res_c.detected_tools[5]["diameter_mm"] - 10.0) < 1e-3
+    t1_frames = [f for f in res_c.frames if f.tool_number == 1]
+    t5_frames = [f for f in res_c.frames if f.tool_number == 5]
+    assert t1_frames and abs(t1_frames[0].tool_radius - 6.0) < 1e-3
+    assert t5_frames and abs(t5_frames[0].tool_radius - 5.0) < 1e-3
+
+    # 2. Heidenhain incremental CYCL DEF 7.1 IX+25 with inline CALL LBL REP + unbounded REP guard
+    hh_inc = """0 BEGIN PGM INC7 MM
+1 TOOL CALL 1 Z S6000 ; D10
+2 L Z+50 R0 FMAX
+3 LBL 1
+4 L X+0 Y+0 R0 FMAX
+5 L Z-5 R0 F300
+6 L X+10 Y+0 F500
+7 L Z+20 R0 FMAX
+8 CYCL DEF 7.0 DATUM SHIFT
+9 CYCL DEF 7.1 IX+25
+10 CALL LBL 1 REP 2
+11 CYCL DEF 7.0 DATUM SHIFT
+12 CYCL DEF 7.1 X+0
+13 M30
+14 END PGM INC7 MM
+"""
+    res_hh = backplot_gcode(hh_inc, dialect="heidenhain")
+    assert res_hh.valid
+    assert abs(res_hh.cutting_bounds.x_max - 60.0) < 1e-3
+
+    hh_unbounded = "0 BEGIN PGM UNB MM\n1 TOOL CALL 1 Z S6000\n2 CALL LBL 1 REP\n3 M30\n4 LBL 1\n5 L X+10 F500\n6 LBL 0\n7 END PGM UNB MM\n"
+    res_unb = backplot_gcode(hh_unbounded, dialect="heidenhain")
+    assert not res_unb.valid
+    assert any(i.code == "SUBPROGRAM_RECURSION_LIMIT" for i in res_unb.issues)
+
+    # 3. G72 + G70 auto-lathe detection (without G71/G18/G96) & G70 with N-label clash across Oxxxx sections
+    nc_g72 = "%\nO2001\nG00 X40.0 Z2.0\nG72 W1.5 R0.5\nG72 P100 Q200 U0.2 W0.1 F0.2\nN100 G00 Z-10.0\nG01 X20.0 F0.15\nN200 G01 Z0.0\nG70 P100 Q200 F0.08\nM30\n%\n"
+    res_g72 = backplot_gcode(nc_g72, dialect="fanuc")
+    assert res_g72.valid and not res_g72.is_mill_3axis
+    assert abs(res_g72.cutting_bounds.x_max - 10.0) < 1e-3
+
+    nc_n_clash = """%
+O9000
+N100 G00 X100.0 Z50.0
+M99
+O2002
+G18 G96 S150
+T0101
+G00 X42.0 Z2.0
+G71 U1.5 R0.5
+G71 P100 Q200 U0.2 W0.1 F0.2
+N100 G42 G00 X18.0
+G01 Z0.0 F0.15
+G02 X26.0 Z-4.0 R4.0
+G01 Z-15.0
+N200 G40 G01 X40.0
+T0202
+G00 X42.0 Z2.0
+G70 P100 Q200 F0.1
+M30
+%
+"""
+    res_clash = backplot_gcode(nc_n_clash, dialect="fanuc")
+    assert res_clash.valid
+    assert res_clash.arcs_count == 2
+    t2_cut = [f for f in res_clash.frames if f.tool_number == 2 and f.motion in {"linear", "arc_cw"}]
+    assert len(t2_cut) >= 4
+    assert abs(min(f.z for f in t2_cut) - (-15.0)) < 1e-3
+    assert abs(max(f.x for f in t2_cut) - 20.0) < 1e-3
+
+    # 4. G52 + G68.2 tilted plane with non-zero rotation (world G52 must NOT be rotated by tilt matrix)
+    nc_g52_tilt = "%\nO5002\nG90 G17\nG52 X0. Y100. Z0.\nG68.2 X0. Y0. Z0. I0. J90. K0.\nG00 X0. Y0. Z10.\nG01 Z0. F200.\nG01 X10. Y0. F500.\nG69\nG52 X0. Y0. Z0.\nM30\n%\n"
+    res_tilt = backplot_gcode(nc_g52_tilt, dialect="fanuc")
+    assert res_tilt.valid
+    assert abs(res_tilt.cutting_bounds.x_max - 10.0) < 1e-3
+    assert abs(res_tilt.cutting_bounds.y_min - 100.0) < 1e-3
+    assert abs(res_tilt.cutting_bounds.z_min - 0.0) < 1e-3
+
+    # 5. Mutual recursion O1000 <-> O2000, M98 L0, and M98 + G52 + G91 + G03 I/J
+    nc_mutual = "%\nO0001\nG90 G17\nM98 P1000\nM30\nO1000\nG01 X10 F300\nM98 P2000\nM99\nO2000\nG01 X20 F300\nM98 P1000\nM99\n%\n"
+    res_mut = backplot_gcode(nc_mutual, dialect="fanuc", max_call_depth=5)
+    assert not res_mut.valid and any(i.code == "SUBPROGRAM_RECURSION_LIMIT" for i in res_mut.issues)
+
+    nc_l0 = "%\nO0001\nG90 G17\nG00 X0 Y0 Z5\nM98 P1000 L0\nM30\nO1000\nG01 X50 F500\nM99\n%\n"
+    res_l0 = backplot_gcode(nc_l0, dialect="fanuc")
+    assert res_l0.valid and res_l0.subprogram_calls == 0 and not res_l0.cutting_bounds.has_points
+
+    nc_g52_arc = "%\nO0001\nG90 G17\nG52 X50. Y20.\nG00 X0. Y0. Z5.\nG01 Z-2. F200.\nM98 P1000 L1\nG52 X0 Y0\nM30\nO1000\nG91 G01 X10. Y0. F500.\nG03 X0. Y20. I0. J10.\nG90\nM99\n%\n"
+    res_arc = backplot_gcode(nc_g52_arc, dialect="fanuc")
+    assert res_arc.valid and abs(res_arc.cutting_bounds.x_max - 70.0) < 1e-3 and abs(res_arc.cutting_bounds.y_max - 40.0) < 1e-3
+
+
+def test_feed_optimizer_edge_cases_and_recalculate_operation_stats(tmp_path: Path) -> None:
+    """Verify rotary split safety, comment-separated lead-in, helical full-circle arc & recalculate_operation stats."""
+    tool = ToolSpec(id="t1", number=1, offset=1, name="D10", category=ToolCategory.ENDMILL, diameter=10.0, live_tool=True)
+    # Rotary block with unknown prev_a must NOT split; COMMENT between RAPID and LINEAR must still trigger lead-in
+    tp_rot = OperationToolpath(
+        operation_id="op_rot",
+        operation_name="Rotary + Helical",
+        operation_kind="mill_contour",
+        tool_id="t1",
+        tool_number=1,
+        tool_offset=1,
+        live_tool=True,
+        blocks=[
+            ToolpathBlock(motion=MotionType.RAPID, x=0.0, y=0.0, z=5.0, live_tool=True),
+            ToolpathBlock(motion=MotionType.COMMENT, comment="Begin helical pocket"),
+            ToolpathBlock(motion=MotionType.LINEAR, x=0.0, y=0.0, z=-2.0, feed=1000.0, feed_mode="G98", live_tool=True),
+            ToolpathBlock(motion=MotionType.LINEAR, x=40.0, y=0.0, z=-2.0, a=90.0, feed=1000.0, live_tool=True),
+            # Helical full circle of radius 8.0 (< 2.5*5=12.5) with dz=-2.0: F_prog = 1000*(8-5)/8 = 375.0
+            ToolpathBlock(motion=MotionType.ARC_CCW, x=40.0, y=0.0, z=-4.0, i=-8.0, j=0.0, live_tool=True),
+            ToolpathBlock(motion=MotionType.LINEAR, x=40.0, y=40.0, z=-4.0, a=90.0, live_tool=True),
+        ],
+    )
+    summary = optimize_operation_feedrates(tp_rot, tool, FeedOptimizerConfig(enabled=True))
+    assert summary.lead_moves_modulated >= 1
+    assert summary.arcs_compensated == 1
+    assert len(tp_rot.blocks) == 6  # rotary block with unknown prev_a was NOT split
+    arc_b = [b for b in tp_rot.blocks if b.motion == MotionType.ARC_CCW][0]
+    assert arc_b.feed is not None and abs(arc_b.feed - 375.0) < 1e-2
+    # Nominal feed restored after helical arc
+    assert tp_rot.blocks[-1].feed is not None and abs(tp_rot.blocks[-1].feed - 1000.0) < 1e-2
+
+    # Service recalculate_operation must preserve and re-aggregate SetupToolpath.feed_optimization stats
+    app = create_app(workspace_dir=tmp_path / "ws_recalc")
+    client = TestClient(app)
+    p = client.post("/api/parts/generate", json={"family": "pocket_plate"}).json()
+    plan = client.post(
+        "/api/projects/plan",
+        json={"part_id": p["part_id"], "machine_key": "haas_vf2_mill", "optimize_feedrates": True},
+    ).json()
+    pid = plan["project_id"]
+    sid = plan["project"]["setups"][0]["id"]
+    oid = plan["project"]["setups"][0]["operations"][0]["id"]
+    calc = client.post(f"/api/projects/{pid}/calculate").json()
+    orig_corners = calc["setups"][0]["feed_optimization"]["corners_decelerated"]
+    assert orig_corners > 0
+
+    recalc = client.post(f"/api/projects/{pid}/setups/{sid}/operations/{oid}/recalculate").json()
+    fo_after = recalc["setup_summary"]["feed_optimization"]
+    assert fo_after is not None and fo_after["enabled"] is True
+    assert fo_after["corners_decelerated"] == orig_corners
+    assert len(fo_after["per_operation"]) == len(calc["setups"][0]["feed_optimization"]["per_operation"])
+
+
+def test_economics_edge_cases_endmill_fz_zero_cut_and_disabled_ops() -> None:
+    """Verify ENDMILL with live_tool=False uses fz (not fn), rapid-only op has 0 wear, all-disabled ops succeed."""
+    t_em = ToolSpec(
+        id="T_EM",
+        number=1,
+        offset=1,
+        name="Endmill D10 Z4",
+        category=ToolCategory.ENDMILL,
+        live_tool=False,
+        diameter=10.0,
+        flutes=4,
+        default_vc=140.0,
+        default_feed=0.05,
+    )
+    proj = ProjectSpec(
+        name="Edge Econ",
+        machine_key="haas_vf2_mill",
+        tools=[t_em],
+        setups=[
+            SetupSpec(
+                id="s1",
+                name="S1",
+                stock=StockSpec(kind=StockKind.BOX, width=80.0, depth=80.0, height=20.0, material="steel_45"),
+                operations=[
+                    OperationSpec(id="op1", name="Contour", kind=OperationKind.MILL_2D_CONTOUR, tool_id="T_EM"),
+                    OperationSpec(id="op2", name="RapidOnly", kind=OperationKind.MILL_2D_CONTOUR, tool_id="T_EM"),
+                ],
+            )
+        ],
+    )
+    tps = {
+        "s1": SetupToolpath(
+            setup_id="s1",
+            setup_name="S1",
+            operations=[
+                OperationToolpath(
+                    operation_id="op1",
+                    operation_name="Contour",
+                    operation_kind="mill_2d_contour",
+                    tool_id="T_EM",
+                    tool_number=1,
+                    tool_offset=1,
+                    cutting_length_mm=400.0,
+                    estimated_time_sec=45.0,
+                ),
+                OperationToolpath(
+                    operation_id="op2",
+                    operation_name="RapidOnly",
+                    operation_kind="mill_2d_contour",
+                    tool_id="T_EM",
+                    tool_number=1,
+                    tool_offset=1,
+                    cutting_length_mm=0.0,
+                    rapid_length_mm=25.0,
+                    estimated_time_sec=3.05,
+                ),
+            ],
+        )
+    }
+    econ = estimate_manufacturing_economics(proj, tps)
+    assert abs(econ.operations[0].feed_mm - 0.05) < 1e-4  # fz_mm_tooth, NOT feed_per_rev=0.20
+    assert econ.operations[1].cutting_time_sec == 0.0
+    assert econ.operations[1].edge_wear_pct_per_part == 0.0
+
+    # All operations disabled must not divide by zero
+    proj_disabled = proj.model_copy(deep=True)
+    for op in proj_disabled.setups[0].operations:
+        op.enabled = False
+    e_dis = estimate_manufacturing_economics(proj_disabled, tps)
+    assert e_dis.machining_time_sec_per_part == 0.0
+    assert e_dis.tooling_cost_per_part == 0.0
+    assert e_dis.total_cost_per_part > 0.0
+
