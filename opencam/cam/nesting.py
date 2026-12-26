@@ -548,6 +548,36 @@ def compute_nesting_placements(
     return placements
 
 
+def _resolve_effective_z_safe(
+    setup_tp: SetupToolpath,
+    requested_z_safe: float,
+    setup: Optional[SetupSpec] = None,
+) -> tuple[float, Optional[str]]:
+    """Ensure inter-station retract Z never dips below any toolpath Z or box stock height."""
+    max_z_seen = float("-inf")
+    for op in setup_tp.operations:
+        for b in op.blocks:
+            if b.z is not None and float(b.z) > max_z_seen:
+                max_z_seen = float(b.z)
+            if b.drill_cycle is not None and float(b.drill_cycle.r_plane) > max_z_seen:
+                max_z_seen = float(b.drill_cycle.r_plane)
+            if b.tap_cycle is not None and float(b.tap_cycle.r_plane) > max_z_seen:
+                max_z_seen = float(b.tap_cycle.r_plane)
+
+    min_required = max_z_seen if max_z_seen > float("-inf") else 0.0
+    if setup is not None and setup.stock.kind == StockKind.BOX:
+        min_required = max(min_required, float(setup.stock.height) + 5.0)
+
+    if requested_z_safe < min_required - 1e-6:
+        lifted = round(min_required, 3)
+        warn = (
+            f"Requested z_safe_mm ({requested_z_safe:.1f} mm) is below part/toolpath top "
+            f"({min_required:.1f} mm); automatically raised inter-station safe retract Z to {lifted:.1f} mm."
+        )
+        return lifted, warn
+    return round(requested_z_safe, 3), None
+
+
 def _transform_blocks_for_placement(
     blocks: list[ToolpathBlock],
     placement: NestedPlacement,
@@ -557,6 +587,7 @@ def _transform_blocks_for_placement(
     skip_tool_setup: bool,
     emit_wcs_block: bool,
     is_mill: bool,
+    strip_end_stops: bool = False,
 ) -> list[ToolpathBlock]:
     """Transform an operation's CLData blocks for one nested station with safe Z retract & WCS shift."""
     dx = placement.center_x_mm if output_mode == "single_wcs" else 0.0
@@ -604,15 +635,18 @@ def _transform_blocks_for_placement(
 
         if skip_tool_setup and m in {MotionType.TOOL_CHANGE, MotionType.SPINDLE, MotionType.COOLANT}:
             # Skip redundant tool-change / spindle-on / coolant-on when reusing the same tool
+            continue
+
+        if strip_end_stops:
             if m == MotionType.SPINDLE and b.spindle_mode == SpindleMode.STOP:
                 continue
             if m == MotionType.COOLANT and b.coolant == CoolantMode.OFF:
                 continue
-            continue
 
         if m == MotionType.TOOL_CHANGE:
             tool_change_seen = True
-            out.append(b.model_copy())
+            tc_upd = {"wcs_code": placement.wcs_code} if emit_wcs_block else {}
+            out.append(b.model_copy(update=tc_upd) if tc_upd else b.model_copy())
             if emit_wcs_block and not wcs_emitted:
                 out.append(
                     ToolpathBlock(
@@ -628,6 +662,7 @@ def _transform_blocks_for_placement(
             MotionType.LINEAR,
             MotionType.DRILL_CYCLE,
             MotionType.TAP_CYCLE,
+            MotionType.TILTED_PLANE_ON,
         }:
             out.append(ToolpathBlock(motion=MotionType.WORK_OFFSET, wcs_code=placement.wcs_code))
             wcs_emitted = True
@@ -648,6 +683,7 @@ def _transform_blocks_for_placement(
             MotionType.ARC_CCW,
             MotionType.DRILL_CYCLE,
             MotionType.TAP_CYCLE,
+            MotionType.TILTED_PLANE_ON,
         }:
             rx, ry = _rot2d(cur_x, cur_y, rot)
             upd["x"] = round(rx + dx, 4)
@@ -657,6 +693,20 @@ def _transform_blocks_for_placement(
             ri, rj = _rot2d(float(b.i or 0.0), float(b.j or 0.0), rot)
             upd["i"] = round(ri, 4)
             upd["j"] = round(rj, 4)
+
+        if is_mill and rot != 0 and b.tool_axis is not None:
+            rtx, rty = _rot2d(float(b.tool_axis[0]), float(b.tool_axis[1]), rot)
+            upd["tool_axis"] = (round(rtx, 6), round(rty, 6), round(float(b.tool_axis[2]), 6))
+
+        if is_mill and rot != 0 and b.c is not None and m in {
+            MotionType.RAPID,
+            MotionType.LINEAR,
+            MotionType.TILTED_PLANE_ON,
+        }:
+            c_rot = (float(b.c) + rot) % 360.0
+            if c_rot > 180.0:
+                c_rot -= 360.0
+            upd["c"] = round(c_rot, 4)
 
         if first_cut_after_skip and m in {MotionType.LINEAR, MotionType.ARC_CW, MotionType.ARC_CCW}:
             if b.feed is None and last_feed is not None:
@@ -707,6 +757,7 @@ def build_nested_setup_toolpath(
     cfg: NestingConfig,
     *,
     is_mill: bool = True,
+    effective_z_safe_mm: Optional[float] = None,
 ) -> tuple[SetupToolpath, int, int]:
     """Build consolidated or per-part SetupToolpath across all nested fixture stations.
 
@@ -717,24 +768,35 @@ def build_nested_setup_toolpath(
     single_part_tc = _count_tool_transitions(ops)
     tc_without_consolidation = single_part_tc * n_parts
 
+    if effective_z_safe_mm is None:
+        eff_z_safe, _ = _resolve_effective_z_safe(setup_tp, cfg.z_safe_mm)
+    else:
+        eff_z_safe = effective_z_safe_mm
+
     nested_ops: list[OperationToolpath] = []
     emit_wcs = cfg.output_mode == "multi_wcs"
+    tc_actual = 0
 
     if cfg.consolidate_tools:
         # Group into tool stages; execute each stage across all placements before switching tools
         stages = _group_operations_by_tool_stages(ops)
-        for stage_idx, (_stage_key, stage_ops) in enumerate(stages, start=1):
+        for _stage_key, stage_ops in stages:
+            tc_actual += 1
             for p_idx, placement in enumerate(placements):
                 for op_in_stage_idx, op in enumerate(stage_ops):
                     is_first_block_of_stage = (p_idx == 0 and op_in_stage_idx == 0)
+                    is_last_block_of_stage = (
+                        p_idx == n_parts - 1 and op_in_stage_idx == len(stage_ops) - 1
+                    )
                     t_blocks = _transform_blocks_for_placement(
                         op.blocks,
                         placement,
                         output_mode=cfg.output_mode,
-                        z_safe_mm=cfg.z_safe_mm,
+                        z_safe_mm=eff_z_safe,
                         skip_tool_setup=(not is_first_block_of_stage),
                         emit_wcs_block=(emit_wcs and op_in_stage_idx == 0),
                         is_mill=is_mill,
+                        strip_end_stops=(not is_last_block_of_stage),
                     )
                     n_op = OperationToolpath(
                         operation_id=f"{op.operation_id}_p{placement.index}",
@@ -752,27 +814,32 @@ def build_nested_setup_toolpath(
                     )
                     n_op.recompute_metrics()
                     nested_ops.append(n_op)
-        tc_actual = len(stages)
     else:
         # Part-by-part mode: finish all operations on Part 1, then Part 2, ...
         for p_idx, placement in enumerate(placements):
             prev_tool_key: Optional[tuple[int, int]] = None
             for op_idx, op in enumerate(ops):
                 cur_tool_key = (op.tool_number, op.tool_offset)
-                # Only skip tool setup if same tool as immediately preceding operation (within same part or across boundary)
                 same_as_prev = (
                     (cur_tool_key == prev_tool_key)
                     if op_idx > 0
                     else (p_idx > 0 and len(ops) == 1 and cur_tool_key == (ops[-1].tool_number, ops[-1].tool_offset))
                 )
+                if not same_as_prev:
+                    tc_actual += 1
+                next_reuses_tool = (
+                    (op_idx + 1 < len(ops) and (ops[op_idx + 1].tool_number, ops[op_idx + 1].tool_offset) == cur_tool_key)
+                    or (len(ops) == 1 and p_idx + 1 < n_parts)
+                )
                 t_blocks = _transform_blocks_for_placement(
                     op.blocks,
                     placement,
                     output_mode=cfg.output_mode,
-                    z_safe_mm=cfg.z_safe_mm,
+                    z_safe_mm=eff_z_safe,
                     skip_tool_setup=same_as_prev,
                     emit_wcs_block=(emit_wcs and op_idx == 0),
                     is_mill=is_mill,
+                    strip_end_stops=next_reuses_tool,
                 )
                 n_op = OperationToolpath(
                     operation_id=f"{op.operation_id}_p{placement.index}",
@@ -791,7 +858,6 @@ def build_nested_setup_toolpath(
                 n_op.recompute_metrics()
                 nested_ops.append(n_op)
                 prev_tool_key = cur_tool_key
-        tc_actual = _count_tool_transitions(nested_ops)
 
     nested_stp = SetupToolpath(
         setup_id=f"{setup_tp.setup_id}_nested_{n_parts}x",
@@ -844,11 +910,16 @@ def nest_setup_toolpath(
     bbox_area = max((max_x - min_x) * (max_y - min_y), 1e-6)
     bounding_util_pct = round(min(100.0, 100.0 * parts_area / bbox_area), 2)
 
+    eff_z_safe, z_warn = _resolve_effective_z_safe(setup_tp, cfg.z_safe_mm, setup=setup if is_mill else None)
+    if z_warn:
+        warnings.append(z_warn)
+
     nested_stp, tc_no_cons, tc_actual = build_nested_setup_toolpath(
         setup_tp,
         placements,
         cfg,
         is_mill=is_mill,
+        effective_z_safe_mm=eff_z_safe,
     )
     tc_saved = max(0, tc_no_cons - tc_actual)
     time_saved_sec = round(tc_saved * cfg.tool_change_time_sec, 2)
@@ -894,7 +965,7 @@ def nest_setup_toolpath(
         tool_changes_saved=tc_saved,
         estimated_cycle_time_sec=est_cycle_sec,
         estimated_time_saved_sec=time_saved_sec,
-        z_safe_mm=cfg.z_safe_mm,
+        z_safe_mm=eff_z_safe,
         placements=placements,
         dialect=verify_dialect,
         gcode=gcode,

@@ -229,9 +229,12 @@ class HeidenhainPostProcessor(PostProcessor):
                 ctx.lines.append(f"; {sanitize_comment(b.comment)}")
             ctx.lines.append("CYCL DEF 247 DATUM SETTING ~")
             ctx.lines.append(f"  Q339=+{preset_num} ; DATUM NUMBER ({raw_wcs})")
+            ctx.reset_motion_modals()
             return cur_feed
 
         if m == MotionType.TOOL_CHANGE:
+            if b.wcs_code:
+                ctx.wcs_code = b.wcs_code.strip().upper()
             if not is_first_tool:
                 if ctx.tnrc_active:
                     ctx.lines.append("L R0 FMAX")

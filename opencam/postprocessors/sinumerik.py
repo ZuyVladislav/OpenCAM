@@ -25,6 +25,19 @@ from .base import (
 )
 
 
+def _map_sinumerik_wcs(raw_wcs: str) -> str:
+    norm = " ".join(raw_wcs.strip().upper().split())
+    if norm.startswith("G54.1"):
+        parts = norm.split("P")
+        p_idx = int(parts[1].strip()) if len(parts) > 1 and parts[1].strip().isdigit() else 1
+        return f"G{506 + p_idx}"
+    if norm == "G58":
+        return "G505"
+    if norm == "G59":
+        return "G506"
+    return norm
+
+
 @register_postprocessor
 class SinumerikPostProcessor(PostProcessor):
     """Generates Siemens Sinumerik 840D sl MPF programs.
@@ -57,7 +70,8 @@ class SinumerikPostProcessor(PostProcessor):
         config: Optional[PostProcessorConfig] = None,
     ) -> str:
         cfg = config or PostProcessorConfig()
-        ctx = PostContext(machine=machine, wcs_code=wcs_code, config=cfg)
+        mapped_wcs = _map_sinumerik_wcs(wcs_code)
+        ctx = PostContext(machine=machine, wcs_code=mapped_wcs, config=cfg)
         is_mill = machine.kind in {MachineKind.MILL_3AXIS, MachineKind.MILL_5AXIS}
         diam_mult = 2.0 if machine.diameter_programming else 1.0
 
@@ -66,9 +80,9 @@ class SinumerikPostProcessor(PostProcessor):
         for hdr in cfg.program_header_lines:
             ctx.lines.append(hdr)
         if is_mill:
-            ctx.lines.append(f"G17 G71 G90 G94 {wcs_code}")
+            ctx.lines.append(f"G17 G71 G90 G94 {mapped_wcs}")
         else:
-            ctx.lines.append(f"G18 G71 G90 G95 DIAMON {wcs_code}")
+            ctx.lines.append(f"G18 G71 G90 G95 DIAMON {mapped_wcs}")
 
         first_tool = True
         for op in setup_tp.operations:
@@ -134,24 +148,18 @@ class SinumerikPostProcessor(PostProcessor):
             return
 
         if m == MotionType.WORK_OFFSET and b.wcs_code:
-            raw_wcs = b.wcs_code.strip().upper()
-            if raw_wcs.startswith("G54.1"):
-                parts = raw_wcs.split("P")
-                p_idx = int(parts[1].strip()) if len(parts) > 1 and parts[1].strip().isdigit() else 1
-                sinu_wcs = f"G{506 + p_idx}"
-            elif raw_wcs == "G58":
-                sinu_wcs = "G505"
-            elif raw_wcs == "G59":
-                sinu_wcs = "G506"
-            else:
-                sinu_wcs = raw_wcs
+            sinu_wcs = _map_sinumerik_wcs(b.wcs_code)
             ctx.wcs_code = sinu_wcs
             if b.comment:
                 ctx.lines.append(f"; {sanitize_comment(b.comment)}")
-            ctx.lines.append(f"G90 {sinu_wcs}")
+            if not (not b.comment and ctx.lines and ctx.lines[-1] == f"G90 {sinu_wcs}"):
+                ctx.lines.append(f"G90 {sinu_wcs}")
+            ctx.reset_motion_modals()
             return
 
         if m == MotionType.TOOL_CHANGE:
+            if b.wcs_code:
+                ctx.wcs_code = _map_sinumerik_wcs(b.wcs_code)
             if not is_first_tool:
                 if ctx.tnrc_active:
                     ctx.lines.append("G40")

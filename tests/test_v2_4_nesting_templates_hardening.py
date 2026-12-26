@@ -156,30 +156,45 @@ def test_nesting_multi_wcs_consolidation_and_single_wcs_verification(tmp_path: P
     assert bp.cutting_bounds.y_max > max_cy
 
 
-@pytest.mark.parametrize("dialect", ["haas", "fanuc", "sinumerik", "heidenhain", "brother"])
+@pytest.mark.parametrize(
+    "dialect",
+    ["haas", "fanuc", "brother", "syntec", "mazak", "okuma", "sinumerik", "heidenhain"],
+)
 def test_nesting_multi_wcs_across_dialects(tmp_path: Path, dialect: str) -> None:
-    """Multi-WCS nesting produces verified, backplot-clean NC across ISO, Sinumerik & Heidenhain dialects."""
+    """Multi-WCS nesting produces verified, backplot-clean NC across all 8 built-in CNC dialects (up to 8 stations)."""
     svc = OpenCAMService(workspace_dir=tmp_path / f"ws_{dialect}")
     part = svc.generate_reference_part("pocket_plate")
     plan = svc.plan_operations(part.part_id, machine_key="haas_vf2_mill", postprocessor=dialect)
     cfg = NestingConfig(
-        part_count=2,
-        sheet_width_mm=300.0,
-        sheet_depth_mm=200.0,
+        part_count=8,
+        sheet_width_mm=600.0,
+        sheet_depth_mm=450.0,
         output_mode="multi_wcs",
         consolidate_tools=True,
         postprocessor=dialect,
         run_backplot=True,
     )
     res = svc.nest_project(plan.project_id, cfg)
-    assert res.placed_parts == 2
+    assert res.placed_parts == 8
     assert res.verification.valid, f"[{dialect}] verify failed: {res.verification.issues}"
     assert res.backplot_valid is True, f"[{dialect}] backplot failed: {res.backplot_issues}"
     if dialect == "heidenhain":
         assert "CYCL DEF 247" in res.gcode
         assert "Q339=+2" in res.gcode
+        assert "Q339=+8" in res.gcode
+    elif dialect == "okuma":
+        assert "G15 H01" in res.gcode
+        assert "G15 H02" in res.gcode
+        assert "G15 H03" in res.gcode
+        assert "G15 H08" in res.gcode
+        assert "G90 G56\n" not in res.gcode
+    elif dialect == "sinumerik":
+        assert "G55" in res.gcode
+        assert "G505" in res.gcode
+        assert "G508" in res.gcode
     else:
         assert "G55" in res.gcode
+        assert "G54.1 P2" in res.gcode
 
 
 def test_nesting_edge_cases_and_rest_api(tmp_path: Path) -> None:
@@ -588,3 +603,277 @@ def test_economics_currency_and_a4_portrait_setup_sheet_and_ui_wiring(tmp_path: 
     assert "econCurrency" in main_js
     assert "apply-template" in panels_js
     assert "/nest" in panels_js
+
+
+def test_nesting_resets_modal_xy_across_wcs_and_avoids_stale_wcs_on_tool_change(tmp_path: Path) -> None:
+    """WORK_OFFSET must reset modal X/Y/Z on all 8 dialects so identical XY moves are never suppressed, and stage-2 tool changes never emit stale WCS."""
+    from opencam.cam.nesting import build_nested_setup_toolpath
+    from opencam.models.cldata import CoolantMode, SetupToolpath, SpindleMode
+    from opencam.models.machines import get_machine_profile
+    from opencam.postprocessors.base import get_postprocessor
+
+    op_same_xy = OperationToolpath(
+        operation_id="op_center_drill",
+        operation_name="Center Drill",
+        operation_kind="mill_drill",
+        tool_id="T1",
+        tool_number=1,
+        tool_offset=1,
+        blocks=[
+            ToolpathBlock(motion=MotionType.TOOL_CHANGE, tool_number=1, tool_offset=1),
+            ToolpathBlock(motion=MotionType.SPINDLE, spindle_mode=SpindleMode.RPM, spindle_speed=3000),
+            ToolpathBlock(motion=MotionType.COOLANT, coolant=CoolantMode.FLOOD),
+            ToolpathBlock(motion=MotionType.RAPID, x=0.0, y=0.0, z=50.0),
+            ToolpathBlock(motion=MotionType.RAPID, z=5.0),
+            ToolpathBlock(motion=MotionType.LINEAR, z=-10.0, feed=200.0),
+            ToolpathBlock(motion=MotionType.RAPID, z=50.0),
+            ToolpathBlock(motion=MotionType.COOLANT, coolant=CoolantMode.OFF),
+            ToolpathBlock(motion=MotionType.SPINDLE, spindle_mode=SpindleMode.STOP),
+        ],
+    )
+    stp = SetupToolpath(setup_id="s1", setup_name="S1", program_number=4101, operations=[op_same_xy])
+    cfg = NestingConfig(part_count=2, output_mode="multi_wcs", consolidate_tools=True, z_safe_mm=50.0)
+    placements = compute_nesting_placements(80.0, 60.0, cfg)
+    nstp, _, _ = build_nested_setup_toolpath(stp, placements, cfg, is_mill=True)
+    mach = get_machine_profile("haas_vf2_mill")
+
+    for dialect in ["haas", "fanuc", "brother", "syntec", "mazak", "okuma", "sinumerik", "heidenhain"]:
+        nc = get_postprocessor(dialect).post_process(nstp, mach, wcs_code="G54")
+        if dialect == "heidenhain":
+            marker = "Q339=+2"
+        elif dialect == "okuma":
+            marker = "G15 H02"
+        else:
+            marker = "G55"
+        idx = nc.find(marker)
+        assert idx >= 0, f"[{dialect}] missing second WCS marker {marker}"
+        next_lines = "\n".join(nc[idx:].splitlines()[1:4])
+        assert ("X0" in next_lines and "Y0" in next_lines) or ("X+0" in next_lines and "Y+0" in next_lines), (
+            f"[{dialect}] suppressed X0 Y0 after WCS switch: {next_lines!r}"
+        )
+        # Ensure M05 was stripped between Part 1 and Part 2
+        if dialect not in {"sinumerik", "heidenhain"}:
+            assert "M05" not in nc[:idx], f"[{dialect}] stopped spindle before Part 2!"
+
+    # Verify Sinumerik header maps base_wcs="G58" -> G505 (never raw G58 programmable frame)
+    cfg_sinu = NestingConfig(part_count=2, output_mode="multi_wcs", base_wcs="G58", consolidate_tools=True)
+    pl_sinu = compute_nesting_placements(80.0, 60.0, cfg_sinu)
+    nstp_sinu, _, _ = build_nested_setup_toolpath(stp, pl_sinu, cfg_sinu, is_mill=True)
+    nc_sinu = get_postprocessor("sinumerik").post_process(nstp_sinu, mach, wcs_code=pl_sinu[0].wcs_code)
+    header_line = nc_sinu.splitlines()[2]
+    assert "G505" in header_line and "G58" not in header_line
+
+    # Verify Stage 2 TOOL_CHANGE does not emit stale WCS (e.g. G90 G57 before G90 G54) or duplicate G90 G54
+    svc = OpenCAMService(workspace_dir=tmp_path / "stale_wcs_ws")
+    part = svc.generate_reference_part("pocket_plate")
+    plan = svc.plan_operations(part.part_id, machine_key="haas_vf2_mill", postprocessor="haas")
+    res = svc.nest_project(
+        plan.project_id,
+        NestingConfig(part_count=4, sheet_width_mm=500.0, sheet_depth_mm=400.0, output_mode="multi_wcs", consolidate_tools=True),
+    )
+    lines = res.gcode.splitlines()
+    for i, ln in enumerate(lines):
+        if "M06" in ln:
+            window = lines[i : i + 5]
+            wcs_lines = [w for w in window if w.startswith("G90 G5")]
+            assert wcs_lines == ["G90 G54"], f"Expected single clean 'G90 G54' after {ln}, got {window}"
+
+
+def test_nesting_z_safe_auto_lift_5axis_rotation_and_non_consolidated_tc_count() -> None:
+    """Nesting auto-lifts z_safe above tall parts, transforms 5-axis tool_axis/TILTED_PLANE_ON on 90 deg, and counts M06 accurately."""
+    from opencam.cam.nesting import build_nested_setup_toolpath
+    from opencam.models.cldata import SetupToolpath, SpindleMode
+    from opencam.models.machines import get_machine_profile
+    from opencam.postprocessors.base import get_postprocessor
+
+    # 1. Tall part Z=75..90 with requested z_safe=50 => auto-lifted >= 90
+    op_tall = OperationToolpath(
+        operation_id="op_tall",
+        operation_name="Tall Part",
+        operation_kind="mill_face",
+        tool_id="T1",
+        tool_number=1,
+        tool_offset=1,
+        blocks=[
+            ToolpathBlock(motion=MotionType.TOOL_CHANGE, tool_number=1, tool_offset=1),
+            ToolpathBlock(motion=MotionType.SPINDLE, spindle_mode=SpindleMode.RPM, spindle_speed=3000),
+            ToolpathBlock(motion=MotionType.RAPID, x=0.0, y=0.0, z=90.0),
+            ToolpathBlock(motion=MotionType.LINEAR, x=40.0, y=0.0, z=75.0, feed=500.0),
+            ToolpathBlock(motion=MotionType.RAPID, z=90.0),
+        ],
+    )
+    stp_tall = SetupToolpath(setup_id="st", setup_name="Tall", program_number=4102, operations=[op_tall])
+    cfg_tall = NestingConfig(part_count=2, output_mode="multi_wcs", consolidate_tools=True, z_safe_mm=50.0)
+    pl_tall = compute_nesting_placements(80.0, 60.0, cfg_tall)
+    nstp_tall, _, _ = build_nested_setup_toolpath(stp_tall, pl_tall, cfg_tall, is_mill=True)
+    retract_zs = [
+        b.z for op in nstp_tall.operations for b in op.blocks
+        if b.motion == MotionType.RAPID and b.x is None and b.y is None and b.z is not None
+    ]
+    assert retract_zs and min(retract_zs) >= 90.0
+
+    # 2. [T1, T2, T1] non-consolidated => reported tc_actual matches actual M06 count (6)
+    def _mk(oid: str, tn: int) -> OperationToolpath:
+        return OperationToolpath(
+            operation_id=oid, operation_name=oid, operation_kind="mill_2d_contour",
+            tool_id=f"T{tn}", tool_number=tn, tool_offset=tn,
+            blocks=[
+                ToolpathBlock(motion=MotionType.TOOL_CHANGE, tool_number=tn, tool_offset=tn),
+                ToolpathBlock(motion=MotionType.SPINDLE, spindle_mode=SpindleMode.RPM, spindle_speed=3000),
+                ToolpathBlock(motion=MotionType.RAPID, x=0.0, y=0.0, z=20.0),
+                ToolpathBlock(motion=MotionType.LINEAR, x=10.0, y=0.0, z=-2.0, feed=400.0),
+            ],
+        )
+
+    stp_121 = SetupToolpath(setup_id="s121", setup_name="S121", program_number=4103, operations=[_mk("a", 1), _mk("b", 2), _mk("c", 1)])
+    cfg_nocons = NestingConfig(part_count=2, output_mode="multi_wcs", consolidate_tools=False)
+    pl_121 = compute_nesting_placements(80.0, 60.0, cfg_nocons)
+    nstp_121, tc_no, tc_act = build_nested_setup_toolpath(stp_121, pl_121, cfg_nocons, is_mill=True)
+    nc_121 = get_postprocessor("fanuc").post_process(nstp_121, get_machine_profile("haas_vf2_mill"), wcs_code="G54")
+    assert tc_no == 6 and tc_act == 6 and nc_121.count("M06") == 6
+
+    # 3. 5-axis TILTED_PLANE_ON + tool_axis + C-axis rotation by 90 deg in single_wcs
+    op_5ax = OperationToolpath(
+        operation_id="op_5ax",
+        operation_name="5-Axis Port",
+        operation_kind="mill_5axis_swarf",
+        tool_id="T1",
+        tool_number=1,
+        tool_offset=1,
+        is_5axis=True,
+        blocks=[
+            ToolpathBlock(
+                motion=MotionType.TILTED_PLANE_ON,
+                x=10.0, y=5.0, z=20.0, c=15.0,
+                tool_axis=(0.707107, 0.0, 0.707107),
+            ),
+            ToolpathBlock(
+                motion=MotionType.LINEAR,
+                x=10.0, y=5.0, z=10.0, c=15.0, feed=400.0,
+                tool_axis=(0.707107, 0.0, 0.707107),
+            ),
+            ToolpathBlock(motion=MotionType.TILTED_PLANE_OFF),
+        ],
+    )
+    stp_5ax = SetupToolpath(setup_id="s5", setup_name="S5", program_number=4104, operations=[op_5ax])
+    cfg_5ax = NestingConfig(
+        part_count=1, sheet_width_mm=300.0, sheet_depth_mm=200.0,
+        output_mode="single_wcs", allowed_rotations_deg=[90],
+    )
+    pl_5ax = compute_nesting_placements(80.0, 60.0, cfg_5ax)
+    nstp_5ax, _, _ = build_nested_setup_toolpath(stp_5ax, pl_5ax, cfg_5ax, is_mill=True)
+    tp_blk = next(b for b in nstp_5ax.operations[0].blocks if b.motion == MotionType.TILTED_PLANE_ON)
+    assert tp_blk.tool_axis is not None
+    assert abs(tp_blk.tool_axis[0] - 0.0) < 1e-5
+    assert abs(tp_blk.tool_axis[1] - 0.707107) < 1e-5
+    assert abs(tp_blk.tool_axis[2] - 0.707107) < 1e-5
+    assert tp_blk.c is not None and abs(tp_blk.c - 105.0) < 1e-3
+    # Rot90 of (10, 5) is (-5, 10), shifted by placement center
+    assert abs(tp_blk.x - (pl_5ax[0].center_x_mm - 5.0)) < 1e-3
+    assert abs(tp_blk.y - (pl_5ax[0].center_y_mm + 10.0)) < 1e-3
+
+
+def test_backplotter_g92_taper_radial_z_only_g28_cancel_and_extended_wcs_g52_reset() -> None:
+    """G92 R is radial (not divided by 2), Z-only keeps last thread X, G28 cancels G92, and Sinumerik G505 / Okuma G15 H.. reset G52."""
+    gcode_taper = """%
+O3010 (G92 TAPER RADIAL + Z-ONLY + G28 CANCEL)
+G18 G21 G90 G99
+T0808
+G97 S800 M03
+G00 X32.0 Z4.0
+G92 X26.0 Z-20.0 R-1.0 F1.5
+X25.4
+Z-22.0
+G28 U0. W0.
+X40.0 Z10.0
+M30
+%
+"""
+    bp = backplot_gcode(gcode_taper, dialect="fanuc")
+    assert bp.valid, f"Unexpected issues: {bp.issues}"
+    thread_indices = [i for i, f in enumerate(bp.frames) if f.motion == "thread"]
+    # Must be exactly 3 thread passes (X26.0, X25.4, Z-22.0); X40 Z10 after G28 must NOT be a thread pass!
+    assert len(thread_indices) == 3
+    # Pass 1: end_x_rad = 13.0, start_x_rad = 13.0 + (-1.0) = 12.0 (radial R!)
+    assert abs(bp.frames[thread_indices[0] - 1].x - 12.0) < 1e-3
+    assert abs(bp.frames[thread_indices[0]].x - 13.0) < 1e-3
+    # Pass 2: end_x_rad = 12.7, start_x_rad = 11.7
+    assert abs(bp.frames[thread_indices[1] - 1].x - 11.7) < 1e-3
+    assert abs(bp.frames[thread_indices[1]].x - 12.7) < 1e-3
+    # Pass 3 (Z-only): keeps last thread X = 12.7, Z = -22.0
+    assert abs(bp.frames[thread_indices[2]].x - 12.7) < 1e-3
+    assert abs(bp.frames[thread_indices[2]].z - (-22.0)) < 1e-3
+
+    # Sinumerik G505 resets G52 when reset_g52_on_wcs_change=True
+    gcode_sinu = """G17 G90 G54
+G52 X50. Y20.
+G00 X0. Y0. Z10.
+G01 Z-2. F200.
+G01 X10. Y0. F500.
+G00 Z10.
+G505
+G00 X0. Y0. Z10.
+G01 Z-2. F200.
+G01 X10. Y0. F500.
+M30
+"""
+    bp_sinu = backplot_gcode(gcode_sinu, dialect="sinumerik", reset_g52_on_wcs_change=True)
+    assert bp_sinu.valid and abs(bp_sinu.cutting_bounds.x_min - 0.0) < 1e-3
+
+    # Okuma G15 H02 resets G52 when reset_g52_on_wcs_change=True
+    gcode_oku = """G17 G90 G15 H01
+G52 X50. Y20.
+G00 X0. Y0. Z10.
+G01 Z-2. F200.
+G01 X10. Y0. F500.
+G00 Z10.
+G15 H02
+G00 X0. Y0. Z10.
+G01 Z-2. F200.
+G01 X10. Y0. F500.
+M30
+"""
+    bp_oku = backplot_gcode(gcode_oku, dialect="okuma", reset_g52_on_wcs_change=True)
+    assert bp_oku.valid and abs(bp_oku.cutting_bounds.x_min - 0.0) < 1e-3
+
+
+def test_templates_cyrillic_slug_uniqueness_and_g18_tnrc_feed_optimizer() -> None:
+    """Cyrillic template display names transliterate into distinct valid IDs, and G18 turning G42 distinguishes concave fillets vs convex radii."""
+    from opencam.models.templates import slugify_template_id
+
+    s1 = slugify_template_id("Токарная втулка")
+    s2 = slugify_template_id("Фрезерный корпус")
+    s3 = slugify_template_id("###")
+    s4 = slugify_template_id("@@@")
+    assert s1 == "tokarnaya_vtulka"
+    assert s2 == "frezernyy_korpus"
+    assert len({s1, s2, s3, s4}) == 4
+
+    # Turning G18 with G42 (comp_mode="right"): CCW external radius is convex (not throttled), CW internal fillet is concave (throttled)
+    turn_tool = ToolSpec(
+        id="T04", number=4, offset=4, name="OD Finish", category=ToolCategory.TURNING_FINISH,
+        diameter=12.0, nose_radius=0.8, live_tool=False,
+    )
+    fcfg = FeedOptimizerConfig(
+        enabled=True, corner_angle_threshold_deg=170.0, arc_compensation_enabled=True,
+        arc_radius_ratio_threshold=2.5, min_arc_feed_ratio=0.35,
+        lead_in_feed_ratio=1.0, lead_out_feed_ratio=1.0, air_cut_feed_multiplier=1.0,
+    )
+    op_turn = OperationToolpath(
+        operation_id="op_g18_g42", operation_name="Turn G42", operation_kind="lathe_od_finish",
+        tool_id="T04", tool_number=4, tool_offset=4, live_tool=False,
+        blocks=[
+            ToolpathBlock(motion=MotionType.RAPID, x=20.0, z=2.0),
+            ToolpathBlock(motion=MotionType.LINEAR, x=12.0, z=0.0, comp_mode="right", feed=0.20, feed_mode="G99"),
+            ToolpathBlock(motion=MotionType.ARC_CCW, x=13.5, z=-1.5, i=0.0, k=-1.5, r=1.5),
+            ToolpathBlock(motion=MotionType.LINEAR, x=13.5, z=-18.0),
+            ToolpathBlock(motion=MotionType.ARC_CW, x=15.0, z=-19.5, i=1.5, k=0.0, r=1.5),
+            ToolpathBlock(motion=MotionType.LINEAR, x=20.0, z=-19.5, comp_mode="off"),
+        ],
+    )
+    s_t = optimize_operation_feedrates(op_turn, turn_tool, fcfg)
+    assert s_t.arcs_compensated == 1
+    ccw_b = next(b for b in op_turn.blocks if b.motion == MotionType.ARC_CCW)
+    cw_b = next(b for b in op_turn.blocks if b.motion == MotionType.ARC_CW)
+    assert ccw_b.feed is None  # convex external corner kept at modal 0.20
+    assert cw_b.feed is not None and abs(cw_b.feed - (0.20 * (1.5 - 0.8) / 1.5)) < 0.002

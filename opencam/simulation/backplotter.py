@@ -1423,6 +1423,7 @@ def _backplot_iso(
     g92_thread_active = False
     g92_thread_start_x = 0.0
     g92_thread_start_z = 0.0
+    g92_thread_last_x = 0.0
     g92_thread_z_end = 0.0
     g92_thread_taper = 0.0
     canned_drill_g: Optional[int] = None  # 81, 82, 83, 84, 74
@@ -1551,7 +1552,7 @@ def _backplot_iso(
     ) -> None:
         nonlocal diam_mode, plane, abs_mode, modal_motion, polar_active, polar_uses_radial_x
         nonlocal tilted_active, tilt_origin, tilt_mat, active_wcs
-        nonlocal g92_thread_active, g92_thread_start_x, g92_thread_start_z, g92_thread_z_end, g92_thread_taper
+        nonlocal g92_thread_active, g92_thread_start_x, g92_thread_start_z, g92_thread_last_x, g92_thread_z_end, g92_thread_taper
         nonlocal canned_drill_g, canned_r_plane, canned_z_bottom, canned_retract_mode
         nonlocal canned_init_z, canned_r_inc, canned_z_inc, in_okuma_lap_contour
         nonlocal cur_x, cur_y, cur_z, cur_a, cur_b, cur_c, cur_tool, cur_rpm, cur_feed
@@ -1979,6 +1980,21 @@ def _backplot_iso(
                         g52_offset[1] = 0.0
                         g52_offset[2] = 0.0
                     active_wcs = new_wcs
+                elif 505.0 <= g <= 599.0 and abs(g - round(g)) < 1e-6:
+                    new_wcs = f"G{int(round(g))}"
+                    if reset_g52_on_wcs_change:
+                        g52_offset[0] = 0.0
+                        g52_offset[1] = 0.0
+                        g52_offset[2] = 0.0
+                    active_wcs = new_wcs
+                elif abs(g - 15.0) < 1e-6 and "H" in word_map:
+                    h_wcs = int(round(word_map["H"]))
+                    new_wcs = f"G15 H{h_wcs:02d}"
+                    if reset_g52_on_wcs_change:
+                        g52_offset[0] = 0.0
+                        g52_offset[1] = 0.0
+                        g52_offset[2] = 0.0
+                    active_wcs = new_wcs
                 elif abs(g - 41.0) < 1e-6:
                     cycles.add("G41")
                 elif abs(g - 42.0) < 1e-6:
@@ -2038,8 +2054,10 @@ def _backplot_iso(
                         tz = cur_z + word_map["W"]
                     else:
                         tz = cur_z
+                    g92_thread_last_x = tx
                     g92_thread_z_end = tz
-                    g92_thread_taper = (word_map["R"] / x_div) if "R" in word_map else 0.0
+                    # Fanuc Type A G92 R is always specified as a radial taper increment (never diameter)
+                    g92_thread_taper = float(word_map["R"]) if "R" in word_map else 0.0
                     g92_thread_active = True
                     motion_blocks += 1
                     if has_pos:
@@ -2096,7 +2114,9 @@ def _backplot_iso(
                 continue
 
             # Skip machine-coordinate retracts (G53 / G28 / G30) from cutting geometry
+            # and cancel any active modal G92 threading cycle on retract.
             if has_g53 or has_g28:
+                g92_thread_active = False
                 continue
 
             # Skip dwell (G04), spindle clamp (G50), and Okuma G85 call header
@@ -2255,10 +2275,12 @@ def _backplot_iso(
                 ox, _, oz = _active_offset()
                 if "X" in word_map:
                     tx = (word_map["X"] / x_div + ox) if abs_mode else (g92_thread_start_x + word_map["X"] / x_div)
+                    g92_thread_last_x = tx
                 elif "U" in word_map:
                     tx = g92_thread_start_x + word_map["U"] / x_div
+                    g92_thread_last_x = tx
                 else:
-                    tx = g92_thread_start_x
+                    tx = g92_thread_last_x
                 if "Z" in word_map:
                     tz = (word_map["Z"] + oz) if abs_mode else (g92_thread_start_z + word_map["Z"])
                     g92_thread_z_end = tz
@@ -2268,7 +2290,7 @@ def _backplot_iso(
                 else:
                     tz = g92_thread_z_end
                 if "R" in word_map:
-                    g92_thread_taper = word_map["R"] / x_div
+                    g92_thread_taper = float(word_map["R"])
                 motion_blocks += 1
                 _emit_frame("rapid", (tx + g92_thread_taper, 0.0, g92_thread_start_z), line_no, is_cut=False)
                 _emit_frame("thread", (tx, 0.0, tz), line_no, is_cut=True)

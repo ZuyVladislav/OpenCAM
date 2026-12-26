@@ -137,10 +137,14 @@ class HaasPostProcessor(PostProcessor):
             ctx.wcs_code = b.wcs_code
             if b.comment:
                 ctx.lines.append(f"({sanitize_comment(b.comment)})")
-            ctx.lines.append(f"G90 {b.wcs_code}")
+            if not (not b.comment and ctx.lines and ctx.lines[-1] == f"G90 {b.wcs_code}"):
+                ctx.lines.append(f"G90 {b.wcs_code}")
+            ctx.reset_motion_modals()
             return
 
         if m == MotionType.TOOL_CHANGE:
+            if b.wcs_code:
+                ctx.wcs_code = b.wcs_code
             if not is_first_tool:
                 if ctx.tnrc_active:
                     ctx.lines.append("G40")

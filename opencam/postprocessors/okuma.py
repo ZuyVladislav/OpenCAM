@@ -34,6 +34,19 @@ _WCS_TO_OKUMA_MILL: dict[str, str] = {
 }
 
 
+def _map_okuma_wcs(raw_wcs: str, is_mill: bool) -> str:
+    norm = " ".join(raw_wcs.strip().upper().split())
+    if not is_mill:
+        return norm
+    if norm in _WCS_TO_OKUMA_MILL:
+        return _WCS_TO_OKUMA_MILL[norm]
+    if norm.startswith("G54.1"):
+        parts = norm.split("P")
+        p_idx = int(parts[1].strip()) if len(parts) > 1 and parts[1].strip().isdigit() else 1
+        return f"G15 H{6 + p_idx:02d}"
+    return norm
+
+
 @register_postprocessor
 class OkumaPostProcessor(PostProcessor):
     """Generates Okuma OSP-P300 (.min) NC programs for Turn-Mill and 3/5-Axis Milling.
@@ -184,12 +197,25 @@ class OkumaPostProcessor(PostProcessor):
 
         if m == MotionType.WORK_OFFSET and b.wcs_code:
             ctx.wcs_code = b.wcs_code
+            mapped_wcs = _map_okuma_wcs(b.wcs_code, is_mill=is_mill)
             if b.comment:
                 ctx.lines.append(f"({sanitize_comment(b.comment)})")
-            ctx.lines.append(f"G90 {b.wcs_code}")
+            already_emitted = (
+                not b.comment
+                and bool(ctx.lines)
+                and (
+                    ctx.lines[-1] == f"G90 {mapped_wcs}"
+                    or (len(ctx.lines) >= 2 and ctx.lines[-1].startswith("G56 ") and ctx.lines[-2] == f"G90 {mapped_wcs}")
+                )
+            )
+            if not already_emitted:
+                ctx.lines.append(f"G90 {mapped_wcs}")
+            ctx.reset_motion_modals()
             return
 
         if m == MotionType.TOOL_CHANGE:
+            if b.wcs_code:
+                ctx.wcs_code = b.wcs_code
             if not is_first_tool:
                 if ctx.tnrc_active:
                     ctx.lines.append("G40")
@@ -233,7 +259,7 @@ class OkumaPostProcessor(PostProcessor):
                         ctx.lines.append("G90")
                     if ctx.config.emit_optional_stop_m01:
                         ctx.lines.append("M01")
-                wcs_mill = _WCS_TO_OKUMA_MILL.get(ctx.wcs_code.upper(), ctx.wcs_code)
+                wcs_mill = _map_okuma_wcs(ctx.wcs_code, is_mill=True)
                 ctx.lines.append(f"T{tnum:02d} M06")
                 if b.comment:
                     ctx.lines.append(f"({sanitize_comment(b.comment)})")
