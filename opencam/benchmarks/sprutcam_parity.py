@@ -23,7 +23,7 @@ from typing import Any, Optional
 
 from pydantic import BaseModel, Field
 
-from opencam.cam import build_auto_project, calculate_project
+from opencam.cam import build_auto_project, calculate_project, optimize_setup_path
 from opencam.cam.nesting import NestingConfig, nest_setup_toolpath
 from opencam.geometry import (
     BushingParams,
@@ -74,6 +74,8 @@ class SprutcamParityCaseSpec(BaseModel):
     add_hsm_rest: bool = False
     two_sided_wcs: bool = False
     nested_batch: bool = False
+    optimize_paths: bool = True
+    extra_dialects: list[str] = Field(default_factory=list)
 
 
 class SprutcamParityCaseResult(BaseModel):
@@ -94,6 +96,9 @@ class SprutcamParityCaseResult(BaseModel):
     rest_tolerance_target_mm: float = 0.01
     opencam_cycle_time_sec: float = 0.0
     opencam_cutting_length_mm: float = 0.0
+    path_opt_time_delta_pct: float = 0.0
+    extra_dialects_checked: int = 0
+    extra_dialects_passed: int = 0
     reference_gcode_time_sec: Optional[float] = None
     reference_sprutcam_time_sec: Optional[float] = None
     cycle_time_error_pct: Optional[float] = None
@@ -121,6 +126,7 @@ def default_10_sprutcam_parity_cases() -> list[SprutcamParityCaseSpec]:
             family="shaft",
             machine_key="fanuc_0itf_turnmill",
             postprocessor="fanuc",
+            extra_dialects=["baltsystem", "sinumerik", "haas"],
         ),
         SprutcamParityCaseSpec(
             case_id="P02_fitting_de2027",
@@ -133,6 +139,7 @@ def default_10_sprutcam_parity_cases() -> list[SprutcamParityCaseSpec]:
             use_g76=True,
             use_tnrc=True,
             engraving_text="DE2027",
+            extra_dialects=["fanuc", "baltsystem"],
         ),
         SprutcamParityCaseSpec(
             case_id="P03_bushing_id_bore",
@@ -141,6 +148,7 @@ def default_10_sprutcam_parity_cases() -> list[SprutcamParityCaseSpec]:
             family="bushing",
             machine_key="sinumerik_840d_turnmill",
             postprocessor="sinumerik",
+            extra_dialects=["fanuc", "baltsystem"],
         ),
         SprutcamParityCaseSpec(
             case_id="P04_flange_bolt_circle",
@@ -149,6 +157,7 @@ def default_10_sprutcam_parity_cases() -> list[SprutcamParityCaseSpec]:
             family="flange",
             machine_key="baltsystem_nc310_mill",
             postprocessor="baltsystem",
+            extra_dialects=["fanuc", "haas"],
         ),
         SprutcamParityCaseSpec(
             case_id="P05_deep_pocket_housing_hsm",
@@ -158,6 +167,7 @@ def default_10_sprutcam_parity_cases() -> list[SprutcamParityCaseSpec]:
             machine_key="haas_vf2_mill",
             postprocessor="haas",
             add_hsm_rest=True,
+            extra_dialects=["fanuc", "baltsystem"],
         ),
         SprutcamParityCaseSpec(
             case_id="P06_sculpted_mold_3d",
@@ -166,6 +176,7 @@ def default_10_sprutcam_parity_cases() -> list[SprutcamParityCaseSpec]:
             family="sculpted_mold",
             machine_key="brother_speedio_s700",
             postprocessor="brother",
+            extra_dialects=["fanuc", "baltsystem"],
         ),
         SprutcamParityCaseSpec(
             case_id="P07_two_sided_plate_wcs",
@@ -175,6 +186,7 @@ def default_10_sprutcam_parity_cases() -> list[SprutcamParityCaseSpec]:
             machine_key="haas_vf2_mill",
             postprocessor="fanuc",
             two_sided_wcs=True,
+            extra_dialects=["baltsystem", "haas"],
         ),
         SprutcamParityCaseSpec(
             case_id="P08_indexed_3plus2_prism",
@@ -183,6 +195,7 @@ def default_10_sprutcam_parity_cases() -> list[SprutcamParityCaseSpec]:
             family="tilted_block",
             machine_key="heidenhain_tnc640_5axis",
             postprocessor="heidenhain",
+            extra_dialects=["sinumerik", "fanuc"],
         ),
         SprutcamParityCaseSpec(
             case_id="P09_turnmill_radial_engrave",
@@ -192,6 +205,7 @@ def default_10_sprutcam_parity_cases() -> list[SprutcamParityCaseSpec]:
             machine_key="haas_sl30",
             postprocessor="haas",
             engraving_text="OC35",
+            extra_dialects=["fanuc", "baltsystem"],
         ),
         SprutcamParityCaseSpec(
             case_id="P10_nested_plate_batch",
@@ -380,10 +394,16 @@ def run_sprutcam_parity_benchmark(
         max_gouge = 0.0
         total_time = 0.0
         total_cut_len = 0.0
+        opt_delta_pct = 0.0
+        extra_checked = 0
+        extra_passed = 0
         gcode_files: list[str] = []
 
         for setup in proj.setups:
             stp = tps[setup.id]
+            if spec.optimize_paths:
+                stp, p_stats = optimize_setup_path(stp, machine=mach)
+                opt_delta_pct += p_stats.time_delta_pct
             nc = post.post_process(stp, mach, wcs_code=setup.wcs.code)
             ext = post.file_extension
             nc_path = cdir / f"{setup.id}{ext}"
@@ -407,6 +427,19 @@ def run_sprutcam_parity_benchmark(
                         reasons.append(
                             f"{setup.id}: backplot mismatch {[i.code for i in cmp_rep.issues if i.severity == 'error']}"
                         )
+
+            for alt_d in spec.extra_dialects:
+                if alt_d == spec.postprocessor:
+                    continue
+                extra_checked += 1
+                alt_post = get_postprocessor(alt_d)
+                alt_nc = alt_post.post_process(stp, mach, wcs_code=setup.wcs.code)
+                alt_rep = verify_gcode(alt_nc, dialect=alt_d, machine=mach)
+                alt_bp = backplot_gcode(alt_nc, dialect=alt_d, machine=mach)
+                if alt_rep.valid and alt_bp.valid:
+                    extra_passed += 1
+                else:
+                    reasons.append(f"{setup.id}/{alt_d}: cross-dialect verification failed")
 
             ct = estimate_gcode_cycle_time(nc, machine=mach, dialect=spec.postprocessor)
             total_time += ct.total_time_sec
@@ -436,7 +469,16 @@ def run_sprutcam_parity_benchmark(
             "reference_sprutcam_time_sec": ref_sp_t,
         }
 
-        passed = gcode_valid and backplot_valid and backplot_matched and collision_free and max_gouge <= 0.01
+        extra_ok = extra_passed == extra_checked
+        passed = (
+            gcode_valid
+            and backplot_valid
+            and backplot_matched
+            and collision_free
+            and max_gouge <= 0.01
+            and extra_ok
+        )
+        n_setups = max(1, len(proj.setups))
         results.append(
             SprutcamParityCaseResult(
                 case_id=spec.case_id,
@@ -455,6 +497,9 @@ def run_sprutcam_parity_benchmark(
                 max_gouge_mm=round(max_gouge, 4),
                 opencam_cycle_time_sec=round(total_time, 2),
                 opencam_cutting_length_mm=round(total_cut_len, 2),
+                path_opt_time_delta_pct=round(opt_delta_pct / n_setups, 2),
+                extra_dialects_checked=extra_checked,
+                extra_dialects_passed=extra_passed,
                 reference_gcode_time_sec=ref_gc_t,
                 reference_sprutcam_time_sec=ref_sp_t,
                 cycle_time_error_pct=ct_err_pct,
@@ -488,19 +533,20 @@ def run_sprutcam_parity_benchmark(
         f"- **Total OpenCAM cycle time:** `{tot_cycle:.2f} s`",
         "- **Target tolerances:** rest material `<= 0.01 mm`, gouges `0`, cycle-time calc error `<= 1%`, path efficiency `<= +5%`",
         "",
-        "| Case | Category | Dialect | G-code | Backplot | Collisions | Max Gouge (mm) | OpenCAM Time (s) | Ref G-code (s) | Err % | Ref SprutCAM (s) | Delta % |",
-        "|---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|",
+        "| Case | Category | Dialect | Alt Dialects | G-code | Backplot | Collisions | Max Gouge (mm) | Opt dT % | OpenCAM Time (s) | Ref G-code (s) | Err % | Ref SprutCAM (s) | Delta % |",
+        "|---|---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for r in results:
         rg = f"{r.reference_gcode_time_sec:.2f}" if r.reference_gcode_time_sec is not None else "-"
         ep = f"{r.cycle_time_error_pct:.2f}%" if r.cycle_time_error_pct is not None else "-"
         rs = f"{r.reference_sprutcam_time_sec:.2f}" if r.reference_sprutcam_time_sec is not None else "-"
         dp = f"{r.path_efficiency_delta_pct:+.2f}%" if r.path_efficiency_delta_pct is not None else "-"
+        alt = f"{r.extra_dialects_passed}/{r.extra_dialects_checked}" if r.extra_dialects_checked else "-"
         md_lines.append(
-            f"| `{r.case_id}` | {r.category} | `{r.postprocessor}` | "
+            f"| `{r.case_id}` | {r.category} | `{r.postprocessor}` | {alt} | "
             f"{'OK' if r.gcode_valid else 'ERR'} | "
             f"{'OK' if (r.backplot_valid and r.backplot_matched) else 'ERR'} | "
-            f"{r.collision_count} | {r.max_gouge_mm:.4f} | {r.opencam_cycle_time_sec:.2f} | "
+            f"{r.collision_count} | {r.max_gouge_mm:.4f} | {r.path_opt_time_delta_pct:+.2f}% | {r.opencam_cycle_time_sec:.2f} | "
             f"{rg} | {ep} | {rs} | {dp} |"
         )
     (out / "parity_report.md").write_text("\n".join(md_lines) + "\n", encoding="utf-8")
