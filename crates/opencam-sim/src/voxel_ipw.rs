@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::bvh::{v_dot, v_len_sq, v_norm, v_scale, v_sub, TriangleBvh, Vec3};
+use crate::bvh::{v_dot, v_len_sq, v_norm, v_sub, TriangleBvh, Vec3};
 use crate::dexel::{CollisionEvent, MeshData};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -31,34 +31,6 @@ pub struct ToolSweep5Axis {
     pub flute_length: f64,
     pub is_ball: bool,
     pub is_rapid: bool,
-}
-
-/// Signed distance to a finite cutter cylinder (or ball-nose cylinder) rooted at `tip` along unit `axis`.
-/// Negative inside the cutter volume, positive outside.
-#[inline]
-fn cutter_sdf(pt: Vec3, tip: Vec3, axis: Vec3, radius: f64, flute_len: f64, is_ball: bool) -> f64 {
-    let rel = v_sub(pt, tip);
-    let h = v_dot(rel, axis);
-    let perp = v_sub(rel, v_scale(axis, h));
-    let r = v_len_sq(perp).sqrt();
-
-    if is_ball {
-        // Ball-nose endmill: hemisphere center at tip + radius * axis, cylinder up to flute_len
-        let clamped_h = h.clamp(radius, flute_len.max(radius));
-        let closest = [
-            tip[0] + axis[0] * clamped_h,
-            tip[1] + axis[1] * clamped_h,
-            tip[2] + axis[2] * clamped_h,
-        ];
-        v_len_sq(v_sub(pt, closest)).sqrt() - radius
-    } else {
-        // Flat-end cylinder: h in [0, flute_len], radial r <= radius
-        let dr = r - radius;
-        let dh = (-h).max(h - flute_len);
-        let outside = dr.max(0.0).hypot(dh.max(0.0));
-        let inside = dr.max(dh).min(0.0);
-        outside + inside
-    }
 }
 
 /// Exact 2D signed distance to a regular hexagon centered at the origin with given apothem
@@ -369,11 +341,13 @@ impl VoxelIpwStock {
         let ang_cos = v_dot(a0, a1).clamp(-1.0, 1.0);
         let ang_deg = ang_cos.acos().to_degrees();
         let cell_min = self.dx.min(self.dy).min(self.dz).max(0.25);
-        let steps = ((dist / (cell_min * 0.85)).ceil() as usize)
+        let steps = ((dist / (cell_min * 0.7)).ceil() as usize)
             .max((ang_deg / 3.0).ceil() as usize)
-            .clamp(1, 320);
+            .clamp(1, 400);
 
         let voxel_vol = self.dx * self.dy * self.dz;
+        // Inside any finite cutter cylinder/ball, -cutter_sdf <= tool_radius exactly.
+        let max_cut_val = sweep.tool_radius as f32;
         let mut rapid_flagged = false;
 
         for s in 0..=steps {
@@ -431,19 +405,43 @@ impl VoxelIpwStock {
 
             for iz in iz0..=iz1 {
                 let z = self.z_min + iz as f64 * self.dz;
+                let rz = z - tip[2];
                 for iy in iy0..=iy1 {
                     let y = self.y_min + iy as f64 * self.dy;
+                    let ry = y - tip[1];
+                    let h_yz = ry * axis[1] + rz * axis[2];
                     let row = (iz * self.ny + iy) * self.nx;
                     for ix in ix0..=ix1 {
+                        let idx = row + ix;
+                        let prev = self.sdf[idx];
+                        if prev >= max_cut_val {
+                            continue;
+                        }
                         let x = self.x_min + ix as f64 * self.dx;
-                        let t_sdf = cutter_sdf([x, y, z], tip, axis, sweep.tool_radius, sweep.flute_length, sweep.is_ball);
+                        let rx = x - tip[0];
+                        let h = rx * axis[0] + h_yz;
+                        let t_sdf = if sweep.is_ball {
+                            let ch = h.clamp(sweep.tool_radius, sweep.flute_length.max(sweep.tool_radius));
+                            let dx_c = rx - axis[0] * ch;
+                            let dy_c = ry - axis[1] * ch;
+                            let dz_c = rz - axis[2] * ch;
+                            (dx_c * dx_c + dy_c * dy_c + dz_c * dz_c).sqrt() - sweep.tool_radius
+                        } else {
+                            let px = rx - axis[0] * h;
+                            let py = ry - axis[1] * h;
+                            let pz = rz - axis[2] * h;
+                            let dr = (px * px + py * py + pz * pz).sqrt() - sweep.tool_radius;
+                            let dh = (-h).max(h - sweep.flute_length);
+                            let outside = dr.max(0.0).hypot(dh.max(0.0));
+                            let inside = dr.max(dh).min(0.0);
+                            outside + inside
+                        };
                         let cut_val = (-t_sdf) as f32;
-                        let prev = self.sdf[row + ix];
                         if cut_val > prev {
                             if prev < 0.0 && cut_val >= 0.0 {
                                 self.removed_volume_mm3 += voxel_vol;
                             }
-                            self.sdf[row + ix] = cut_val;
+                            self.sdf[idx] = cut_val;
                         }
                     }
                 }
@@ -538,23 +536,28 @@ impl VoxelIpwStock {
                 if dz_front < -self.dz {
                     continue;
                 }
+                let dz_f32 = dz_front as f32;
                 for iy in 0..self.ny {
                     let y = self.y_min + iy as f64 * self.dy;
                     let row = (iz * self.ny + iy) * self.nx;
                     for ix in 0..self.nx {
-                        let x = self.x_min + ix as f64 * self.dx;
-                        let r = x.hypot(y);
+                        let idx = row + ix;
+                        let prev = self.sdf[idx];
+                        if prev >= dz_f32 {
+                            continue;
+                        }
                         let cut_val = if r_lo <= 1e-4 {
-                            dz_front as f32
+                            dz_f32
                         } else {
+                            let x = self.x_min + ix as f64 * self.dx;
+                            let r = x.hypot(y);
                             dz_front.min(r - r_lo) as f32
                         };
-                        let prev = self.sdf[row + ix];
                         if cut_val > prev {
                             if prev < 0.0 && cut_val >= 0.0 {
                                 self.removed_volume_mm3 += voxel_vol;
                             }
-                            self.sdf[row + ix] = cut_val;
+                            self.sdf[idx] = cut_val;
                         }
                     }
                 }
@@ -616,19 +619,24 @@ impl VoxelIpwStock {
                 let dz_lo = z - z_seg_lo;
                 let dz_hi = z_hi_eff - z;
                 let z_bound = dz_lo.min(dz_hi);
+                let z_bound_f32 = z_bound as f32;
                 for iy in 0..self.ny {
                     let y = self.y_min + iy as f64 * self.dy;
                     let row = (iz * self.ny + iy) * self.nx;
                     for ix in 0..self.nx {
+                        let idx = row + ix;
+                        let prev = self.sdf[idx];
+                        if prev >= z_bound_f32 {
+                            continue;
+                        }
                         let x = self.x_min + ix as f64 * self.dx;
                         let r = x.hypot(y);
                         let cut_val = (r - r_lim).min(z_bound) as f32;
-                        let prev = self.sdf[row + ix];
                         if cut_val > prev {
                             if prev < 0.0 && cut_val >= 0.0 {
                                 self.removed_volume_mm3 += voxel_vol;
                             }
-                            self.sdf[row + ix] = cut_val;
+                            self.sdf[idx] = cut_val;
                         }
                     }
                 }
@@ -656,22 +664,27 @@ impl VoxelIpwStock {
                 }
                 let z = self.z_min + iz as f64 * self.dz;
                 let z_bound = (z - z_seg_lo).min(z_seg_hi - z);
+                let z_bound_f32 = z_bound as f32;
                 for iy in 0..self.ny {
                     let y = self.y_min + iy as f64 * self.dy;
                     let row = (iz * self.ny + iy) * self.nx;
                     for ix in 0..self.nx {
+                        let idx = row + ix;
+                        let prev = self.sdf[idx];
+                        if prev >= z_bound_f32 {
+                            continue;
+                        }
                         let x = self.x_min + ix as f64 * self.dx;
                         let r = x.hypot(y);
                         if r > r_cut + self.dx * 2.0 {
                             continue;
                         }
                         let cut_val = (r_cut - r).min(z_bound) as f32;
-                        let prev = self.sdf[row + ix];
                         if cut_val > prev {
                             if prev < 0.0 && cut_val >= 0.0 {
                                 self.removed_volume_mm3 += voxel_vol;
                             }
-                            self.sdf[row + ix] = cut_val;
+                            self.sdf[idx] = cut_val;
                         }
                     }
                 }
@@ -1108,5 +1121,73 @@ fn classify_deviation_color(
         *in_tol += 1;
         // Emerald Green (within tolerance)
         [0.16, 0.82, 0.45]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_24_sequential_operations_ipw_precision_and_no_artifacts() {
+        let mut stock = VoxelIpwStock::new_box(-35.0, 35.0, -35.0, 35.0, -25.0, 0.0, 56, 56, 36);
+        let mut prev_removed = stock.removed_volume_mm3;
+
+        // 24 sequential multi-pass cuts (roughing, semi-finish, finish & tilted 5-axis passes)
+        for i in 0..24 {
+            let y = -18.0 + (i as f64 % 6.0) * 7.2;
+            let z = -2.0 - (i / 6) as f64 * 2.0;
+            let tilt = if i >= 18 { 0.15 } else { 0.0 };
+            let sweep = ToolSweep5Axis {
+                p0: [-22.0, y, z],
+                axis0: [tilt, 0.0, 1.0],
+                p1: [22.0, y, z],
+                axis1: [-tilt, 0.0, 1.0],
+                tool_radius: 5.0,
+                flute_length: 20.0,
+                is_ball: i >= 12,
+                is_rapid: false,
+            };
+            stock.apply_5axis_sweep(sweep, &format!("op_{i:02}"), i);
+            assert!(
+                stock.removed_volume_mm3 + 1e-6 >= prev_removed,
+                "removed volume must be monotonic at op {i}"
+            );
+            prev_removed = stock.removed_volume_mm3;
+        }
+
+        assert!(stock.collisions.is_empty(), "expected 0 rapid collisions");
+        assert!(stock.sdf.iter().all(|v| v.is_finite()), "NaN/Inf detected in IPW SDF");
+        assert!(stock.removed_volume_mm3 > 100.0);
+
+        // Verify cleared cavity right along one of the finished pass centers (y = 3.6, z = -6.0)
+        let floor_sdf = stock.sample_sdf([0.0, 3.6, -6.0]);
+        assert!(floor_sdf > 0.0, "expected cleared cavity at (0, 3.6, -6), got {floor_sdf}");
+
+        // Exact turning finish precision check (<= 0.01 mm gouge tolerance over 20 sequential passes)
+        let mut lathe = VoxelIpwStock::new_cylinder(-50.0, 0.0, 25.0, 80, 80, 48);
+        for pass in 0..20 {
+            let r_cut = 24.0 - pass as f64 * 0.25;
+            lathe.apply_turning_segment(r_cut, 1.0, r_cut, -40.0, 0.4, false, false, -52.0, "turn", pass);
+        }
+        // Final target OD radius = 19.25 mm; evaluate deviation on analytical cylinder points
+        let mut target_verts = Vec::new();
+        for iz in 0..6 {
+            let z = -8.0 - iz as f64 * 5.0;
+            for k in 0..16 {
+                let ang = k as f64 * std::f64::consts::TAU / 16.0;
+                target_verts.push((19.25 * ang.cos()) as f32);
+                target_verts.push((19.25 * ang.sin()) as f32);
+                target_verts.push(z as f32);
+            }
+        }
+        let dev = lathe.compute_deviation_map(&target_verts, 0.01);
+        assert!(
+            dev.max_gouge_mm <= 0.01,
+            "unexpected gouge {} mm (max_rest={})",
+            dev.max_gouge_mm,
+            dev.max_rest_mm
+        );
+        assert!(lathe.sdf.iter().all(|v| v.is_finite()));
     }
 }

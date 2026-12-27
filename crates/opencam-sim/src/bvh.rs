@@ -88,7 +88,7 @@ impl Aabb {
         self.expand_point(o.max);
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn dist_sq_to_point(&self, p: Vec3) -> f64 {
         let mut d2 = 0.0;
         for i in 0..3 {
@@ -485,6 +485,7 @@ impl TriangleBvh {
         }
     }
 
+    #[inline(always)]
     fn node_bbox(&self, idx: usize) -> &Aabb {
         match &self.nodes[idx] {
             BvhNode::Leaf { bbox, .. } | BvhNode::Internal { bbox, .. } => bbox,
