@@ -1198,6 +1198,10 @@ class OpenCAMService:
         if part_id not in self._parts:
             raise KeyError(f"Unknown part_id '{part_id}'. Call cam_import_step first.")
         ps = self._parts[part_id]
+        if machine_key == "auto":
+            from opencam.cam.auto_process import auto_select_machine
+
+            machine_key = auto_select_machine(ps.analysis)
         mach = self._resolve_machine(machine_key)
         proj = build_auto_project(
             ps.analysis,
