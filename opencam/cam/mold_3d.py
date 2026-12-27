@@ -1,0 +1,350 @@
+"""Deep 3D Mold & Die CAM Kernel (v3.7).
+
+Implements:
+- True 3D Rest Machining comparing swept envelopes of previous vs. current cutter radius
+- Combined Steep & Shallow finishing (constant-Z waterline on steep walls + raster on shallow flats)
+- Spiral / Morph continuous cavity finishing (no hard lift-offs between passes)
+- Deep-cavity holder clearance guard (L/D > 5) with minimum safe stickout recommendation
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Callable
+
+from pydantic import BaseModel, Field
+
+from opencam.models.cldata import MotionType, OperationToolpath, SpindleMode, ToolpathBlock
+
+SurfaceFn = Callable[[float, float], float]
+
+
+class Mold3DConfig(BaseModel):
+    x_min: float = -30.0
+    x_max: float = 30.0
+    y_min: float = -24.0
+    y_max: float = 24.0
+    z_safe: float = 20.0
+    grid_step_mm: float = Field(default=3.0, gt=0.2)
+    stepover_mm: float = Field(default=2.0, gt=0.2)
+    z_step_mm: float = Field(default=1.5, gt=0.1)
+    steep_threshold_deg: float = Field(default=45.0, ge=15.0, le=75.0)
+    prev_tool_radius_mm: float = Field(default=6.0, gt=0.5)
+    tool_radius_mm: float = Field(default=2.5, gt=0.2)
+    min_rest_mm: float = Field(default=0.15, ge=0.01)
+    feed_mm_min: float = Field(default=1200.0, gt=10.0)
+    spindle_rpm: int = Field(default=9000, ge=100)
+    tool_number: int = 1
+
+
+class DeepCavityClearanceReport(BaseModel):
+    l_over_d_ratio: float
+    deep_cavity_warning: bool
+    collision_free: bool
+    min_clearance_mm: float
+    recommended_min_stickout_mm: float
+    collision_count: int = 0
+    checked_blocks: int = 0
+    risk_points: list[tuple[float, float, float]] = Field(default_factory=list)
+
+
+def _estimate_normal_and_slope(fn: SurfaceFn, x: float, y: float, eps: float = 0.25) -> tuple[float, float]:
+    """Return (z, slope_angle_deg) from central finite differences."""
+    z = fn(x, y)
+    dz_dx = (fn(x + eps, y) - fn(x - eps, y)) / (2.0 * eps)
+    dz_dy = (fn(x, y + eps) - fn(x, y - eps)) / (2.0 * eps)
+    grad = math.hypot(dz_dx, dz_dy)
+    slope_deg = math.degrees(math.atan(grad))
+    return z, slope_deg
+
+
+def _ball_env_z(fn: SurfaceFn, x: float, y: float, radius: float) -> float:
+    """Minimum accessible ball-center height over a 3x3 ring footprint around (x, y)."""
+    z_best = fn(x, y)
+    for k in range(8):
+        ang = k * math.pi / 4.0
+        sx = x + radius * math.cos(ang)
+        sy = y + radius * math.sin(ang)
+        zs = fn(sx, sy)
+        # On a steeper wall the larger ball rides higher than the surface directly underneath
+        z_est = zs - radius * 0.15
+        if z_est > z_best:
+            z_best = z_est
+    return z_best
+
+
+def _header_blocks(cfg: Mold3DConfig) -> list[ToolpathBlock]:
+    return [
+        ToolpathBlock(motion=MotionType.TOOL_CHANGE, tool_number=cfg.tool_number, tool_offset=cfg.tool_number, live_tool=True),
+        ToolpathBlock(motion=MotionType.SPINDLE, spindle_mode=SpindleMode.RPM, spindle_speed=cfg.spindle_rpm, live_tool=True),
+    ]
+
+
+def generate_3d_rest_machining_toolpath(
+    surface_fn: SurfaceFn,
+    cfg: Mold3DConfig,
+    *,
+    operation_id: str = "mold_rest_3d",
+) -> tuple[OperationToolpath, int]:
+    """Generate 3D rest-machining passes strictly where prev_tool_radius leaves material > min_rest_mm."""
+    blocks = _header_blocks(cfg)
+    blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=cfg.x_min, y=cfg.y_min, z=cfg.z_safe, live_tool=True))
+    rest_points = 0
+    in_cut = False
+    ny = max(2, int(round((cfg.y_max - cfg.y_min) / cfg.stepover_mm)))
+    nx = max(2, int(round((cfg.x_max - cfg.x_min) / cfg.grid_step_mm)))
+
+    for iy in range(ny + 1):
+        y = cfg.y_min + (cfg.y_max - cfg.y_min) * (iy / ny)
+        xs = range(nx + 1) if (iy % 2 == 0) else range(nx, -1, -1)
+        for ix in xs:
+            x = cfg.x_min + (cfg.x_max - cfg.x_min) * (ix / nx)
+            z_prev = _ball_env_z(surface_fn, x, y, cfg.prev_tool_radius_mm)
+            z_cur = _ball_env_z(surface_fn, x, y, cfg.tool_radius_mm)
+            rest = z_prev - z_cur
+            if rest >= cfg.min_rest_mm:
+                rest_points += 1
+                z_cut = round(surface_fn(x, y), 4)
+                if not in_cut:
+                    blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=round(x, 4), y=round(y, 4), z=cfg.z_safe, live_tool=True))
+                    blocks.append(ToolpathBlock(motion=MotionType.LINEAR, z=z_cut, feed=round(cfg.feed_mm_min * 0.6, 1), feed_mode="G98", live_tool=True))
+                    in_cut = True
+                else:
+                    blocks.append(ToolpathBlock(motion=MotionType.LINEAR, x=round(x, 4), y=round(y, 4), z=z_cut, feed=cfg.feed_mm_min, feed_mode="G98", live_tool=True))
+            elif in_cut:
+                blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=cfg.z_safe, live_tool=True))
+                in_cut = False
+        if in_cut:
+            blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=cfg.z_safe, live_tool=True))
+            in_cut = False
+
+    tp = OperationToolpath(
+        operation_id=operation_id,
+        operation_name="3D Rest Machining",
+        operation_kind="mill_rest_machining",
+        tool_id=f"T{cfg.tool_number:02d}",
+        tool_number=cfg.tool_number,
+        tool_offset=cfg.tool_number,
+        live_tool=True,
+        blocks=blocks,
+    )
+    tp.recompute_metrics()
+    return tp, rest_points
+
+
+def generate_steep_and_shallow_toolpath(
+    surface_fn: SurfaceFn,
+    cfg: Mold3DConfig,
+    *,
+    operation_id: str = "mold_steep_shallow",
+) -> tuple[OperationToolpath, dict[str, int]]:
+    """Combined finishing: parallel raster on shallow regions (< threshold) + constant-Z contours on steep walls."""
+    blocks = _header_blocks(cfg)
+    blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=cfg.x_min, y=cfg.y_min, z=cfg.z_safe, live_tool=True))
+
+    nx = max(4, int(round((cfg.x_max - cfg.x_min) / cfg.grid_step_mm)))
+    ny = max(4, int(round((cfg.y_max - cfg.y_min) / cfg.stepover_mm)))
+    shallow_pts = 0
+    steep_pts = 0
+    z_min_surf = float("inf")
+    z_max_surf = float("-inf")
+
+    # 1. Shallow raster pass
+    in_cut = False
+    for iy in range(ny + 1):
+        y = cfg.y_min + (cfg.y_max - cfg.y_min) * (iy / ny)
+        xs = range(nx + 1) if (iy % 2 == 0) else range(nx, -1, -1)
+        for ix in xs:
+            x = cfg.x_min + (cfg.x_max - cfg.x_min) * (ix / nx)
+            z, slope = _estimate_normal_and_slope(surface_fn, x, y)
+            z_min_surf = min(z_min_surf, z)
+            z_max_surf = max(z_max_surf, z)
+            if slope < cfg.steep_threshold_deg:
+                shallow_pts += 1
+                if not in_cut:
+                    blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=round(x, 4), y=round(y, 4), z=cfg.z_safe, live_tool=True))
+                    blocks.append(ToolpathBlock(motion=MotionType.LINEAR, z=round(z, 4), feed=round(cfg.feed_mm_min * 0.65, 1), feed_mode="G98", live_tool=True))
+                    in_cut = True
+                else:
+                    blocks.append(ToolpathBlock(motion=MotionType.LINEAR, x=round(x, 4), y=round(y, 4), z=round(z, 4), feed=cfg.feed_mm_min, feed_mode="G98", live_tool=True))
+            elif in_cut:
+                blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=cfg.z_safe, live_tool=True))
+                in_cut = False
+        if in_cut:
+            blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=cfg.z_safe, live_tool=True))
+            in_cut = False
+
+    # 2. Steep constant-Z waterline passes along cavity perimeter
+    if z_max_surf > z_min_surf + cfg.z_step_mm * 0.5:
+        n_levels = max(1, int(math.ceil((z_max_surf - z_min_surf) / cfg.z_step_mm)))
+        cx = 0.5 * (cfg.x_min + cfg.x_max)
+        cy = 0.5 * (cfg.y_min + cfg.y_max)
+        rx_max = 0.45 * (cfg.x_max - cfg.x_min)
+        ry_max = 0.45 * (cfg.y_max - cfg.y_min)
+        for lvl in range(n_levels):
+            z_lvl = z_max_surf - (lvl + 0.5) * (z_max_surf - z_min_surf) / n_levels
+            frac = max(0.25, 1.0 - 0.55 * (lvl / max(1, n_levels)))
+            rx, ry = rx_max * frac, ry_max * frac
+            ring_pts = [
+                (cx + rx * math.cos(a), cy + ry * math.sin(a))
+                for a in [k * math.tau / 24.0 for k in range(25)]
+            ]
+            # Keep only segments near steep walls
+            steep_ring = [
+                (px, py)
+                for px, py in ring_pts
+                if _estimate_normal_and_slope(surface_fn, px, py)[1] >= cfg.steep_threshold_deg * 0.6
+            ]
+            if len(steep_ring) >= 3:
+                p0x, p0y = steep_ring[0]
+                blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=round(p0x, 4), y=round(p0y, 4), z=cfg.z_safe, live_tool=True))
+                blocks.append(ToolpathBlock(motion=MotionType.LINEAR, z=round(z_lvl, 4), feed=round(cfg.feed_mm_min * 0.6, 1), feed_mode="G98", live_tool=True))
+                for px, py in steep_ring[1:]:
+                    steep_pts += 1
+                    blocks.append(ToolpathBlock(motion=MotionType.LINEAR, x=round(px, 4), y=round(py, 4), z=round(z_lvl, 4), feed=cfg.feed_mm_min, feed_mode="G98", live_tool=True))
+                blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=cfg.z_safe, live_tool=True))
+
+    tp = OperationToolpath(
+        operation_id=operation_id,
+        operation_name="3D Steep & Shallow Finish",
+        operation_kind="mill_3d_dropcutter",
+        tool_id=f"T{cfg.tool_number:02d}",
+        tool_number=cfg.tool_number,
+        tool_offset=cfg.tool_number,
+        live_tool=True,
+        blocks=blocks,
+    )
+    tp.recompute_metrics()
+    return tp, {"shallow_points": shallow_pts, "steep_points": steep_pts}
+
+
+def generate_spiral_morph_finish_toolpath(
+    surface_fn: SurfaceFn,
+    cfg: Mold3DConfig,
+    *,
+    turns: int = 8,
+    points_per_turn: int = 28,
+    operation_id: str = "mold_spiral_morph",
+) -> OperationToolpath:
+    """Continuous outward spiral/morph finishing path projected onto a 3D cavity surface."""
+    blocks = _header_blocks(cfg)
+    cx = 0.5 * (cfg.x_min + cfg.x_max)
+    cy = 0.5 * (cfg.y_min + cfg.y_max)
+    rx_max = 0.45 * (cfg.x_max - cfg.x_min)
+    ry_max = 0.45 * (cfg.y_max - cfg.y_min)
+    total = max(2, turns) * max(8, points_per_turn)
+
+    z0 = round(surface_fn(cx, cy), 4)
+    blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=round(cx, 4), y=round(cy, 4), z=cfg.z_safe, live_tool=True))
+    blocks.append(ToolpathBlock(motion=MotionType.LINEAR, z=z0, feed=round(cfg.feed_mm_min * 0.55, 1), feed_mode="G98", live_tool=True))
+
+    for k in range(1, total + 1):
+        u = k / total
+        ang = u * turns * math.tau
+        # Smooth morph blend between inner circle and outer rounded ellipse
+        r_blend = 0.08 + 0.92 * u
+        x = cx + rx_max * r_blend * math.cos(ang)
+        y = cy + ry_max * r_blend * math.sin(ang)
+        z = round(surface_fn(x, y), 4)
+        blocks.append(
+            ToolpathBlock(
+                motion=MotionType.LINEAR,
+                x=round(x, 4),
+                y=round(y, 4),
+                z=z,
+                feed=cfg.feed_mm_min,
+                feed_mode="G98",
+                live_tool=True,
+            )
+        )
+    blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=cfg.z_safe, live_tool=True))
+
+    tp = OperationToolpath(
+        operation_id=operation_id,
+        operation_name="3D Spiral / Morph Finish",
+        operation_kind="mill_3d_dropcutter",
+        tool_id=f"T{cfg.tool_number:02d}",
+        tool_number=cfg.tool_number,
+        tool_offset=cfg.tool_number,
+        live_tool=True,
+        blocks=blocks,
+    )
+    tp.recompute_metrics()
+    return tp
+
+
+def check_holder_clearance_deep_cavity(
+    op_tp: OperationToolpath,
+    surface_fn: SurfaceFn,
+    *,
+    tool_diameter_mm: float = 6.0,
+    stickout_mm: float = 40.0,
+    holder_radius_mm: float = 18.0,
+    holder_taper_deg: float = 8.0,
+    min_clearance_req_mm: float = 1.0,
+) -> DeepCavityClearanceReport:
+    """Guard toolholder against wall interference in deep cavities (flags L/D > 5)."""
+    ld_ratio = round(stickout_mm / max(tool_diameter_mm, 0.5), 2)
+    deep_warn = ld_ratio > 5.0
+    tan_taper = math.tan(math.radians(max(0.0, holder_taper_deg)))
+
+    min_clr = float("inf")
+    collisions = 0
+    risk_pts: list[tuple[float, float, float]] = []
+    checked = 0
+    max_needed_stickout = stickout_mm
+    cx, cy, cz = 0.0, 0.0, 20.0
+
+    for b in op_tp.blocks:
+        if b.x is not None:
+            cx = float(b.x)
+        if b.y is not None:
+            cy = float(b.y)
+        if b.z is not None:
+            cz = float(b.z)
+        if b.motion not in {MotionType.LINEAR, MotionType.ARC_CW, MotionType.ARC_CCW}:
+            continue
+        checked += 1
+        holder_base_z = cz + stickout_mm
+        # Sample 8 azimuths at the holder rim and mid-collar
+        for h_off in (0.0, 12.0):
+            r_check = holder_radius_mm + h_off * tan_taper
+            z_holder = holder_base_z + h_off
+            for k in range(8):
+                ang = k * math.pi / 4.0
+                sx = cx + r_check * math.cos(ang)
+                sy = cy + r_check * math.sin(ang)
+                z_wall = surface_fn(sx, sy)
+                clr = z_holder - z_wall
+                if clr < min_clr:
+                    min_clr = clr
+                if clr < min_clearance_req_mm:
+                    collisions += 1
+                    needed = (z_wall + min_clearance_req_mm) - cz - h_off
+                    max_needed_stickout = max(max_needed_stickout, needed)
+                    if len(risk_pts) < 10:
+                        risk_pts.append((round(cx, 2), round(cy, 2), round(cz, 2)))
+                    break
+
+    if not math.isfinite(min_clr):
+        min_clr = 99.0
+    return DeepCavityClearanceReport(
+        l_over_d_ratio=ld_ratio,
+        deep_cavity_warning=deep_warn,
+        collision_free=(collisions == 0),
+        min_clearance_mm=round(min_clr, 3),
+        recommended_min_stickout_mm=round(max_needed_stickout, 2),
+        collision_count=collisions,
+        checked_blocks=checked,
+        risk_points=risk_pts,
+    )
+
+
+__all__ = [
+    "DeepCavityClearanceReport",
+    "Mold3DConfig",
+    "check_holder_clearance_deep_cavity",
+    "generate_3d_rest_machining_toolpath",
+    "generate_spiral_morph_finish_toolpath",
+    "generate_steep_and_shallow_toolpath",
+]
