@@ -207,7 +207,7 @@
           <label><input type="checkbox" id="visTool" checked /> <span data-i18n="vis_tool">Инстр.</span></label>
           <label title="Карта зарезов и припуска"><input type="checkbox" id="chkGougeMap" /> <span data-i18n="vis_gouge">Откл.</span></label>
           <label title="WebAssembly Rust Dexel симуляция"><input type="checkbox" id="chkLiveCut" checked /> <span data-i18n="vis_live">WASM</span></label>
-          <label id="lblMachineWorld" title="5-осевой режим станка"><input type="checkbox" id="chkMachineWorld" disabled /> <span data-i18n="vis_mw">Станок</span></label>
+          <label id="lblMachineWorld" title="5-осевой режим станка (Machine World)"><input type="checkbox" id="chkMachineWorld" disabled /> <span data-i18n="vis_mw">Станок</span></label>
         </div>
       </div>
 
@@ -370,14 +370,22 @@
               <li>POST /api/projects/plan</li>
               <li>POST /api/projects/{id}/calculate</li>
               <li>POST /api/projects/{id}/simulate</li>
-              <li>GET  /api/projects/{id}/setup-sheet?lang=ru|en</li>
+              <li>GET  /api/projects/{id}/multichannel/{setup_id}/gantt</li>
+              <li>PUT  /api/projects/{id}/feed-optimization</li>
+              <li>GET  /api/projects/{id}/economics?batch_size=100&amp;machine_hourly_rate=65&amp;currency=USD</li>
+              <li>POST /api/projects/{id}/nest</li>
+              <li>GET/POST/DELETE /api/libraries/templates</li>
+              <li>POST /api/projects/{id}/apply-template/{template_id}</li>
+              <li>GET  /api/projects/{id}/setup-sheet?lang=ru|en&amp;paper=a4_portrait|a4_landscape</li>
               <li>GET  /api/projects/{id}/gcode</li>
               <li>POST /api/gcode/backplot</li>
+              <li>POST /api/batch</li>
             </ul>
             <h4>MCP</h4>
             <ul>
               <li>POST /mcp | GET /mcp/health</li>
               <li>opencam-mcp --transport stdio</li>
+              <li>cam_import_step, cam_plan_operations, cam_generate_toolpath, cam_simulate, cam_postprocess, cam_backplot_gcode, cam_estimate_economics, cam_generate_setup_sheet, cam_nest_project, cam_apply_template, cam_batch_variants</li>
             </ul>
           </div>
         </div>
