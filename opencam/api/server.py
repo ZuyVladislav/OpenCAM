@@ -165,6 +165,45 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
     def api_machines() -> list[dict[str, Any]]:
         return svc.list_machines()
 
+    @app.get("/api/machines/builder/templates")
+    def api_machine_builder_templates() -> dict[str, str]:
+        from opencam.models.machine_builder import machine_builder_templates
+
+        return machine_builder_templates()
+
+    @app.post("/api/machines/builder/validate")
+    def api_machine_builder_validate(payload: dict[str, Any]) -> dict[str, Any]:
+        from opencam.models.machine_builder import parse_machine_definition_text
+
+        text = str(payload.get("content", ""))
+        fmt = str(payload.get("format", "auto"))
+        try:
+            defn = parse_machine_definition_text(text, fmt=fmt)
+            return {
+                "valid": True,
+                "key": defn.key,
+                "name": defn.name,
+                "node_count": len(defn.nodes),
+                "collision_pair_count": len(defn.collision_pairs),
+                "profile": defn.to_machine_profile().model_dump(mode="json"),
+            }
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/machines/builder/register")
+    def api_machine_builder_register(payload: dict[str, Any]) -> dict[str, Any]:
+        from opencam.models.machine_builder import parse_machine_definition_text
+        from opencam.models.machines import register_custom_machine
+
+        text = str(payload.get("content", ""))
+        fmt = str(payload.get("format", "auto"))
+        try:
+            defn = parse_machine_definition_text(text, fmt=fmt)
+            profile = register_custom_machine(defn.to_machine_profile())
+            return {"registered": True, "profile": profile.model_dump(mode="json")}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.get("/api/materials")
     def api_materials() -> list[dict[str, Any]]:
         return svc.list_materials()

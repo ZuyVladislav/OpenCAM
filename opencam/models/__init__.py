@@ -33,6 +33,20 @@ from .importers import (
     import_tools,
 )
 from .libraries import UserLibraryStore
+from .machine_builder import (
+    KinematicJointType,
+    MachineBuilderDefinition,
+    MachineNodeRole,
+    MachineNodeSpec,
+    build_machine_collision_mesh,
+    check_capsules_against_machine_nodes,
+    compute_node_world_transform,
+    dump_machine_definition_yaml,
+    load_machine_definition_file,
+    load_node_mesh_world,
+    machine_builder_templates,
+    parse_machine_definition_text,
+)
 from .machines import (
     AxisLimits,
     ChuckSpec,
@@ -41,6 +55,8 @@ from .machines import (
     TurretStation,
     get_machine_profile,
     list_machine_profiles,
+    register_custom_machine,
+    unregister_custom_machine,
 )
 from .materials import MaterialSpec, get_material, list_materials
 from .project import (
@@ -89,7 +105,11 @@ __all__ = [
     "HolderImportResult",
     "HolderSpec",
     "ImportIssue",
+    "KinematicJointType",
+    "MachineBuilderDefinition",
     "MachineKind",
+    "MachineNodeRole",
+    "MachineNodeSpec",
     "MachineProfile",
     "ManufacturingEconomicsReport",
     "MaterialSpec",
@@ -117,6 +137,9 @@ __all__ = [
     "UserLibraryStore",
     "WorkpieceCoordinateSystem",
     "apply_template_to_setup",
+    "build_machine_collision_mesh",
+    "check_capsules_against_machine_nodes",
+    "compute_node_world_transform",
     "compute_cutting_conditions",
     "compute_stock_volume_mm3",
     "create_template_from_project",
@@ -125,6 +148,7 @@ __all__ = [
     "default_mill_tool_library",
     "default_process_templates",
     "default_turnmill_tool_library",
+    "dump_machine_definition_yaml",
     "estimate_manufacturing_economics",
     "estimate_taylor_tool_life",
     "export_holders_csv",
@@ -135,5 +159,11 @@ __all__ = [
     "import_tools",
     "list_machine_profiles",
     "list_materials",
+    "load_machine_definition_file",
+    "load_node_mesh_world",
+    "machine_builder_templates",
+    "parse_machine_definition_text",
+    "register_custom_machine",
     "slugify_template_id",
+    "unregister_custom_machine",
 ]

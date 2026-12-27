@@ -432,11 +432,33 @@ _BUILTIN_MACHINES: dict[str, MachineProfile] = {
 }
 
 
+_CUSTOM_MACHINES: dict[str, MachineProfile] = {}
+
+
+def register_custom_machine(profile: MachineProfile) -> MachineProfile:
+    """Register a user-defined MachineProfile (e.g. from Machine Builder YAML) in memory."""
+    if profile.key in _BUILTIN_MACHINES:
+        raise ValueError(f"Cannot overwrite built-in machine profile '{profile.key}'")
+    stored = profile.model_copy(deep=True)
+    _CUSTOM_MACHINES[profile.key] = stored
+    return stored.model_copy(deep=True)
+
+
+def unregister_custom_machine(key: str) -> bool:
+    """Remove a previously registered custom machine profile."""
+    return _CUSTOM_MACHINES.pop(key, None) is not None
+
+
 def get_machine_profile(key: str) -> MachineProfile:
+    if key in _CUSTOM_MACHINES:
+        return _CUSTOM_MACHINES[key].model_copy(deep=True)
     if key not in _BUILTIN_MACHINES:
-        raise KeyError(f"Unknown machine profile '{key}'. Available: {sorted(_BUILTIN_MACHINES)}")
+        all_keys = sorted({*_BUILTIN_MACHINES.keys(), *_CUSTOM_MACHINES.keys()})
+        raise KeyError(f"Unknown machine profile '{key}'. Available: {all_keys}")
     return _BUILTIN_MACHINES[key].model_copy(deep=True)
 
 
 def list_machine_profiles() -> list[MachineProfile]:
-    return [m.model_copy(deep=True) for m in _BUILTIN_MACHINES.values()]
+    out = [m.model_copy(deep=True) for m in _BUILTIN_MACHINES.values()]
+    out.extend(m.model_copy(deep=True) for m in _CUSTOM_MACHINES.values())
+    return out
