@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>OpenCAM Studio — Open-Source Turning, Milling &amp; Mill-Turn CAM</title>
+  <title>OpenCAM Studio — Turning, Milling &amp; Mill-Turn CAM</title>
   <link rel="icon" href="data:," />
   <link rel="stylesheet" href="/static/styles.css" />
   <script type="importmap">
@@ -18,10 +18,10 @@
 <body>
   <header class="topbar">
     <div class="brand">
-      <span class="brand-badge">OC</span>
-      <div>
-        <div class="brand-title">OpenCAM Studio</div>
-        <div class="brand-sub" id="engineStatus">OpenCASCADE + OpenCAMLib + Rust Dexel</div>
+      <span class="brand-badge" aria-hidden="true">OC</span>
+      <div class="brand-text">
+        <span class="brand-title">OpenCAM Studio</span>
+        <span class="brand-sub" id="engineStatus">OpenCASCADE + OpenCAMLib + Rust Dexel</span>
       </div>
     </div>
 
@@ -32,9 +32,9 @@
         <option value="flange">Bolt-Circle Flange D90</option>
         <option value="pocket_plate">2.5D/3D Pocket Plate (3-Axis Mill)</option>
       </select>
-      <button id="btnGenerate" class="btn btn-primary">Load Part</button>
-      <label class="btn btn-ghost file-btn" title="Upload STEP/STL/OBJ/DXF/STCP or NC G-Code (.nc/.mpf/.eia/.min/.h) for 3D Backplot">
-        Upload CAD / NC
+      <button id="btnGenerate" class="btn btn-primary" title="Load selected reference part">Load</button>
+      <label class="btn file-btn" title="Upload STEP/STL/OBJ/DXF/STCP or NC G-Code (.nc/.mpf/.eia/.min/.h) for 3D Backplot">
+        Open CAD/NC
         <input id="fileUpload" type="file" accept=".step,.stp,.stl,.obj,.dxf,.stcp,.nc,.mpf,.eia,.min,.h" hidden />
       </label>
 
@@ -73,66 +73,96 @@
       </select>
 
       <input id="engraveInput" type="text" value="OC-2026" maxlength="12" title="C-Axis Engraving Text" placeholder="Engrave" />
-      <label class="chk"><input type="checkbox" id="chkHexBar" /> Hex Bar</label>
-      <label class="chk"><input type="checkbox" id="chkG71" /> G71</label>
-      <label class="chk"><input type="checkbox" id="chkG76" /> G76</label>
-      <label class="chk"><input type="checkbox" id="chkTnrc" /> G42</label>
+      <label class="chk" title="Hexagonal bar stock"><input type="checkbox" id="chkHexBar" /> Hex</label>
+      <label class="chk" title="G71 roughing cycle"><input type="checkbox" id="chkG71" /> G71</label>
+      <label class="chk" title="G76 threading cycle"><input type="checkbox" id="chkG76" /> G76</label>
+      <label class="chk" title="G42 tool nose radius compensation"><input type="checkbox" id="chkTnrc" /> G42</label>
       <label class="chk" title="Intelligent Feedrate Optimization (Corner Deceleration, Small-Arc & Air-Cut Control)"><input type="checkbox" id="chkFeedOpt" /> Feed Opt</label>
 
-      <button id="btnRecalc" class="btn btn-accent">Calculate &amp; Sim</button>
-      <button id="btnUndo" class="btn btn-ghost" disabled title="Undo (Ctrl+Z)">&#8630; Undo</button>
-      <button id="btnRedo" class="btn btn-ghost" disabled title="Redo (Ctrl+Y)">&#8631; Redo</button>
+      <span class="sep"></span>
+
+      <button id="btnRecalc" class="btn btn-accent" title="Calculate toolpaths and run simulation">Calculate</button>
+      <button id="btnUndo" class="btn btn-icon" disabled title="Undo (Ctrl+Z)" aria-label="Undo">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M5.5 3.5L2.5 6.5l3 3" />
+          <path d="M3 6.5h6.5a4 4 0 0 1 0 8H7" />
+        </svg>
+      </button>
+      <button id="btnRedo" class="btn btn-icon" disabled title="Redo (Ctrl+Y)" aria-label="Redo">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M10.5 3.5l3 3-3 3" />
+          <path d="M13 6.5H6.5a4 4 0 0 0 0 8H9" />
+        </svg>
+      </button>
+
+      <span class="sep"></span>
+
       <select id="sheetLangSelect" title="Setup Sheet Language">
-        <option value="en" selected>Sheet: EN</option>
-        <option value="ru">Sheet: RU</option>
+        <option value="en" selected>EN</option>
+        <option value="ru">RU</option>
       </select>
       <select id="sheetPaperSelect" title="Setup Sheet Paper Size">
-        <option value="a4_landscape" selected>A4 Land.</option>
-        <option value="a4_portrait">A4 Port.</option>
+        <option value="a4_landscape" selected>A4 L</option>
+        <option value="a4_portrait">A4 P</option>
       </select>
-      <button id="btnSetupSheet" class="btn btn-ghost" title="Open printable CNC setup sheet (PDF-ready)">Setup Sheet</button>
-      <button id="btnDownload" class="btn btn-ghost">Download NC</button>
-      <button id="btnSaveProj" class="btn btn-ghost" title="Export .ocam.json">Save Project</button>
-      <label class="btn btn-ghost file-btn" title="Open .ocam.json">
-        Open Project
+      <button id="btnSetupSheet" class="btn" title="Open printable CNC setup sheet (PDF-ready)">Sheet</button>
+      <button id="btnDownload" class="btn" title="Download NC program">NC Out</button>
+      <button id="btnSaveProj" class="btn" title="Export .ocam.json">Save</button>
+      <label class="btn file-btn" title="Open .ocam.json">
+        Open
         <input id="projUpload" type="file" accept=".json,.ocam.json" hidden />
       </label>
     </div>
   </header>
 
-  <main class="workspace">
-    <!-- Left panel: Project Tree & AFR -->
-    <aside class="panel panel-left">
+  <main class="workspace" id="workspaceGrid">
+    <!-- Left panel: Classic Technology Tree & AFR -->
+    <aside class="panel panel-left" id="panelLeft">
       <div class="panel-header">
-        <span>Technology Tree</span>
-        <span id="cycleTimeBadge" class="pill">-- s</span>
+        <span class="panel-header-title">Technology Tree</span>
+        <span class="panel-header-actions">
+          <span id="cycleTimeBadge" class="pill mono">-- s</span>
+          <button id="btnToggleLeft" class="dock-btn" type="button" title="Collapse Technology Tree" aria-label="Collapse Technology Tree">
+            <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M10 3L5 8l5 5" />
+            </svg>
+          </button>
+        </span>
       </div>
-      <div class="setup-tabs" id="setupTabs"></div>
-      <div class="op-list" id="opList"></div>
+      <div class="left-rail-strip">
+        <button id="btnExpandLeft" class="rail-tab" type="button" title="Expand Technology Tree">Tree</button>
+      </div>
+      <div class="left-body">
+        <div class="setup-tabs" id="setupTabs"></div>
+        <div class="tree-summary" id="treeSummaryNodes"></div>
+        <div class="op-list" id="opList"></div>
 
-      <div class="panel-header sub-header">
-        <span>AFR Feature Recognition</span>
+        <div class="panel-header sub-header">
+          <span class="panel-header-title">AFR Features</span>
+        </div>
+        <div class="afr-box" id="afrBox">Loading reference part...</div>
       </div>
-      <div class="afr-box" id="afrBox">Loading reference part...</div>
     </aside>
 
-    <!-- Center: 3D WebGL Viewport + Simulation Playback + DRO -->
-    <section class="viewport-wrap">
+    <!-- Center: 3D WebGL Viewport (80-85% area) + ViewCube/XYZ + Compact Sim/DRO Bar -->
+    <section class="viewport-wrap" id="viewportWrap">
       <div class="viewport-overlay-top">
         <div class="cam-btns">
-          <button class="mini-btn" data-view="iso">ISO</button>
-          <button class="mini-btn" data-view="side">XZ Side</button>
-          <button class="mini-btn" data-view="front">XY Front</button>
-          <button class="mini-btn" data-view="top">Top</button>
+          <button class="mini-btn" data-view="iso" title="Isometric view">ISO</button>
+          <button class="mini-btn" data-view="side" title="XZ side view">XZ</button>
+          <button class="mini-btn" data-view="front" title="XY front view">XY</button>
+          <button class="mini-btn" data-view="top" title="Top view">Top</button>
+          <span class="mini-sep"></span>
+          <button id="btnMaxViewport" class="mini-btn" type="button" title="Toggle Maximize 3D Viewport">Max 3D</button>
         </div>
         <div class="layer-toggles">
           <label><input type="checkbox" id="visPart" checked /> Part</label>
           <label title="Show B-Rep Edges (Shift+Click to pick edge)"><input type="checkbox" id="visEdges" checked /> Edges</label>
           <label><input type="checkbox" id="visStock" checked /> Stock</label>
-          <label><input type="checkbox" id="visChuck" checked /> Fixtures/Kin.</label>
-          <label><input type="checkbox" id="visPaths" checked /> Toolpaths</label>
+          <label><input type="checkbox" id="visChuck" checked /> Fixtures</label>
+          <label><input type="checkbox" id="visPaths" checked /> Paths</label>
           <label><input type="checkbox" id="visTool" checked /> Tool</label>
-          <label title="Gouge / In-Tolerance / Rest Stock Deviation Colormap"><input type="checkbox" id="chkGougeMap" /> Gouge Map</label>
+          <label title="Gouge / In-Tolerance / Rest Stock Deviation Colormap"><input type="checkbox" id="chkGougeMap" /> Gouge</label>
           <label title="Real-time WebAssembly Rust Dexel cutting"><input type="checkbox" id="chkLiveCut" checked /> Live Cut</label>
           <label id="lblMachineWorld" title="5-Axis Machine-World Preview: rotate part, stock, vise &amp; toolpaths with trunnion table while spindle stays vertical"><input type="checkbox" id="chkMachineWorld" disabled /> Machine World</label>
         </div>
@@ -140,12 +170,40 @@
 
       <div id="viewport3d" class="viewport-3d"></div>
 
+      <!-- ViewCube & Live XYZ Triad Widget -->
+      <div id="viewCubeWidget" class="viewcube-widget" aria-label="3D ViewCube and XYZ Triad">
+        <button id="vcHomeIso" class="vc-home-btn" type="button" data-view="iso" title="Reset Isometric View" aria-label="Reset Isometric View">
+          <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true">
+            <path d="M2.5 7.5L8 2.8l5.5 4.7V13a.8.8 0 0 1-.8.8H3.3a.8.8 0 0 1-.8-.8V7.5z" />
+          </svg>
+        </button>
+        <div class="vc-scene">
+          <div id="viewCubeInner" class="vc-cube">
+            <button type="button" class="vc-face vc-front" data-view="front" title="XY Front">FRONT</button>
+            <button type="button" class="vc-face vc-back" data-view="back" title="XY Back">BACK</button>
+            <button type="button" class="vc-face vc-right" data-view="right" title="YZ Right">RIGHT</button>
+            <button type="button" class="vc-face vc-left" data-view="left" title="YZ Left">LEFT</button>
+            <button type="button" class="vc-face vc-top" data-view="top" title="XY Top">TOP</button>
+            <button type="button" class="vc-face vc-bottom" data-view="bottom" title="Bottom">BTM</button>
+          </div>
+        </div>
+        <svg id="xyzTriadSvg" class="xyz-triad-svg" width="58" height="58" viewBox="-29 -29 58 58" aria-label="XYZ coordinate triad">
+          <circle cx="0" cy="0" r="2.2" fill="#334155" />
+          <line id="triadLineX" x1="0" y1="0" x2="18" y2="0" stroke="#b91c1c" stroke-width="1.8" />
+          <line id="triadLineY" x1="0" y1="0" x2="0" y2="-18" stroke="#15803d" stroke-width="1.8" />
+          <line id="triadLineZ" x1="0" y1="0" x2="-10" y2="10" stroke="#1d4ed8" stroke-width="1.8" />
+          <text id="triadLblX" x="21" y="3" fill="#b91c1c" font-size="8.5" font-weight="700" text-anchor="middle" dominant-baseline="middle">X</text>
+          <text id="triadLblY" x="0" y="-22" fill="#15803d" font-size="8.5" font-weight="700" text-anchor="middle" dominant-baseline="middle">Y</text>
+          <text id="triadLblZ" x="-14" y="14" fill="#1d4ed8" font-size="8.5" font-weight="700" text-anchor="middle" dominant-baseline="middle">Z</text>
+        </svg>
+      </div>
+
       <div id="deviationLegend" class="dev-legend" style="display:none">
         <div class="dev-title">Deviation Map (Gouge / Tol / Rest)</div>
         <div class="dev-bar">
           <span class="dev-c-red">Gouge</span>
           <span class="dev-c-green">In-Tol</span>
-          <span class="dev-c-blue">Rest Stock</span>
+          <span class="dev-c-blue">Rest</span>
         </div>
         <div id="devStats" class="mono dev-stats">--</div>
       </div>
@@ -154,18 +212,18 @@
 
       <div id="faceInspector" class="face-inspector">
         <div class="face-header">
-          <span id="faceTitle">B-Rep Face Picker</span>
-          <button id="btnClearFace" class="mini-btn" title="Clear selection">x</button>
+          <span id="faceTitle">B-Rep Face / Edge Picker</span>
+          <button id="btnClearFace" class="mini-btn" type="button" title="Clear selection">x</button>
         </div>
-        <div id="faceDetails" class="face-hint">Click any CAD face in 3D to inspect geometry &amp; add CAM operation</div>
+        <div id="faceDetails" class="face-hint">Click any CAD face or edge in 3D to inspect geometry &amp; add CAM operation</div>
         <div id="faceActions" class="face-actions"></div>
       </div>
 
       <div class="sim-bar">
         <div class="sim-controls">
-          <button id="btnPlay" class="btn btn-primary">Play</button>
-          <button id="btnResetSim" class="btn btn-ghost">Reset</button>
-          <select id="simSpeed">
+          <button id="btnPlay" class="btn btn-primary" title="Play / Pause simulation">Play</button>
+          <button id="btnResetSim" class="btn" title="Reset simulation to frame 0">Reset</button>
+          <select id="simSpeed" title="Playback speed">
             <option value="1">1x</option>
             <option value="4" selected>4x</option>
             <option value="12">12x</option>
@@ -175,105 +233,123 @@
             <div id="simCollisionTrack" class="sim-collision-track" title="Collision & rotary-limit frame markers"></div>
             <input id="simSlider" type="range" min="0" max="100" value="0" />
           </div>
-          <button id="btnPrevIssue" class="mini-btn issue-nav-btn" style="display:none" title="Jump to previous collision or axis limit">&#9664; Issue</button>
-          <button id="btnNextIssue" class="mini-btn issue-nav-btn" style="display:none" title="Jump to next collision or axis limit">Issue &#9654;</button>
-          <span id="simStepLabel" class="mono">0 / 0</span>
+          <button id="btnPrevIssue" class="mini-btn issue-nav-btn" type="button" style="display:none" title="Jump to previous collision or axis limit">Prev</button>
+          <button id="btnNextIssue" class="mini-btn issue-nav-btn" type="button" style="display:none" title="Jump to next collision or axis limit">Next</button>
+          <span id="simStepLabel" class="mono sim-step-label">0 / 0</span>
         </div>
         <div class="dro-grid mono">
           <div><span class="dro-k">X</span><span id="droX">0.000</span></div>
           <div><span class="dro-k">Y/C</span><span id="droY">0.000</span></div>
           <div><span class="dro-k">Z</span><span id="droZ">0.000</span></div>
           <div><span class="dro-k">A/B</span><span id="droAB">0.000</span></div>
-          <div><span class="dro-k">TOOL</span><span id="droT">T01</span></div>
-          <div><span class="dro-k">RPM</span><span id="droS">0</span></div>
-          <div><span class="dro-k">FEED</span><span id="droF">0.00</span></div>
+          <div><span class="dro-k">T</span><span id="droT">T01</span></div>
+          <div><span class="dro-k">S</span><span id="droS">0</span></div>
+          <div><span class="dro-k">F</span><span id="droF">0.00</span></div>
           <div class="dro-status" id="droCollision">READY</div>
         </div>
       </div>
     </section>
 
-    <!-- Right panel: G-Code / Setup / Operation / Tools / Sim / MCP -->
-    <aside class="panel panel-right">
-      <div class="right-tabs">
-        <button class="rtab active" data-tab="gcode">G-Code</button>
-        <button class="rtab" data-tab="setup">Setup</button>
-        <button class="rtab" data-tab="opedit">Op</button>
-        <button class="rtab" data-tab="tools">Tools</button>
-        <button class="rtab" data-tab="sim">Sim</button>
-        <button class="rtab" data-tab="api">MCP</button>
+    <!-- Right panel: NX-style Collapsible Dock Rail (G-Code / Setup / Op / Tools / Sim / MCP) -->
+    <aside class="panel panel-right collapsed" id="panelRight">
+      <div class="right-rail">
+        <button class="rtab active" data-tab="gcode" title="G-Code Program Listing">G-Code</button>
+        <button class="rtab" data-tab="setup" title="Setup, WCS &amp; Nesting">Setup</button>
+        <button class="rtab" data-tab="opedit" title="Operation Parameters">Op</button>
+        <button class="rtab" data-tab="tools" title="Tool &amp; Holder Library">Tools</button>
+        <button class="rtab" data-tab="sim" title="Simulation, Gantt &amp; Economics">Sim</button>
+        <button class="rtab" data-tab="api" title="REST API &amp; MCP">MCP</button>
       </div>
 
-      <div id="tab-gcode" class="tab-pane active">
-        <div class="post-cfg-bar">
-          <select id="cfgArcFmt" title="Arc Format">
-            <option value="R">Arcs: R</option>
-            <option value="IJ">Arcs: I/J</option>
-          </select>
-          <select id="cfgRetract" title="Safe Retract Mode">
-            <option value="G28">Retract: G28</option>
-            <option value="G53">Retract: G53</option>
-            <option value="SUPA">Retract: SUPA</option>
-          </select>
-          <label class="chk"><input type="checkbox" id="cfgLineNums" /> N10</label>
-          <label class="chk"><input type="checkbox" id="cfgHsmSmooth" checked /> HSM</label>
-          <label class="mini-btn file-btn" title="Load declarative YAML or JSON postprocessor definition">
-            + Post YAML/JSON
-            <input id="postDefUpload" type="file" accept=".yaml,.yml,.json" hidden />
-          </label>
+      <div class="right-content">
+        <div class="panel-header right-content-header">
+          <span class="panel-header-title" id="rightPanelTitle">G-Code Program</span>
+          <button id="btnToggleRight" class="dock-btn" type="button" title="Collapse Inspector Panel" aria-label="Collapse Inspector Panel">
+            <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M6 3l5 5-5 5" />
+            </svg>
+          </button>
         </div>
-        <div class="gcode-meta" id="gcodeMeta"></div>
-        <div id="gcodeView" class="gcode-view mono"></div>
-      </div>
 
-      <div id="tab-setup" class="tab-pane">
-        <div id="setupConfigBox" class="sim-report">Loading setup configuration...</div>
-      </div>
+        <div id="tab-gcode" class="tab-pane active">
+          <div class="post-cfg-bar">
+            <select id="cfgArcFmt" title="Arc Format">
+              <option value="R">Arcs: R</option>
+              <option value="IJ">Arcs: I/J</option>
+            </select>
+            <select id="cfgRetract" title="Safe Retract Mode">
+              <option value="G28">Retract: G28</option>
+              <option value="G53">Retract: G53</option>
+              <option value="SUPA">Retract: SUPA</option>
+            </select>
+            <label class="chk"><input type="checkbox" id="cfgLineNums" /> N10</label>
+            <label class="chk"><input type="checkbox" id="cfgHsmSmooth" checked /> HSM</label>
+            <label class="mini-btn file-btn" title="Load declarative YAML or JSON postprocessor definition">
+              + Post
+              <input id="postDefUpload" type="file" accept=".yaml,.yml,.json" hidden />
+            </label>
+            <button id="btnCopyGCode" type="button" class="mini-btn" title="Copy NC program to clipboard" aria-label="Copy NC program">
+              <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true">
+                <rect x="5" y="5" width="8.5" height="8.5" rx="1" />
+                <path d="M11 5V3.5a1 1 0 0 0-1-1H3.5a1 1 0 0 0-1 1V10a1 1 0 0 0 1 1H5" />
+              </svg>
+            </button>
+          </div>
+          <div class="gcode-meta" id="gcodeMeta"></div>
+          <div class="gcode-status mono" id="gcodeLineBadge">Line -- | Click any NC block to sync 3D tool</div>
+          <div id="gcodeView" class="gcode-view mono"></div>
+        </div>
 
-      <div id="tab-opedit" class="tab-pane">
-        <div id="opEditorBox" class="sim-report">Select an operation in the Technology Tree to edit parameters.</div>
-      </div>
+        <div id="tab-setup" class="tab-pane">
+          <div id="setupConfigBox" class="sim-report">Loading setup configuration...</div>
+        </div>
 
-      <div id="tab-tools" class="tab-pane">
-        <div id="toolTableBox" class="sim-report"></div>
-      </div>
+        <div id="tab-opedit" class="tab-pane">
+          <div id="opEditorBox" class="sim-report">Select an operation in the Technology Tree to edit parameters.</div>
+        </div>
 
-      <div id="tab-sim" class="tab-pane">
-        <div id="simReportBox" class="sim-report"></div>
-      </div>
+        <div id="tab-tools" class="tab-pane">
+          <div id="toolTableBox" class="sim-report"></div>
+        </div>
 
-      <div id="tab-api" class="tab-pane">
-        <div class="api-info mono">
-          <h4>REST API</h4>
-          <ul>
-            <li>POST /api/parts/upload</li>
-            <li>POST /api/parts/generate</li>
-            <li>POST /api/projects/plan</li>
-            <li>POST /api/projects/{id}/calculate</li>
-            <li>POST /api/projects/{id}/simulate</li>
-            <li>GET  /api/projects/{id}/multichannel/{setup_id}/gantt</li>
-            <li>PUT  /api/projects/{id}/feed-optimization</li>
-            <li>GET  /api/projects/{id}/economics?batch_size=100&amp;machine_hourly_rate=65&amp;currency=USD</li>
-            <li>POST /api/projects/{id}/nest</li>
-            <li>GET/POST/DELETE /api/libraries/templates</li>
-            <li>POST /api/projects/{id}/apply-template/{template_id}</li>
-            <li>GET  /api/projects/{id}/setup-sheet?lang=en|ru&amp;paper=a4_portrait|a4_landscape&amp;currency=USD</li>
-            <li>GET  /api/projects/{id}/gcode</li>
-            <li>POST /api/gcode/backplot</li>
-            <li>POST /api/batch</li>
-          </ul>
-          <h4>Model Context Protocol (MCP)</h4>
-          <ul>
-            <li>Streamable HTTP: POST /mcp</li>
-            <li>Health: GET /mcp/health</li>
-            <li>CLI stdio: opencam-mcp --transport stdio</li>
-            <li>Tools: cam_import_step, cam_plan_operations, cam_generate_toolpath, cam_simulate, cam_postprocess, cam_backplot_gcode, cam_estimate_economics, cam_generate_setup_sheet, cam_nest_project, cam_apply_template, cam_batch_variants</li>
-          </ul>
-          <h4>CLI Subcommands</h4>
-          <ul>
-            <li>opencam backplot &lt;nc_file&gt; --dialect auto</li>
-            <li>opencam setup-sheet &lt;step_file&gt; --out sheet.html --lang en|ru --currency USD</li>
-            <li>opencam nest &lt;step_file&gt; --count 4 --mode multi_wcs --out out/nest</li>
-          </ul>
+        <div id="tab-sim" class="tab-pane">
+          <div id="simReportBox" class="sim-report"></div>
+        </div>
+
+        <div id="tab-api" class="tab-pane">
+          <div class="api-info mono">
+            <h4>REST API</h4>
+            <ul>
+              <li>POST /api/parts/upload</li>
+              <li>POST /api/parts/generate</li>
+              <li>POST /api/projects/plan</li>
+              <li>POST /api/projects/{id}/calculate</li>
+              <li>POST /api/projects/{id}/simulate</li>
+              <li>GET  /api/projects/{id}/multichannel/{setup_id}/gantt</li>
+              <li>PUT  /api/projects/{id}/feed-optimization</li>
+              <li>GET  /api/projects/{id}/economics?batch_size=100&amp;machine_hourly_rate=65&amp;currency=USD</li>
+              <li>POST /api/projects/{id}/nest</li>
+              <li>GET/POST/DELETE /api/libraries/templates</li>
+              <li>POST /api/projects/{id}/apply-template/{template_id}</li>
+              <li>GET  /api/projects/{id}/setup-sheet?lang=en|ru&amp;paper=a4_portrait|a4_landscape&amp;currency=USD</li>
+              <li>GET  /api/projects/{id}/gcode</li>
+              <li>POST /api/gcode/backplot</li>
+              <li>POST /api/batch</li>
+            </ul>
+            <h4>Model Context Protocol (MCP)</h4>
+            <ul>
+              <li>Streamable HTTP: POST /mcp</li>
+              <li>Health: GET /mcp/health</li>
+              <li>CLI stdio: opencam-mcp --transport stdio</li>
+              <li>Tools: cam_import_step, cam_plan_operations, cam_generate_toolpath, cam_simulate, cam_postprocess, cam_backplot_gcode, cam_estimate_economics, cam_generate_setup_sheet, cam_nest_project, cam_apply_template, cam_batch_variants</li>
+            </ul>
+            <h4>CLI Subcommands</h4>
+            <ul>
+              <li>opencam backplot &lt;nc_file&gt; --dialect auto</li>
+              <li>opencam setup-sheet &lt;step_file&gt; --out sheet.html --lang en|ru --currency USD</li>
+              <li>opencam nest &lt;step_file&gt; --count 4 --mode multi_wcs --out out/nest</li>
+            </ul>
+          </div>
         </div>
       </div>
     </aside>

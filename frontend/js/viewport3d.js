@@ -23,6 +23,47 @@ let onBeforeMutateCallback = null;
 let onRollbackMutateCallback = null;
 let onCollisionMarkerClickCallback = null;
 let _suppressGanttSync = false;
+let _vcCubeEl = null;
+let _triadEls = null;
+const _invCamQuat = new THREE.Quaternion();
+const _viewAxisX = new THREE.Vector3(1, 0, 0);
+const _viewAxisY = new THREE.Vector3(0, 1, 0);
+const _viewAxisZ = new THREE.Vector3(0, 0, 1);
+const _tmpAxisVec = new THREE.Vector3();
+
+function _updateViewCubeAndTriad() {
+  if (!camera) return;
+  _invCamQuat.copy(camera.quaternion).invert();
+
+  if (_vcCubeEl) {
+    const m = new THREE.Matrix4().makeRotationFromQuaternion(_invCamQuat).elements;
+    // Flip Y for CSS screen coordinates so camera rotation matches ViewCube orientation
+    _vcCubeEl.style.transform =
+      `matrix3d(${m[0].toFixed(4)},${(-m[1]).toFixed(4)},${m[2].toFixed(4)},0,` +
+      `${(-m[4]).toFixed(4)},${m[5].toFixed(4)},${(-m[6]).toFixed(4)},0,` +
+      `${m[8].toFixed(4)},${(-m[9]).toFixed(4)},${m[10].toFixed(4)},0,0,0,0,1)`;
+  }
+
+  if (_triadEls) {
+    const len = 18;
+    const lblLen = 23;
+    const axes = [
+      [_viewAxisX, _triadEls.lx, _triadEls.tx],
+      [_viewAxisY, _triadEls.ly, _triadEls.ty],
+      [_viewAxisZ, _triadEls.lz, _triadEls.tz],
+    ];
+    for (const [axis, lineEl, textEl] of axes) {
+      if (!lineEl || !textEl) continue;
+      _tmpAxisVec.copy(axis).applyQuaternion(_invCamQuat);
+      const sx = _tmpAxisVec.x;
+      const sy = -_tmpAxisVec.y;
+      lineEl.setAttribute("x2", (sx * len).toFixed(1));
+      lineEl.setAttribute("y2", (sy * len).toFixed(1));
+      textEl.setAttribute("x", (sx * lblLen).toFixed(1));
+      textEl.setAttribute("y", (sy * lblLen).toFixed(1));
+    }
+  }
+}
 
 function clearGroup(g) {
   while (g && g.children.length) {
@@ -170,30 +211,43 @@ export function initViewport({ onFrameChanged, onOperationAdded, onBeforeMutate,
 
   container = document.getElementById("viewport3d");
   scene = new THREE.Scene();
-  camera = new THREE.PerspectiveCamera(42, 1, 0.2, 2000);
-  camera.position.set(85, 65, 85);
+  scene.background = new THREE.Color(0xd7dee7);
+  camera = new THREE.PerspectiveCamera(40, 1, 0.2, 2000);
+  camera.position.set(125, 86, 130);
 
-  renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+  renderer = new THREE.WebGLRenderer({ antialias: true });
   renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
   container.appendChild(renderer.domElement);
 
   controls = new OrbitControls(camera, renderer.domElement);
   controls.enableDamping = true;
   controls.dampingFactor = 0.08;
+  controls.target.set(0, 0, -28);
 
-  scene.add(new THREE.AmbientLight(0xdbeafe, 0.75));
-  const dir1 = new THREE.DirectionalLight(0xffffff, 1.35);
-  dir1.position.set(120, 140, 100);
+  scene.add(new THREE.HemisphereLight(0xf8fafc, 0x94a3b8, 0.95));
+  scene.add(new THREE.AmbientLight(0xffffff, 0.45));
+  const dir1 = new THREE.DirectionalLight(0xffffff, 1.05);
+  dir1.position.set(140, 160, 130);
   scene.add(dir1);
-  const dir2 = new THREE.DirectionalLight(0x38bdf8, 0.55);
-  dir2.position.set(-110, -60, -90);
+  const dir2 = new THREE.DirectionalLight(0xdbe2ec, 0.55);
+  dir2.position.set(-120, -60, -100);
   scene.add(dir2);
 
-  const gridHelper = new THREE.GridHelper(220, 22, 0x2a3b4e, 0x1b2633);
+  const gridHelper = new THREE.GridHelper(220, 22, 0x9aa6b4, 0xbec7d3);
   gridHelper.rotation.x = Math.PI / 2;
   gridHelper.position.z = -70;
   scene.add(gridHelper);
-  scene.add(new THREE.AxesHelper(35));
+  scene.add(new THREE.AxesHelper(32));
+
+  _vcCubeEl = document.getElementById("viewCubeInner");
+  _triadEls = {
+    lx: document.getElementById("triadLineX"),
+    ly: document.getElementById("triadLineY"),
+    lz: document.getElementById("triadLineZ"),
+    tx: document.getElementById("triadLblX"),
+    ty: document.getElementById("triadLblY"),
+    tz: document.getElementById("triadLblZ"),
+  };
 
   workpiecePivot = new THREE.Group();
   workpiecePivot.name = "workpiecePivot";
@@ -285,15 +339,20 @@ function animate(ts) {
     }
   }
   controls.update();
+  _updateViewCubeAndTriad();
   renderer.render(scene, camera);
 }
 
 export function setCameraPreset(mode) {
-  if (mode === "iso") { camera.position.set(85, 65, 85); controls.target.set(0, 0, -25); }
-  if (mode === "side") { camera.position.set(0, 120, -25); controls.target.set(0, 0, -25); }
-  if (mode === "front") { camera.position.set(0, 0, 120); controls.target.set(0, 0, -20); }
-  if (mode === "top") { camera.position.set(0, 130, 0); controls.target.set(0, 0, 0); }
+  if (mode === "iso") { camera.position.set(125, 86, 130); controls.target.set(0, 0, -28); }
+  if (mode === "side" || mode === "right") { camera.position.set(150, 0, -25); controls.target.set(0, 0, -25); }
+  if (mode === "left") { camera.position.set(-150, 0, -25); controls.target.set(0, 0, -25); }
+  if (mode === "front") { camera.position.set(0, 0, 145); controls.target.set(0, 0, -20); }
+  if (mode === "back") { camera.position.set(0, 0, -170); controls.target.set(0, 0, -20); }
+  if (mode === "top") { camera.position.set(0, 155, -20); controls.target.set(0, 0, -20); }
+  if (mode === "bottom") { camera.position.set(0, -155, -20); controls.target.set(0, 0, -20); }
   controls.update();
+  _updateViewCubeAndTriad();
 }
 
 export function setLayerVisibility(layer, visible) {
@@ -325,11 +384,11 @@ function buildMachineFixtures(zFace = -58, outerDiam = 110, asm = null) {
   trunnionPlatterGroup = null;
   trunnionKinematics = asm?.five_axis_kinematics || "NONE";
   trunnionPivotZ = asm?.trunnion_pivot_z ?? -38;
-  const bodyMat = new THREE.MeshStandardMaterial({ color: 0x334155, metalness: 0.75, roughness: 0.35 });
-  const jawMat = new THREE.MeshStandardMaterial({ color: 0x64748b, metalness: 0.85, roughness: 0.25 });
-  const accentMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, metalness: 0.7, roughness: 0.4 });
-  const slotMat = new THREE.MeshStandardMaterial({ color: 0x38bdf8, metalness: 0.5, roughness: 0.35 });
-  const subJawMat = new THREE.MeshStandardMaterial({ color: 0x10b981, metalness: 0.65, roughness: 0.3 });
+  const bodyMat = new THREE.MeshStandardMaterial({ color: 0x7b8794, metalness: 0.22, roughness: 0.56 });
+  const jawMat = new THREE.MeshStandardMaterial({ color: 0x9aa5b1, metalness: 0.25, roughness: 0.48 });
+  const accentMat = new THREE.MeshStandardMaterial({ color: 0x5c6773, metalness: 0.2, roughness: 0.62 });
+  const slotMat = new THREE.MeshStandardMaterial({ color: 0x1b5e9f, metalness: 0.15, roughness: 0.5 });
+  const subJawMat = new THREE.MeshStandardMaterial({ color: 0x3f7d5b, metalness: 0.18, roughness: 0.5 });
 
   if (asm && asm.has_vise) {
     for (const bx of asm.fixture_boxes || []) {
@@ -470,9 +529,9 @@ function buildMachineFixtures(zFace = -58, outerDiam = 110, asm = null) {
 function buildToolVisual(isLive = false, asm = null) {
   clearGroup(grpTool);
   clearGroup(grpToolCh2);
-  const shankMat = new THREE.MeshStandardMaterial({ color: 0x475569, metalness: 0.8, roughness: 0.25 });
-  const headMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, metalness: 0.75, roughness: 0.35 });
-  const tipMat = new THREE.MeshStandardMaterial({ color: 0xf59e0b, metalness: 0.6, roughness: 0.2 });
+  const shankMat = new THREE.MeshStandardMaterial({ color: 0x6e7b8b, metalness: 0.24, roughness: 0.46 });
+  const headMat = new THREE.MeshStandardMaterial({ color: 0x525e6c, metalness: 0.22, roughness: 0.54 });
+  const tipMat = new THREE.MeshStandardMaterial({ color: 0xd97706, metalness: 0.18, roughness: 0.36 });
 
   if (isLive) {
     const flute = asm?.flute_length_mm || 24;
@@ -503,9 +562,9 @@ function buildToolVisual(isLive = false, asm = null) {
     // Build CH2 opposed lower turret assembly only when running a multi-channel schedule
     const gantt = state.ganttPayload || state.simPayload?.multichannel_gantt;
     if (gantt?.is_multichannel) {
-      const ch2TipMat = new THREE.MeshStandardMaterial({ color: 0x22d3ee, metalness: 0.6, roughness: 0.2 });
-      const ch2ShankMat = new THREE.MeshStandardMaterial({ color: 0x0f766e, metalness: 0.75, roughness: 0.3 });
-      const ch2HeadMat = new THREE.MeshStandardMaterial({ color: 0x164e63, metalness: 0.75, roughness: 0.35 });
+      const ch2TipMat = new THREE.MeshStandardMaterial({ color: 0x1b5e9f, metalness: 0.45, roughness: 0.28 });
+      const ch2ShankMat = new THREE.MeshStandardMaterial({ color: 0x2f5f58, metalness: 0.55, roughness: 0.35 });
+      const ch2HeadMat = new THREE.MeshStandardMaterial({ color: 0x2d4152, metalness: 0.55, roughness: 0.42 });
       const tip2 = new THREE.Mesh(new THREE.ConeGeometry(2.6, 8, 4), ch2TipMat);
       tip2.rotation.z = Math.PI / 2;
       tip2.position.x = 4;
@@ -527,9 +586,11 @@ function updateStockMesh(vertices, indices) {
   clearGroup(grpStock);
   if (!vertices || !vertices.length) return;
   const stockMat = new THREE.MeshStandardMaterial({
-    color: 0x38bdf8,
-    metalness: 0.65,
-    roughness: 0.3,
+    color: 0x8ea4ba,
+    metalness: 0.18,
+    roughness: 0.52,
+    transparent: true,
+    opacity: 0.58,
     side: THREE.DoubleSide,
   });
   grpStock.add(buildIndexedMesh(vertices, indices, stockMat));
@@ -674,7 +735,7 @@ function highlightBRepEdge(edgeInfo) {
 
   const pts = edgeInfo.points.map((p) => new THREE.Vector3(p[0], p[1], p[2]));
   const geom = new THREE.BufferGeometry().setFromPoints(pts);
-  const line = new THREE.Line(geom, new THREE.LineBasicMaterial({ color: 0xfacc15, linewidth: 2 }));
+  const line = new THREE.Line(geom, new THREE.LineBasicMaterial({ color: 0xd97706, linewidth: 2 }));
   applyPartSetupTransform(line, state.simPayload);
   grpHighlight.add(line);
 
@@ -728,11 +789,11 @@ function highlightBRepFace(faceId) {
 
   if (hiVerts.length) {
     const hiMat = new THREE.MeshStandardMaterial({
-      color: 0xfacc15,
-      emissive: 0xca8a04,
-      emissiveIntensity: 0.45,
-      roughness: 0.25,
-      metalness: 0.35,
+      color: 0xd97706,
+      emissive: 0x92400e,
+      emissiveIntensity: 0.25,
+      roughness: 0.32,
+      metalness: 0.25,
       side: THREE.DoubleSide,
       polygonOffset: true,
       polygonOffsetFactor: -2,
@@ -859,12 +920,12 @@ export function renderSceneGeometry() {
     const pm = state.partMeshPayload;
     const useDevColors = showGouge && devMap && devMap.vertex_colors && devMap.vertex_colors.length === pm.vertices.length;
     const partMat = new THREE.MeshStandardMaterial({
-      color: useDevColors ? 0xffffff : 0x94a3b8,
+      color: useDevColors ? 0xffffff : 0x527394,
       vertexColors: useDevColors,
-      metalness: useDevColors ? 0.25 : 0.72,
-      roughness: useDevColors ? 0.55 : 0.28,
+      metalness: useDevColors ? 0.12 : 0.2,
+      roughness: useDevColors ? 0.6 : 0.48,
       transparent: !useDevColors,
-      opacity: useDevColors ? 1.0 : 0.48,
+      opacity: useDevColors ? 1.0 : 0.85,
       side: THREE.DoubleSide,
     });
     const mesh = buildIndexedMesh(pm.vertices, pm.indices, partMat);
@@ -875,8 +936,8 @@ export function renderSceneGeometry() {
     state.partMeshRef = mesh;
     grpPart.add(mesh);
 
-    // Render B-Rep edges for visual CAD clarity and Shift+Click edge picking
-    const edgeMat = new THREE.LineBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.4 });
+    // Render crisp graphite B-Rep edges for visual CAD clarity and Shift+Click edge picking
+    const edgeMat = new THREE.LineBasicMaterial({ color: 0x222c38, transparent: true, opacity: 0.65 });
     for (const eInfo of pm.edges || []) {
       if (!eInfo.points || eInfo.points.length < 2) continue;
       const g = new THREE.BufferGeometry().setFromPoints(eInfo.points.map((p) => new THREE.Vector3(p[0], p[1], p[2])));
@@ -937,9 +998,9 @@ export function renderSceneGeometry() {
     }
     prev = p;
   }
-  if (rapidPts.length) grpPaths.add(new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(rapidPts), new THREE.LineBasicMaterial({ color: 0xf59e0b, transparent: true, opacity: 0.35 })));
-  if (feedPts.length) grpPaths.add(new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(feedPts), new THREE.LineBasicMaterial({ color: 0x22d3ee })));
-  if (polarPts.length) grpPaths.add(new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(polarPts), new THREE.LineBasicMaterial({ color: 0xc084fc })));
+  if (rapidPts.length) grpPaths.add(new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(rapidPts), new THREE.LineBasicMaterial({ color: 0xb45309, transparent: true, opacity: 0.5 })));
+  if (feedPts.length) grpPaths.add(new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(feedPts), new THREE.LineBasicMaterial({ color: 0x0052cc })));
+  if (polarPts.length) grpPaths.add(new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(polarPts), new THREE.LineBasicMaterial({ color: 0x6d3fa0 })));
 
   buildToolVisual(sim.is_mill_3axis, asm);
   _syncMachineWorldControl();

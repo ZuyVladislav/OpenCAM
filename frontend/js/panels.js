@@ -27,6 +27,44 @@ function escAttr(str) {
     .replace(/"/g, "&quot;");
 }
 
+function getOperationIconSvg(kind) {
+  const k = String(kind || "").toLowerCase();
+  const base = 'width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"';
+  if (k.includes("face")) {
+    return `<svg ${base}><path d="M2 12h12"/><path d="M3 5h10v4H3z"/><path d="M12 3v9"/></svg>`;
+  }
+  if (k.includes("groove") || k.includes("parting")) {
+    return `<svg ${base}><path d="M2 12h4V7h4v5h4"/><path d="M8 2v4"/><path d="M6.5 4.5L8 6l1.5-1.5"/></svg>`;
+  }
+  if (k.includes("thread")) {
+    return `<svg ${base}><path d="M2 11l2-4 2 4 2-4 2 4 2-4 2 4"/><path d="M2 13.5h12"/></svg>`;
+  }
+  if (k.includes("drill") || k.includes("tap") || k.includes("bore")) {
+    return `<svg ${base}><path d="M6 2h4v6.5L8 12 6 8.5z"/><path d="M2 13.5h12"/></svg>`;
+  }
+  if (k.includes("od_") || k.includes("lathe")) {
+    return `<svg ${base}><path d="M2 12h12v-5H7V5H2z"/><path d="M12 2.5l-4 3"/></svg>`;
+  }
+  if (k.includes("pocket") || k.includes("rest") || k.includes("hsm") || k.includes("trochoidal")) {
+    return `<svg ${base}><rect x="2" y="3" width="12" height="10" rx="1"/><rect x="5" y="6" width="6" height="4"/></svg>`;
+  }
+  if (k.includes("contour") || k.includes("engrave") || k.includes("hex")) {
+    return `<svg ${base}><polygon points="8,2 13.5,5 13.5,11 8,14 2.5,11 2.5,5"/></svg>`;
+  }
+  if (k.includes("5axis") || k.includes("3plus2") || k.includes("baxis")) {
+    return `<svg ${base}><path d="M4 13h8"/><path d="M8 13V9"/><path d="M8 9l4-5"/><circle cx="12" cy="4" r="1.5"/></svg>`;
+  }
+  if (k.includes("3d") || k.includes("dropcutter") || k.includes("scallop") || k.includes("pencil")) {
+    return `<svg ${base}><path d="M2 11c2.5-5 5.5 2 8-4 1.5-2.5 2.5-2 4-1"/><path d="M2 13.5h12"/></svg>`;
+  }
+  return `<svg ${base}><rect x="3" y="3" width="10" height="10"/><path d="M3 8h10"/></svg>`;
+}
+
+const _TREE_ICON_PART = '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true"><path d="M8 2l5.5 3v6L8 14l-5.5-3V5z"/><path d="M2.5 5L8 8l5.5-3"/><path d="M8 8v6"/></svg>';
+const _TREE_ICON_STOCK = '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-dasharray="2 1.5" aria-hidden="true"><rect x="2.5" y="3" width="11" height="10"/></svg>';
+const _TREE_ICON_FIX = '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M2 12h12"/><path d="M3.5 12V7h3v5"/><path d="M9.5 12V7h3v5"/><path d="M6.5 9h3"/></svg>';
+const _RECALC_SVG = '<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9"/><path d="M13.5 2.5v3h-3"/></svg>';
+
 export function initPanels({
   onSelectSetup,
   onSaveProject,
@@ -94,6 +132,22 @@ export function renderProjectTree(tpSummary) {
   const specOps = setup?.operations || [];
   const tpById = new Map((activeTp?.operations || []).map((o) => [o.id, o]));
 
+  const summaryEl = document.getElementById("treeSummaryNodes");
+  if (summaryEl && setup) {
+    const partLabel = state.analysis?.part_name || state.project?.name || "Workpiece";
+    const stk = setup.stock || {};
+    const stockLabel = stk.kind === "box"
+      ? `Box ${stk.width || 0}x${stk.depth || 0}x${stk.height || 0} (${stk.material || ""})`
+      : `${stk.kind || "cyl"} D${stk.diameter || 0} (${stk.material || ""})`;
+    const isMill = Boolean(state.simPayload?.is_mill_3axis) || stk.kind === "box";
+    const fixLabel = isMill ? "Vise / Table" : "3-Jaw Chuck";
+    summaryEl.innerHTML = `
+      <div class="tree-node" title="${escAttr(partLabel)}">${_TREE_ICON_PART}<span class="tree-node-label">Part</span><span class="tree-node-val">${escAttr(partLabel)}</span></div>
+      <div class="tree-node" title="${escAttr(stockLabel)}">${_TREE_ICON_STOCK}<span class="tree-node-label">Stock</span><span class="tree-node-val mono">${escAttr(stockLabel)}</span></div>
+      <div class="tree-node" title="${escAttr(fixLabel)}">${_TREE_ICON_FIX}<span class="tree-node-label">Fixtures</span><span class="tree-node-val">${escAttr(fixLabel)}</span></div>
+    `;
+  }
+
   const list = document.getElementById("opList");
   list.innerHTML = specOps
     .map((op) => {
@@ -108,12 +162,13 @@ export function renderProjectTree(tpSummary) {
         <div class="op-top">
           <div class="op-top-left">
             <input type="checkbox" class="op-toggle" data-op-id="${escAttr(op.id)}" title="Enable / disable operation" ${op.enabled ? "checked" : ""} />
+            <span class="op-icon">${getOperationIconSvg(op.kind)}</span>
             <span class="op-name" title="${escAttr(op.name)}">${escAttr(op.name)}</span>
           </div>
           <span class="op-controls">
             ${isExp ? '<span class="badge badge-exp">EXP</span>' : ""}
             <span class="badge ${isLive ? "badge-live" : ""}">T${String(tnum).padStart(2, "0")}${isPolar ? " C" : ""}</span>
-            <button type="button" class="op-recalc-btn" data-op-id="${escAttr(op.id)}" title="Recalculate this operation only">↻</button>
+            <button type="button" class="op-recalc-btn" data-op-id="${escAttr(op.id)}" title="Recalculate this operation only" aria-label="Recalculate operation">${_RECALC_SVG}</button>
           </span>
         </div>
         <div class="op-meta mono">
@@ -180,7 +235,7 @@ export function renderProjectTree(tpSummary) {
         el.classList.toggle("selected-op", el.dataset.opId === state.selectedOpId);
       });
       renderOperationEditor();
-      document.querySelector('.rtab[data-tab="opedit"]')?.click();
+      window.dispatchEvent(new CustomEvent("opencam:open-tab", { detail: "opedit" }));
     });
   });
 
@@ -254,21 +309,21 @@ export function renderSetupConfigPanel() {
         const lbl = `${p.index}:${p.wcs_code}`;
         return `
           <rect x="${rx.toFixed(1)}" y="${ry.toFixed(1)}" width="${rw.toFixed(1)}" height="${rh.toFixed(1)}"
-            fill="#1e3a5f" stroke="#38bdf8" stroke-width="1.2" rx="1.5" />
+            fill="#e3ecf6" stroke="#1b5e9f" stroke-width="1.2" rx="1" />
           <text x="${(rx + rw * 0.5).toFixed(1)}" y="${(ry + rh * 0.5 + 3).toFixed(1)}"
-            text-anchor="middle" fill="#e2e8f0" font-size="8.5" font-family="monospace">${escAttr(lbl)}</text>`;
+            text-anchor="middle" fill="#1c2430" font-size="8.5" font-family="monospace">${escAttr(lbl)}</text>`;
       })
       .join("");
     return `
       <svg class="nest-svg" viewBox="0 0 ${vbW} ${vbH}" role="img" aria-label="Fixture plate nesting layout">
         <rect x="${ox.toFixed(1)}" y="${oy.toFixed(1)}" width="${(sw * sc).toFixed(1)}" height="${(sd * sc).toFixed(1)}"
-          fill="#0b1220" stroke="#64748b" stroke-dasharray="3 2" stroke-width="1" />
+          fill="#f8fafc" stroke="#64748b" stroke-dasharray="3 2" stroke-width="1" />
         ${rects}
       </svg>`;
   };
 
   const renderNestSummaryHtml = (nr) => {
-    if (!nr) return '<div style="color:#8fa1b5;font-size:11px;margin-top:4px">Configure sheet &amp; click Run Nesting to generate consolidated multi-part NC.</div>';
+    if (!nr) return '<div style="color:#556171;font-size:10.5px;margin-top:4px">Configure sheet &amp; click Run Nesting to generate consolidated multi-part NC.</div>';
     const vOk = Boolean(nr.verification?.valid);
     const bpOk = nr.backplot_valid !== false;
     return `
@@ -551,7 +606,7 @@ export async function renderOperationEditor() {
     <div id="powerMeterCard" class="stat-card mono" style="font-size:11px">Calculating Kienzle spindle load...</div>
     <div class="stat-card">
       <div style="font-weight:700;margin-bottom:6px">Operation Parameters</div>
-      ${paramRows || '<div style="color:#8fa1b5">Geometry-driven parameters</div>'}
+      ${paramRows || '<div style="color:#556171">Geometry-driven parameters</div>'}
     </div>
     <button id="btnApplyOp" class="btn btn-accent" style="width:100%">Apply &amp; Recalc Op</button>
   `;
@@ -696,21 +751,21 @@ function _buildToolAssemblyPreviewHtml(tool) {
   const rTaperTop = Math.max(8, rBody * 0.52);
   const rTaperBot = Math.max(11, rBody * 0.88);
 
-  const stickColor = isSlender ? "#ef4444" : "#38bdf8";
-  const fluteColor = isSlender ? "#f87171" : "#f59e0b";
+  const stickColor = isSlender ? "#b91c1c" : "#1b5e9f";
+  const fluteColor = isSlender ? "#dc2626" : "#d97706";
 
   // Build category-specific tool tip geometry
   let toolShapeSvg = "";
   if (isTurning) {
     // Turning shank + diamond/grooving insert
     toolShapeSvg = `
-      <rect x="${(cx - rTool).toFixed(1)}" y="${yColletBot.toFixed(1)}" width="${(rTool * 2).toFixed(1)}" height="${Math.max(4, yTip - yColletBot - 8).toFixed(1)}" fill="#475569" stroke="#94a3b8" stroke-width="1" />
-      <polygon points="${(cx - rTool * 0.8).toFixed(1)},${(yTip - 10).toFixed(1)} ${(cx + rTool * 0.9).toFixed(1)},${(yTip - 6).toFixed(1)} ${cx.toFixed(1)},${yTip.toFixed(1)}" fill="#f59e0b" stroke="#fde68a" stroke-width="1" />
+      <rect x="${(cx - rTool).toFixed(1)}" y="${yColletBot.toFixed(1)}" width="${(rTool * 2).toFixed(1)}" height="${Math.max(4, yTip - yColletBot - 8).toFixed(1)}" fill="#cbd5e1" stroke="#334155" stroke-width="1" />
+      <polygon points="${(cx - rTool * 0.8).toFixed(1)},${(yTip - 10).toFixed(1)} ${(cx + rTool * 0.9).toFixed(1)},${(yTip - 6).toFixed(1)} ${cx.toFixed(1)},${yTip.toFixed(1)}" fill="#d97706" stroke="#78350f" stroke-width="1" />
     `;
   } else {
     const shankH = Math.max(0, yFluteTop - yColletBot);
     const shankSvg = shankH > 0.5
-      ? `<rect x="${(cx - rTool).toFixed(1)}" y="${yColletBot.toFixed(1)}" width="${(rTool * 2).toFixed(1)}" height="${shankH.toFixed(1)}" fill="#64748b" stroke="#cbd5e1" stroke-width="0.9" />`
+      ? `<rect x="${(cx - rTool).toFixed(1)}" y="${yColletBot.toFixed(1)}" width="${(rTool * 2).toFixed(1)}" height="${shankH.toFixed(1)}" fill="#cbd5e1" stroke="#334155" stroke-width="0.9" />`
       : "";
     if (cat === "drill" || cat === "engraver") {
       const angRad = (Math.max(30, Math.min(160, Number(tool.tip_angle_deg || 118))) * Math.PI) / 360;
@@ -718,21 +773,21 @@ function _buildToolAssemblyPreviewHtml(tool) {
       const yConeTop = yTip - tipH;
       toolShapeSvg = `
         ${shankSvg}
-        <rect x="${(cx - rTool).toFixed(1)}" y="${yFluteTop.toFixed(1)}" width="${(rTool * 2).toFixed(1)}" height="${Math.max(1, yConeTop - yFluteTop).toFixed(1)}" fill="${fluteColor}" fill-opacity="0.82" stroke="${stickColor}" stroke-width="1" />
-        <polygon points="${(cx - rTool).toFixed(1)},${yConeTop.toFixed(1)} ${(cx + rTool).toFixed(1)},${yConeTop.toFixed(1)} ${cx.toFixed(1)},${yTip.toFixed(1)}" fill="${fluteColor}" stroke="#fde68a" stroke-width="1" />
+        <rect x="${(cx - rTool).toFixed(1)}" y="${yFluteTop.toFixed(1)}" width="${(rTool * 2).toFixed(1)}" height="${Math.max(1, yConeTop - yFluteTop).toFixed(1)}" fill="${fluteColor}" fill-opacity="0.72" stroke="${stickColor}" stroke-width="1" />
+        <polygon points="${(cx - rTool).toFixed(1)},${yConeTop.toFixed(1)} ${(cx + rTool).toFixed(1)},${yConeTop.toFixed(1)} ${cx.toFixed(1)},${yTip.toFixed(1)}" fill="${fluteColor}" stroke="#78350f" stroke-width="1" />
       `;
     } else if (cat === "ballmill") {
       const ballR = Math.min(rTool, Math.max(2, yTip - yFluteTop));
       const yCylBot = yTip - ballR;
       toolShapeSvg = `
         ${shankSvg}
-        <rect x="${(cx - rTool).toFixed(1)}" y="${yFluteTop.toFixed(1)}" width="${(rTool * 2).toFixed(1)}" height="${Math.max(1, yCylBot - yFluteTop).toFixed(1)}" fill="${fluteColor}" fill-opacity="0.82" stroke="${stickColor}" stroke-width="1" />
-        <path d="M ${(cx - rTool).toFixed(1)} ${yCylBot.toFixed(1)} A ${rTool.toFixed(1)} ${ballR.toFixed(1)} 0 0 0 ${(cx + rTool).toFixed(1)} ${yCylBot.toFixed(1)} Z" fill="${fluteColor}" stroke="#fde68a" stroke-width="1" />
+        <rect x="${(cx - rTool).toFixed(1)}" y="${yFluteTop.toFixed(1)}" width="${(rTool * 2).toFixed(1)}" height="${Math.max(1, yCylBot - yFluteTop).toFixed(1)}" fill="${fluteColor}" fill-opacity="0.72" stroke="${stickColor}" stroke-width="1" />
+        <path d="M ${(cx - rTool).toFixed(1)} ${yCylBot.toFixed(1)} A ${rTool.toFixed(1)} ${ballR.toFixed(1)} 0 0 0 ${(cx + rTool).toFixed(1)} ${yCylBot.toFixed(1)} Z" fill="${fluteColor}" stroke="#78350f" stroke-width="1" />
       `;
     } else {
       toolShapeSvg = `
         ${shankSvg}
-        <rect x="${(cx - rTool).toFixed(1)}" y="${yFluteTop.toFixed(1)}" width="${(rTool * 2).toFixed(1)}" height="${Math.max(2, yTip - yFluteTop).toFixed(1)}" fill="${fluteColor}" fill-opacity="0.82" stroke="${stickColor}" stroke-width="1" />
+        <rect x="${(cx - rTool).toFixed(1)}" y="${yFluteTop.toFixed(1)}" width="${(rTool * 2).toFixed(1)}" height="${Math.max(2, yTip - yFluteTop).toFixed(1)}" fill="${fluteColor}" fill-opacity="0.72" stroke="${stickColor}" stroke-width="1" />
       `;
     }
   }
@@ -751,31 +806,31 @@ function _buildToolAssemblyPreviewHtml(tool) {
       </div>
       <svg class="tool-preview-svg" viewBox="0 0 ${svgW} ${svgH}" role="img" aria-label="Tool and holder assembly profile">
         <!-- Centerline -->
-        <line x1="${cx}" y1="4" x2="${cx}" y2="${svgH - 4}" stroke="#334155" stroke-dasharray="4 3" stroke-width="1" />
+        <line x1="${cx}" y1="4" x2="${cx}" y2="${svgH - 4}" stroke="#94a3b8" stroke-dasharray="4 3" stroke-width="0.9" />
         <!-- Spindle Taper -->
-        <polygon points="${(cx - rTaperTop).toFixed(1)},${yTaperTop.toFixed(1)} ${(cx + rTaperTop).toFixed(1)},${yTaperTop.toFixed(1)} ${(cx + rTaperBot).toFixed(1)},${yGaugeTop.toFixed(1)} ${(cx - rTaperBot).toFixed(1)},${yGaugeTop.toFixed(1)}" fill="#1e293b" stroke="#64748b" stroke-width="1" />
+        <polygon points="${(cx - rTaperTop).toFixed(1)},${yTaperTop.toFixed(1)} ${(cx + rTaperTop).toFixed(1)},${yTaperTop.toFixed(1)} ${(cx + rTaperBot).toFixed(1)},${yGaugeTop.toFixed(1)} ${(cx - rTaperBot).toFixed(1)},${yGaugeTop.toFixed(1)}" fill="#e2e8f0" stroke="#334155" stroke-width="1" />
         <!-- Holder Body -->
-        <rect x="${(cx - rBody).toFixed(1)}" y="${yGaugeTop.toFixed(1)}" width="${(rBody * 2).toFixed(1)}" height="${(yBodyBot - yGaugeTop).toFixed(1)}" rx="2" fill="#334155" stroke="#94a3b8" stroke-width="1.1" />
+        <rect x="${(cx - rBody).toFixed(1)}" y="${yGaugeTop.toFixed(1)}" width="${(rBody * 2).toFixed(1)}" height="${(yBodyBot - yGaugeTop).toFixed(1)}" rx="1" fill="#cbd5e1" stroke="#334155" stroke-width="1.1" />
         <!-- Collet Nut -->
-        <rect x="${(cx - rCollet).toFixed(1)}" y="${yBodyBot.toFixed(1)}" width="${(rCollet * 2).toFixed(1)}" height="${Math.max(4, yColletBot - yBodyBot).toFixed(1)}" rx="1.5" fill="#1e293b" stroke="#38bdf8" stroke-width="1" />
+        <rect x="${(cx - rCollet).toFixed(1)}" y="${yBodyBot.toFixed(1)}" width="${(rCollet * 2).toFixed(1)}" height="${Math.max(4, yColletBot - yBodyBot).toFixed(1)}" rx="1" fill="#e3ecf6" stroke="#1b5e9f" stroke-width="1" />
         <!-- Cutting Tool -->
         ${toolShapeSvg}
         <!-- Dimension: Gauge Length -->
-        <line x1="${dimX1.toFixed(1)}" y1="${yGaugeTop.toFixed(1)}" x2="${dimX1.toFixed(1)}" y2="${yColletBot.toFixed(1)}" stroke="#94a3b8" stroke-width="1" />
-        <line x1="${(dimX1 - 4).toFixed(1)}" y1="${yGaugeTop.toFixed(1)}" x2="${(dimX1 + 4).toFixed(1)}" y2="${yGaugeTop.toFixed(1)}" stroke="#94a3b8" stroke-width="1" />
-        <line x1="${(dimX1 - 4).toFixed(1)}" y1="${yColletBot.toFixed(1)}" x2="${(dimX1 + 4).toFixed(1)}" y2="${yColletBot.toFixed(1)}" stroke="#94a3b8" stroke-width="1" />
-        <text x="${(dimX1 + 5).toFixed(1)}" y="${((yGaugeTop + yColletBot) * 0.5 + 3).toFixed(1)}" fill="#cbd5e1" font-size="9.5" font-family="monospace">G=${gaugeL.toFixed(0)}</text>
+        <line x1="${dimX1.toFixed(1)}" y1="${yGaugeTop.toFixed(1)}" x2="${dimX1.toFixed(1)}" y2="${yColletBot.toFixed(1)}" stroke="#475569" stroke-width="1" />
+        <line x1="${(dimX1 - 4).toFixed(1)}" y1="${yGaugeTop.toFixed(1)}" x2="${(dimX1 + 4).toFixed(1)}" y2="${yGaugeTop.toFixed(1)}" stroke="#475569" stroke-width="1" />
+        <line x1="${(dimX1 - 4).toFixed(1)}" y1="${yColletBot.toFixed(1)}" x2="${(dimX1 + 4).toFixed(1)}" y2="${yColletBot.toFixed(1)}" stroke="#475569" stroke-width="1" />
+        <text x="${(dimX1 + 5).toFixed(1)}" y="${((yGaugeTop + yColletBot) * 0.5 + 3).toFixed(1)}" fill="#1c2430" font-size="9.5" font-family="monospace">G=${gaugeL.toFixed(0)}</text>
         <!-- Dimension: Stickout -->
         <line x1="${dimX1.toFixed(1)}" y1="${yColletBot.toFixed(1)}" x2="${dimX1.toFixed(1)}" y2="${yTip.toFixed(1)}" stroke="${stickColor}" stroke-width="1.2" />
         <line x1="${(dimX1 - 4).toFixed(1)}" y1="${yTip.toFixed(1)}" x2="${(dimX1 + 4).toFixed(1)}" y2="${yTip.toFixed(1)}" stroke="${stickColor}" stroke-width="1.2" />
         <text x="${(dimX1 + 5).toFixed(1)}" y="${((yColletBot + yTip) * 0.5 + 3).toFixed(1)}" fill="${stickColor}" font-size="9.5" font-family="monospace">L=${stickout.toFixed(1)}</text>
         <!-- Dimension: Total Reach -->
         <line x1="${dimX2.toFixed(1)}" y1="${yGaugeTop.toFixed(1)}" x2="${dimX2.toFixed(1)}" y2="${yTip.toFixed(1)}" stroke="#64748b" stroke-width="0.9" stroke-dasharray="2 2" />
-        <text x="${(dimX2 + 4).toFixed(1)}" y="${((yGaugeTop + yTip) * 0.5 + 3).toFixed(1)}" fill="#94a3b8" font-size="9" font-family="monospace">Tot ${totalReach.toFixed(0)}</text>
+        <text x="${(dimX2 + 4).toFixed(1)}" y="${((yGaugeTop + yTip) * 0.5 + 3).toFixed(1)}" fill="#475569" font-size="9" font-family="monospace">Tot ${totalReach.toFixed(0)}</text>
         <!-- Left Labels: Taper / Body / Tool D -->
-        <text x="6" y="${(yGaugeTop - 4).toFixed(1)}" fill="#94a3b8" font-size="9" font-family="monospace">${escAttr(holder.taper)}</text>
-        <text x="6" y="${((yGaugeTop + yBodyBot) * 0.5 + 3).toFixed(1)}" fill="#cbd5e1" font-size="9" font-family="monospace">Ø${bodyD.toFixed(0)}</text>
-        <text x="6" y="${((yColletBot + yTip) * 0.5 + 3).toFixed(1)}" fill="#fde68a" font-size="9.5" font-family="monospace">D${effD.toFixed(1)}</text>
+        <text x="6" y="${(yGaugeTop - 4).toFixed(1)}" fill="#475569" font-size="9" font-family="monospace">${escAttr(holder.taper)}</text>
+        <text x="6" y="${((yGaugeTop + yBodyBot) * 0.5 + 3).toFixed(1)}" fill="#1c2430" font-size="9" font-family="monospace">Ø${bodyD.toFixed(0)}</text>
+        <text x="6" y="${((yColletBot + yTip) * 0.5 + 3).toFixed(1)}" fill="#92400e" font-size="9.5" font-family="monospace">D${effD.toFixed(1)}</text>
       </svg>
       <div class="tool-preview-metrics mono">
         <span>Holder: <strong>${escAttr(holder.name)}</strong></span>
@@ -1226,7 +1281,7 @@ export function renderSimReport() {
                 <span class="pill mono">${rangeLabel}</span>
               </div>
               <div>(${escAttr(c.operation_id)}) ${escAttr(c.message)}</div>
-              <div class="mono" style="font-size:10.5px;color:#94a3b8;margin-top:3px">
+              <div class="mono" style="font-size:10px;color:#556171;margin-top:3px">
                 XYZ (${Number(c.x || 0).toFixed(2)}, ${Number(c.y || 0).toFixed(2)}, ${Number(c.z || 0).toFixed(2)}) — click to inspect 3D
               </div>
             </div>

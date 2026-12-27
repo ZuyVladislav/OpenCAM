@@ -1,0 +1,133 @@
+"""Contract and syntax tests for the native CAD/CAM Studio UI (SprutCAM 20 / Siemens NX style)."""
+
+from __future__ import annotations
+
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from opencam.api.server import create_app
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+FRONTEND_DIR = REPO_ROOT / "frontend"
+_EXTERNAL_URL_RE = re.compile(r"https?://|//cdn\.|fonts\.googleapis|unpkg\.com|jsdelivr", re.IGNORECASE)
+_EMOJI_RE = re.compile(
+    "[\U0001F300-\U0001FAFF\u2600-\u27BF\u2B50\u2728\u2726\u26A1]",
+)
+_NEON_HEX_RE = re.compile(r"#(38bdf8|22d3ee|c084fc|0ea5e9|0d9488|facc15)\b", re.IGNORECASE)
+
+
+def test_native_cad_ui_no_ai_styling_or_emoji() -> None:
+    html = (FRONTEND_DIR / "index.html").read_text(encoding="utf-8")
+    css = (FRONTEND_DIR / "styles.css").read_text(encoding="utf-8")
+    js_files = sorted((FRONTEND_DIR / "js").glob("*.js"))
+    assert len(js_files) >= 5
+
+    # Offline invariant and zero emoji across all UI files
+    for fp in [FRONTEND_DIR / "index.html", FRONTEND_DIR / "styles.css", *js_files]:
+        content = fp.read_text(encoding="utf-8")
+        assert _EXTERNAL_URL_RE.search(content) is None, f"External URL found in {fp.name}"
+        assert _EMOJI_RE.search(content) is None, f"Emoji character found in {fp.name}"
+
+    # Zero glassmorphism, decorative gradients, or pill-shaped buttons/badges in CSS
+    css_lower = css.lower()
+    assert "backdrop-filter" not in css_lower
+    assert "linear-gradient" not in css_lower
+    assert "radial-gradient" not in css_lower
+    assert "border-radius: 99" not in css_lower
+    assert "box-shadow" not in css_lower
+    assert _NEON_HEX_RE.search(css) is None
+
+    # No neon accents in HTML or JS UI modules
+    assert _NEON_HEX_RE.search(html) is None
+    for fp in js_files:
+        text = fp.read_text(encoding="utf-8")
+        assert _NEON_HEX_RE.search(text) is None, f"Neon hex found in {fp.name}"
+
+    # No stray Unicode arrow/refresh symbols used as toolbar icons in HTML/panels
+    for bad_glyph in ("&#8630;", "&#8631;", "&#9664;", "&#9654;", "↻"):
+        assert bad_glyph not in html, f"Unicode icon glyph {bad_glyph} left in index.html"
+    assert "↻" not in (FRONTEND_DIR / "js" / "panels.js").read_text(encoding="utf-8")
+
+
+def test_native_cad_ui_viewcube_triad_tree_and_dock_contracts() -> None:
+    html = (FRONTEND_DIR / "index.html").read_text(encoding="utf-8")
+    css = (FRONTEND_DIR / "styles.css").read_text(encoding="utf-8")
+    panels_js = (FRONTEND_DIR / "js" / "panels.js").read_text(encoding="utf-8")
+    vp_js = (FRONTEND_DIR / "js" / "viewport3d.js").read_text(encoding="utf-8")
+    gcode_js = (FRONTEND_DIR / "js" / "gcode_sync.js").read_text(encoding="utf-8")
+    main_js = (FRONTEND_DIR / "js" / "main.js").read_text(encoding="utf-8")
+
+    # ViewCube + live XYZ triad
+    for token in (
+        'id="viewCubeWidget"',
+        'id="viewCubeInner"',
+        'id="vcHomeIso"',
+        'id="xyzTriadSvg"',
+        'id="triadLineX"',
+        'id="triadLineY"',
+        'id="triadLineZ"',
+        'data-view="front"',
+        'data-view="back"',
+        'data-view="left"',
+        'data-view="right"',
+        'data-view="top"',
+        'data-view="bottom"',
+    ):
+        assert token in html, f"Missing ViewCube/triad element {token}"
+    assert "_updateViewCubeAndTriad" in vp_js
+    assert 'mode === "back"' in vp_js and 'mode === "bottom"' in vp_js
+
+    # Collapsible NX-style dock panels and maximize 3D toggle
+    for token in (
+        'id="workspaceGrid"',
+        'id="panelLeft"',
+        'id="btnToggleLeft"',
+        'id="btnExpandLeft"',
+        'id="panelRight"',
+        'class="panel panel-right collapsed"',
+        'id="btnToggleRight"',
+        'id="btnMaxViewport"',
+        'id="btnCopyGCode"',
+        'id="gcodeLineBadge"',
+        'id="treeSummaryNodes"',
+    ):
+        assert token in html, f"Missing dock/layout control {token}"
+    assert ".workspace.left-collapsed" in css
+    assert ".panel-right.collapsed .right-content" in css
+    assert "openRightTab" in main_js
+    assert "setLeftCollapsed" in main_js
+    assert "setRightCollapsed" in main_js
+    assert "gcodeLineBadge" in gcode_js
+
+    # Monochrome SVG icons in technology tree
+    assert "getOperationIconSvg" in panels_js
+    assert "_TREE_ICON_PART" in panels_js
+    assert "_TREE_ICON_STOCK" in panels_js
+    assert "_TREE_ICON_FIX" in panels_js
+    assert "_RECALC_SVG" in panels_js
+    assert "opencam:open-tab" in panels_js
+
+    # Serve check over FastAPI TestClient
+    app = create_app()
+    client = TestClient(app)
+    resp = client.get("/")
+    assert resp.status_code == 200
+    assert 'id="viewCubeWidget"' in resp.text
+    assert 'id="xyzTriadSvg"' in resp.text
+
+
+def test_frontend_js_modules_syntax_and_static_serving() -> None:
+    node_bin = shutil.which("node")
+    if node_bin:
+        for fp in sorted((FRONTEND_DIR / "js").glob("*.js")):
+            proc = subprocess.run(
+                [node_bin, "--check", str(fp)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert proc.returncode == 0, f"JS syntax error in {fp.name}: {proc.stderr}"

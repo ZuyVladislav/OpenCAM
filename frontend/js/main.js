@@ -672,6 +672,7 @@ async function loadBackplotFromNCFile(file) {
     },
     frames
   );
+  openRightTab("gcode");
   showToast(
     `Backplotted ${file.name} (${String(bp.dialect).toUpperCase()}): ${frames.length} frames, ${bp.arcs_count} arcs${bp.valid ? "" : `, ${collisions.length} error(s)`}`,
     !bp.valid
@@ -726,7 +727,7 @@ document.getElementById("simSlider").addEventListener("input", (e) => {
 document.getElementById("btnPrevIssue")?.addEventListener("click", () => stepCollisionIssue(-1));
 document.getElementById("btnNextIssue")?.addEventListener("click", () => stepCollisionIssue(1));
 
-document.querySelectorAll(".mini-btn").forEach((b) => {
+document.querySelectorAll(".mini-btn, .vc-face, .vc-home-btn").forEach((b) => {
   if (b.dataset.view) b.addEventListener("click", () => setCameraPreset(b.dataset.view));
 });
 document.getElementById("btnClearFace")?.addEventListener("click", clearSelectionUI);
@@ -746,12 +747,80 @@ document.getElementById("chkMachineWorld")?.addEventListener("change", (e) => {
   setMachineWorldMode(e.target.checked);
 });
 
+const TAB_TITLES = {
+  gcode: "G-Code Program",
+  setup: "Setup & Nesting",
+  opedit: "Operation Parameters",
+  tools: "Tool & Holder Library",
+  sim: "Simulation & Economics",
+  api: "REST API & MCP",
+};
+
+function notifyViewportResize() {
+  window.dispatchEvent(new Event("resize"));
+  requestAnimationFrame(() => window.dispatchEvent(new Event("resize")));
+}
+
+function setLeftCollapsed(collapsed) {
+  const left = document.getElementById("panelLeft");
+  const ws = document.getElementById("workspaceGrid");
+  left?.classList.toggle("collapsed", collapsed);
+  ws?.classList.toggle("left-collapsed", collapsed);
+  notifyViewportResize();
+}
+
+function openRightTab(tabId) {
+  const right = document.getElementById("panelRight");
+  if (!right) return;
+  right.classList.remove("collapsed");
+  document.querySelectorAll(".rtab").forEach((b) => b.classList.toggle("active", b.dataset.tab === tabId));
+  document.querySelectorAll(".tab-pane").forEach((p) => p.classList.toggle("active", p.id === `tab-${tabId}`));
+  const titleEl = document.getElementById("rightPanelTitle");
+  if (titleEl && TAB_TITLES[tabId]) titleEl.textContent = TAB_TITLES[tabId];
+  notifyViewportResize();
+}
+
+function setRightCollapsed(collapsed) {
+  const right = document.getElementById("panelRight");
+  if (!right) return;
+  right.classList.toggle("collapsed", collapsed);
+  notifyViewportResize();
+}
+
+document.getElementById("btnToggleLeft")?.addEventListener("click", () => setLeftCollapsed(true));
+document.getElementById("btnExpandLeft")?.addEventListener("click", () => setLeftCollapsed(false));
+document.getElementById("btnToggleRight")?.addEventListener("click", () => setRightCollapsed(true));
+document.getElementById("btnMaxViewport")?.addEventListener("click", () => {
+  const leftCol = document.getElementById("panelLeft")?.classList.contains("collapsed");
+  const rightCol = document.getElementById("panelRight")?.classList.contains("collapsed");
+  const shouldExpand = Boolean(leftCol && rightCol);
+  setLeftCollapsed(!shouldExpand);
+  setRightCollapsed(true);
+});
+
+document.getElementById("btnCopyGCode")?.addEventListener("click", async () => {
+  if (!state.gcodeText) return;
+  try {
+    await navigator.clipboard.writeText(state.gcodeText);
+    showToast("NC program copied to clipboard");
+  } catch {
+    showToast("Clipboard copy unavailable in this context", true);
+  }
+});
+
+window.addEventListener("opencam:open-tab", (e) => {
+  if (e?.detail) openRightTab(String(e.detail));
+});
+
 document.querySelectorAll(".rtab").forEach((btn) => {
   btn.addEventListener("click", () => {
-    document.querySelectorAll(".rtab").forEach((b) => b.classList.remove("active"));
-    document.querySelectorAll(".tab-pane").forEach((p) => p.classList.remove("active"));
-    btn.classList.add("active");
-    document.getElementById(`tab-${btn.dataset.tab}`)?.classList.add("active");
+    const right = document.getElementById("panelRight");
+    const isAlreadyActive = btn.classList.contains("active");
+    if (right && !right.classList.contains("collapsed") && isAlreadyActive) {
+      setRightCollapsed(true);
+      return;
+    }
+    openRightTab(btn.dataset.tab);
   });
 });
 
@@ -786,7 +855,7 @@ document.querySelectorAll(".rtab").forEach((btn) => {
         },
         []
       );
-      document.querySelector('.rtab[data-tab="gcode"]')?.click();
+      openRightTab("gcode");
       showToast(`Loaded nested ${nr.placed_parts}x NC (${nr.tool_changes_actual} TC, saved ${nr.tool_changes_saved})`);
     },
   });
@@ -809,6 +878,8 @@ document.querySelectorAll(".rtab").forEach((btn) => {
   state.templates = templates || [];
   await refreshPostprocessorSelect();
   document.getElementById("engineStatus").textContent =
+    `v${health.version}${state.wasmSim ? " · WASM" : ""}`;
+  document.getElementById("engineStatus").title =
     `v${health.version} | ${health.rust_sim_enabled ? "Rust Dexel/BVH" : "Python"}${state.wasmSim ? " + WASM" : ""} | OpenCASCADE + OpenCAMLib`;
 
   updateMaturityBadge();
