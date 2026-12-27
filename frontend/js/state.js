@@ -12,6 +12,7 @@ export const state = {
   selectedToolIdx: 0,
   selectedFaceId: null,
   selectedEdgeId: null,
+  opCategoryFilter: null,
   partMeshRef: null,
   simPayload: null,
   ganttPayload: null,
@@ -20,7 +21,7 @@ export const state = {
   economicsPayload: null,
   econBatchSize: 100,
   econMachineRate: 65,
-  econCurrency: "USD",
+  econCurrency: "RUB",
   templates: [],
   tplAdaptGeometry: true,
   machineWorldMode: false,
@@ -33,6 +34,13 @@ export const state = {
     layout_mode: "grid",
     output_mode: "multi_wcs",
     consolidate_tools: true,
+  },
+  pathVisibility: {
+    rapid: true,
+    leadIn: true,
+    cut: true,
+    retract: true,
+    active: true,
   },
   partMeshPayload: null,
   materials: [],
@@ -54,7 +62,7 @@ export function cloneProjectSnapshot(project) {
   return JSON.parse(JSON.stringify(project));
 }
 
-export function pushUndoSnapshot(label = "Edit") {
+export function pushUndoSnapshot(label = "Правка") {
   if (!state.project) return;
   const snap = {
     label,
@@ -92,30 +100,30 @@ export const EXPERIMENTAL_MACHINES = new Set([
 ]);
 
 export const OP_LABELS = {
-  lathe_od_finish: "+ OD Finish",
-  lathe_od_groove: "+ Groove",
-  lathe_od_thread: "+ Thread",
-  lathe_id_bore: "+ ID Bore",
-  lathe_drill: "+ Drill",
-  lathe_tap: "+ Tap",
-  lathe_face: "+ Facing",
-  lathe_parting: "+ Parting",
-  mill_2d_pocket: "+ 2.5D Pocket",
-  mill_2d_contour: "+ 2.5D Contour",
-  mill_hsm_adaptive: "+ HSM Adaptive",
-  mill_rest_machining: "+ Rest Corner",
-  mill_plunge_rough: "+ Plunge Rough",
-  mill_trochoidal_slot: "+ Trochoidal Slot",
-  mill_3d_pencil: "+ 3D Pencil Corner",
-  millturn_hex_c_axis: "+ C-Axis Flat",
-  millturn_engrave_c_axis: "+ Engrave",
-  mill_curved_engrave: "+ Curved Engrave",
-  millturn_baxis_feature: "+ Live B-Axis Feature",
-  mill_3plus2_indexed: "+ 3+2 Indexed",
-  mill_5axis_surface: "+ 5-Axis RTCP [EXP]",
-  mill_5axis_swarf: "+ 5-Axis Swarf [EXP]",
-  mill_3d_dropcutter: "+ 3D Surface",
-  mill_3d_constant_scallop: "+ 3D Constant-Scallop",
+  lathe_od_finish: "+ Точение чист.",
+  lathe_od_groove: "+ Канавка",
+  lathe_od_thread: "+ Резьба",
+  lathe_id_bore: "+ Растачивание",
+  lathe_drill: "+ Сверление",
+  lathe_tap: "+ Метчик",
+  lathe_face: "+ Торец",
+  lathe_parting: "+ Отрезка",
+  mill_2d_pocket: "+ Карман 2.5D",
+  mill_2d_contour: "+ Контур 2.5D",
+  mill_hsm_adaptive: "+ HSM Адаптивная",
+  mill_rest_machining: "+ Доработка углов",
+  mill_plunge_rough: "+ Плунжерная",
+  mill_trochoidal_slot: "+ Паз трохоидный",
+  mill_3d_pencil: "+ 3D Карандашная",
+  millturn_hex_c_axis: "+ Грани (ось C)",
+  millturn_engrave_c_axis: "+ Гравировка (ось C)",
+  mill_curved_engrave: "+ 3D Гравировка",
+  millturn_baxis_feature: "+ Обработка (ось B)",
+  mill_3plus2_indexed: "+ 3+2 Индексная",
+  mill_5axis_surface: "+ 5-ось RTCP [ЭКСП]",
+  mill_5axis_swarf: "+ 5-ось Swarf [ЭКСП]",
+  mill_3d_dropcutter: "+ 3D Поверхность",
+  mill_3d_constant_scallop: "+ 3D Гребешок",
 };
 
 export async function apiJson(url, opts = {}) {
