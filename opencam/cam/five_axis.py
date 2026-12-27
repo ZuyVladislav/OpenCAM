@@ -1300,6 +1300,9 @@ def generate_5axis_surface_toolpath(
     blocks.append(ToolpathBlock(motion=MotionType.RTCP_ON, tool_offset=tool.offset))
 
     prev_a, prev_b, prev_c = 0.0, 0.0, 0.0
+    prev_xyz: Optional[tuple[float, float, float]] = None
+    prev_ax: Optional[tuple[float, float, float]] = None
+    max_rotary_step_deg = float(params.get("max_rotary_step_deg", 15.0))
     last_cut: Optional[tuple[float, float, float, Optional[float], Optional[float], float, tuple[float, float, float]]] = None
     first_pt = True
 
@@ -1324,11 +1327,6 @@ def generate_5axis_surface_toolpath(
 
             axis_vec = _apply_lead_tilt(normal, tangent, lead_deg=lead_deg, tilt_deg=tilt_deg)
             a_deg, b_deg, c_deg = solve_5axis_ik(axis_vec, machine.five_axis_kinematics, prev_a, prev_b, prev_c)
-            if a_deg is not None:
-                prev_a = a_deg
-            if b_deg is not None:
-                prev_b = b_deg
-            prev_c = c_deg
 
             if first_pt:
                 blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=round(z_safe, 3), live_tool=True))
@@ -1362,6 +1360,38 @@ def generate_5axis_surface_toolpath(
                 )
                 first_pt = False
             else:
+                # Subdivide linear segment whenever any rotary axis step exceeds max_rotary_step_deg
+                da = abs((a_deg - prev_a) if a_deg is not None else 0.0)
+                db = abs((b_deg - prev_b) if b_deg is not None else 0.0)
+                dc = abs(c_deg - prev_c)
+                max_d = max(da, db, dc)
+                if prev_xyz is not None and prev_ax is not None and max_d > max_rotary_step_deg:
+                    n_sub = int(math.ceil(max_d / max_rotary_step_deg))
+                    for si in range(1, n_sub):
+                        t = si / n_sub
+                        sx = prev_xyz[0] + t * (x - prev_xyz[0])
+                        sy = prev_xyz[1] + t * (y - prev_xyz[1])
+                        sz = prev_xyz[2] + t * (z - prev_xyz[2])
+                        sa = round(prev_a + t * (a_deg - prev_a), 3) if a_deg is not None else None
+                        sb = round(prev_b + t * (b_deg - prev_b), 3) if b_deg is not None else None
+                        sc = round(prev_c + t * (c_deg - prev_c), 3)
+                        vax = prev_ax[0] + t * (axis_vec[0] - prev_ax[0])
+                        vay = prev_ax[1] + t * (axis_vec[1] - prev_ax[1])
+                        vaz = prev_ax[2] + t * (axis_vec[2] - prev_ax[2])
+                        vnorm = math.sqrt(vax * vax + vay * vay + vaz * vaz) or 1.0
+                        blocks.append(
+                            ToolpathBlock(
+                                motion=MotionType.LINEAR,
+                                x=round(sx, 3),
+                                y=round(sy, 3),
+                                z=round(sz, 3),
+                                a=sa,
+                                b=sb,
+                                c=sc,
+                                tool_axis=(vax / vnorm, vay / vnorm, vaz / vnorm),
+                                live_tool=True,
+                            )
+                        )
                 blocks.append(
                     ToolpathBlock(
                         motion=MotionType.LINEAR,
@@ -1375,6 +1405,13 @@ def generate_5axis_surface_toolpath(
                         live_tool=True,
                     )
                 )
+            if a_deg is not None:
+                prev_a = a_deg
+            if b_deg is not None:
+                prev_b = b_deg
+            prev_c = c_deg
+            prev_xyz = (x, y, z)
+            prev_ax = axis_vec
             last_cut = (x, y, z, a_deg, b_deg, c_deg, axis_vec)
 
     if last_cut is not None:

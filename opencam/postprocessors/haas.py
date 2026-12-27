@@ -59,6 +59,8 @@ class HaasPostProcessor(PostProcessor):
             ctx.lines.append(hdr)
         if is_mill:
             ctx.lines.append("G17 G40 G49 G80 G90 G21")
+        else:
+            ctx.lines.append("G18 G21 G40 G80 G99")
 
         first_tool = True
         for op in setup_tp.operations:

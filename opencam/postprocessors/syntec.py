@@ -111,6 +111,8 @@ class SyntecPostProcessor(PostProcessor):
         if ctx.spindle_on:
             ctx.lines.append("M05")
             ctx.spindle_on = False
+        if is_mill and (not ctx.lines or ctx.lines[-1] != "G49"):
+            ctx.lines.append("G49")
 
         self._emit_safe_retract(ctx, is_mill=is_mill)
         for ftr in cfg.program_footer_lines:
