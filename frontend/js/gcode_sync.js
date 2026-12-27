@@ -118,12 +118,18 @@ export async function refreshGCode() {
 
 export function highlightActiveGCodeLine(frame) {
   const view = document.getElementById("gcodeView");
+  const badge = document.getElementById("gcodeLineBadge");
   if (!view || !frame?.gcode_line) return;
   const prev = view.querySelector(".gc-line.active-line");
   if (prev) prev.classList.remove("active-line");
   const cur = view.querySelector(`.gc-line[data-ln="${frame.gcode_line}"]`);
   if (cur) {
     cur.classList.add("active-line");
+    if (badge) {
+      const total = view.querySelectorAll(".gc-line").length;
+      const opTag = frame.op_id ? ` | Op: ${frame.op_id}` : "";
+      badge.textContent = `Line ${frame.gcode_line} / ${total}${opTag}`;
+    }
     if (state.playing) {
       cur.scrollIntoView({ block: "nearest" });
     }
