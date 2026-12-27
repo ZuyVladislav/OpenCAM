@@ -235,7 +235,7 @@ def _compile_channel_events(
 
     for op_tp in ch_setup.operations:
         is_axial = _is_axial_op(op_tp)
-        is_sub = op_tp.operation_kind == "lathe_subspindle_transfer"
+        is_sub = op_tp.operation_kind == "lathe_subspindle_transfer" and channel == 2
         op_orig_indices = orig_block_indices.get(op_tp.operation_id) if orig_block_indices else None
         for local_idx, b in enumerate(op_tp.blocks):
             orig_b_idx = (

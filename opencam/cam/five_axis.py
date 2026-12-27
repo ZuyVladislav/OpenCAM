@@ -1959,9 +1959,14 @@ def generate_subspindle_transfer_toolpath(
     w_grip = float(params.get("w_grip", 18.0))
     w_home = float(params.get("w_home", 220.0))
     sync_id = int(params.get("sync_code", 10))
+    safe_x = float(params.get("safe_retract_x", max(120.0, setup.stock.diameter * 0.5 + 95.0)))
+    safe_z = float(params.get("safe_retract_z", max(160.0, w_approach + 40.0)))
 
     blocks = [
         ToolpathBlock(motion=MotionType.COMMENT, comment=op.name, channel=2),
+        # CH1 physically retracts to safe clearance before signaling CH2 sub-spindle advance
+        ToolpathBlock(motion=MotionType.RAPID, x=round(safe_x, 3), z=round(safe_z, 3), channel=1),
+        ToolpathBlock(motion=MotionType.CHANNEL_SYNC, sync_code=sync_id, channel=1),
         ToolpathBlock(motion=MotionType.CHANNEL_SYNC, sync_code=sync_id, channel=2),
         ToolpathBlock(
             motion=MotionType.SUBSPINDLE_SYNC,
@@ -1972,6 +1977,7 @@ def generate_subspindle_transfer_toolpath(
         ToolpathBlock(motion=MotionType.RAPID, w=round(w_approach, 3), channel=2),
         ToolpathBlock(motion=MotionType.LINEAR, w=round(w_grip, 3), feed=800.0, feed_mode="G98", channel=2),
         ToolpathBlock(motion=MotionType.SUBSPINDLE_SYNC, subspindle_action="clamp", channel=2),
+        ToolpathBlock(motion=MotionType.CHANNEL_SYNC, sync_code=sync_id + 1, channel=1),
         ToolpathBlock(motion=MotionType.CHANNEL_SYNC, sync_code=sync_id + 1, channel=2),
         ToolpathBlock(motion=MotionType.SUBSPINDLE_SYNC, subspindle_action="unclamp_main", channel=2),
         ToolpathBlock(motion=MotionType.RAPID, w=round(w_home, 3), channel=2),

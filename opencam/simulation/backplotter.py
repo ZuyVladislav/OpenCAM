@@ -1455,6 +1455,7 @@ def _backplot_iso(
     # Okuma LAP G85/N.. G81..G80 state
     okuma_lap_labels: set[int] = set()
     in_okuma_lap_contour = False
+    subspindle_sync_active = False
 
     for raw in raw_lines:
         clean = _strip_iso_comments(raw, dialect=dialect).upper()
@@ -1572,7 +1573,7 @@ def _backplot_iso(
         nonlocal tilted_active, tilt_origin, tilt_mat, active_wcs
         nonlocal g92_thread_active, g92_thread_start_x, g92_thread_start_z, g92_thread_last_x, g92_thread_z_end, g92_thread_taper
         nonlocal canned_drill_g, canned_r_plane, canned_z_bottom, canned_retract_mode
-        nonlocal canned_init_z, canned_r_inc, canned_z_inc, in_okuma_lap_contour
+        nonlocal canned_init_z, canned_r_inc, canned_z_inc, in_okuma_lap_contour, subspindle_sync_active
         nonlocal cur_x, cur_y, cur_z, cur_a, cur_b, cur_c, cur_tool, cur_rpm, cur_feed
         nonlocal has_pos, motion_blocks, subprogram_calls, expanded_blocks, aborted
 
@@ -1749,6 +1750,11 @@ def _backplot_iso(
                 continue
 
             if re.search(r"\b(?:COUPDEF|COUPON|COUPOF|WAITM|SETMS|LIMS|SPOS)\b", upper):
+                if re.search(r"\bCOUPON\b", upper):
+                    subspindle_sync_active = True
+                    cycles.add("SUBSPINDLE_SYNC")
+                elif re.search(r"\bCOUPOF\b", upper):
+                    subspindle_sync_active = False
                 m_spos = re.search(r"\bSPOS\s*=\s*([+-]?\d+(?:\.\d*)?)", upper)
                 if m_spos:
                     cur_c = float(m_spos.group(1))
@@ -1921,6 +1927,29 @@ def _backplot_iso(
                 continue
             if in_okuma_lap_contour and any(abs(g - 80.0) < 1e-6 for g in g_vals):
                 in_okuma_lap_contour = False
+                continue
+
+            # Track sub-spindle synchronization state (W axis becomes dedicated sub-spindle travel, not incremental Z)
+            if 199 in m_vals:
+                if "P" in word_map and abs(word_map["P"]) < 1e-6:
+                    subspindle_sync_active = False
+                else:
+                    subspindle_sync_active = True
+                    cycles.add("SUBSPINDLE_SYNC")
+                continue
+            if 151 in m_vals:
+                subspindle_sync_active = True
+                cycles.add("SUBSPINDLE_SYNC")
+                continue
+            if 150 in m_vals:
+                subspindle_sync_active = False
+                continue
+            if any(abs(g - 114.1) < 1e-4 for g in g_vals):
+                subspindle_sync_active = True
+                cycles.add("SUBSPINDLE_SYNC")
+                continue
+            if any(abs(g - 114.0) < 1e-4 for g in g_vals):
+                subspindle_sync_active = False
                 continue
 
             # Track non-motion modal G-codes
@@ -2346,7 +2375,12 @@ def _backplot_iso(
                 zv = word_map["Z"]
                 nz = (zv + oz) if abs_mode else (cur_z + zv)
             elif "W" in word_map and not is_mill:
-                nz = cur_z + word_map["W"]
+                if subspindle_sync_active:
+                    # Dedicated sub-spindle W-axis positioning during handoff; leave turret Z untouched
+                    if "X" not in word_map and "U" not in word_map and "Y" not in word_map:
+                        continue
+                else:
+                    nz = cur_z + word_map["W"]
 
             if "A" in word_map:
                 cur_a = word_map["A"] if abs_mode else (cur_a + word_map["A"])
@@ -2638,6 +2672,9 @@ def _extract_cldata_reference_points(
                 continue
 
             if m not in {MotionType.RAPID, MotionType.LINEAR, MotionType.ARC_CW, MotionType.ARC_CCW, MotionType.THREAD_PASS}:
+                continue
+            # Dedicated sub-spindle W-axis positioning does not move the cutting tool tip in (X, Y, Z)
+            if b.w is not None and b.x is None and b.y is None and b.z is None:
                 continue
 
             motion_cnt += 1
