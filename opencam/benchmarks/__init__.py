@@ -20,6 +20,14 @@ from .sprutcam_parity import (
     default_10_sprutcam_parity_cases,
     run_sprutcam_parity_benchmark,
 )
+from .sprutcam_parity_50 import (
+    ALL_9_DIALECTS,
+    Parity50CaseResult,
+    Parity50CaseSpec,
+    Parity50Report,
+    default_50_sprutcam_parity_cases,
+    run_sprutcam_parity_50_benchmark,
+)
 from .step_corpus import (
     StepCorpusCaseResult,
     StepCorpusCaseSpec,
@@ -29,9 +37,13 @@ from .step_corpus import (
 )
 
 __all__ = [
+    "ALL_9_DIALECTS",
     "FiveAxisSafetyCaseResult",
     "FiveAxisSafetyCaseSpec",
     "FiveAxisSafetyGateReport",
+    "Parity50CaseResult",
+    "Parity50CaseSpec",
+    "Parity50Report",
     "SafetyGateCaseResult",
     "SafetyGateCaseSpec",
     "SafetyGateReport",
@@ -46,8 +58,10 @@ __all__ = [
     "default_20_safety_gate_cases",
     "default_20_step_corpus",
     "default_30_safety_gate_cases",
+    "default_50_sprutcam_parity_cases",
     "run_5axis_safety_gate",
     "run_safety_gate",
+    "run_sprutcam_parity_50_benchmark",
     "run_sprutcam_parity_benchmark",
     "run_step_corpus_benchmark",
 ]
