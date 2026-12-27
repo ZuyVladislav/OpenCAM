@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from enum import Enum
-from typing import Optional
+from typing import Any, Optional
 
 from pydantic import BaseModel, Field
 
@@ -71,9 +71,22 @@ class MachineProfile(BaseModel):
     turret_positions: int = 12
     rapid_rate_mm_min: float = 24000.0
     tool_change_pos: tuple[float, float, float] = (260.0, 0.0, 150.0)
+    motion_dynamics: Optional[dict[str, Any]] = Field(
+        default=None,
+        description="Optional per-axis acceleration/rapid/ATC/spindle dynamics overrides for cycle-time modeling",
+    )
     axis_limits: AxisLimits = Field(default_factory=AxisLimits)
     chuck: Optional[ChuckSpec] = Field(default_factory=ChuckSpec)
     stations: list[TurretStation] = Field(default_factory=list)
+
+    def get_motion_dynamics(self) -> Any:
+        """Return AxisKinematicsConfig derived from this machine profile and optional overrides."""
+        from opencam.simulation.cycle_time import AxisKinematicsConfig, default_dynamics_for_machine
+
+        base = default_dynamics_for_machine(self)
+        if self.motion_dynamics:
+            return AxisKinematicsConfig(**{**base.model_dump(), **self.motion_dynamics})
+        return base
 
 
 _BUILTIN_MACHINES: dict[str, MachineProfile] = {
