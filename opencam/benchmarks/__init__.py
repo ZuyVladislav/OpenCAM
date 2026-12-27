@@ -13,6 +13,13 @@ from .safety_gate import (
     default_30_safety_gate_cases,
     run_safety_gate,
 )
+from .sprutcam_parity import (
+    SprutcamParityCaseResult,
+    SprutcamParityCaseSpec,
+    SprutcamParityReport,
+    default_10_sprutcam_parity_cases,
+    run_sprutcam_parity_benchmark,
+)
 from .step_corpus import (
     StepCorpusCaseResult,
     StepCorpusCaseSpec,
@@ -28,14 +35,19 @@ __all__ = [
     "SafetyGateCaseResult",
     "SafetyGateCaseSpec",
     "SafetyGateReport",
+    "SprutcamParityCaseResult",
+    "SprutcamParityCaseSpec",
+    "SprutcamParityReport",
     "StepCorpusCaseResult",
     "StepCorpusCaseSpec",
     "StepCorpusReport",
+    "default_10_sprutcam_parity_cases",
     "default_20_5axis_safety_gate_cases",
     "default_20_safety_gate_cases",
     "default_20_step_corpus",
     "default_30_safety_gate_cases",
     "run_5axis_safety_gate",
     "run_safety_gate",
+    "run_sprutcam_parity_benchmark",
     "run_step_corpus_benchmark",
 ]
