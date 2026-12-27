@@ -800,6 +800,14 @@ def _analyze_brep_faces(
                 for p in grp
             }
             if len(unique_dirs) == 6:
+                sorted_angs = sorted(unique_dirs)
+                gaps = [
+                    (sorted_angs[(i + 1) % 6] - sorted_angs[i]) % 360
+                    for i in range(6)
+                ]
+                # Require regular hexagonal symmetry (60 deg +/- 6 deg spacing)
+                if not all(54.0 <= g <= 66.0 for g in gaps):
+                    continue
                 s_val = round(2.0 * dist_r, 3)
                 # Compute circular mean of flat normal angles modulo 60 deg.
                 # Default hex orientation (corners at k*60 deg) has flat normals at 30 + k*60 deg.
@@ -1786,7 +1794,13 @@ def analyze_part(loaded: LoadedPart) -> PartAnalysis:
             max_od = round(max(max_od, ext_max, hex_max), 3)
         coaxial_ext = [c for c in cylinders if not c.is_internal and c.axis_offset < 0.25]
         max_coaxial_d = max((c.diameter for c in coaxial_ext), default=0.0)
-        is_rotational = len(hex_features) >= 1 or (
+        max_hex_d = max((h.circumscribed_diameter for h in hex_features), default=0.0)
+        outer_hex = (
+            len(hex_features) >= 1
+            and xy_ratio > 0.85
+            and (max_hex_d >= 0.65 * max(sx, sy, 1e-6) or len(coaxial_ext) >= 1)
+        )
+        is_rotational = outer_hex or (
             len(coaxial_ext) >= 1 and max_coaxial_d >= 0.7 * min(sx, sy) and xy_ratio > 0.90
         )
         tilted_holes, tilted_planes = _detect_tilted_baxis_features(
