@@ -791,4 +791,45 @@ mod tests {
         assert!((dhex30.outer_r[0] - 16.0).abs() < 0.05); // theta=0 is flat!
         assert!((dhex30.outer_r[18] - 16.0 / (std::f64::consts::FRAC_PI_6.cos())).abs() < 0.05); // theta=90 is corner!
     }
+
+    #[test]
+    fn test_pure_vertical_retract_does_not_false_flag_rapid_in_stock() {
+        // 1. MillZDexelStock: cut slot to z=-5, retract straight up to z=+15 -> 0 collisions;
+        //    lateral rapid inside stock at z=-5 -> MUST flag RAPID_IN_STOCK.
+        let mut mill = MillDexelStock::new(-20.0, 20.0, -20.0, 20.0, -10.0, 0.0, 41, 41);
+        mill.apply_mill_segment(0.0, 0.0, -5.0, 10.0, 0.0, -5.0, 3.0, false, false, "cut", 0);
+        // Simulate leaving an adjacent wall untouched: retracting straight up from (10, 0, -5)
+        mill.apply_mill_segment(10.0, 0.0, -5.0, 10.0, 0.0, 15.0, 3.0, false, true, "retract", 1);
+        assert!(mill.collisions.is_empty(), "Unexpected rapid hit on pure +Z retract: {:?}", mill.collisions);
+        // Lateral rapid through uncut stock MUST still be caught
+        mill.apply_mill_segment(10.0, 0.0, -5.0, 10.0, 15.0, -5.0, 3.0, false, true, "crash", 2);
+        assert!(mill.collisions.iter().any(|c| c.code == "RAPID_IN_STOCK"));
+
+        // 2. VoxelIpwStock: 5-axis pure +axis retract starts cleanly, plunge rapid into stock flags.
+        let mut ipw = VoxelIpwStock::new_box(-20.0, 20.0, -20.0, 20.0, -10.0, 0.0, 25, 25, 12);
+        let retract = ToolSweep5Axis {
+            p0: [0.0, 0.0, -0.4],
+            p1: [0.0, 0.0, 15.0],
+            axis0: [0.0, 0.0, 1.0],
+            axis1: [0.0, 0.0, 1.0],
+            tool_radius: 3.0,
+            flute_length: 12.0,
+            is_ball: false,
+            is_rapid: true,
+        };
+        ipw.apply_5axis_sweep(retract, "retract5", 1);
+        assert!(ipw.collisions.is_empty(), "Unexpected 5x rapid hit on pure +axis retract: {:?}", ipw.collisions);
+        let plunge = ToolSweep5Axis {
+            p0: [0.0, 0.0, 15.0],
+            p1: [0.0, 0.0, -5.0],
+            axis0: [0.0, 0.0, 1.0],
+            axis1: [0.0, 0.0, 1.0],
+            tool_radius: 3.0,
+            flute_length: 12.0,
+            is_ball: false,
+            is_rapid: true,
+        };
+        ipw.apply_5axis_sweep(plunge, "plunge5", 2);
+        assert!(ipw.collisions.iter().any(|c| c.code == "RAPID_IN_STOCK"));
+    }
 }
