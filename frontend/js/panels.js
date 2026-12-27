@@ -650,7 +650,19 @@ export function renderSetupConfigPanel() {
     `;
   };
 
+  const activeMach = (state.machines || []).find((m) => m.key === state.project?.machine_key);
+  const machCardHtml = activeMach
+    ? `<div class="stat-card" id="machineInfoCard" style="margin-bottom:6px">
+        <div style="font-weight:700;margin-bottom:3px">${escAttr(isRu ? "Станок ЧПУ" : "CNC Machine")}: ${escAttr(activeMach.name || activeMach.key)}</div>
+        <div class="mono" style="font-size:10px;color:#525f70">
+          ${isRu ? "Шпиндель" : "Spindle"}: ${activeMach.spindle_max_rpm || "--"} ${isRu ? "об/мин" : "RPM"} · ${activeMach.spindle_power_kw || "--"} ${isRu ? "кВт" : "kW"}
+          · ${isRu ? "Каналов" : "Ch"}: ${activeMach.channels || 1}
+        </div>
+      </div>`
+    : "";
+
   box.innerHTML = `
+    ${machCardHtml}
     <div class="stat-card">
       <div style="font-weight:700;margin-bottom:6px">${pt("wcsMatTitle")}</div>
       <div class="form-row"><label>${pt("workOffset")}</label><select id="cfgWcs">${wcsOpts}</select></div>
@@ -1248,6 +1260,9 @@ export function renderToolTable() {
       .join("");
 
   box.innerHTML = `
+    <div class="form-row" style="margin-bottom:5px">
+      <input id="toolFilterInput" type="text" placeholder="${isRu ? "Поиск инструмента (T, диаметр, тип)..." : "Filter tools..."}" style="width:100%" />
+    </div>
     <div id="toolPreviewSlot">${_buildToolAssemblyPreviewHtml(tools[selIdx])}</div>
     ${tools
       .map(
@@ -1311,6 +1326,13 @@ export function renderToolTable() {
     row.querySelectorAll("input, select").forEach((el) => {
       el.addEventListener("input", () => refreshPreview(idx));
       el.addEventListener("change", () => refreshPreview(idx));
+    });
+  });
+  document.getElementById("toolFilterInput")?.addEventListener("input", (ev) => {
+    const q = String(ev.target.value || "").trim().toLowerCase();
+    box.querySelectorAll(".tool-row").forEach((r) => {
+      const txt = r.innerText.toLowerCase();
+      r.style.display = !q || txt.includes(q) ? "" : "none";
     });
   });
 

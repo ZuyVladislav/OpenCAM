@@ -277,6 +277,11 @@ async function selectSetup(setupId) {
   if (chkFeed && state.project?.feed_optimization) {
     chkFeed.checked = Boolean(state.project.feed_optimization.enabled);
   }
+  const activeSetupObj = state.project?.setups?.find((s) => s.id === setupId);
+  const propWcs = document.getElementById("propWcsSelect");
+  if (propWcs && activeSetupObj?.wcs?.code) {
+    propWcs.value = activeSetupObj.wcs.code;
+  }
   renderProjectTree(tpSummary);
   state.simPayload = await apiJson(`/api/projects/${state.projectId}/simulation/${setupId}`);
   state.ganttPayload = state.simPayload?.multichannel_gantt || null;
@@ -472,6 +477,41 @@ document.getElementById("btnRibCollisions")?.addEventListener("click", () => {
 // ---- Основные элементы управления ----
 document.getElementById("btnGenerate").addEventListener("click", () => runSafe(loadPresetPart));
 document.getElementById("btnRecalc").addEventListener("click", () => runSafe(() => planAndCalculate(true)));
+
+// Мгновенный пересчёт траектории при правке параметров в RU Property Grid (UX-2)
+["chkHexBar", "chkG71", "chkG76", "chkTnrc"].forEach((id) => {
+  document.getElementById(id)?.addEventListener("change", () => {
+    if (!state.partId) return;
+    runSafe(async () => {
+      recordUndoPoint(`Правка ${id}`);
+      await planAndCalculate(true);
+      showToast(getLang() === "en" ? "Toolpath recalculated" : "Траектория пересчитана");
+    });
+  });
+});
+document.getElementById("engraveInput")?.addEventListener("change", () => {
+  if (!state.partId) return;
+  runSafe(async () => {
+    recordUndoPoint("Текст гравировки");
+    await planAndCalculate(true);
+    showToast(getLang() === "en" ? "Engraving updated" : "Гравировка обновлена");
+  });
+});
+document.getElementById("propWcsSelect")?.addEventListener("change", (e) => {
+  if (!state.projectId || !state.activeSetupId) return;
+  const wcs = String(e.target.value || "G54");
+  runSafe(async () => {
+    recordUndoPoint(`СК ${wcs}`);
+    const res = await apiJson(`/api/projects/${state.projectId}/setups/${state.activeSetupId}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ wcs_code: wcs }),
+    });
+    state.project = res.project;
+    await selectSetup(state.activeSetupId);
+    showToast(getLang() === "en" ? `Active WCS set to ${wcs}` : `Установлена рабочая СК: ${wcs}`);
+  });
+});
 document.getElementById("chkFeedOpt")?.addEventListener("change", (e) => {
   if (!state.projectId || !state.project) return;
   const enabled = Boolean(e.target.checked);
@@ -1100,15 +1140,17 @@ document.querySelectorAll(".rtab").forEach((btn) => {
     console.warn("WASM simulator unavailable, using static mesh:", err);
   }
 
-  const [health, mats, holders, templates] = await Promise.all([
+  const [health, mats, holders, templates, machines] = await Promise.all([
     apiJson("/api/health"),
     apiJson("/api/materials"),
     apiJson("/api/libraries/holders"),
     apiJson("/api/libraries/templates").catch(() => []),
+    apiJson("/api/machines").catch(() => []),
   ]);
   state.materials = mats;
   state.holders = holders;
   state.templates = templates || [];
+  state.machines = machines || [];
   await refreshPostprocessorSelect();
   document.getElementById("engineStatus").textContent =
     `v${health.version}${state.wasmSim ? " · WASM" : ""}`;
