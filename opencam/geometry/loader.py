@@ -1087,6 +1087,8 @@ def load_step(path: str | Path, linear_deflection: float = 0.08) -> LoadedPart:
 
     box = Bnd_Box()
     BRepBndLib.Add_s(shape, box)
+    if box.IsVoid():
+        raise ValueError(f"STEP file contains no geometric entities (empty shape): {p}")
     cmin = box.CornerMin()
     cmax = box.CornerMax()
     xmin, ymin, zmin = float(cmin.X()), float(cmin.Y()), float(cmin.Z())
@@ -1104,6 +1106,15 @@ def load_step(path: str | Path, linear_deflection: float = 0.08) -> LoadedPart:
         process=True,
     )
     vol = abs(float(mesh.volume)) if mesh.is_volume else 0.0
+    if vol < 1e-6:
+        try:
+            gprops = GProp_GProps()
+            BRepGProp.VolumeProperties_s(shape, gprops)
+            brep_vol = abs(float(gprops.Mass()))
+            if math.isfinite(brep_vol) and brep_vol > 0.0:
+                vol = brep_vol
+        except Exception:
+            pass
     pmi_data = extract_step_pmi(p)
 
     return LoadedPart(
