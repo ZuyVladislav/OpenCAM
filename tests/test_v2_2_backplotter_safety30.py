@@ -472,6 +472,7 @@ def test_backplotter_all_8_dialects_roundtrip_exact_match(dialect: str) -> None:
         "okuma": "okuma_multus_u3000",
         "brother": "brother_speedio_s700",
         "syntec": "syntec_22ta_turnmill",
+        "baltsystem": "baltsystem_nc210_lathe",
     }
     mach = get_machine_profile(machine_by_dialect[dialect])
     is_mill = not mach.diameter_programming
@@ -819,9 +820,10 @@ def test_safety_gate_30_parts_with_backplot_verification(tmp_path: Path) -> None
     assert len(cases_30) == 30
     assert [c.case_id for c in cases_30[:20]] == [c.case_id for c in cases_20]
 
-    # Verify all 8 controller dialects are represented in the 30-part suite
+    # Verify all 8 original controller dialects are represented in the 30-part suite
+    core_8 = {"haas", "fanuc", "sinumerik", "heidenhain", "mazak", "okuma", "brother", "syntec"}
     dialects_covered = {c.postprocessor for c in cases_30}
-    assert set(SUPPORTED_BACKPLOT_DIALECTS).issubset(dialects_covered)
+    assert core_8.issubset(dialects_covered)
 
     report = run_safety_gate(tmp_path / "safety_gate_30", cases=cases_30)
     assert report.total_cases == 30

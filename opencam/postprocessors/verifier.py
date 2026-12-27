@@ -236,6 +236,7 @@ def verify_gcode(
     is_okuma = dialect.lower() == "okuma"
     is_brother = dialect.lower() == "brother"
     is_syntec = dialect.lower() == "syntec"
+    is_baltsystem = dialect.lower() == "baltsystem"
     is_lathe_dialect = (machine is None) or (machine.diameter_programming)
     diamon_active = False
     plane_g = 18 if is_lathe_dialect else 17
@@ -371,7 +372,7 @@ def verify_gcode(
         if waitm:
             cycles.add("WAITM")
             sync_codes.append(int(waitm.group(1)))
-        if re.search(r'\bT="', code) or re.search(r"\bT\d{2,6}\b", code) or (
+        if re.search(r'\bT="', code) or re.search(r"\bT\d{1,2}\.\d{1,2}\b", code) or re.search(r"\bT\d{2,6}\b", code) or (
             re.search(r"\bT\d\b", code) and re.search(r"\bM0?6\b", code)
         ):
             tool_changes += 1
@@ -467,8 +468,8 @@ def verify_gcode(
                     drill_cycle_open = True
                     cycles.add(f"G{int(val)}")
                 elif val == 71.0:
-                    # On Sinumerik 840D, G71 means metric units (mm), NOT a rough turning cycle!
-                    if not is_sinumerik:
+                    # On Sinumerik 840D and Balt-System NC-210/310, G71 means metric units (mm), NOT rough turning!
+                    if not (is_sinumerik or is_baltsystem):
                         cycles.add("G71")
                 elif val in {32.0, 33.0, 70.0, 76.0}:
                     cycles.add(f"G{int(val)}")

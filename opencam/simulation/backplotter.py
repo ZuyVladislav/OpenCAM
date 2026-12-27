@@ -41,6 +41,7 @@ SUPPORTED_BACKPLOT_DIALECTS = (
     "okuma",
     "brother",
     "syntec",
+    "baltsystem",
 )
 
 
@@ -188,6 +189,8 @@ def detect_gcode_dialect(gcode: str, *, filename: Optional[str] = None) -> str:
         return "okuma"
     if any(tok in upper for tok in ("G112", "G234", "G187", "M154", "HAAS")):
         return "haas"
+    if any(tok in upper for tok in ("NC-210", "NC-310", "BALT-SYSTEM", "BALTSYSTEM")):
+        return "baltsystem"
     if any(tok in upper for tok in ("BROTHER", "SPEEDIO", "M298")):
         return "brother"
     if "SYNTEC" in upper:
@@ -221,7 +224,7 @@ def _infer_is_lathe_program(gcode: str, dialect: str, machine: Optional[MachineP
         r"\bG137\b",
         r"\bCYCLE97\b",
     )
-    if dialect != "sinumerik":
+    if dialect not in {"sinumerik", "baltsystem"}:
         lathe_tokens = (*lathe_tokens, r"\bG71\b", r"\bG72\b", r"\bG70\s+P\d+\s+Q\d+\b")
     if any(re.search(pat, cleaned) for pat in lathe_tokens):
         return True
@@ -1795,15 +1798,20 @@ def _backplot_iso(
             if "S" in word_map:
                 cur_rpm = word_map["S"]
             if "F" in word_map and not any(
-                (dialect != "sinumerik" and (abs(g - 71.0) < 1e-6 or abs(g - 72.0) < 1e-6))
+                (dialect not in {"sinumerik", "baltsystem"} and (abs(g - 71.0) < 1e-6 or abs(g - 72.0) < 1e-6))
                 or abs(g - 76.0) < 1e-6
                 or abs(g - 85.0) < 1e-6
                 for g in g_vals
             ):
                 cur_feed = word_map["F"]
             if "T" in word_map:
-                t_raw = int(round(word_map["T"]))
-                t_num = t_raw // 100 if t_raw >= 100 else t_raw
+                t_val = word_map["T"]
+                # Balt-System dotted format T01.01 -> integer tool 1
+                if dialect == "baltsystem" or (0.0 < t_val < 100.0 and abs(t_val - round(t_val)) > 1e-4):
+                    t_num = int(t_val)
+                else:
+                    t_raw = int(round(t_val))
+                    t_num = t_raw // 100 if t_raw >= 100 else t_raw
                 if t_num > 0:
                     cur_tool = t_num
                     g92_thread_active = False
