@@ -10,6 +10,15 @@ from .backplotter import (
     compare_backplot_to_toolpath,
     detect_gcode_dialect,
 )
+from .cycle_time import (
+    AxisKinematicsConfig,
+    CycleTimeBreakdown,
+    OperationCycleTimeBreakdown,
+    default_dynamics_for_machine,
+    estimate_cldata_cycle_time,
+    estimate_gcode_cycle_time,
+    trapezoidal_move_time_s,
+)
 from .engine import (
     DeviationMapSummary,
     SimulationCollision,
@@ -45,6 +54,7 @@ from .snapshot import render_simulation_snapshot
 
 __all__ = [
     "SUPPORTED_BACKPLOT_DIALECTS",
+    "AxisKinematicsConfig",
     "BackplotArcInfo",
     "BackplotBounds",
     "BackplotComparisonIssue",
@@ -52,12 +62,14 @@ __all__ = [
     "BackplotIssue",
     "BackplotResult",
     "BoxFixture",
+    "CycleTimeBreakdown",
     "DeviationMapSummary",
     "DualTurretBalanceResult",
     "DualTurretGanttResult",
     "GanttSegment",
     "MachineKinematicAssembly",
     "MultichannelTimelineFrame",
+    "OperationCycleTimeBreakdown",
     "SimulationCollision",
     "SimulationFrame",
     "SimulationResult",
@@ -69,7 +81,10 @@ __all__ = [
     "check_kinematic_bvh_collisions",
     "check_trunnion_dynamic_collisions",
     "compare_backplot_to_toolpath",
+    "default_dynamics_for_machine",
     "detect_gcode_dialect",
+    "estimate_cldata_cycle_time",
+    "estimate_gcode_cycle_time",
     "evaluate_tool_assembly_clearance",
     "evaluate_tool_assembly_clearances_batch",
     "evaluate_trunnion_clearances_batch",
@@ -78,6 +93,7 @@ __all__ = [
     "auto_balance_dual_turret_setup",
     "simulate_dual_turret_gantt",
     "simulate_setup",
+    "trapezoidal_move_time_s",
     "trunnion_cradle_mesh",
     "trunnion_world_transform",
 ]

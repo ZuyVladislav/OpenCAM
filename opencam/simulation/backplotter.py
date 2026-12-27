@@ -22,6 +22,7 @@ from pydantic import BaseModel, Field
 from opencam.models.cldata import MotionType, SetupToolpath
 from opencam.models.machines import MachineKind, MachineProfile
 from opencam.postprocessors.base import tilted_plane_basis
+from opencam.simulation.cycle_time import CycleTimeBreakdown, estimate_gcode_cycle_time
 from opencam.simulation.engine import HAS_RUST_SIM, SimulationFrame, _rust_sim
 from opencam.simulation.kinematics import forward_tool_axis
 
@@ -104,6 +105,8 @@ class BackplotResult(BaseModel):
     removed_volume_mm3: float = 0.0
     final_volume_mm3: float = 0.0
     removal_percent: float = 0.0
+    estimated_time_sec: float = 0.0
+    cycle_time: Optional[CycleTimeBreakdown] = None
 
 
 class BackplotComparisonIssue(BaseModel):
@@ -2589,6 +2592,9 @@ def backplot_gcode(
 
     if include_mesh:
         _build_backplot_dexel_mesh(res, stock_bounds=stock_bounds)
+    ct = estimate_gcode_cycle_time(gcode, machine=machine, dialect=d_norm)
+    res.cycle_time = ct
+    res.estimated_time_sec = ct.total_time_sec
     return res
 
 
