@@ -1,5 +1,5 @@
 /**
- * OpenCAM Studio — Modular Entrypoint & Orchestrator
+ * OpenCAM Studio — Модульная точка входа и оркестратор интерфейса
  */
 
 import { WasmStockSimulator } from "/static/wasm_sim.js";
@@ -10,7 +10,9 @@ import {
   refreshGCode,
   renderGCodeListing,
 } from "./gcode_sync.js";
-import { initPanels, renderAFR, renderProjectTree, renderSimReport } from "./panels.js";
+import { UI_STRINGS, getLang, t, translateOpName } from "./i18n.js";
+import { RIBBON_ICONS_24 } from "./icons.js";
+import { initPanels, matchesOpCategory, renderAFR, renderProjectTree, renderSimReport } from "./panels.js";
 import {
   EXPERIMENTAL_MACHINES,
   apiJson,
@@ -22,6 +24,7 @@ import {
 } from "./state.js";
 import {
   clearSelectionUI,
+  fitCameraToScene,
   highlightCollisionPoint,
   initViewport,
   jumpToGanttTime,
@@ -29,9 +32,21 @@ import {
   setCameraPreset,
   setLayerVisibility,
   setMachineWorldMode,
+  setPathSubLayerVisibility,
   updateDualTurretAtTime,
   updatePlaybackFrame,
 } from "./viewport3d.js";
+
+// Монтирование единого набора векторных CAD SVG-иконок 24px в командную ленту
+function mountRibbonIcons() {
+  document.querySelectorAll("[data-rib-icon]").forEach((el) => {
+    const key = el.dataset.ribIcon;
+    if (RIBBON_ICONS_24[key]) {
+      el.innerHTML = RIBBON_ICONS_24[key];
+    }
+  });
+}
+mountRibbonIcons();
 
 let toastTimer = null;
 function showToast(msg, isError = false) {
@@ -41,7 +56,7 @@ function showToast(msg, isError = false) {
   el.className = `toast-bar ${isError ? "toast-err" : "toast-ok"}`;
   el.style.display = "block";
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { el.style.display = "none"; }, isError ? 5000 : 2500);
+  toastTimer = setTimeout(() => { el.style.display = "none"; }, isError ? 5000 : 2600);
 }
 
 async function runSafe(fn) {
@@ -59,6 +74,7 @@ window.addEventListener("opencam:toast", (e) => showToast(e.detail, false));
 
 let activeIssueIdx = -1;
 let _historyBusy = false;
+let _lastTpSummary = null;
 
 function updateUndoRedoButtons() {
   const btnUndo = document.getElementById("btnUndo");
@@ -66,12 +82,12 @@ function updateUndoRedoButtons() {
   if (btnUndo) {
     btnUndo.disabled = _historyBusy || state.undoStack.length === 0;
     const top = state.undoStack[state.undoStack.length - 1];
-    btnUndo.title = top ? `Undo: ${top.label} (Ctrl+Z)` : "Undo (Ctrl+Z)";
+    btnUndo.title = top ? `${t("undo_label")}: ${top.label} (Ctrl+Z)` : `${t("undo_label")} (Ctrl+Z)`;
   }
   if (btnRedo) {
     btnRedo.disabled = _historyBusy || state.redoStack.length === 0;
     const top = state.redoStack[state.redoStack.length - 1];
-    btnRedo.title = top ? `Redo: ${top.label} (Ctrl+Y)` : "Redo (Ctrl+Y)";
+    btnRedo.title = top ? `${t("redo_label")}: ${top.label} (Ctrl+Y)` : `${t("redo_label")} (Ctrl+Y)`;
   }
 }
 
@@ -118,7 +134,7 @@ async function performUndo() {
   };
   state.redoStack.push(currentSnap);
   try {
-    await applyHistorySnapshot(snap, "Undone");
+    await applyHistorySnapshot(snap, t("undone_toast"));
   } catch (err) {
     state.redoStack.pop();
     state.undoStack.push(snap);
@@ -138,7 +154,7 @@ async function performRedo() {
   };
   state.undoStack.push(currentSnap);
   try {
-    await applyHistorySnapshot(snap, "Redone");
+    await applyHistorySnapshot(snap, t("redone_toast"));
   } catch (err) {
     state.undoStack.pop();
     state.redoStack.push(snap);
@@ -160,13 +176,14 @@ function jumpToCollision(issue, idx = -1) {
   if (!issue) return;
   state.playing = false;
   const playBtn = document.getElementById("btnPlay");
-  if (playBtn) playBtn.textContent = "Play";
+  if (playBtn) playBtn.textContent = t("btn_play");
   activeIssueIdx = idx;
   const frameIdx = Number(issue.frame_index ?? issue.block_index ?? 0);
   updatePlaybackFrame(frameIdx);
   highlightCollisionPoint(issue, true);
   setActiveIssueHighlight(idx);
-  showToast(`${issue.code} @ frame ${frameIdx + 1}: ${issue.message}`, true);
+  const frameWord = getLang() === "en" ? "frame" : "кадр";
+  showToast(`${issue.code} (${frameWord} ${frameIdx + 1}): ${issue.message}`, true);
 }
 
 function stepCollisionIssue(delta) {
@@ -205,7 +222,7 @@ async function refreshPostprocessorSelect(selectedKey = null) {
   sel.innerHTML = list
     .map((p) => {
       const tag = p.declarative ? "[YAML] " : "";
-      return `<option value="${p.key}">${tag}Post: ${p.name} (${p.extension})</option>`;
+      return `<option value="${p.key}">${tag}${p.name} (${p.extension})</option>`;
     })
     .join("");
   if (list.some((p) => p.key === prev)) {
@@ -219,10 +236,10 @@ function updateMaturityBadge() {
   const badge = document.getElementById("maturityBadge");
   if (!badge) return;
   if (EXPERIMENTAL_MACHINES.has(mk)) {
-    badge.textContent = "EXPERIMENTAL";
+    badge.textContent = t("exp_badge");
     badge.className = "pill pill-exp";
   } else {
-    badge.textContent = "PROD 1.0";
+    badge.textContent = t("prod_badge");
     badge.className = "pill pill-prod";
   }
 }
@@ -238,7 +255,7 @@ async function refreshEconomics(
   }
   state.econBatchSize = batchSize;
   state.econMachineRate = machineRate;
-  state.econCurrency = String(currency || "USD").toUpperCase();
+  state.econCurrency = String(currency || "RUB").toUpperCase();
   try {
     state.economicsPayload = await apiJson(
       `/api/projects/${state.projectId}/economics?batch_size=${encodeURIComponent(state.econBatchSize)}&machine_hourly_rate=${encodeURIComponent(state.econMachineRate)}&currency=${encodeURIComponent(state.econCurrency)}`
@@ -253,6 +270,7 @@ async function selectSetup(setupId) {
   state.activeSetupId = setupId;
   activeIssueIdx = -1;
   const tpSummary = await apiJson(`/api/projects/${state.projectId}/calculate`, { method: "POST" });
+  _lastTpSummary = tpSummary;
   const activeTp = tpSummary?.setups?.find((s) => s.setup_id === setupId);
   state.feedOptStats = activeTp?.feed_optimization || null;
   const chkFeed = document.getElementById("chkFeedOpt");
@@ -308,15 +326,16 @@ async function recalculateSingleOperation(opId, updatedOp = null) {
   const url = `/api/projects/${state.projectId}/setups/${encodeURIComponent(state.activeSetupId)}/operations/${encodeURIComponent(opId)}/recalculate`;
   const res = await apiJson(url, opts);
   state.project = res.project;
+  _lastTpSummary = res;
   renderProjectTree(res);
   const dro = document.getElementById("droCollision");
   if (dro) {
-    dro.textContent = "SIM STALE";
+    dro.textContent = t("dro_stale");
     dro.classList.remove("error");
     dro.classList.add("stale");
   }
   await refreshGCode();
-  showToast(`Op recalculated in ${res.recalc_ms} ms (reused ${res.reused_count} ops)`);
+  showToast(`${t("recalc_op_toast")} за ${res.recalc_ms} мс (${t("reused_ops")}: ${res.reused_count})`);
   return res;
 }
 
@@ -345,12 +364,13 @@ async function planAndCalculate(preserveSetupPrefs = false) {
   state.projectId = plan.project_id;
   state.project = plan.project;
   state.selectedOpId = null;
+  state.opCategoryFilter = null;
+  document.querySelectorAll(".rib-cat-btn").forEach((b) => b.classList.remove("active"));
   state.nestingResult = null;
   state.activeSetupId = plan.project.setups[0]?.id || "setup_1";
   clearHistory();
   updateUndoRedoButtons();
 
-  // Preserve user's WCS & Material choice across machine switches when requested
   if (preserveSetupPrefs && (prevWcs || prevMat) && state.activeSetupId) {
     const upd = await apiJson(`/api/projects/${state.projectId}/setups/${state.activeSetupId}`, {
       method: "PUT",
@@ -387,14 +407,77 @@ async function loadPresetPart() {
   await planAndCalculate();
 }
 
-// ---- Wire Controls ----
+// ---- Подключение командной ленты (24px CAD SVG) ----
+document.querySelectorAll(".rib-cat-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const cat = btn.dataset.opCat;
+    const isRu = getLang() !== "en";
+    if (state.opCategoryFilter === cat) {
+      state.opCategoryFilter = null;
+      btn.classList.remove("active");
+      if (_lastTpSummary) renderProjectTree(_lastTpSummary);
+      return;
+    }
+    const setup = state.project?.setups?.find((s) => s.id === state.activeSetupId);
+    const ops = setup?.operations || [];
+    const matched = ops.filter((o) => matchesOpCategory(o.kind, cat));
+    if (!matched.length) {
+      const catNames = {
+        turning: isRu ? "токарных операций" : "turning operations",
+        milling: isRu ? "фрезерных 2.5D/3D/5-осевых операций" : "milling operations",
+        drilling: isRu ? "операций сверления" : "drilling operations",
+        edm: isRu ? "операций проволочной электроэрозии" : "Wire EDM operations",
+      };
+      showToast(
+        isRu
+          ? `В текущем установе нет ${catNames[cat] || "подходящих операций"}`
+          : `No ${catNames[cat] || "matching operations"} in active setup`
+      );
+      return;
+    }
+    state.opCategoryFilter = cat;
+    document.querySelectorAll(".rib-cat-btn").forEach((b) => b.classList.toggle("active", b === btn));
+    state.selectedOpId = matched[0].id;
+    setLeftCollapsed(false);
+    if (_lastTpSummary) renderProjectTree(_lastTpSummary);
+    openRightTab("opedit");
+  });
+});
+
+document.getElementById("btnRibSetup")?.addEventListener("click", () => openRightTab("setup"));
+document.getElementById("btnRibTools")?.addEventListener("click", () => openRightTab("tools"));
+document.getElementById("btnRibPost")?.addEventListener("click", () => {
+  document.querySelectorAll(".mode-tab").forEach((b) => b.classList.toggle("active", b.dataset.mode === "post"));
+  openRightTab("gcode");
+});
+document.getElementById("btnRibSim")?.addEventListener("click", () => {
+  document.querySelectorAll(".mode-tab").forEach((b) => b.classList.toggle("active", b.dataset.mode === "sim"));
+  openRightTab("sim");
+  if (!state.playing && state.simPayload?.frames?.length) {
+    state.playing = true;
+    const playBtn = document.getElementById("btnPlay");
+    if (playBtn) playBtn.textContent = t("btn_pause");
+  }
+});
+document.getElementById("btnRibCollisions")?.addEventListener("click", () => {
+  openRightTab("sim");
+  const issues = state.simPayload?.collisions || [];
+  if (issues.length) {
+    jumpToCollision(issues[0], 0);
+  } else {
+    showToast(getLang() === "en" ? "0 collisions verified" : "Проверка завершена: столкновений не обнаружено (0)");
+  }
+});
+
+// ---- Основные элементы управления ----
 document.getElementById("btnGenerate").addEventListener("click", () => runSafe(loadPresetPart));
 document.getElementById("btnRecalc").addEventListener("click", () => runSafe(() => planAndCalculate(true)));
 document.getElementById("chkFeedOpt")?.addEventListener("change", (e) => {
   if (!state.projectId || !state.project) return;
   const enabled = Boolean(e.target.checked);
+  const isRu = getLang() !== "en";
   runSafe(async () => {
-    recordUndoPoint(enabled ? "Enable Feed Optimization" : "Disable Feed Optimization");
+    recordUndoPoint(enabled ? (isRu ? "Включить оптимизацию подач" : "Enable Feed Optimization") : (isRu ? "Отключить оптимизацию подач" : "Disable Feed Optimization"));
     const cfg = { ...(state.project.feed_optimization || {}), enabled };
     const upd = await apiJson(`/api/projects/${state.projectId}/feed-optimization`, {
       method: "PUT",
@@ -403,7 +486,11 @@ document.getElementById("chkFeedOpt")?.addEventListener("change", (e) => {
     });
     state.project = upd.project;
     await selectSetup(state.activeSetupId);
-    showToast(enabled ? "Feedrate optimization enabled (corner & arc control)" : "Feedrate optimization disabled");
+    showToast(
+      enabled
+        ? (isRu ? "Оптимизация подач включена (углы и дуги)" : "Feedrate optimization enabled")
+        : (isRu ? "Оптимизация подач отключена" : "Feedrate optimization disabled")
+    );
   });
 });
 document.getElementById("btnUndo")?.addEventListener("click", () => runSafe(performUndo));
@@ -442,7 +529,7 @@ document.getElementById("postDefUpload")?.addEventListener("change", async (e) =
     const key = res.definition.key;
     await refreshPostprocessorSelect(key);
     await refreshGCode();
-    showToast(`Loaded declarative post '${res.definition.name}' (${key})`);
+    showToast(`Загружен постпроцессор «${res.definition.name}» (${key})`);
   });
   e.target.value = "";
 });
@@ -464,6 +551,8 @@ document.getElementById("machineSelect").addEventListener("change", (e) => {
     postSel.value = "syntec";
   } else if (mk === "fanuc_0itf_turnmill") {
     postSel.value = "fanuc";
+  } else if (mk === "baltsystem_nc210_lathe" || mk === "baltsystem_nc310_mill") {
+    postSel.value = "baltsystem";
   } else {
     postSel.value = "haas";
   }
@@ -476,7 +565,7 @@ document.getElementById("machineSelect").addEventListener("change", (e) => {
 
 document.getElementById("btnSetupSheet")?.addEventListener("click", () => {
   if (!state.projectId) return;
-  const lang = document.getElementById("sheetLangSelect")?.value || "en";
+  const lang = document.getElementById("sheetLangSelect")?.value || "ru";
   const paper = document.getElementById("sheetPaperSelect")?.value || "a4_landscape";
   window.open(
     `/api/projects/${state.projectId}/setup-sheet?format=html&lang=${encodeURIComponent(lang)}&paper=${encodeURIComponent(paper)}&batch_size=${encodeURIComponent(state.econBatchSize)}&machine_hourly_rate=${encodeURIComponent(state.econMachineRate)}&currency=${encodeURIComponent(state.econCurrency)}`,
@@ -513,7 +602,7 @@ document.getElementById("projUpload").addEventListener("change", async (e) => {
     state.analysis = null;
     state.partMeshPayload = null;
     const afrBox = document.getElementById("afrBox");
-    if (afrBox) afrBox.innerHTML = `<div class="afr-row"><span>Project</span><span>${imported.project.name}</span></div>`;
+    if (afrBox) afrBox.innerHTML = `<div class="afr-row"><span>Проект</span><span>${_escapeHtml(imported.project.name)}</span></div>`;
     state.projectId = imported.project_id;
     state.project = imported.project;
     state.selectedOpId = null;
@@ -557,7 +646,7 @@ async function loadBackplotFromNCFile(file) {
 
   state.playing = false;
   const playBtn = document.getElementById("btnPlay");
-  if (playBtn) playBtn.textContent = "Play";
+  if (playBtn) playBtn.textContent = t("btn_play");
   state.partId = null;
   state.projectId = null;
   state.project = null;
@@ -590,13 +679,13 @@ async function loadBackplotFromNCFile(file) {
       x: f.x ?? 0,
       y: f.y ?? 0,
       z: f.z ?? 0,
-      message: `L${iss.line}: ${iss.message}`,
+      message: `Стр.${iss.line}: ${iss.message}`,
     };
   });
 
   state.simPayload = {
     setup_id: "nc_backplot",
-    engine: `Independent NC Backplotter (${String(bp.dialect || "iso").toUpperCase()}) + Rust Dexel`,
+    engine: `Независимый контроль УП (${String(bp.dialect || "iso").toUpperCase()}) + Rust Dexel`,
     is_mill_3axis: Boolean(bp.is_mill_3axis),
     is_5axis: false,
     is_volumetric_ipw: false,
@@ -618,42 +707,40 @@ async function loadBackplotFromNCFile(file) {
   const b = bp.cutting_bounds?.has_points ? bp.cutting_bounds : bp.bounds;
   const setupTabs = document.getElementById("setupTabs");
   if (setupTabs) {
-    setupTabs.innerHTML = `<button class="setup-tab active">NC Backplot</button>`;
+    setupTabs.innerHTML = `<button class="setup-tab active">Контроль УП</button>`;
   }
   const cycleBadge = document.getElementById("cycleTimeBadge");
-  if (cycleBadge) cycleBadge.textContent = `${frames.length} fr`;
+  if (cycleBadge) cycleBadge.textContent = `${frames.length} ${t("unit_fr")}`;
 
   const opList = document.getElementById("opList");
   if (opList) {
     const tcList = bp.tool_changes || [];
     if (tcList.length) {
       opList.innerHTML = tcList
-        .map(
-          (tc, idx) => {
-            const dimInfo = tc.diameter_mm != null
-              ? ` | D${Number(tc.diameter_mm).toFixed(1)}`
-              : (tc.nose_radius_mm != null ? ` | R${Number(tc.nose_radius_mm).toFixed(2)}` : "");
-            return `<div class="op-item"><div class="op-title">T${String(tc.tool).padStart(2, "0")} @ Line ${tc.line}</div><div class="op-meta">Tool Change #${idx + 1}${dimInfo}</div></div>`;
-          }
-        )
+        .map((tc, idx) => {
+          const dimInfo = tc.diameter_mm != null
+            ? ` | Ø${Number(tc.diameter_mm).toFixed(1)}`
+            : (tc.nose_radius_mm != null ? ` | R${Number(tc.nose_radius_mm).toFixed(2)}` : "");
+          return `<div class="op-item"><div class="op-title">T${String(tc.tool).padStart(2, "0")} · Стр. ${tc.line}</div><div class="op-meta">Смена инстр. №${idx + 1}${dimInfo}</div></div>`;
+        })
         .join("");
     } else {
-      opList.innerHTML = `<div class="op-item"><div class="op-title">${_escapeHtml(file.name)}</div><div class="op-meta">${bp.motion_blocks} motions | ${bp.arcs_count} arcs</div></div>`;
+      opList.innerHTML = `<div class="op-item"><div class="op-title">${_escapeHtml(file.name)}</div><div class="op-meta">${bp.motion_blocks} ходов | ${bp.arcs_count} дуг</div></div>`;
     }
   }
 
   const afrBox = document.getElementById("afrBox");
   if (afrBox) {
     afrBox.innerHTML = `
-      <div class="afr-row"><span>Mode</span><span><strong>NC Backplot</strong></span></div>
-      <div class="afr-row"><span>File</span><span>${_escapeHtml(file.name)}</span></div>
-      <div class="afr-row"><span>Dialect</span><span>${_escapeHtml(String(bp.dialect || "").toUpperCase())}</span></div>
-      <div class="afr-row"><span>Frames / Arcs</span><span>${frames.length} / ${bp.arcs_count}</span></div>
-      ${bp.subprogram_calls ? `<div class="afr-row"><span>Subprogram Calls</span><span>${bp.subprogram_calls} (${bp.expanded_blocks} blk)</span></div>` : ""}
-      <div class="afr-row"><span>X Range</span><span>${b.x_min.toFixed(2)} .. ${b.x_max.toFixed(2)} mm</span></div>
-      <div class="afr-row"><span>Y Range</span><span>${b.y_min.toFixed(2)} .. ${b.y_max.toFixed(2)} mm</span></div>
-      <div class="afr-row"><span>Z Range</span><span>${b.z_min.toFixed(2)} .. ${b.z_max.toFixed(2)} mm</span></div>
-      <div class="afr-row"><span>Status</span><span class="${bp.valid ? "ok-tag" : "err-tag"}">${bp.valid ? "PASS" : `${collisions.length} ERROR(S)`}</span></div>
+      <div class="afr-row"><span>Режим</span><span><strong>Контроль УП</strong></span></div>
+      <div class="afr-row"><span>Файл</span><span>${_escapeHtml(file.name)}</span></div>
+      <div class="afr-row"><span>Стойка ЧПУ</span><span>${_escapeHtml(String(bp.dialect || "").toUpperCase())}</span></div>
+      <div class="afr-row"><span>Кадров / дуг</span><span>${frames.length} / ${bp.arcs_count}</span></div>
+      ${bp.subprogram_calls ? `<div class="afr-row"><span>Подпрограммы</span><span>${bp.subprogram_calls} (${bp.expanded_blocks} кадр.)</span></div>` : ""}
+      <div class="afr-row"><span>Диапазон X</span><span>${b.x_min.toFixed(2)} .. ${b.x_max.toFixed(2)} мм</span></div>
+      <div class="afr-row"><span>Диапазон Y</span><span>${b.y_min.toFixed(2)} .. ${b.y_max.toFixed(2)} мм</span></div>
+      <div class="afr-row"><span>Диапазон Z</span><span>${b.z_min.toFixed(2)} .. ${b.z_max.toFixed(2)} мм</span></div>
+      <div class="afr-row"><span>Статус</span><span class="${bp.valid ? "ok-tag" : "err-tag"}">${bp.valid ? "ПРОВЕРЕНО" : `ОШИБОК: ${collisions.length}`}</span></div>
     `;
   }
 
@@ -674,7 +761,7 @@ async function loadBackplotFromNCFile(file) {
   );
   openRightTab("gcode");
   showToast(
-    `Backplotted ${file.name} (${String(bp.dialect).toUpperCase()}): ${frames.length} frames, ${bp.arcs_count} arcs${bp.valid ? "" : `, ${collisions.length} error(s)`}`,
+    `Проверена УП ${file.name} (${String(bp.dialect).toUpperCase()}): ${frames.length} кадров, ${bp.arcs_count} дуг${bp.valid ? "" : `, ошибок: ${collisions.length}`}`,
     !bp.valid
   );
 }
@@ -692,7 +779,7 @@ document.getElementById("fileUpload").addEventListener("change", async (e) => {
     fd.append("file", file);
     const res = await apiJson("/api/parts/upload", { method: "POST", body: fd });
     if (res.kind === "stcp") {
-      showToast(`Inspected .stcp: Machine=${res.inspection.detected_machine}, Ops=${res.inspection.operations.length}`);
+      showToast(`Проанализирован проект .stcp: станок=${res.inspection.detected_machine}, операций=${res.inspection.operations.length}`);
       return;
     }
     state.partId = res.part_id;
@@ -712,16 +799,16 @@ document.getElementById("fileUpload").addEventListener("change", async (e) => {
 
 document.getElementById("btnPlay").addEventListener("click", () => {
   state.playing = !state.playing;
-  document.getElementById("btnPlay").textContent = state.playing ? "Pause" : "Play";
+  document.getElementById("btnPlay").textContent = state.playing ? t("btn_pause") : t("btn_play");
 });
 document.getElementById("btnResetSim").addEventListener("click", () => {
   state.playing = false;
-  document.getElementById("btnPlay").textContent = "Play";
+  document.getElementById("btnPlay").textContent = t("btn_play");
   updatePlaybackFrame(0);
 });
 document.getElementById("simSlider").addEventListener("input", (e) => {
   state.playing = false;
-  document.getElementById("btnPlay").textContent = "Play";
+  document.getElementById("btnPlay").textContent = t("btn_play");
   updatePlaybackFrame(Number(e.target.value));
 });
 document.getElementById("btnPrevIssue")?.addEventListener("click", () => stepCollisionIssue(-1));
@@ -730,6 +817,7 @@ document.getElementById("btnNextIssue")?.addEventListener("click", () => stepCol
 document.querySelectorAll(".mini-btn, .vc-face, .vc-home-btn").forEach((b) => {
   if (b.dataset.view) b.addEventListener("click", () => setCameraPreset(b.dataset.view));
 });
+document.getElementById("btnFitView")?.addEventListener("click", () => fitCameraToScene("iso"));
 document.getElementById("btnClearFace")?.addEventListener("click", clearSelectionUI);
 document.getElementById("visPart")?.addEventListener("change", (e) => setLayerVisibility("part", e.target.checked));
 document.getElementById("visEdges")?.addEventListener("change", (e) => setLayerVisibility("edges", e.target.checked));
@@ -747,14 +835,28 @@ document.getElementById("chkMachineWorld")?.addEventListener("change", (e) => {
   setMachineWorldMode(e.target.checked);
 });
 
-const TAB_TITLES = {
-  gcode: "G-Code Program",
-  setup: "Setup & Nesting",
-  opedit: "Operation Parameters",
-  tools: "Tool & Holder Library",
-  sim: "Simulation & Economics",
-  api: "REST API & MCP",
-};
+// Переключатель легенды и подслоёв траекторий СПРУТКАМ 20
+function setLegendVisible(visible) {
+  const leg = document.getElementById("toolpathLegend");
+  const btn = document.getElementById("btnToggleLegend");
+  if (leg) leg.style.display = visible ? "flex" : "none";
+  if (btn) btn.classList.toggle("active", visible);
+}
+document.getElementById("btnToggleLegend")?.addEventListener("click", () => {
+  const leg = document.getElementById("toolpathLegend");
+  const isOpen = leg && leg.style.display !== "none";
+  setLegendVisible(!isOpen);
+});
+document.getElementById("btnCloseLegend")?.addEventListener("click", () => setLegendVisible(false));
+document.getElementById("tpShowRapid")?.addEventListener("change", (e) => setPathSubLayerVisibility("rapid", e.target.checked));
+document.getElementById("tpShowLeadIn")?.addEventListener("change", (e) => setPathSubLayerVisibility("leadIn", e.target.checked));
+document.getElementById("tpShowCut")?.addEventListener("change", (e) => setPathSubLayerVisibility("cut", e.target.checked));
+document.getElementById("tpShowRetract")?.addEventListener("change", (e) => setPathSubLayerVisibility("retract", e.target.checked));
+document.getElementById("tpShowActive")?.addEventListener("change", (e) => setPathSubLayerVisibility("active", e.target.checked));
+
+function getTabTitle(tabId) {
+  return t(`tab_title_${tabId}`);
+}
 
 function notifyViewportResize() {
   window.dispatchEvent(new Event("resize"));
@@ -776,7 +878,12 @@ function openRightTab(tabId) {
   document.querySelectorAll(".rtab").forEach((b) => b.classList.toggle("active", b.dataset.tab === tabId));
   document.querySelectorAll(".tab-pane").forEach((p) => p.classList.toggle("active", p.id === `tab-${tabId}`));
   const titleEl = document.getElementById("rightPanelTitle");
-  if (titleEl && TAB_TITLES[tabId]) titleEl.textContent = TAB_TITLES[tabId];
+  if (titleEl) titleEl.textContent = getTabTitle(tabId);
+  if (tabId === "gcode") {
+    requestAnimationFrame(() => {
+      document.querySelector("#gcodeView .gc-line.active-line")?.scrollIntoView({ block: "center" });
+    });
+  }
   notifyViewportResize();
 }
 
@@ -802,67 +909,30 @@ document.getElementById("btnCopyGCode")?.addEventListener("click", async () => {
   if (!state.gcodeText) return;
   try {
     await navigator.clipboard.writeText(state.gcodeText);
-    showToast("NC program copied to clipboard");
+    showToast(t("copied_toast"));
   } catch {
-    showToast("Clipboard copy unavailable in this context", true);
+    showToast(t("copy_err_toast"), true);
   }
 });
 
-// ---- SprutCAM 4-mode tabs, resizable splitters & RU/EN UI i18n ----
-const _UI_I18N = {
-  ru: {
-    mode_model: "Модель",
-    mode_tech: "Технология",
-    mode_sim: "Моделирование",
-    mode_post: "Постпроцессор",
-    btn_load: "Загрузить",
-    btn_open_cad: "Открыть CAD/NC",
-    btn_calc: "Рассчитать",
-    btn_sheet: "Карта",
-    btn_nc: "УП",
-    btn_save: "Сохр.",
-    btn_open: "Откр.",
-    hdr_tree: "Дерево техпроцесса",
-    hdr_props: "Инспектор свойств",
-    hdr_afr: "Элементы (AFR)",
-    rail_tree: "Дерево",
-    col_param: "Параметр",
-    col_val: "Значение",
-    btn_play: "Пуск",
-    btn_reset: "Сброс",
-    btn_max3d: "Макс. 3D",
-  },
-  en: {
-    mode_model: "Model",
-    mode_tech: "Technology",
-    mode_sim: "Simulation",
-    mode_post: "Postprocessor",
-    btn_load: "Load",
-    btn_open_cad: "Open CAD/NC",
-    btn_calc: "Calculate",
-    btn_sheet: "Sheet",
-    btn_nc: "NC Out",
-    btn_save: "Save",
-    btn_open: "Open",
-    hdr_tree: "Technology Tree",
-    hdr_props: "Property Grid",
-    hdr_afr: "AFR Features",
-    rail_tree: "Tree",
-    col_param: "Parameter",
-    col_val: "Value",
-    btn_play: "Play",
-    btn_reset: "Reset",
-    btn_max3d: "Max 3D",
-  },
-};
-
+// ---- Переключение языка RU / EN и режимы СПРУТКАМ 20 ----
 function applyUiLanguage(lang) {
-  const dict = _UI_I18N[lang] || _UI_I18N.ru;
+  const dict = UI_STRINGS[lang] || UI_STRINGS.ru;
   document.documentElement.lang = lang === "en" ? "en" : "ru";
   document.querySelectorAll("[data-i18n]").forEach((el) => {
     const key = el.dataset.i18n;
     if (dict[key]) el.textContent = dict[key];
   });
+  const activeTabBtn = document.querySelector(".rtab.active");
+  const titleEl = document.getElementById("rightPanelTitle");
+  if (titleEl && activeTabBtn?.dataset.tab) {
+    titleEl.textContent = getTabTitle(activeTabBtn.dataset.tab);
+  }
+  updateMaturityBadge();
+  updateUndoRedoButtons();
+  if (state.analysis) renderAFR();
+  if (_lastTpSummary) renderProjectTree(_lastTpSummary);
+  if (state.simPayload) renderSimReport();
 }
 
 document.getElementById("sheetLangSelect")?.addEventListener("change", (e) => {
@@ -893,10 +963,15 @@ function initPanelSplitters() {
   const sLeft = document.getElementById("splitterLeft");
   const sRight = document.getElementById("splitterRight");
   const rightPanel = document.getElementById("panelRight");
+  const rightContent = rightPanel?.querySelector(".right-content");
   if (!grid) return;
 
-  const bindDrag = (handle, onMove) => {
+  const bindDrag = (handle, onMove, onReset) => {
     if (!handle) return;
+    handle.addEventListener("dblclick", () => {
+      onReset?.();
+      notifyViewportResize();
+    });
     handle.addEventListener("pointerdown", (ev) => {
       ev.preventDefault();
       handle.classList.add("dragging");
@@ -915,15 +990,25 @@ function initPanelSplitters() {
     });
   };
 
-  bindDrag(sLeft, (x) => {
-    const w = Math.max(220, Math.min(440, x));
-    grid.style.setProperty("--left-w", `${w}px`);
-  });
-  bindDrag(sRight, (x) => {
-    if (!rightPanel || rightPanel.classList.contains("collapsed")) return;
-    const w = Math.max(280, Math.min(580, window.innerWidth - x));
-    rightPanel.style.width = `${w}px`;
-  });
+  bindDrag(
+    sLeft,
+    (x) => {
+      const w = Math.max(216, Math.min(420, x));
+      grid.style.setProperty("--left-w", `${w}px`);
+    },
+    () => grid.style.removeProperty("--left-w")
+  );
+  bindDrag(
+    sRight,
+    (x) => {
+      if (!rightPanel || rightPanel.classList.contains("collapsed") || !rightContent) return;
+      const w = Math.max(270, Math.min(540, window.innerWidth - x - 30));
+      rightContent.style.width = `${w}px`;
+    },
+    () => {
+      if (rightContent) rightContent.style.removeProperty("width");
+    }
+  );
 }
 initPanelSplitters();
 applyUiLanguage(document.getElementById("sheetLangSelect")?.value || "ru");
@@ -947,7 +1032,7 @@ document.querySelectorAll(".rtab").forEach((btn) => {
   });
 });
 
-// ---- Boot ----
+// ---- Запуск Studio ----
 (async function boot() {
   initViewport({
     onFrameChanged: (frame) => highlightActiveGCodeLine(frame),
@@ -979,7 +1064,7 @@ document.querySelectorAll(".rtab").forEach((btn) => {
         []
       );
       openRightTab("gcode");
-      showToast(`Loaded nested ${nr.placed_parts}x NC (${nr.tool_changes_actual} TC, saved ${nr.tool_changes_saved})`);
+      showToast(`Загружена УП раскроя (${nr.placed_parts} шт., смен инстр.: ${nr.tool_changes_actual}, экономия: ${nr.tool_changes_saved})`);
     },
   });
   updateUndoRedoButtons();

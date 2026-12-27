@@ -1,17 +1,22 @@
 /**
- * Three.js 3D WebGL Viewport:
- * - CAD Part, Gouge/Rest Deviation Colormap, Rust WASM & Volumetric SDF Stock
- * - 3D Machine Kinematics (Chuck, Tailstock, Sub-spindle, 12-station Turret, Vise, 5-Axis Trunnion)
- * - Interactive OpenCASCADE B-Rep Face Picking & B-Rep Edge/Chain Picking
+ * Three.js 3D WebGL PBR Вьюпорт уровня СПРУТКАМ 20 / Siemens NX:
+ * - Сатинированный PBR-металл (сталь / алюминий / титан) с процедурной шлифовкой и чёткими B-Rep рёбрами
+ * - Полупрозрачная заготовка IPW с каркасом рёбер + Rust WASM / Volumetric SDF
+ * - Контрастная 3D-оснастка (патрон, противошпиндель, тиски, 5-осевой поворотный стол)
+ * - Цветовая кодировка траекторий СПРУТКАМ 20 (G00 пунктир, подвод/врезание, рабочий ход, отвод, активный кадр УП)
+ * - Интерактивный выбор граней и кромок OpenCASCADE B-Rep
  */
 
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { getLang, t, translateSurfaceType } from "./i18n.js";
 import { OP_LABELS, apiJson, state } from "./state.js";
 
 let scene, camera, renderer, controls, container;
 let workpiecePivot, workpiecePlatter, workpieceLocalOffset;
-let grpPart, grpEdges, grpHighlight, grpStock, grpVise, grpChuck, grpSubSpindle, grpPaths, grpTool, grpToolCh2, grpCollisionMarker;
+let grpPart, grpEdges, grpHighlight, grpStock, grpVise, grpChuck, grpSubSpindle, grpPaths, grpHelpers;
+let grpPathRapid, grpPathLeadIn, grpPathCut, grpPathRetract, grpActiveSegment;
+let grpTool, grpToolCh2, grpCollisionMarker;
 let trunnionCradlePivot = null;
 let trunnionPlatterGroup = null;
 let trunnionKinematics = "NONE";
@@ -25,6 +30,9 @@ let onCollisionMarkerClickCallback = null;
 let _suppressGanttSync = false;
 let _vcCubeEl = null;
 let _triadEls = null;
+let _brushedMetalTex = null;
+let _sceneCenter = new THREE.Vector3(0, 0, -24);
+let _sceneRadius = 70;
 const _invCamQuat = new THREE.Quaternion();
 const _viewAxisX = new THREE.Vector3(1, 0, 0);
 const _viewAxisY = new THREE.Vector3(0, 1, 0);
@@ -37,7 +45,6 @@ function _updateViewCubeAndTriad() {
 
   if (_vcCubeEl) {
     const m = new THREE.Matrix4().makeRotationFromQuaternion(_invCamQuat).elements;
-    // Flip Y for CSS screen coordinates so camera rotation matches ViewCube orientation
     _vcCubeEl.style.transform =
       `matrix3d(${m[0].toFixed(4)},${(-m[1]).toFixed(4)},${m[2].toFixed(4)},0,` +
       `${(-m[4]).toFixed(4)},${m[5].toFixed(4)},${(-m[6]).toFixed(4)},0,` +
@@ -45,8 +52,8 @@ function _updateViewCubeAndTriad() {
   }
 
   if (_triadEls) {
-    const len = 18;
-    const lblLen = 23;
+    const len = 20;
+    const lblLen = 26;
     const axes = [
       [_viewAxisX, _triadEls.lx, _triadEls.tx],
       [_viewAxisY, _triadEls.ly, _triadEls.ty],
@@ -78,6 +85,17 @@ function clearGroup(g) {
   }
 }
 
+function addCrispEdges(mesh, parent, color = 0x182230, opacity = 0.68, threshold = 24) {
+  const edges = new THREE.EdgesGeometry(mesh.geometry, threshold);
+  const mat = new THREE.LineBasicMaterial({ color, transparent: opacity < 1, opacity });
+  const lines = new THREE.LineSegments(edges, mat);
+  lines.position.copy(mesh.position);
+  lines.rotation.copy(mesh.rotation);
+  lines.scale.copy(mesh.scale);
+  parent.add(lines);
+  return lines;
+}
+
 function buildIndexedMesh(vertices, indices, material) {
   const geom = new THREE.BufferGeometry();
   const posAttr =
@@ -85,6 +103,17 @@ function buildIndexedMesh(vertices, indices, material) {
       ? new THREE.Float32BufferAttribute(vertices, 3)
       : new THREE.Float32BufferAttribute(Float32Array.from(vertices), 3);
   geom.setAttribute("position", posAttr);
+  // Генерация планарно-цилиндрических UV для процедурной сатинированной микрошлифовки
+  const vCount = posAttr.count;
+  const uvs = new Float32Array(vCount * 2);
+  for (let i = 0; i < vCount; i++) {
+    const x = posAttr.getX(i);
+    const y = posAttr.getY(i);
+    const z = posAttr.getZ(i);
+    uvs[i * 2] = (x + y) * 0.04;
+    uvs[i * 2 + 1] = z * 0.04;
+  }
+  geom.setAttribute("uv", new THREE.BufferAttribute(uvs, 2));
   if (indices instanceof Uint32Array) {
     geom.setIndex(new THREE.Uint32BufferAttribute(indices, 1));
   } else if (indices instanceof Uint16Array) {
@@ -207,10 +236,12 @@ function createCadSkyTexture() {
   canvas.width = 4;
   canvas.height = 256;
   const ctx = canvas.getContext("2d");
+  // Светло-серый CAD-градиент в стиле СПРУТКАМ 20 / Siemens NX
   const g = ctx.createLinearGradient(0, 0, 0, 256);
-  g.addColorStop(0.0, "#eef3f8");
-  g.addColorStop(0.45, "#dbe4ee");
-  g.addColorStop(1.0, "#c1cddb");
+  g.addColorStop(0.0, "#f1f5f9");
+  g.addColorStop(0.42, "#e3eaf2");
+  g.addColorStop(0.82, "#d1dce7");
+  g.addColorStop(1.0, "#c2cfde");
   ctx.fillStyle = g;
   ctx.fillRect(0, 0, 4, 256);
   const tex = new THREE.CanvasTexture(canvas);
@@ -218,10 +249,63 @@ function createCadSkyTexture() {
   return tex;
 }
 
+function createBrushedMetalTexture() {
+  if (_brushedMetalTex) return _brushedMetalTex;
+  const canvas = document.createElement("canvas");
+  canvas.width = 256;
+  canvas.height = 256;
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#c8c8c8";
+  ctx.fillRect(0, 0, 256, 256);
+  // Тонкие направленные штрихи сатинированной токарно-фрезерной обработки
+  let seed = 1337;
+  const nextRand = () => {
+    seed = (seed * 16807) % 2147483647;
+    return (seed - 1) / 2147483646;
+  };
+  for (let y = 0; y < 256; y++) {
+    const v = Math.round(184 + (nextRand() - 0.5) * 46);
+    ctx.fillStyle = `rgb(${v},${v},${v})`;
+    ctx.fillRect(0, y, 256, 1);
+  }
+  for (let i = 0; i < 420; i++) {
+    const x = Math.floor(nextRand() * 256);
+    const y = Math.floor(nextRand() * 256);
+    const w = 18 + Math.floor(nextRand() * 74);
+    const v = Math.round(168 + nextRand() * 68);
+    ctx.fillStyle = `rgba(${v},${v},${v},0.35)`;
+    ctx.fillRect(x, y, w, 1);
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(3, 3);
+  _brushedMetalTex = tex;
+  return tex;
+}
+
+function getPartMetalPreset(materialKey) {
+  const k = String(materialKey || "steel_45").toLowerCase();
+  if (k.includes("alum") || k.includes("d16")) {
+    return { color: 0xd9e1ea, metalness: 0.84, roughness: 0.25, envMapIntensity: 1.15 };
+  }
+  if (k.includes("brass") || k.includes("bronze")) {
+    return { color: 0xd1bd88, metalness: 0.82, roughness: 0.27, envMapIntensity: 1.12 };
+  }
+  if (k.includes("titan") || k.includes("inconel")) {
+    return { color: 0xb7bfc9, metalness: 0.80, roughness: 0.30, envMapIntensity: 1.08 };
+  }
+  if (k.includes("cast_iron")) {
+    return { color: 0x9aa4b0, metalness: 0.65, roughness: 0.42, envMapIntensity: 0.92 };
+  }
+  // Сатинированная конструкционная / нержавеющая сталь по умолчанию
+  return { color: 0xc4ced9, metalness: 0.82, roughness: 0.28, envMapIntensity: 1.12 };
+}
+
 function buildStudioEnvMap(glRenderer) {
   const pmrem = new THREE.PMREMGenerator(glRenderer);
   const envScene = new THREE.Scene();
-  envScene.background = new THREE.Color(0xd2dce8);
+  envScene.background = new THREE.Color(0xdbe3ee);
 
   const mkPanel = (color, intensity, w, h, pos, lookAt) => {
     const mat = new THREE.MeshBasicMaterial({ color: new THREE.Color(color).multiplyScalar(intensity) });
@@ -230,13 +314,15 @@ function buildStudioEnvMap(glRenderer) {
     mesh.lookAt(lookAt[0], lookAt[1], lookAt[2]);
     envScene.add(mesh);
   };
-  // Softbox key (warm overhead-front), cool fill, bright rim
-  mkPanel(0xfffaf0, 2.2, 22, 14, [12, 14, 12], [0, 0, 0]);
-  mkPanel(0xc8dcf4, 1.5, 24, 16, [-14, 6, 8], [0, 0, 0]);
-  mkPanel(0xffffff, 2.0, 20, 10, [0, 10, -16], [0, 0, 0]);
-  mkPanel(0x8894a4, 0.7, 30, 30, [0, -12, 0], [0, 0, 0]);
+  // Студийный 6-панельный CAD-софтбокс (чёткие сатинированные блики на цилиндрах и фасках)
+  mkPanel(0xffffff, 2.35, 24, 15, [13, 15, 13], [0, 0, 0]);
+  mkPanel(0xd4e4f7, 1.65, 26, 16, [-15, 7, 10], [0, 0, 0]);
+  mkPanel(0xffffff, 2.15, 22, 11, [0, 11, -17], [0, 0, 0]);
+  mkPanel(0xeef4fb, 1.4, 24, 10, [16, -4, -10], [0, 0, 0]);
+  mkPanel(0xced8e4, 1.05, 34, 34, [0, -13, 0], [0, 0, 0]);
+  mkPanel(0xf7fafc, 1.5, 26, 12, [0, 18, 0], [0, 0, 0]);
 
-  const rt = pmrem.fromScene(envScene, 0.04);
+  const rt = pmrem.fromScene(envScene, 0.035);
   pmrem.dispose();
   return rt.texture;
 }
@@ -251,13 +337,13 @@ export function initViewport({ onFrameChanged, onOperationAdded, onBeforeMutate,
   container = document.getElementById("viewport3d");
   scene = new THREE.Scene();
   scene.background = createCadSkyTexture();
-  camera = new THREE.PerspectiveCamera(36, 1, 0.2, 2000);
-  camera.position.set(168, 114, 172);
+  camera = new THREE.PerspectiveCamera(35, 1, 0.2, 2400);
+  camera.position.set(162, 108, 166);
 
   renderer = new THREE.WebGLRenderer({ antialias: true });
   renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 1.06;
+  renderer.toneMappingExposure = 1.08;
   container.appendChild(renderer.domElement);
   scene.environment = buildStudioEnvMap(renderer);
 
@@ -266,16 +352,16 @@ export function initViewport({ onFrameChanged, onOperationAdded, onBeforeMutate,
   controls.dampingFactor = 0.08;
   controls.target.set(0, 0, -28);
 
-  // Studio 3-point lighting for realistic machined metal shading
-  scene.add(new THREE.HemisphereLight(0xf8fafc, 0x7a8796, 0.72));
-  const keyLight = new THREE.DirectionalLight(0xfffaf2, 1.55);
-  keyLight.position.set(135, 165, 125);
+  // Сбалансированный 3-точечный студийный свет без провалов теней
+  scene.add(new THREE.HemisphereLight(0xf8fafc, 0x8b98a8, 0.85));
+  const keyLight = new THREE.DirectionalLight(0xfffbf4, 1.48);
+  keyLight.position.set(140, 175, 130);
   scene.add(keyLight);
-  const fillLight = new THREE.DirectionalLight(0xd2e0f4, 0.98);
-  fillLight.position.set(-140, 48, 105);
+  const fillLight = new THREE.DirectionalLight(0xd6e4f7, 1.02);
+  fillLight.position.set(-145, 55, 110);
   scene.add(fillLight);
-  const rimLight = new THREE.DirectionalLight(0xffffff, 1.05);
-  rimLight.position.set(-45, 95, -155);
+  const rimLight = new THREE.DirectionalLight(0xffffff, 1.1);
+  rimLight.position.set(-40, 100, -160);
   scene.add(rimLight);
 
   _vcCubeEl = document.getElementById("viewCubeInner");
@@ -305,12 +391,19 @@ export function initViewport({ onFrameChanged, onOperationAdded, onBeforeMutate,
   grpChuck = new THREE.Group();
   grpSubSpindle = new THREE.Group();
   grpPaths = new THREE.Group();
+  grpPathRapid = new THREE.Group();
+  grpPathLeadIn = new THREE.Group();
+  grpPathCut = new THREE.Group();
+  grpPathRetract = new THREE.Group();
+  grpActiveSegment = new THREE.Group();
+  grpPaths.add(grpPathRapid, grpPathLeadIn, grpPathCut, grpPathRetract, grpActiveSegment);
+  grpHelpers = new THREE.Group();
   grpTool = new THREE.Group();
   grpToolCh2 = new THREE.Group();
   grpCollisionMarker = new THREE.Group();
 
-  // Workpiece-frame geometry rotates together on the 5-axis trunnion in Machine World mode
   workpieceLocalOffset.add(
+    grpHelpers,
     grpPart,
     grpEdges,
     grpHighlight,
@@ -362,7 +455,7 @@ function animate(ts) {
           nextT = totalT;
           state.playing = false;
           const btn = document.getElementById("btnPlay");
-          if (btn) btn.textContent = "Play";
+          if (btn) btn.textContent = t("btn_play");
         }
         jumpToGanttTime(nextT, null, true);
       } else {
@@ -371,7 +464,7 @@ function animate(ts) {
           next = 0;
           state.playing = false;
           const btn = document.getElementById("btnPlay");
-          if (btn) btn.textContent = "Play";
+          if (btn) btn.textContent = t("btn_play");
         }
         updatePlaybackFrame(next);
       }
@@ -382,14 +475,83 @@ function animate(ts) {
   renderer.render(scene, camera);
 }
 
+function _recomputeSceneBounds() {
+  const isMill = Boolean(state.simPayload?.is_mill_3axis || state.simPayload?.is_5axis);
+  const groups = isMill ? [grpPart, grpStock, grpPaths, grpVise] : [grpPart, grpStock, grpPaths];
+  const box = new THREE.Box3();
+  for (const g of groups) {
+    if (g && g.children.length) {
+      box.expandByObject(g);
+    }
+  }
+  if (!box.isEmpty()) {
+    const center = new THREE.Vector3();
+    const sphere = new THREE.Sphere();
+    box.getCenter(center);
+    box.getBoundingSphere(sphere);
+    _sceneCenter.copy(center);
+    _sceneRadius = Math.max(28, sphere.radius);
+  }
+}
+
+export function fitCameraToScene(preset = "iso") {
+  _recomputeSceneBounds();
+  const isMill = Boolean(state.simPayload?.is_mill_3axis || state.simPayload?.is_5axis);
+  if (isMill) {
+    // На фрезерных станках ось шпинделя +Z направлена вертикально вверх (как в СПРУТКАМ 20)
+    camera.up.set(0, 0, 1);
+  } else {
+    // На токарных станках ось шпинделя Z горизонтальна, +Y вверх
+    camera.up.set(0, 1, 0);
+  }
+  const c = _sceneCenter;
+  const dist = isMill ? Math.max(125, _sceneRadius * 2.45) : Math.max(135, _sceneRadius * 3.15);
+  if (isMill) {
+    if (preset === "iso") {
+      camera.position.set(c.x + dist * 0.72, c.y - dist * 0.78, c.z + dist * 0.62);
+    } else if (preset === "side" || preset === "right") {
+      camera.position.set(c.x + dist, c.y, c.z);
+    } else if (preset === "left") {
+      camera.position.set(c.x - dist, c.y, c.z);
+    } else if (preset === "front") {
+      camera.position.set(c.x, c.y - dist, c.z);
+    } else if (preset === "back") {
+      camera.position.set(c.x, c.y + dist, c.z);
+    } else if (preset === "top") {
+      camera.position.set(c.x, c.y - 0.01, c.z + dist);
+    } else if (preset === "bottom") {
+      camera.position.set(c.x, c.y - 0.01, c.z - dist);
+    }
+  } else {
+    if (preset === "iso") {
+      camera.position.set(c.x + dist * 0.68, c.y + dist * 0.44, c.z + dist * 0.76);
+    } else if (preset === "side" || preset === "right") {
+      camera.position.set(c.x + dist, c.y, c.z);
+    } else if (preset === "left") {
+      camera.position.set(c.x - dist, c.y, c.z);
+    } else if (preset === "front") {
+      camera.position.set(c.x, c.y, c.z + dist);
+    } else if (preset === "back") {
+      camera.position.set(c.x, c.y, c.z - dist);
+    } else if (preset === "top") {
+      camera.position.set(c.x, c.y + dist, c.z + 0.01);
+    } else if (preset === "bottom") {
+      camera.position.set(c.x, c.y - dist, c.z + 0.01);
+    }
+  }
+  controls.target.copy(c);
+  controls.update();
+  _updateViewCubeAndTriad();
+}
+
 export function setCameraPreset(mode) {
-  if (mode === "iso") { camera.position.set(168, 114, 172); controls.target.set(0, 0, -24); }
-  if (mode === "side" || mode === "right") { camera.position.set(150, 0, -25); controls.target.set(0, 0, -25); }
-  if (mode === "left") { camera.position.set(-150, 0, -25); controls.target.set(0, 0, -25); }
-  if (mode === "front") { camera.position.set(0, 0, 145); controls.target.set(0, 0, -20); }
-  if (mode === "back") { camera.position.set(0, 0, -170); controls.target.set(0, 0, -20); }
-  if (mode === "top") { camera.position.set(0, 155, -20); controls.target.set(0, 0, -20); }
-  if (mode === "bottom") { camera.position.set(0, -155, -20); controls.target.set(0, 0, -20); }
+  if (mode === "iso") { fitCameraToScene("iso"); return; }
+  if (mode === "side" || mode === "right") { fitCameraToScene("right"); return; }
+  if (mode === "left") { fitCameraToScene("left"); return; }
+  if (mode === "front") { fitCameraToScene("front"); return; }
+  if (mode === "back") { fitCameraToScene("back"); return; }
+  if (mode === "top") { fitCameraToScene("top"); return; }
+  if (mode === "bottom") { fitCameraToScene("bottom"); return; }
   controls.update();
   _updateViewCubeAndTriad();
 }
@@ -415,6 +577,55 @@ export function setLayerVisibility(layer, visible) {
   if (map[layer]) map[layer].visible = visible;
 }
 
+export function setPathSubLayerVisibility(kind, visible) {
+  state.pathVisibility[kind] = Boolean(visible);
+  const map = {
+    rapid: grpPathRapid,
+    leadIn: grpPathLeadIn,
+    cut: grpPathCut,
+    retract: grpPathRetract,
+    active: grpActiveSegment,
+  };
+  if (map[kind]) map[kind].visible = Boolean(visible);
+}
+
+function buildCadHelpers(sim, setup) {
+  clearGroup(grpHelpers);
+  if (!sim) return;
+  if (sim.is_mill_3axis) {
+    // Лёгкая инженерная координатная сетка под фрезерной деталью
+    const w = Math.max(120, (setup?.stock?.width || 100) * 1.8);
+    const d = Math.max(120, (setup?.stock?.depth || 80) * 1.8);
+    const span = Math.ceil(Math.max(w, d) / 20) * 20;
+    const zPlane = (setup?.wcs?.origin_z || 0) - 0.3;
+    const grid = new THREE.GridHelper(span, Math.round(span / 10), 0x8e9fb3, 0xb8c5d4);
+    grid.rotation.x = Math.PI / 2;
+    grid.position.set(0, 0, zPlane);
+    if (Array.isArray(grid.material)) {
+      grid.material.forEach((m) => { m.transparent = true; m.opacity = 0.45; });
+    } else if (grid.material) {
+      grid.material.transparent = true;
+      grid.material.opacity = 0.45;
+    }
+    grpHelpers.add(grid);
+  } else {
+    // Осевая линия шпинделя Z (штрих-пунктир) для токарных деталей
+    const zLen = (setup?.wcs?.part_z_length || 60) + 32;
+    const axisPts = [new THREE.Vector3(0, 0, -zLen), new THREE.Vector3(0, 0, 26)];
+    const axisGeom = new THREE.BufferGeometry().setFromPoints(axisPts);
+    const axisMat = new THREE.LineDashedMaterial({
+      color: 0x526478,
+      dashSize: 5,
+      gapSize: 2.5,
+      transparent: true,
+      opacity: 0.6,
+    });
+    const axisLine = new THREE.Line(axisGeom, axisMat);
+    axisLine.computeLineDistances();
+    grpHelpers.add(axisLine);
+  }
+}
+
 function buildMachineFixtures(zFace = -58, outerDiam = 110, asm = null) {
   clearGroup(grpChuck);
   clearGroup(grpVise);
@@ -423,11 +634,34 @@ function buildMachineFixtures(zFace = -58, outerDiam = 110, asm = null) {
   trunnionPlatterGroup = null;
   trunnionKinematics = asm?.five_axis_kinematics || "NONE";
   trunnionPivotZ = asm?.trunnion_pivot_z ?? -38;
-  const bodyMat = new THREE.MeshStandardMaterial({ color: 0x464e58, metalness: 0.72, roughness: 0.42 });
-  const jawMat = new THREE.MeshStandardMaterial({ color: 0x677280, metalness: 0.78, roughness: 0.34 });
-  const accentMat = new THREE.MeshStandardMaterial({ color: 0x3b424c, metalness: 0.65, roughness: 0.48 });
-  const slotMat = new THREE.MeshStandardMaterial({ color: 0x1b5e9f, metalness: 0.25, roughness: 0.45 });
-  const subJawMat = new THREE.MeshStandardMaterial({ color: 0x3f7d5b, metalness: 0.35, roughness: 0.42 });
+
+  // Контрастная станочная оснастка: тёмная воронёная сталь + светло-графитовые закалённые кулачки
+  const bodyMat = new THREE.MeshStandardMaterial({
+    color: 0x313944,
+    metalness: 0.68,
+    roughness: 0.44,
+    polygonOffset: true,
+    polygonOffsetFactor: 1,
+    polygonOffsetUnits: 1,
+  });
+  const jawMat = new THREE.MeshStandardMaterial({
+    color: 0x5c6877,
+    metalness: 0.78,
+    roughness: 0.30,
+    polygonOffset: true,
+    polygonOffsetFactor: 1,
+    polygonOffsetUnits: 1,
+  });
+  const accentMat = new THREE.MeshStandardMaterial({
+    color: 0x262d36,
+    metalness: 0.62,
+    roughness: 0.48,
+    polygonOffset: true,
+    polygonOffsetFactor: 1,
+    polygonOffsetUnits: 1,
+  });
+  const slotMat = new THREE.MeshStandardMaterial({ color: 0x1b5e9f, metalness: 0.25, roughness: 0.42 });
+  const subJawMat = new THREE.MeshStandardMaterial({ color: 0x2e6f52, metalness: 0.38, roughness: 0.38 });
 
   if (asm && asm.has_vise) {
     for (const bx of asm.fixture_boxes || []) {
@@ -441,6 +675,7 @@ function buildMachineFixtures(zFace = -58, outerDiam = 110, asm = null) {
         0.5 * (bx.bmin[2] + bx.bmax[2])
       );
       grpVise.add(m);
+      addCrispEdges(m, grpVise, 0x141b24, 0.72, 20);
     }
     if (asm.has_trunnion) {
       const platterR = (asm.trunnion_diameter || 200) / 2;
@@ -453,7 +688,6 @@ function buildMachineFixtures(zFace = -58, outerDiam = 110, asm = null) {
       const isBC = trunnionKinematics === "BC_TABLE";
       const isTiltingTable = trunnionKinematics === "AC_TABLE" || trunnionKinematics === "BC_TABLE";
 
-      // Fixed outboard trunnion support pedestals (stationary on machine bed; tilting tables only)
       if (isTiltingTable) {
         for (const side of [-1, 1]) {
           const pedestal = new THREE.Mesh(
@@ -466,16 +700,15 @@ function buildMachineFixtures(zFace = -58, outerDiam = 110, asm = null) {
             pedestal.position.set(side * (platterR + 30), 0, pivotZ - 14);
           }
           grpChuck.add(pedestal);
+          addCrispEdges(pedestal, grpChuck, 0x141b24, 0.65, 20);
         }
       }
 
-      // Dynamic tilting trunnion cradle pivot (rotates around X for AC_TABLE or Y for BC_TABLE)
       trunnionCradlePivot = new THREE.Group();
       trunnionCradlePivot.name = "trunnionCradlePivot";
       trunnionCradlePivot.position.set(0, 0, pivotZ);
 
       if (isTiltingTable) {
-        // Cradle bridge beam under platter
         const bridge = new THREE.Mesh(
           new THREE.BoxGeometry(isBC ? 32 : (platterR + 14) * 2, isBC ? (platterR + 14) * 2 : 32, 12),
           bodyMat
@@ -483,7 +716,6 @@ function buildMachineFixtures(zFace = -58, outerDiam = 110, asm = null) {
         bridge.position.set(0, 0, -(platterH + 6));
         trunnionCradlePivot.add(bridge);
 
-        // Twin tilting cradle yokes (move with A or B tilt)
         for (const side of [-1, 1]) {
           const yoke = new THREE.Mesh(
             new THREE.BoxGeometry(isBC ? yokeD : yokeW, isBC ? yokeW : yokeD, yokeH),
@@ -498,15 +730,14 @@ function buildMachineFixtures(zFace = -58, outerDiam = 110, asm = null) {
         }
       }
 
-      // Dynamic C-axis rotary platter group inside cradle (rotates around local Z)
       trunnionPlatterGroup = new THREE.Group();
       trunnionPlatterGroup.name = "trunnionPlatterGroup";
       const platter = new THREE.Mesh(new THREE.CylinderGeometry(platterR, platterR, platterH, 48), accentMat);
       platter.rotation.x = Math.PI / 2;
       platter.position.z = -platterH * 0.5;
       trunnionPlatterGroup.add(platter);
+      addCrispEdges(platter, trunnionPlatterGroup, 0x141b24, 0.6, 25);
 
-      // Cross T-slot grooves & 0-deg index bar so C-axis rotation is clearly visible in 3D
       const slotX = new THREE.Mesh(new THREE.BoxGeometry(platterR * 1.85, 3.2, 1.4), jawMat);
       slotX.position.set(0, 0, 0.3);
       const slotY = new THREE.Mesh(new THREE.BoxGeometry(3.2, platterR * 1.85, 1.4), jawMat);
@@ -521,10 +752,17 @@ function buildMachineFixtures(zFace = -58, outerDiam = 110, asm = null) {
     return;
   }
 
-  const body = new THREE.Mesh(new THREE.CylinderGeometry(outerDiam / 2, outerDiam / 2, 34, 36), bodyMat);
+  const body = new THREE.Mesh(new THREE.CylinderGeometry(outerDiam / 2, outerDiam / 2, 34, 48), bodyMat);
   body.rotation.x = Math.PI / 2;
   body.position.z = zFace - 17;
   grpChuck.add(body);
+  addCrispEdges(body, grpChuck, 0x141b24, 0.68, 28);
+
+  // Кольцо-бурт на торце токарного патрона для чёткой читаемости
+  const collar = new THREE.Mesh(new THREE.CylinderGeometry(outerDiam * 0.44, outerDiam * 0.46, 3, 48), accentMat);
+  collar.rotation.x = Math.PI / 2;
+  collar.position.z = zFace - 1.2;
+  grpChuck.add(collar);
 
   for (let i = 0; i < 3; i++) {
     const ang = (i * 2 * Math.PI) / 3;
@@ -533,16 +771,16 @@ function buildMachineFixtures(zFace = -58, outerDiam = 110, asm = null) {
     jaw.position.set(Math.cos(ang) * r, Math.sin(ang) * r, zFace + 4);
     jaw.rotation.z = ang + Math.PI / 2;
     grpChuck.add(jaw);
+    addCrispEdges(jaw, grpChuck, 0x141b24, 0.78, 20);
   }
 
   if (asm && asm.has_sub_spindle) {
-    // Sub-spindle chuck body + 3 protruding clamping jaws facing -Z toward main spindle;
-    // local z=0 sits at sub-spindle chuck face W, so grpSubSpindle.position.z = subspindle_w!
     const subR = outerDiam * 0.42;
-    const subBody = new THREE.Mesh(new THREE.CylinderGeometry(subR, subR, 52, 32), accentMat);
+    const subBody = new THREE.Mesh(new THREE.CylinderGeometry(subR, subR, 52, 36), accentMat);
     subBody.rotation.x = Math.PI / 2;
     subBody.position.z = 26;
     grpSubSpindle.add(subBody);
+    addCrispEdges(subBody, grpSubSpindle, 0x141b24, 0.65, 28);
 
     for (let i = 0; i < 3; i++) {
       const ang = (i * 2 * Math.PI) / 3;
@@ -551,6 +789,7 @@ function buildMachineFixtures(zFace = -58, outerDiam = 110, asm = null) {
       jaw.position.set(Math.cos(ang) * jr, Math.sin(ang) * jr, -7);
       jaw.rotation.z = ang + Math.PI / 2;
       grpSubSpindle.add(jaw);
+      addCrispEdges(jaw, grpSubSpindle, 0x141b24, 0.72, 20);
     }
     const initW = state.ganttPayload?.subspindle_home_w ?? 125;
     grpSubSpindle.position.set(0, 0, initW);
@@ -568,24 +807,44 @@ function buildMachineFixtures(zFace = -58, outerDiam = 110, asm = null) {
 function buildToolVisual(isLive = false, asm = null) {
   clearGroup(grpTool);
   clearGroup(grpToolCh2);
-  const shankMat = new THREE.MeshStandardMaterial({ color: 0x3b4450, metalness: 0.62, roughness: 0.44 });
-  const headMat = new THREE.MeshStandardMaterial({ color: 0x353e49, metalness: 0.58, roughness: 0.46 });
-  const tipMat = new THREE.MeshStandardMaterial({ color: 0xd4a017, metalness: 0.88, roughness: 0.2 });
+  const shankMat = new THREE.MeshStandardMaterial({
+    color: 0x374151,
+    metalness: 0.68,
+    roughness: 0.38,
+    polygonOffset: true,
+    polygonOffsetFactor: 1,
+    polygonOffsetUnits: 1,
+  });
+  const headMat = new THREE.MeshStandardMaterial({
+    color: 0x262f3b,
+    metalness: 0.62,
+    roughness: 0.44,
+    polygonOffset: true,
+    polygonOffsetFactor: 1,
+    polygonOffsetUnits: 1,
+  });
+  const tipMat = new THREE.MeshStandardMaterial({
+    color: 0xc9961a,
+    metalness: 0.88,
+    roughness: 0.2,
+  });
 
   if (isLive) {
     const flute = asm?.flute_length_mm || 24;
     const hLen = asm?.holder_length_mm || 44;
     const hRad = (asm?.holder_radius_mm || 15) * 0.8;
-    const cutter = new THREE.Mesh(new THREE.CylinderGeometry(3.2, 3.2, flute, 20), tipMat);
+    const cutter = new THREE.Mesh(new THREE.CylinderGeometry(3.2, 3.2, flute, 24), tipMat);
     cutter.rotation.x = Math.PI / 2;
     cutter.position.z = flute / 2;
-    const holder = new THREE.Mesh(new THREE.CylinderGeometry(hRad * 1.15, hRad * 0.75, hLen, 20), shankMat);
+    const holder = new THREE.Mesh(new THREE.CylinderGeometry(hRad * 1.15, hRad * 0.75, hLen, 24), shankMat);
     holder.rotation.x = Math.PI / 2;
     holder.position.z = flute + hLen / 2;
-    const spindleNose = new THREE.Mesh(new THREE.CylinderGeometry(28, 24, 34, 24), headMat);
+    const spindleNose = new THREE.Mesh(new THREE.CylinderGeometry(28, 24, 34, 28), headMat);
     spindleNose.rotation.x = Math.PI / 2;
     spindleNose.position.z = flute + hLen + 17;
     grpTool.add(cutter, holder, spindleNose);
+    addCrispEdges(holder, grpTool, 0x141b24, 0.55, 28);
+    addCrispEdges(spindleNose, grpTool, 0x141b24, 0.55, 28);
   } else {
     const tip = new THREE.Mesh(new THREE.ConeGeometry(2.6, 8, 4), tipMat);
     tip.rotation.z = Math.PI / 2;
@@ -597,8 +856,9 @@ function buildToolVisual(isLive = false, asm = null) {
     turret.rotation.x = Math.PI / 2;
     turret.position.set(34 + turretR, 0, -4);
     grpTool.add(tip, shank, turret);
+    addCrispEdges(shank, grpTool, 0x141b24, 0.72, 20);
+    addCrispEdges(turret, grpTool, 0x141b24, 0.65, 22);
 
-    // Build CH2 opposed lower turret assembly only when running a multi-channel schedule
     const gantt = state.ganttPayload || state.simPayload?.multichannel_gantt;
     if (gantt?.is_multichannel) {
       const ch2TipMat = new THREE.MeshStandardMaterial({ color: 0x1b5e9f, metalness: 0.45, roughness: 0.28 });
@@ -625,17 +885,23 @@ function updateStockMesh(vertices, indices) {
   clearGroup(grpStock);
   if (!vertices || !vertices.length) return;
   const stockMat = new THREE.MeshStandardMaterial({
-    color: 0x6f8ca8,
-    metalness: 0.25,
-    roughness: 0.44,
+    color: 0x5c85ad,
+    metalness: 0.18,
+    roughness: 0.38,
     transparent: true,
-    opacity: 0.22,
+    opacity: 0.19,
     depthWrite: false,
     side: THREE.DoubleSide,
   });
   const sMesh = buildIndexedMesh(vertices, indices, stockMat);
   sMesh.renderOrder = 1;
   grpStock.add(sMesh);
+  // Лёгкий силуэтный каркас IPW-заготовки для чёткого чтения припуска
+  const stockEdges = new THREE.EdgesGeometry(sMesh.geometry, 32);
+  const stockEdgeMat = new THREE.LineBasicMaterial({ color: 0x3b6289, transparent: true, opacity: 0.36 });
+  const stockWire = new THREE.LineSegments(stockEdges, stockEdgeMat);
+  stockWire.renderOrder = 1;
+  grpStock.add(stockWire);
 }
 
 function _computeMarkerScale() {
@@ -658,12 +924,43 @@ function _computeMarkerScale() {
   return Math.max(0.8, Math.min(10.0, extent * 0.03));
 }
 
+function _updateActiveFrameHighlight(frames, idx) {
+  clearGroup(grpActiveSegment);
+  if (!frames || !frames.length || idx < 0 || idx >= frames.length) return;
+  const cur = frames[idx];
+  const prev = idx > 0 ? frames[idx - 1] : cur;
+  const p0 = new THREE.Vector3(prev.x, prev.y, prev.z);
+  const p1 = new THREE.Vector3(cur.x, cur.y, cur.z);
+
+  if (p0.distanceToSquared(p1) > 1e-6) {
+    const segGeom = new THREE.BufferGeometry().setFromPoints([p0, p1]);
+    const segMat = new THREE.LineBasicMaterial({
+      color: 0xe11d48,
+      depthTest: false,
+      transparent: true,
+      opacity: 0.98,
+    });
+    const segLine = new THREE.Line(segGeom, segMat);
+    segLine.renderOrder = 10;
+    grpActiveSegment.add(segLine);
+  }
+
+  const r = Math.max(0.55, Math.min(1.25, _computeMarkerScale() * 0.34));
+  const dot = new THREE.Mesh(
+    new THREE.SphereGeometry(r, 14, 14),
+    new THREE.MeshBasicMaterial({ color: 0xe11d48, depthTest: false })
+  );
+  dot.position.copy(p1);
+  dot.renderOrder = 11;
+  grpActiveSegment.add(dot);
+  grpActiveSegment.visible = Boolean(state.pathVisibility.active);
+}
+
 export function highlightCollisionPoint(collision, focusCamera = true) {
   clearGroup(grpCollisionMarker);
   if (!collision) return;
   const isLimit = collision.code === "ROTARY_LIMIT_EXCEEDED";
-  const color = isLimit ? 0xf59e0b : 0xef4444;
-  // LatheDexelStock reports diameter X (2*r) for CHUCK_COLLISION / RAPID_IN_STOCK while 3D lathe view uses radius r.
+  const color = isLimit ? 0xf59e0b : 0xdc2626;
   const isLatheDiam =
     state.simPayload &&
     !state.simPayload.is_mill_3axis &&
@@ -732,6 +1029,7 @@ export function renderSliderCollisionMarkers() {
   if (nextBtn) nextBtn.style.display = hasIssues ? "inline-block" : "none";
   if (!hasIssues) return;
 
+  const isRu = getLang() !== "en";
   const denom = Math.max(frames.length - 1, 1);
   collisions.forEach((c, idx) => {
     const startIdx = Math.max(0, Math.min(denom, Number(c.frame_index ?? c.block_index ?? 0)));
@@ -744,7 +1042,7 @@ export function renderSliderCollisionMarkers() {
     el.style.left = `${Math.min(98.8, leftPct)}%`;
     el.style.width = `${Math.min(100 - leftPct, widthPct)}%`;
     el.dataset.issueIdx = String(idx);
-    el.title = `${c.code} (frame ${startIdx + 1}${endIdx > startIdx ? `-${endIdx + 1}` : ""}): ${c.message}`;
+    el.title = `${c.code} (${isRu ? "кадр" : "frame"} ${startIdx + 1}${endIdx > startIdx ? `–${endIdx + 1}` : ""}): ${c.message}`;
     el.addEventListener("click", () => {
       if (onCollisionMarkerClickCallback) {
         onCollisionMarkerClickCallback(c, idx);
@@ -764,9 +1062,8 @@ export function clearSelectionUI() {
   const box = document.getElementById("faceInspector");
   if (!box) return;
   box.classList.remove("picked");
-  document.getElementById("faceTitle").textContent = "B-Rep Face / Edge Picker";
-  document.getElementById("faceDetails").innerHTML =
-    "Click any CAD face or edge in 3D to inspect geometry &amp; add CAM operation";
+  document.getElementById("faceTitle").textContent = t("face_picker_title");
+  document.getElementById("faceDetails").textContent = t("face_picker_hint");
   document.getElementById("faceActions").innerHTML = "";
 }
 
@@ -774,6 +1071,7 @@ function highlightBRepEdge(edgeInfo) {
   clearGroup(grpHighlight);
   state.selectedFaceId = null;
   state.selectedEdgeId = edgeInfo.edge_id;
+  const isRu = getLang() !== "en";
 
   const pts = edgeInfo.points.map((p) => new THREE.Vector3(p[0], p[1], p[2]));
   const geom = new THREE.BufferGeometry().setFromPoints(pts);
@@ -784,28 +1082,30 @@ function highlightBRepEdge(edgeInfo) {
   const box = document.getElementById("faceInspector");
   box.classList.add("picked");
   document.getElementById("faceTitle").textContent =
-    `Edge #${edgeInfo.edge_id} — ${edgeInfo.curve_type.toUpperCase()}`;
-  const dim = edgeInfo.diameter != null ? `D${edgeInfo.diameter} mm (R${edgeInfo.radius})` : `L = ${edgeInfo.length_mm} mm`;
+    `${isRu ? "Кромка" : "Edge"} #${edgeInfo.edge_id} — ${translateSurfaceType(edgeInfo.curve_type)}`;
+  const dim = edgeInfo.diameter != null
+    ? `Ø${edgeInfo.diameter} ${t("unit_mm")} (R${edgeInfo.radius})`
+    : `L = ${edgeInfo.length_mm} ${t("unit_mm")}`;
   document.getElementById("faceDetails").innerHTML = `
     <div class="face-grid mono">
       <span>${dim}</span>
-      <span>Len ${edgeInfo.length_mm} mm</span>
-      <span>Center (${edgeInfo.center.join(", ")})</span>
-      <span>${edgeInfo.points.length} pts</span>
+      <span>${isRu ? "Длина" : "Len"} ${edgeInfo.length_mm} ${t("unit_mm")}</span>
+      <span>${isRu ? "Центр" : "Center"} (${edgeInfo.center.join(", ")})</span>
+      <span>${edgeInfo.points.length} ${isRu ? "тчк." : "pts"}</span>
     </div>
   `;
   const edgeActionsEl = document.getElementById("faceActions");
   edgeActionsEl.innerHTML = `
-    <button class="face-op-btn" data-edge-action="mill_2d_contour">+ Contour from Edge</button>
-    <button class="face-op-btn" data-edge-action="mill_curved_engrave">+ Engrave Edge</button>
-    <button class="face-op-btn" id="btnSetEntryFromEdge">Set Entry (${edgeInfo.center[0]}, ${edgeInfo.center[1]})</button>
+    <button class="face-op-btn" data-edge-action="mill_2d_contour">${isRu ? "+ Контур по кромке" : "+ Contour from Edge"}</button>
+    <button class="face-op-btn" data-edge-action="mill_curved_engrave">${isRu ? "+ Гравировка кромки" : "+ Engrave Edge"}</button>
+    <button class="face-op-btn" id="btnSetEntryFromEdge">${isRu ? "Точка врезания" : "Set Entry"} (${edgeInfo.center[0]}, ${edgeInfo.center[1]})</button>
   `;
   edgeActionsEl.querySelectorAll("[data-edge-action]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       if (!state.projectId) return;
       let pushed = false;
       try {
-        onBeforeMutateCallback?.(`Add ${btn.dataset.edgeAction} from edge #${edgeInfo.edge_id}`);
+        onBeforeMutateCallback?.(`${isRu ? "Добавить операцию по кромке" : "Add from edge"} #${edgeInfo.edge_id}`);
         pushed = true;
         const res = await apiJson(`/api/projects/${state.projectId}/operations/from-edge`, {
           method: "POST",
@@ -829,7 +1129,7 @@ function highlightBRepEdge(edgeInfo) {
     const setup = state.project?.setups?.find((s) => s.id === state.activeSetupId);
     const op = setup?.operations?.find((o) => o.id === state.selectedOpId);
     if (!op) {
-      window.dispatchEvent(new CustomEvent("opencam:error", { detail: "Select an operation first" }));
+      window.dispatchEvent(new CustomEvent("opencam:error", { detail: isRu ? "Сначала выберите операцию в дереве" : "Select an operation first" }));
       return;
     }
     op.params = {
@@ -843,7 +1143,7 @@ function highlightBRepEdge(edgeInfo) {
     if (ey) ey.value = op.params.entry_y;
     window.dispatchEvent(
       new CustomEvent("opencam:toast", {
-        detail: `Entry point set to (${op.params.entry_x}, ${op.params.entry_y}) mm`,
+        detail: `${isRu ? "Задана точка врезания" : "Entry point set to"} (${op.params.entry_x}, ${op.params.entry_y}) ${t("unit_mm")}`,
       })
     );
     window.dispatchEvent(new CustomEvent("opencam:open-tab", { detail: "opedit" }));
@@ -859,6 +1159,7 @@ function highlightBRepFace(faceId) {
   if (!faceInfo) return;
   state.selectedFaceId = faceId;
   state.selectedEdgeId = null;
+  const isRu = getLang() !== "en";
 
   const hiVerts = [];
   const hiIdxs = [];
@@ -867,11 +1168,11 @@ function highlightBRepFace(faceId) {
   const tfids = pm.triangle_face_ids;
   let vCount = 0;
 
-  for (let t = 0; t < tfids.length; t++) {
-    if (tfids[t] !== faceId) continue;
-    const i0 = idxs[t * 3] * 3;
-    const i1 = idxs[t * 3 + 1] * 3;
-    const i2 = idxs[t * 3 + 2] * 3;
+  for (let ti = 0; ti < tfids.length; ti++) {
+    if (tfids[ti] !== faceId) continue;
+    const i0 = idxs[ti * 3] * 3;
+    const i1 = idxs[ti * 3 + 1] * 3;
+    const i2 = idxs[ti * 3 + 2] * 3;
     hiVerts.push(
       verts[i0], verts[i0 + 1], verts[i0 + 2],
       verts[i1], verts[i1 + 1], verts[i1 + 2],
@@ -885,8 +1186,8 @@ function highlightBRepFace(faceId) {
     const hiMat = new THREE.MeshStandardMaterial({
       color: 0xd97706,
       emissive: 0x92400e,
-      emissiveIntensity: 0.25,
-      roughness: 0.32,
+      emissiveIntensity: 0.24,
+      roughness: 0.30,
       metalness: 0.25,
       side: THREE.DoubleSide,
       polygonOffset: true,
@@ -901,16 +1202,20 @@ function highlightBRepFace(faceId) {
 
   const box = document.getElementById("faceInspector");
   box.classList.add("picked");
-  const sideTag = faceInfo.surface_type === "cylinder" ? (faceInfo.is_internal ? "Internal" : "External") : "";
+  const sideTag = faceInfo.surface_type === "cylinder"
+    ? (faceInfo.is_internal ? (isRu ? "(внутр.)" : "Internal") : (isRu ? "(наруж.)" : "External"))
+    : "";
   document.getElementById("faceTitle").textContent =
-    `Face #${faceInfo.face_id} — ${faceInfo.surface_type.toUpperCase()} ${sideTag}`.trim();
-  const dimLine = faceInfo.diameter != null ? `D${faceInfo.diameter} mm (R${faceInfo.radius})` : `Area ${faceInfo.area} mm²`;
+    `${isRu ? "Грань" : "Face"} #${faceInfo.face_id} — ${translateSurfaceType(faceInfo.surface_type)} ${sideTag}`.trim();
+  const dimLine = faceInfo.diameter != null
+    ? `Ø${faceInfo.diameter} ${t("unit_mm")} (R${faceInfo.radius})`
+    : `${isRu ? "Площадь" : "Area"} ${faceInfo.area} мм²`;
   document.getElementById("faceDetails").innerHTML = `
     <div class="face-grid mono">
       <span>${dimLine}</span>
       <span>Z [${faceInfo.z_min} .. ${faceInfo.z_max}]</span>
       <span>N (${faceInfo.normal.map((n) => n.toFixed(2)).join(", ")})</span>
-      <span>${faceInfo.triangle_count} tris</span>
+      <span>${faceInfo.triangle_count} ${isRu ? "треуг." : "tris"}</span>
     </div>
   `;
   const actionsEl = document.getElementById("faceActions");
@@ -923,7 +1228,7 @@ function highlightBRepFace(faceId) {
       if (!state.projectId) return;
       let pushed = false;
       try {
-        onBeforeMutateCallback?.(`Add ${btn.dataset.action} from face #${faceInfo.face_id}`);
+        onBeforeMutateCallback?.(`${isRu ? "Добавить операцию по грани" : "Add from face"} #${faceInfo.face_id}`);
         pushed = true;
         const res = await apiJson(`/api/projects/${state.projectId}/operations/from-face`, {
           method: "POST",
@@ -961,7 +1266,6 @@ function bindPickingEvents() {
     pointerNdc.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
     raycaster.setFromCamera(pointerNdc, camera);
 
-    // 1. Check B-Rep edge picking when Edges layer is active & Shift held (or edge hit closer)
     if (grpEdges.visible && e.shiftKey && grpEdges.children.length) {
       const edgeHits = raycaster.intersectObjects(grpEdges.children, false);
       if (edgeHits.length && edgeHits[0].object.userData?.edgeInfo) {
@@ -970,7 +1274,6 @@ function bindPickingEvents() {
       }
     }
 
-    // 2. B-Rep face picking
     if (grpPart.visible && state.partMeshPayload?.triangle_face_ids?.length) {
       const hits = raycaster.intersectObjects(grpPart.children, false);
       if (hits.length && hits[0].faceIndex != null) {
@@ -985,18 +1288,147 @@ function bindPickingEvents() {
   });
 }
 
+function _buildSprutToolpathGeometry(sim) {
+  clearGroup(grpPathRapid);
+  clearGroup(grpPathLeadIn);
+  clearGroup(grpPathCut);
+  clearGroup(grpPathRetract);
+  clearGroup(grpActiveSegment);
+
+  const frames = sim.frames || [];
+  if (frames.length < 2) return;
+
+  const rapidPts = [];
+  const approachPts = [];
+  const plungePts = [];
+  const cutPts = [];
+  const retractPts = [];
+  const isMill = Boolean(sim.is_mill_3axis);
+
+  for (let i = 1; i < frames.length; i++) {
+    const prev = frames[i - 1];
+    const cur = frames[i];
+    const next = i + 1 < frames.length ? frames[i + 1] : null;
+    const p0 = new THREE.Vector3(prev.x, prev.y, prev.z);
+    const p1 = new THREE.Vector3(cur.x, cur.y, cur.z);
+    if (p0.distanceToSquared(p1) < 1e-8) continue;
+
+    const isRapid = cur.motion === "rapid";
+    if (isRapid) {
+      rapidPts.push(p0, p1);
+      continue;
+    }
+
+    const prevWasRapidOrOtherOp = prev.motion === "rapid" || prev.op_id !== cur.op_id;
+    const nextIsRapidOrOtherOp = !next || next.motion === "rapid" || next.op_id !== cur.op_id;
+    const dx = cur.x - prev.x;
+    const dy = cur.y - prev.y;
+    const dz = cur.z - prev.z;
+    const xyDist = Math.hypot(dx, dy);
+
+    // Классификация переходов СПРУТКАМ 20:
+    // 1) Врезание (жёлтый): вертикальное погружение по Z на фрезерке или сверление внутрь
+    const isPlunge =
+      (isMill && dz < -0.15 && xyDist < Math.abs(dz) * 0.45) ||
+      (cur.motion === "drill" && dz < -0.15);
+    // 2) Отвод (бирюзовый): последний рабочий ход перед G00 / подъём из зоны резания
+    const isRetract =
+      nextIsRapidOrOtherOp ||
+      (isMill && dz > 0.25 && xyDist < Math.abs(dz) * 0.6) ||
+      (!isMill && cur.motion === "drill" && dz > 0.15) ||
+      (!isMill && dx > 0.35 && Math.abs(dz) < 0.25 && next && next.motion === "rapid");
+
+    if (isPlunge) {
+      plungePts.push(p0, p1);
+    } else if (prevWasRapidOrOtherOp) {
+      approachPts.push(p0, p1);
+    } else if (isRetract) {
+      retractPts.push(p0, p1);
+    } else {
+      cutPts.push(p0, p1);
+    }
+  }
+
+  // 1. G00 Ускоренный ход — контрастный красно-оранжевый пунктир
+  if (rapidPts.length) {
+    const g = new THREE.BufferGeometry().setFromPoints(rapidPts);
+    const mat = new THREE.LineDashedMaterial({
+      color: 0xdc2626,
+      dashSize: 2.2,
+      gapSize: 1.4,
+      transparent: true,
+      opacity: 0.88,
+    });
+    const seg = new THREE.LineSegments(g, mat);
+    seg.computeLineDistances();
+    seg.renderOrder = 4;
+    grpPathRapid.add(seg);
+  }
+
+  // 2. Подвод (зелёный) и врезание (янтарно-жёлтый)
+  if (approachPts.length) {
+    const seg = new THREE.LineSegments(
+      new THREE.BufferGeometry().setFromPoints(approachPts),
+      new THREE.LineBasicMaterial({ color: 0x15803d })
+    );
+    seg.renderOrder = 5;
+    grpPathLeadIn.add(seg);
+  }
+  if (plungePts.length) {
+    const seg = new THREE.LineSegments(
+      new THREE.BufferGeometry().setFromPoints(plungePts),
+      new THREE.LineBasicMaterial({ color: 0xd97706 })
+    );
+    seg.renderOrder = 5;
+    grpPathLeadIn.add(seg);
+  }
+
+  // 3. Рабочий ход G01 / G02 / G03 — насыщенный синий СПРУТКАМ 20
+  if (cutPts.length) {
+    const seg = new THREE.LineSegments(
+      new THREE.BufferGeometry().setFromPoints(cutPts),
+      new THREE.LineBasicMaterial({ color: 0x0044cc })
+    );
+    seg.renderOrder = 6;
+    grpPathCut.add(seg);
+  }
+
+  // 4. Отвод — строгий бирюзовый
+  if (retractPts.length) {
+    const seg = new THREE.LineSegments(
+      new THREE.BufferGeometry().setFromPoints(retractPts),
+      new THREE.LineBasicMaterial({ color: 0x0891b2 })
+    );
+    seg.renderOrder = 5;
+    grpPathRetract.add(seg);
+  }
+
+  grpPathRapid.visible = Boolean(state.pathVisibility.rapid);
+  grpPathLeadIn.visible = Boolean(state.pathVisibility.leadIn);
+  grpPathCut.visible = Boolean(state.pathVisibility.cut);
+  grpPathRetract.visible = Boolean(state.pathVisibility.retract);
+  grpActiveSegment.visible = Boolean(state.pathVisibility.active);
+}
+
 export function renderSceneGeometry() {
   clearGroup(grpPart);
   clearGroup(grpEdges);
   clearGroup(grpHighlight);
   clearGroup(grpStock);
-  clearGroup(grpPaths);
+  clearGroup(grpHelpers);
+  clearGroup(grpPathRapid);
+  clearGroup(grpPathLeadIn);
+  clearGroup(grpPathCut);
+  clearGroup(grpPathRetract);
+  clearGroup(grpActiveSegment);
   clearGroup(grpCollisionMarker);
   state.partMeshRef = null;
   clearSelectionUI();
 
   const sim = state.simPayload;
   if (!sim) return;
+  const setup = state.project?.setups?.find((s) => s.id === state.activeSetupId);
+  const isRu = getLang() !== "en";
 
   const showGouge = Boolean(document.getElementById("chkGougeMap")?.checked);
   const devMap = sim.deviation_map;
@@ -1004,23 +1436,33 @@ export function renderSceneGeometry() {
   if (legendEl) {
     legendEl.style.display = showGouge && devMap ? "block" : "none";
     if (showGouge && devMap) {
-      document.getElementById("devStats").innerHTML =
-        `Tol ±${devMap.tolerance_mm}mm | In-Tol: <b>${devMap.in_tolerance_percent}%</b><br/>Max Gouge: ${devMap.max_gouge_mm}mm | Max Rest: ${devMap.max_rest_mm}mm`;
+      document.getElementById("devStats").innerHTML = isRu
+        ? `Допуск ±${devMap.tolerance_mm} мм | В доп.: <b>${devMap.in_tolerance_percent}%</b><br/>Зарез: ${devMap.max_gouge_mm} мм | Припуск: ${devMap.max_rest_mm} мм`
+        : `Tol ±${devMap.tolerance_mm}mm | In-Tol: <b>${devMap.in_tolerance_percent}%</b><br/>Max Gouge: ${devMap.max_gouge_mm}mm | Max Rest: ${devMap.max_rest_mm}mm`;
     }
   }
 
-  // 1. Target CAD Part & B-Rep Edges
+  // 0. Опорная CAD-ось / сетка
+  buildCadHelpers(sim, setup);
+
+  // 1. Деталь с сатинированным PBR-металлом и чёткими B-Rep рёбрами
   if (state.partMeshPayload && state.partMeshPayload.vertices.length) {
     const pm = state.partMeshPayload;
     const useDevColors = showGouge && devMap && devMap.vertex_colors && devMap.vertex_colors.length === pm.vertices.length;
+    const preset = getPartMetalPreset(setup?.stock?.material);
+    const brushedTex = createBrushedMetalTexture();
     const partMat = new THREE.MeshStandardMaterial({
-      color: useDevColors ? 0xffffff : 0xc8d2dc,
+      color: useDevColors ? 0xffffff : preset.color,
       vertexColors: useDevColors,
-      metalness: useDevColors ? 0.12 : 0.78,
-      roughness: useDevColors ? 0.55 : 0.28,
-      envMapIntensity: useDevColors ? 0.6 : 1.05,
-      transparent: false,
-      opacity: 1.0,
+      metalness: useDevColors ? 0.14 : preset.metalness,
+      roughness: useDevColors ? 0.52 : preset.roughness,
+      roughnessMap: useDevColors ? null : brushedTex,
+      bumpMap: useDevColors ? null : brushedTex,
+      bumpScale: useDevColors ? 0 : 0.035,
+      envMapIntensity: useDevColors ? 0.65 : preset.envMapIntensity,
+      polygonOffset: true,
+      polygonOffsetFactor: 1,
+      polygonOffsetUnits: 1,
       side: THREE.DoubleSide,
     });
     const mesh = buildIndexedMesh(pm.vertices, pm.indices, partMat);
@@ -1031,9 +1473,9 @@ export function renderSceneGeometry() {
     state.partMeshRef = mesh;
     grpPart.add(mesh);
 
-    // Render crisp dark graphite B-Rep edges (always overlay EdgesGeometry crease lines for clear CAD silhouettes)
-    const edgeMat = new THREE.LineBasicMaterial({ color: 0x1a2430, transparent: true, opacity: 0.88 });
-    const creEdges = new THREE.EdgesGeometry(mesh.geometry, 26);
+    // Чёткие тёмно-графитовые B-Rep рёбра (без z-fighting)
+    const edgeMat = new THREE.LineBasicMaterial({ color: 0x182230, transparent: true, opacity: 0.92 });
+    const creEdges = new THREE.EdgesGeometry(mesh.geometry, 24);
     const creLines = new THREE.LineSegments(creEdges, edgeMat);
     creLines.renderOrder = 2;
     applyPartSetupTransform(creLines, sim);
@@ -1051,9 +1493,8 @@ export function renderSceneGeometry() {
     }
   }
 
-  // 2. Machined Stock Mesh (Volumetric SDF or Live WASM Rust Dexel)
+  // 2. Полупрозрачная IPW-заготовка (Volumetric SDF или Rust WASM Dexel)
   const liveCut = document.getElementById("chkLiveCut")?.checked && !sim.is_volumetric_ipw;
-  const setup = state.project?.setups?.find((s) => s.id === state.activeSetupId);
   if (state.wasmSim && liveCut && setup) {
     if (sim.is_mill_3axis) {
       const w = (setup.stock?.width || 100) / 2;
@@ -1079,7 +1520,7 @@ export function renderSceneGeometry() {
     updateStockMesh(sim.mesh_vertices, sim.mesh_indices);
   }
 
-  // 3. Machine Kinematic Assembly
+  // 3. Контрастная 3D-оснастка
   const asm = sim.kinematic_assembly || null;
   if (!sim.is_mill_3axis) {
     buildMachineFixtures(asm?.chuck_z_face ?? (setup?.wcs?.part_z_length || 60) * -1 - 2, asm?.chuck_outer_diameter ?? 108, asm);
@@ -1087,27 +1528,13 @@ export function renderSceneGeometry() {
     buildMachineFixtures(0, 100, asm);
   }
 
-  // 4. Color-coded Toolpath Polylines
-  const rapidPts = [];
-  const feedPts = [];
-  const polarPts = [];
-  let prev = null;
-  for (const f of sim.frames || []) {
-    const p = new THREE.Vector3(f.x, f.y, f.z);
-    if (prev) {
-      if (f.motion === "rapid") rapidPts.push(prev, p);
-      else if (f.is_polar) polarPts.push(prev, p);
-      else feedPts.push(prev, p);
-    }
-    prev = p;
-  }
-  if (rapidPts.length) grpPaths.add(new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(rapidPts), new THREE.LineBasicMaterial({ color: 0xb45309, transparent: true, opacity: 0.5 })));
-  if (feedPts.length) grpPaths.add(new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(feedPts), new THREE.LineBasicMaterial({ color: 0x0052cc })));
-  if (polarPts.length) grpPaths.add(new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(polarPts), new THREE.LineBasicMaterial({ color: 0x6d3fa0 })));
+  // 4. Контрастная цветовая кодировка траекторий СПРУТКАМ 20
+  _buildSprutToolpathGeometry(sim);
 
   buildToolVisual(sim.is_mill_3axis, asm);
   _syncMachineWorldControl();
   renderSliderCollisionMarkers();
+  fitCameraToScene("iso");
   state.frameIdx = 0;
   updatePlaybackFrame(0);
 }
@@ -1119,7 +1546,6 @@ function _sampleMultichannelTimeline(gantt, tSec) {
   if (tClamped <= tl[0].t || tl.length === 1) return tl[0];
   if (tClamped >= tl[tl.length - 1].t) return tl[tl.length - 1];
 
-  // Binary search for bracketing keyframes [lo, hi]
   let lo = 0;
   let hi = tl.length - 1;
   while (hi - lo > 1) {
@@ -1162,27 +1588,23 @@ export function updateDualTurretAtTime(tSec) {
   const chuckLayerVis = document.getElementById("visChuck")?.checked ?? true;
   const azRad = (Number(gantt.ch2_azimuth_deg ?? 180) * Math.PI) / 180;
 
-  // Position CH1 upper turret
   if (grpTool) {
     grpTool.position.set(kf.ch1_x, 0, kf.ch1_z);
     grpTool.quaternion.identity();
     grpTool.visible = toolLayerVis && !kf.ch1_parked;
   }
 
-  // Position CH2 opposed turret (hidden while parked or while CH2 controls sub-spindle W-axis)
   if (grpToolCh2 && grpToolCh2.children.length) {
     grpToolCh2.position.set(kf.ch2_x * Math.cos(azRad), kf.ch2_x * Math.sin(azRad), kf.ch2_z);
     grpToolCh2.rotation.set(0, 0, azRad);
     grpToolCh2.visible = toolLayerVis && !kf.ch2_parked && !kf.ch2_is_subspindle;
   }
 
-  // Animate sub-spindle + 3 clamping jaws along W-axis
   if (grpSubSpindle && grpSubSpindle.children.length) {
     grpSubSpindle.position.set(0, 0, kf.subspindle_w);
     grpSubSpindle.visible = chuckLayerVis;
   }
 
-  // Update Gantt playhead markers & readout in Sim tab
   const totalT = Math.max(Number(gantt.parallel_cycle_time_sec || 0), 1e-6);
   const pct = Math.max(0, Math.min(100, (kf.t / totalT) * 100));
   document.querySelectorAll(".gantt-playhead").forEach((el) => {
@@ -1191,8 +1613,8 @@ export function updateDualTurretAtTime(tSec) {
   const rdEl = document.getElementById("ganttTimeReadout");
   if (rdEl) {
     rdEl.textContent =
-      `t=${kf.t.toFixed(2)}s | CH1: X${(kf.ch1_x * 2).toFixed(1)} Z${kf.ch1_z.toFixed(1)} (${kf.ch1_kind}) | ` +
-      `CH2: ${kf.ch2_is_subspindle ? `W${kf.subspindle_w.toFixed(1)} (sub)` : `X${(kf.ch2_x * 2).toFixed(1)} Z${kf.ch2_z.toFixed(1)} (${kf.ch2_kind})`}`;
+      `t=${kf.t.toFixed(2)}${t("unit_sec")} | CH1: X${(kf.ch1_x * 2).toFixed(1)} Z${kf.ch1_z.toFixed(1)} | ` +
+      `CH2: ${kf.ch2_is_subspindle ? `W${kf.subspindle_w.toFixed(1)}` : `X${(kf.ch2_x * 2).toFixed(1)} Z${kf.ch2_z.toFixed(1)}`}`;
   }
   return kf;
 }
@@ -1210,7 +1632,6 @@ export function buildDualTurretFrameTimings(frames, gantt) {
     });
   }
 
-  // Fallback mapping directly from Gantt motion segments (preserving WAITM barrier pauses)
   const motionByKey = new Map();
   for (const seg of gantt?.segments || []) {
     if (seg.kind === "cut" || seg.kind === "rapid" || seg.kind === "subspindle") {
@@ -1280,7 +1701,7 @@ export function jumpToGanttTime(tSec, segMeta = null, keepPlaying = false) {
   if (!keepPlaying) {
     state.playing = false;
     const playBtn = document.getElementById("btnPlay");
-    if (playBtn) playBtn.textContent = "Play";
+    if (playBtn) playBtn.textContent = t("btn_play");
   }
 
   const frames = state.simPayload?.frames || [];
@@ -1315,6 +1736,7 @@ export function updatePlaybackFrame(idx) {
   const lbl = document.getElementById("simStepLabel");
   if (!frames.length) {
     if (lbl) lbl.textContent = "0 / 0";
+    clearGroup(grpActiveSegment);
     _resetWorkpieceTransform();
     if (trunnionCradlePivot) {
       trunnionCradlePivot.rotation.set(0, 0, 0);
@@ -1354,6 +1776,8 @@ export function updatePlaybackFrame(idx) {
   lbl.textContent = `${clamped + 1} / ${frames.length}`;
 
   const f = frames[clamped];
+  _updateActiveFrameHighlight(frames, clamped);
+
   const gantt = state.ganttPayload || state.simPayload?.multichannel_gantt;
   const hasDualTimeline = Boolean(gantt?.is_multichannel && gantt?.timeline_frames?.length);
   const dualTimings = hasDualTimeline ? buildDualTurretFrameTimings(frames, gantt) : null;
@@ -1375,14 +1799,12 @@ export function updatePlaybackFrame(idx) {
     const bRad = (bDeg * Math.PI) / 180;
     const cRad = (cDeg * Math.PI) / 180;
 
-    // Dynamically animate 5-axis trunnion cradle (A/B tilt) & rotary platter (C rotation)
     if (trunnionCradlePivot) {
       if (trunnionKinematics === "BC_TABLE") {
         trunnionCradlePivot.rotation.set(0, -bRad, 0);
       } else if (trunnionKinematics === "AC_TABLE") {
         trunnionCradlePivot.rotation.set(-aRad, 0, 0);
       } else {
-        // BC_HEAD_TABLE: spindle head tilts by B, rotary table stays horizontal (C only)
         trunnionCradlePivot.rotation.set(0, 0, 0);
       }
       if (trunnionPlatterGroup) {
@@ -1392,7 +1814,6 @@ export function updatePlaybackFrame(idx) {
 
     const isMachineWorld = Boolean(state.machineWorldMode && _isMachineWorldSupported());
     if (isMachineWorld) {
-      // Machine-World 5-Axis Preview: rotate part, edges, stock, vise & toolpaths with rotary table
       workpiecePivot.position.set(0, 0, trunnionPivotZ);
       workpieceLocalOffset.position.set(0, 0, -trunnionPivotZ);
       if (trunnionKinematics === "BC_TABLE") {
@@ -1407,16 +1828,13 @@ export function updatePlaybackFrame(idx) {
       const pm = trunnionWorldTransform(f.x, f.y, f.z, aDeg, bDeg, cDeg, trunnionPivotZ, trunnionKinematics);
       grpTool.position.set(pm.x, pm.y, pm.z);
       if (trunnionKinematics === "AC_TABLE" || trunnionKinematics === "BC_TABLE") {
-        // Tilting-table 5-axis machine: physical spindle stays strictly vertical (+Z)
         grpTool.quaternion.identity();
       } else {
-        // BC_HEAD_TABLE: rotary table turns by -C around Z; spindle head tilts by B in machine world
         const tAxis = _safeToolAxisVector(f, aRad, bRad, cRad, trunnionKinematics);
         tAxis.applyAxisAngle(new THREE.Vector3(0, 0, 1), -cRad).normalize();
         grpTool.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), tAxis);
       }
     } else {
-      // Workpiece Frame (default): part/stock/vise stay stationary for exact B-Rep picking; tool vector rotates
       _resetWorkpieceTransform();
       grpTool.position.set(f.x, f.y, f.z);
       if (state.simPayload.is_5axis) {

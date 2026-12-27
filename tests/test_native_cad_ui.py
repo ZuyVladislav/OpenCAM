@@ -131,3 +131,63 @@ def test_frontend_js_modules_syntax_and_static_serving() -> None:
                 check=False,
             )
             assert proc.returncode == 0, f"JS syntax error in {fp.name}: {proc.stderr}"
+
+
+def test_sprutcam_pro_ui_ru_icons_pbr_and_toolpath_legend() -> None:
+    html = (FRONTEND_DIR / "index.html").read_text(encoding="utf-8")
+    css = (FRONTEND_DIR / "styles.css").read_text(encoding="utf-8")
+    icons_js = (FRONTEND_DIR / "js" / "icons.js").read_text(encoding="utf-8")
+    i18n_js = (FRONTEND_DIR / "js" / "i18n.js").read_text(encoding="utf-8")
+    vp_js = (FRONTEND_DIR / "js" / "viewport3d.js").read_text(encoding="utf-8")
+    main_js = (FRONTEND_DIR / "js" / "main.js").read_text(encoding="utf-8")
+
+    # 1. Russian SprutCAM 20 terminology across HTML & i18n
+    for ru_term in (
+        "Заготовка",
+        "Оснастка",
+        "Установ",
+        "Траектории",
+        "Инструмент",
+        "Точение",
+        "Сверление",
+        "Эрозия",
+        "Коллизии",
+        "Постпроцессор",
+        "Карта наладки",
+        "Дерево техпроцесса",
+        "Инспектор свойств",
+    ):
+        assert ru_term in html, f"Missing Russian CAD/CAM term '{ru_term}' in index.html"
+    for afr_term in ("Отверстия", "Карман", "Бобышка", "Паз", "Торец", "Канавка", "Резьба", "Фаска"):
+        assert afr_term in i18n_js or afr_term in (FRONTEND_DIR / "js" / "panels.js").read_text(encoding="utf-8")
+
+    # 2. Unified 24px ribbon & 16px tree CAD SVG icon pack (stroke 1.5px)
+    assert 'width="24" height="24"' in icons_js
+    assert 'width="16" height="16"' in icons_js
+    assert 'stroke-width="1.5"' in icons_js
+    for key in ("turning", "milling", "drilling", "wire_edm", "calculate", "simulate", "collisions", "postproc", "setup_sheet"):
+        assert f"{key}:" in icons_js
+    assert "mountRibbonIcons" in main_js
+
+    # 3. PBR brushed metal + B-Rep crisp edges + SprutCAM 20 toolpath color coding & legend
+    assert "createBrushedMetalTexture" in vp_js
+    assert "getPartMetalPreset" in vp_js
+    assert "LineDashedMaterial" in vp_js
+    assert "_buildSprutToolpathGeometry" in vp_js
+    assert "_updateActiveFrameHighlight" in vp_js
+    assert "setPathSubLayerVisibility" in vp_js
+    assert "fitCameraToScene" in vp_js
+    for token in (
+        'id="toolpathLegend"',
+        'id="btnToggleLegend"',
+        'id="tpShowRapid"',
+        'id="tpShowLeadIn"',
+        'id="tpShowCut"',
+        'id="tpShowRetract"',
+        'id="tpShowActive"',
+        'id="statusBar"',
+    ):
+        assert token in html, f"Missing SprutCAM legend/status element {token}"
+    assert ".tp-legend" in css
+    assert ".status-bar" in css
+

@@ -46,6 +46,13 @@ tmp/
 node_modules/
 frontend/dist/
 
+# Rust / Tauri build artifacts
+target/
+crates/*/target/
+desktop/src-tauri/target/
+desktop/src-tauri/gen/
+**/*.rs.bk
+
 # IDE & OS
 .vscode/
 .idea/
