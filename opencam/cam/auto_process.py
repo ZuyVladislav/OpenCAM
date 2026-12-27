@@ -419,6 +419,22 @@ def _remap_tilted_contour_2d(
     return out
 
 
+def _has_reachable_3plus2_features(analysis: PartAnalysis) -> bool:
+    """Return True if at least one tilted plane or vise-clear drillable angled/horizontal hole exists."""
+    if analysis.tilted_planes:
+        return True
+    z_stock_bot = float(analysis.max_z) - max(2.0, float(analysis.total_length))
+    for th in analysis.tilted_holes:
+        az = float(th.axis[2])
+        if az < -0.01:
+            continue
+        if abs(az) <= 0.175:
+            if float(th.diameter) > 20.0 or (float(th.z) - z_stock_bot) < 24.0:
+                continue
+        return True
+    return False
+
+
 def auto_select_machine(analysis: PartAnalysis) -> str:
     """Select the smallest built-in CNC machine whose working envelope safely covers the part bbox.
 
@@ -435,7 +451,7 @@ def auto_select_machine(analysis: PartAnalysis) -> str:
         return "dmu200_5axis"
 
     stock_span = max(60.0, od * 1.15) + 6.0
-    has_tilted = bool(analysis.tilted_holes) or bool(analysis.tilted_planes)
+    has_tilted = _has_reachable_3plus2_features(analysis)
     if has_tilted:
         # Worst-case Z excursion of stock corners/fixture under AC/BC trunnion tilt up to ~90 deg
         tilted_swing_r = math.hypot(stock_span * 0.5, stock_span * 0.5) + length
@@ -1584,8 +1600,15 @@ def _build_5axis_mill_project(
     reachable_holes: list[Any] = []
     for th_feat in analysis.tilted_holes:
         ax, ay, az = float(th_feat.axis[0]), float(th_feat.axis[1]), float(th_feat.axis[2])
-        if az < 0.05:
+        # Allow strictly horizontal cross-holes (tilt ~90 deg, az ~0) for 3+2 / 4-axis indexed drilling
+        if az < -0.01:
             continue
+        # Horizontal approaches (tilt >= 80 deg) require standard drill diameters and vise/platter Z clearance
+        if abs(az) <= 0.175:
+            if float(th_feat.diameter) > 20.0:
+                continue
+            if (float(th_feat.z) - z_stock_bot) < 24.0:
+                continue
         _, _, _, ok_lim = solve_5axis_ik_within_limits((ax, ay, az), mach)
         if ok_lim:
             reachable_holes.append(th_feat)

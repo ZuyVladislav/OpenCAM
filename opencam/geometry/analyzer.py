@@ -1461,12 +1461,18 @@ def _detect_tilted_baxis_features(
     max_outer_radius: float = 0.0,
     min_tilt_deg: float = 15.0,
     max_tilt_deg: float = 75.0,
+    max_hole_tilt_deg: float | None = None,
     z_min: float | None = None,
     z_max: float | None = None,
 ) -> tuple[list[DetectedTiltedHole], list[DetectedTiltedPlane]]:
-    """Detect angled holes and angled flat pockets/flats (15..75 deg to Z) directly on OpenCASCADE B-Rep faces."""
+    """Detect angled holes and angled flat pockets/flats directly on OpenCASCADE B-Rep faces.
+
+    When `max_hole_tilt_deg` is supplied (e.g. 90.5 deg for prismatic parts), strictly horizontal
+    cross-holes along X/Y are recognized without misclassifying ordinary vertical box walls as tilted planes.
+    """
     if not HAS_OCP or shape is None:
         return [], []
+    eff_hole_max_tilt = max_tilt_deg if max_hole_tilt_deg is None else max_hole_tilt_deg
 
     _as_face = getattr(TopoDS, "Face_s", None) or TopoDS.Face
     _as_wire = getattr(TopoDS, "Wire_s", None) or TopoDS.Wire
@@ -1505,7 +1511,7 @@ def _detect_tilted_baxis_features(
                 continue
             ax_vec /= ax_norm
             tilt_deg = math.degrees(math.acos(max(0.0, min(1.0, abs(float(ax_vec[2]))))))
-            if min_tilt_deg <= tilt_deg <= max_tilt_deg:
+            if min_tilt_deg <= tilt_deg <= eff_hole_max_tilt:
                 r = float(cyl.Radius())
                 if r >= 0.5:
                     p_mid = surf.Value(u_mid, v_mid)
@@ -1832,6 +1838,7 @@ def analyze_part(loaded: LoadedPart) -> PartAnalysis:
             z_max=z_max,
             min_tilt_deg=15.0 if is_rotational else 8.0,
             max_tilt_deg=75.0 if is_rotational else 85.0,
+            max_hole_tilt_deg=75.0 if is_rotational else 90.5,
         )
 
     grooves, threads = _detect_grooves_and_threads(cylinders, hex_features, z_min, z_max)
