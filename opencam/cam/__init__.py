@@ -39,6 +39,14 @@ from .milling import (
     generate_curved_engraving_toolpath,
     project_polylines_to_curved_surface,
 )
+from .mold_3d import (
+    DeepCavityClearanceReport,
+    Mold3DConfig,
+    check_holder_clearance_deep_cavity,
+    generate_3d_rest_machining_toolpath,
+    generate_spiral_morph_finish_toolpath,
+    generate_steep_and_shallow_toolpath,
+)
 from .nesting import (
     NestedPlacement,
     NestingConfig,
@@ -59,9 +67,11 @@ from .path_optimizer import (
 )
 
 __all__ = [
+    "DeepCavityClearanceReport",
     "FeedOptimizationStats",
     "FeedOptimizerConfig",
     "LeadInOutConfig",
+    "Mold3DConfig",
     "NestedPlacement",
     "NestingConfig",
     "NestingResult",
@@ -78,6 +88,7 @@ __all__ = [
     "calculate_operation",
     "calculate_project",
     "calculate_setup",
+    "check_holder_clearance_deep_cavity",
     "compress_redundant_rapids",
     "compute_constant_scallop_stepover",
     "compute_nesting_placements",
@@ -86,11 +97,14 @@ __all__ = [
     "fit_arcs_to_blocks",
     "generate_3d_constant_scallop_toolpath",
     "generate_3d_pencil_toolpath",
+    "generate_3d_rest_machining_toolpath",
     "generate_curved_engraving_toolpath",
     "generate_hsm_adaptive_pocket_toolpath",
     "generate_millturn_baxis_feature_toolpath",
     "generate_plunge_roughing_toolpath",
     "generate_rest_machining_toolpath",
+    "generate_spiral_morph_finish_toolpath",
+    "generate_steep_and_shallow_toolpath",
     "generate_trochoidal_slot_toolpath",
     "lead_config_from_params",
     "link_pocket_layers",
