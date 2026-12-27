@@ -1084,8 +1084,10 @@ def build_auto_project(
             if hex_f is not None:
                 eng_z = z_hex_u2_top
                 eng_cy = round((hex_f.across_flats / 2.0) * 0.68, 2)
-                # Ensure engraver holder/shank clears shoulder and stays within practical axial reach
-                can_engrave = eng_z >= -15.0 and (hex_f.across_flats * 0.5) >= 2.5
+                # Ensure engraver holder/shank clears narrow shoulders and stays within practical axial reach
+                holder_r = float(next((t.holder_size for t in tools if t.id == "T06_ENGRAVE_03"), 25.0)) * 0.5
+                hex_r = hex_f.across_flats * 0.5
+                can_engrave = eng_z >= -60.0 and hex_r >= 2.5 and not (eng_z < -15.0 and hex_r < holder_r)
             else:
                 eng_z = 0.0
                 u2_face_r = max(
