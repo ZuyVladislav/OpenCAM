@@ -93,8 +93,10 @@ from opencam.postprocessors import (
 from opencam.reports import SetupSheetData, build_setup_sheet_data, generate_setup_sheet_html
 from opencam.simulation import (
     BackplotResult,
+    DualTurretBalanceResult,
     DualTurretGanttResult,
     SimulationResult,
+    auto_balance_dual_turret_setup,
     backplot_gcode,
     bind_frames_to_gcode_lines,
     render_simulation_snapshot,
@@ -1575,6 +1577,38 @@ class OpenCAMService:
             ch2_azimuth_deg=ch2_azimuth_deg,
             min_clearance_mm=min_clearance_mm,
         )
+
+    def balance_multichannel_setup(
+        self,
+        project_id: str,
+        setup_id: str,
+        ch2_azimuth_deg: float = 180.0,
+        min_clearance_mm: float = 1.5,
+        apply_result: bool = True,
+    ) -> DualTurretBalanceResult:
+        """Auto-balance CH1/CH2 operations to minimize dual-turret cycle time with WAITM and 0 collisions."""
+        if project_id not in self._projects:
+            raise KeyError(f"Unknown project_id '{project_id}'")
+        if min_clearance_mm < 0.0:
+            raise ValueError("min_clearance_mm must be >= 0")
+        sess = self._projects[project_id]
+        setup = next((s for s in sess.project.setups if s.id == setup_id), None)
+        if setup is None:
+            raise KeyError(f"Setup '{setup_id}' not found in project '{project_id}'")
+        if setup_id not in sess.toolpaths:
+            self.generate_toolpath(project_id)
+        stp = sess.toolpaths[setup_id]
+        machine = self._resolve_machine(sess.project.machine_key)
+        res = auto_balance_dual_turret_setup(
+            stp,
+            machine=machine,
+            setup=setup,
+            ch2_azimuth_deg=ch2_azimuth_deg,
+            min_clearance_mm=min_clearance_mm,
+        )
+        if apply_result:
+            sess.toolpaths[setup_id] = res.balanced_setup_tp
+        return res
 
     def get_manufacturing_economics(
         self,

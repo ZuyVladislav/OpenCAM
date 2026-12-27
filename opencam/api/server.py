@@ -638,6 +638,27 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    @app.post("/api/projects/{project_id}/multichannel/{setup_id}/balance")
+    def api_multichannel_balance(
+        project_id: str,
+        setup_id: str,
+        ch2_azimuth_deg: float = Query(default=180.0),
+        min_clearance_mm: float = Query(default=1.5),
+        apply_result: bool = Query(default=True),
+    ) -> dict[str, Any]:
+        try:
+            return svc.balance_multichannel_setup(
+                project_id,
+                setup_id,
+                ch2_azimuth_deg=ch2_azimuth_deg,
+                min_clearance_mm=min_clearance_mm,
+                apply_result=apply_result,
+            ).model_dump()
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     @app.post("/api/projects/{project_id}/simulate")
     def api_simulate(project_id: str, setup_id: Optional[str] = None) -> dict[str, Any]:
         try:
