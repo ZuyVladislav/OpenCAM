@@ -348,8 +348,17 @@
         </label>
       </div>
 
-      <div id="deviationLegend" class="dev-legend" style="display:none">
-        <div class="dev-title">Карта отклонений (Зарез / Допуск / Припуск)</div>
+      <div id="deviationLegend" class="dev-legend" style="display:none" aria-label="Карта отклонений IPW vs STEP">
+        <div class="dev-head">
+          <span class="dev-title">Отклонения IPW / STEP</span>
+          <select id="devTolSelect" class="dev-tol-sel" title="Допуск сравнения геометрии">
+            <option value="0.01" selected>±0.01 мм</option>
+            <option value="0.02">±0.02 мм</option>
+            <option value="0.05">±0.05 мм</option>
+            <option value="0.08">±0.08 мм</option>
+            <option value="0.10">±0.10 мм</option>
+          </select>
+        </div>
         <div class="dev-bar">
           <span class="dev-c-red">Зарез</span>
           <span class="dev-c-green">В допуске</span>
