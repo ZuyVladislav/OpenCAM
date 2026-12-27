@@ -1039,6 +1039,148 @@ class OpenCAMService:
             "toolpath": tp_resp.model_dump(),
         }
 
+    def add_operation_from_edge(
+        self,
+        project_id: str,
+        setup_id: str,
+        edge_id: int,
+        action: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Create a CAD-associative contour or engraving operation from a picked B-Rep edge."""
+        if project_id not in self._projects:
+            raise KeyError(f"Unknown project_id '{project_id}'")
+        sess = self._projects[project_id]
+        if not sess.part_id or sess.part_id not in self._parts:
+            raise ValueError("Project has no attached B-Rep CAD part for edge picking.")
+        ps = self._parts[sess.part_id]
+        edge = next((e for e in ps.loaded.edge_catalog if e.edge_id == edge_id), None)
+        if edge is None:
+            raise KeyError(f"B-Rep edge_id {edge_id} not found in part '{sess.part_id}'")
+
+        setup = next((s for s in sess.project.setups if s.id == setup_id), None)
+        if setup is None:
+            raise KeyError(f"Setup '{setup_id}' not found in project '{project_id}'")
+
+        def _pick_tool(preferred_cats: tuple[str, ...]) -> str:
+            for cat in preferred_cats:
+                for t in sess.project.tools:
+                    if t.category.value == cat:
+                        return t.id
+            return sess.project.tools[0].id
+
+        pts_xy = [[round(float(p[0]), 3), round(float(p[1]), 3)] for p in edge.points]
+        if len(pts_xy) < 2:
+            cx, cy = round(float(edge.center[0]), 3), round(float(edge.center[1]), 3)
+            pts_xy = [[cx - 5.0, cy], [cx + 5.0, cy]]
+        z_vals = [float(p[2]) for p in edge.points] or [float(edge.center[2])]
+        z_top = round(max(z_vals), 3)
+        z_bot = round(min(z_vals), 3)
+        op_num = len(setup.operations) + 1
+        op_id = f"{setup.id}_edge{edge_id}_{op_num:02d}"
+        kind_str = (action or "mill_2d_contour").lower().strip()
+        if kind_str not in {
+            OperationKind.MILL_2D_CONTOUR.value,
+            OperationKind.MILL_CURVED_ENGRAVE.value,
+        }:
+            kind_str = OperationKind.MILL_2D_CONTOUR.value
+        kind = OperationKind(kind_str)
+
+        if kind == OperationKind.MILL_CURVED_ENGRAVE:
+            tool_id = _pick_tool(("engraver", "ballmill", "endmill"))
+            params: dict[str, Any] = {
+                "polylines": [pts_xy],
+                "z_surface": z_top,
+                "depth": 0.25,
+                "z_safe": round(z_top + 10.0, 3),
+                "source_edge_id": edge_id,
+            }
+            op_name = f"{op_num:02d} Edge#{edge_id} Engrave"
+        else:
+            tool_id = _pick_tool(("endmill", "ballmill"))
+            params = {
+                "contour": pts_xy,
+                "z_top": round(z_top + 1.0, 3),
+                "z_bottom": round(z_bot, 3),
+                "z_step": max(1.0, round(abs(z_top - z_bot), 3) or 2.0),
+                "z_safe": round(z_top + 12.0, 3),
+                "entry_mode": "tangent_arc",
+                "lead_in_type": "tangent_arc",
+                "lead_in_radius_mm": 2.5,
+                "lead_out_type": "tangent_arc",
+                "lead_out_radius_mm": 2.5,
+                "source_edge_id": edge_id,
+            }
+            op_name = f"{op_num:02d} Edge#{edge_id} Contour ({edge.curve_type})"
+
+        new_op = OperationSpec(
+            id=op_id,
+            name=op_name,
+            kind=kind,
+            tool_id=tool_id,
+            params=params,
+            enabled=True,
+        )
+        setup.operations.append(new_op)
+        sess.simulations.clear()
+        sess.gcodes.clear()
+        tp_resp = self.generate_toolpath(project_id, setup_id=setup_id)
+        return {
+            "project_id": project_id,
+            "setup_id": setup_id,
+            "edge": edge.model_dump(),
+            "added_operation": new_op.model_dump(),
+            "project": sess.project.model_dump(),
+            "toolpath": tp_resp.model_dump(),
+        }
+
+    def move_operation(
+        self,
+        project_id: str,
+        setup_id: str,
+        op_id: str,
+        *,
+        direction: Optional[str] = None,
+        target_index: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """Reorder an operation within a setup (up/down or explicit index) and refresh toolpaths."""
+        if project_id not in self._projects:
+            raise KeyError(f"Unknown project_id '{project_id}'")
+        sess = self._projects[project_id]
+        setup = next((s for s in sess.project.setups if s.id == setup_id), None)
+        if setup is None:
+            raise KeyError(f"Setup '{setup_id}' not found in project '{project_id}'")
+        cur_idx = next((i for i, o in enumerate(setup.operations) if o.id == op_id), None)
+        if cur_idx is None:
+            raise KeyError(f"Operation '{op_id}' not found in setup '{setup_id}'")
+
+        n = len(setup.operations)
+        if target_index is not None:
+            new_idx = max(0, min(n - 1, int(target_index)))
+        elif direction == "up":
+            new_idx = max(0, cur_idx - 1)
+        elif direction == "down":
+            new_idx = min(n - 1, cur_idx + 1)
+        else:
+            raise ValueError("Specify direction ('up' or 'down') or target_index.")
+
+        moved = new_idx != cur_idx
+        if moved:
+            op_obj = setup.operations.pop(cur_idx)
+            setup.operations.insert(new_idx, op_obj)
+            sess.simulations.clear()
+            sess.gcodes.clear()
+        tp_resp = self.generate_toolpath(project_id, setup_id=setup_id)
+        return {
+            "project_id": project_id,
+            "setup_id": setup_id,
+            "operation_id": op_id,
+            "from_index": cur_idx,
+            "to_index": new_idx,
+            "moved": moved,
+            "project": sess.project.model_dump(),
+            "toolpath": tp_resp.model_dump(),
+        }
+
     def plan_operations(
         self,
         part_id: str,

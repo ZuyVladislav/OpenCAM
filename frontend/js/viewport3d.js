@@ -752,8 +752,60 @@ function highlightBRepEdge(edgeInfo) {
       <span>${edgeInfo.points.length} pts</span>
     </div>
   `;
-  document.getElementById("faceActions").innerHTML =
-    `<span class="face-hint">Tip: Click adjacent face to attach operation</span>`;
+  const edgeActionsEl = document.getElementById("faceActions");
+  edgeActionsEl.innerHTML = `
+    <button class="face-op-btn" data-edge-action="mill_2d_contour">+ Contour from Edge</button>
+    <button class="face-op-btn" data-edge-action="mill_curved_engrave">+ Engrave Edge</button>
+    <button class="face-op-btn" id="btnSetEntryFromEdge">Set Entry (${edgeInfo.center[0]}, ${edgeInfo.center[1]})</button>
+  `;
+  edgeActionsEl.querySelectorAll("[data-edge-action]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (!state.projectId) return;
+      let pushed = false;
+      try {
+        onBeforeMutateCallback?.(`Add ${btn.dataset.edgeAction} from edge #${edgeInfo.edge_id}`);
+        pushed = true;
+        const res = await apiJson(`/api/projects/${state.projectId}/operations/from-edge`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            setup_id: state.activeSetupId,
+            edge_id: edgeInfo.edge_id,
+            action: btn.dataset.edgeAction,
+          }),
+        });
+        state.project = res.project;
+        state.selectedOpId = res.added_operation.id;
+        if (onOperationAddedCallback) await onOperationAddedCallback();
+      } catch (err) {
+        if (pushed) onRollbackMutateCallback?.(false);
+        window.dispatchEvent(new CustomEvent("opencam:error", { detail: err?.message || String(err) }));
+      }
+    });
+  });
+  document.getElementById("btnSetEntryFromEdge")?.addEventListener("click", () => {
+    const setup = state.project?.setups?.find((s) => s.id === state.activeSetupId);
+    const op = setup?.operations?.find((o) => o.id === state.selectedOpId);
+    if (!op) {
+      window.dispatchEvent(new CustomEvent("opencam:error", { detail: "Select an operation first" }));
+      return;
+    }
+    op.params = {
+      ...(op.params || {}),
+      entry_x: Number(edgeInfo.center[0]),
+      entry_y: Number(edgeInfo.center[1]),
+    };
+    const ex = document.getElementById("edEntryX");
+    const ey = document.getElementById("edEntryY");
+    if (ex) ex.value = op.params.entry_x;
+    if (ey) ey.value = op.params.entry_y;
+    window.dispatchEvent(
+      new CustomEvent("opencam:toast", {
+        detail: `Entry point set to (${op.params.entry_x}, ${op.params.entry_y}) mm`,
+      })
+    );
+    window.dispatchEvent(new CustomEvent("opencam:open-tab", { detail: "opedit" }));
+  });
 }
 
 function highlightBRepFace(faceId) {

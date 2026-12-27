@@ -26,6 +26,7 @@ from .hsm import (
     generate_rest_machining_toolpath,
     generate_trochoidal_slot_toolpath,
 )
+from .lead_in_out import apply_lead_in_out_from_params
 from .milling import (
     generate_2d_contour_toolpath,
     generate_2d_pocket_toolpath,
@@ -72,6 +73,7 @@ def calculate_operation(
     )
     if apply_feed_opt and project.feed_optimization.enabled:
         optimize_operation_feedrates(tp, tool, project.feed_optimization, setup=setup)
+    tp = apply_lead_in_out_from_params(tp, op.params)
     return tp
 
 
