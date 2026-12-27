@@ -374,7 +374,15 @@ impl VoxelIpwStock {
             if sweep.is_rapid {
                 // Skip the immediate voxel neighborhood at the start of a pure +axis retract
                 // after a G01 cut, while still catching lateral/plunge/rotary rapid hits.
-                if is_pure_retract && axial_disp * t <= cell_min * 1.5 {
+                // Use the largest voxel dimension (anisotropic flat plates have tiny dz and wide dx/dy)
+                // and allow flute_length exemption only when the cutter is narrower than ~1.5x voxel width.
+                let cell_max = self.dx.max(self.dy).max(self.dz).max(0.25);
+                let retract_exempt = if sweep.tool_radius * 2.0 <= cell_max * 1.5 {
+                    (cell_max * 1.5).max(sweep.flute_length)
+                } else {
+                    cell_max * 1.5
+                };
+                if is_pure_retract && axial_disp * t <= retract_exempt {
                     continue;
                 }
                 if !rapid_flagged && self.sample_sdf(tip) < -0.5 {

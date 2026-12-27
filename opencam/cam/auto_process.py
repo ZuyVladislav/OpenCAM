@@ -962,7 +962,7 @@ def build_auto_project(
                 )
                 idx2 += 1
 
-        if hex_f and not hex_bar_stock and machine.supports_c_axis:
+        if hex_f and not hex_bar_stock and machine.supports_c_axis and z_hex_u2_bot >= -120.0:
             hex_tool_id = "T05_ENDMILL_10"
             hex_tool = next((t for t in tools if t.id == hex_tool_id), None)
             needed_hex_reach = round(max(0.0, -float(z_hex_u2_bot)) + 6.0, 1)
@@ -1036,53 +1036,56 @@ def build_auto_project(
 
         if step_engraving is not None and machine.supports_c_axis:
             eng, ez_local = step_engraving
-            x_sign = 1.0 if u2_at_max_z else -1.0
-            local_polylines = [
-                [(round(x_sign * float(px), 4), round(float(py), 4)) for px, py in stroke]
-                for stroke in eng.polylines
-            ]
-            eng_tool_id = "T06_ENGRAVE_03"
-            eng_tool = next((t for t in tools if t.id == eng_tool_id), None)
-            needed_reach = round(max(0.0, -float(ez_local)) + float(eng.depth) + 6.0, 1)
-            if eng_tool is not None and eng_tool.flute_length < needed_reach:
-                eng_long = eng_tool.model_copy(
-                    update={
-                        "id": "T06_ENGRAVE_03_LONG",
-                        "number": max((t.number for t in tools), default=9) + 1,
-                        "offset": max((t.offset for t in tools), default=9) + 1,
-                        "name": f"Engraver Reach {needed_reach:g}mm",
-                        "comment": f"ENGRAVE L{int(math.ceil(needed_reach))}",
-                        "flute_length": needed_reach,
-                    }
+            if ez_local >= -60.0:
+                x_sign = 1.0 if u2_at_max_z else -1.0
+                local_polylines = [
+                    [(round(x_sign * float(px), 4), round(float(py), 4)) for px, py in stroke]
+                    for stroke in eng.polylines
+                ]
+                eng_tool_id = "T06_ENGRAVE_03"
+                eng_tool = next((t for t in tools if t.id == eng_tool_id), None)
+                needed_reach = round(max(0.0, -float(ez_local)) + float(eng.depth) + 8.0, 1)
+                if eng_tool is not None and eng_tool.flute_length < needed_reach:
+                    eng_long = eng_tool.model_copy(
+                        update={
+                            "id": "T06_ENGRAVE_03_LONG",
+                            "number": max((t.number for t in tools), default=9) + 1,
+                            "offset": max((t.offset for t in tools), default=9) + 1,
+                            "name": f"Engraver Reach {needed_reach:g}mm",
+                            "comment": f"ENGRAVE L{int(math.ceil(needed_reach))}",
+                            "flute_length": needed_reach,
+                            "overall_length": round(needed_reach + 35.0, 1),
+                        }
+                    )
+                    tools = list(tools) + [eng_long]
+                    eng_tool_id = eng_long.id
+                u2_ops.append(
+                    OperationSpec(
+                        id=f"u2_op{idx2:02d}_engrave",
+                        name=f"{idx2:02d} C-Axis 3D Face Engraving (STEP {eng.face_count} faces)",
+                        kind=OperationKind.MILLTURN_ENGRAVE_C_AXIS,
+                        tool_id=eng_tool_id,
+                        params={
+                            "polylines": local_polylines,
+                            "center_x": round(x_sign * eng.center_x, 3),
+                            "center_y": eng.center_y,
+                            "z_surface": ez_local,
+                            "depth": eng.depth,
+                            "use_polar": machine.supports_polar_interpolation,
+                            "rpm": 4000,
+                            "feed": 140.0,
+                        },
+                    )
                 )
-                tools = list(tools) + [eng_long]
-                eng_tool_id = eng_long.id
-            u2_ops.append(
-                OperationSpec(
-                    id=f"u2_op{idx2:02d}_engrave",
-                    name=f"{idx2:02d} C-Axis 3D Face Engraving (STEP {eng.face_count} faces)",
-                    kind=OperationKind.MILLTURN_ENGRAVE_C_AXIS,
-                    tool_id=eng_tool_id,
-                    params={
-                        "polylines": local_polylines,
-                        "center_x": round(x_sign * eng.center_x, 3),
-                        "center_y": eng.center_y,
-                        "z_surface": ez_local,
-                        "depth": eng.depth,
-                        "use_polar": machine.supports_polar_interpolation,
-                        "rpm": 4000,
-                        "feed": 140.0,
-                    },
-                )
-            )
-            idx2 += 1
+                idx2 += 1
         elif engraving_text and machine.supports_c_axis:
             # When no hex shoulder exists, engrave on the accessible front face (Z=0.0)
             # instead of z_hex_u2_top (which defaults to -L*0.5 inside the solid).
             if hex_f is not None:
                 eng_z = z_hex_u2_top
                 eng_cy = round((hex_f.across_flats / 2.0) * 0.68, 2)
-                can_engrave = True
+                # Ensure engraver holder/shank clears shoulder and stays within practical axial reach
+                can_engrave = eng_z >= -15.0 and (hex_f.across_flats * 0.5) >= 2.5
             else:
                 eng_z = 0.0
                 u2_face_r = max(
@@ -1101,7 +1104,7 @@ def build_auto_project(
             if can_engrave:
                 eng_tool_id2 = "T06_ENGRAVE_03"
                 eng_tool2 = next((t for t in tools if t.id == eng_tool_id2), None)
-                needed_reach2 = round(max(0.0, -float(eng_z)) + 0.25 + 6.0, 1)
+                needed_reach2 = round(max(0.0, -float(eng_z)) + 0.25 + 8.0, 1)
                 if eng_tool2 is not None and eng_tool2.flute_length < needed_reach2:
                     eng_long2 = eng_tool2.model_copy(
                         update={
@@ -1111,6 +1114,7 @@ def build_auto_project(
                             "name": f"Engraver Reach {needed_reach2:g}mm",
                             "comment": f"ENGRAVE L{int(math.ceil(needed_reach2))}",
                             "flute_length": needed_reach2,
+                            "overall_length": round(needed_reach2 + 35.0, 1),
                         }
                     )
                     tools = list(tools) + [eng_long2]
@@ -1380,25 +1384,71 @@ def _build_3axis_mill_project(
     )
 
 
+def _poly_abs_area_2d(pts: list[tuple[float, float]]) -> float:
+    n = len(pts)
+    if n < 3:
+        return 0.0
+    s = 0.0
+    for i in range(n):
+        x0, y0 = pts[i]
+        x1, y1 = pts[(i + 1) % n]
+        s += x0 * y1 - x1 * y0
+    return abs(s) * 0.5
+
+
+def _clipper_inset_largest_ring(
+    pts: list[tuple[float, float]],
+    inset_mm: float,
+) -> list[list[float]]:
+    """Inset a 2D closed polygon inward via Clipper2 and return the largest surviving ring."""
+    if len(pts) < 3:
+        return []
+    if len(pts) >= 4 and math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) < 1e-3:
+        pts = pts[:-1]
+    if len(pts) < 3:
+        return []
+    if inset_mm <= 1e-4:
+        return [[round(p[0], 3), round(p[1], 3)] for p in pts]
+    try:
+        from opencam.cam.milling import _clipper_offset_polygon
+
+        rings = _clipper_offset_polygon(pts, -abs(inset_mm))
+    except Exception:
+        return []
+    if not rings:
+        return []
+    best = max(rings, key=_poly_abs_area_2d)
+    out: list[list[float]] = []
+    for px, py in best:
+        rx, ry = round(float(px), 3), round(float(py), 3)
+        if not out or math.hypot(rx - out[-1][0], ry - out[-1][1]) > 0.15:
+            out.append([rx, ry])
+    if len(out) >= 4 and math.hypot(out[0][0] - out[-1][0], out[0][1] - out[-1][1]) <= 0.15:
+        out = out[:-1]
+    return out if len(out) >= 3 else []
+
+
 def _build_3plus2_face_contour(tp_feat: Any, scale: float = 0.68) -> list[list[float]]:
-    """Build a clean inset 2D contour in tilted-plane (u, v) coordinates strictly inside the face boundary."""
+    """Build a clean inset 2D contour in tilted-plane (u, v) coordinates strictly inside the face boundary.
+
+    Uses real Clipper2 inward offsetting on arbitrary concave/annular boundaries so tool paths
+    never bulge outside the face perimeter.
+    """
     raw = getattr(tp_feat, "contour_2d", None) or []
     if len(raw) >= 3:
-        # Remove closing duplicate vertex if present so generate_3plus2_indexed_toolpath closes cleanly
         pts = [(float(p[0]), float(p[1])) for p in raw]
         if len(pts) >= 4 and math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) < 1e-3:
             pts = pts[:-1]
         if len(pts) >= 3:
-            cu = sum(p[0] for p in pts) / len(pts)
-            cv = sum(p[1] for p in pts) / len(pts)
-            inset: list[list[float]] = []
-            for pu, pv in pts:
-                nu = round(cu + (pu - cu) * scale, 3)
-                nv = round(cv + (pv - cv) * scale, 3)
-                if not inset or math.hypot(nu - inset[-1][0], nv - inset[-1][1]) > 0.2:
-                    inset.append([nu, nv])
-            if len(inset) >= 3:
-                return inset
+            us = [p[0] for p in pts]
+            vs = [p[1] for p in pts]
+            min_span = min(max(us) - min(us), max(vs) - min(vs))
+            inset_mm = max(0.25, min_span * (1.0 - scale) * 0.5)
+            ring = _clipper_inset_largest_ring(pts, inset_mm)
+            if len(ring) >= 3:
+                return ring
+            # Retry with a minimal safe margin before falling back to an empty skip
+            return _clipper_inset_largest_ring(pts, min(0.25, min_span * 0.1))
     hw = round(max(4.0, min(float(tp_feat.width) * 0.34, 24.0)), 3)
     hl = round(max(4.0, min(float(tp_feat.length) * 0.34, 24.0)), 3)
     return [[-hw, -hl], [hw, -hl], [hw, hl], [-hw, hl]]
@@ -1543,7 +1593,13 @@ def _build_5axis_mill_project(
     drill_tool = next((t for t in tools if t.id == "M04_DRILL_8"), tools[0])
 
     for f_idx, tp_feat in enumerate(reachable_planes, start=1):
+        # Skip simple outer-perimeter 3+2 profiling on faces containing inner island/boss cutouts
+        # to avoid shearing interior raised geometry.
+        if getattr(tp_feat, "has_inner_wires", False):
+            continue
         face_contour = _build_3plus2_face_contour(tp_feat)
+        if len(face_contour) < 3:
+            continue
         us = [float(pt[0]) for pt in face_contour]
         vs = [float(pt[1]) for pt in face_contour]
         span_u = (max(us) - min(us)) if us else 0.0
@@ -1575,16 +1631,17 @@ def _build_5axis_mill_project(
                 tools = list(tools) + [existing]
             face_tool = existing
 
-        # Shrink contour inward by tool radius so the cutter periphery stays inside the face
+        # Offset contour inward by tool radius (+0.12 mm guard for discretization) via Clipper2
+        # so the cutter periphery stays strictly inside concave/angled faces.
         tool_r = face_tool.diameter * 0.5
-        if len(face_contour) >= 3 and min_span > 2.0 * tool_r + 0.1:
-            cu = (min(us) + max(us)) * 0.5
-            cv = (min(vs) + max(vs)) * 0.5
-            scale = max(0.05, (min_span - 2.0 * tool_r) / min_span)
-            face_contour = [
-                [round(cu + (float(pt[0]) - cu) * scale, 3), round(cv + (float(pt[1]) - cv) * scale, 3)]
-                for pt in face_contour
-            ]
+        if len(face_contour) >= 3:
+            offset_ring = _clipper_inset_largest_ring(
+                [(float(pt[0]), float(pt[1])) for pt in face_contour],
+                tool_r + 0.12,
+            )
+            if not offset_ring:
+                continue
+            face_contour = offset_ring
 
         p_orig = (round(float(tp_feat.origin[0]), 3), round(float(tp_feat.origin[1]), 3), round(float(tp_feat.origin[2]), 3))
         p_norm = (round(float(tp_feat.normal[0]), 6), round(float(tp_feat.normal[1]), 6), round(float(tp_feat.normal[2]), 6))
@@ -1597,6 +1654,28 @@ def _build_5axis_mill_project(
             tool_radius_mm=max(tool_r, 2.0),
         )
         face_z_top = round(max(2.0, stock_top_loc + 1.0), 2)
+        # Skip unrealistically deep narrow cuts where cutter deflection or holder interference is guaranteed
+        if face_z_top > max(16.0, face_tool.diameter * 10.0):
+            continue
+        if face_tool.flute_length < face_z_top + 2.0:
+            if face_tool.diameter < 2.0:
+                continue
+            needed_fl = round(face_z_top + 4.0, 1)
+            long_id = f"{face_tool.id}_FL{int(math.ceil(needed_fl))}"
+            existing_long = next((t for t in tools if t.id == long_id), None)
+            if existing_long is None:
+                existing_long = face_tool.model_copy(
+                    update={
+                        "id": long_id,
+                        "number": max((t.number for t in tools), default=5) + 1,
+                        "offset": max((t.offset for t in tools), default=5) + 1,
+                        "name": f"{face_tool.name} L{int(math.ceil(needed_fl))}",
+                        "flute_length": needed_fl,
+                        "overall_length": round(needed_fl + 35.0, 1),
+                    }
+                )
+                tools = list(tools) + [existing_long]
+            face_tool = existing_long
         base_step = 1.0 if pmi_fine else 2.0
         face_z_step = round(max(base_step, min(6.0, face_z_top / 4.0)), 2) if face_z_top > 6.0 else base_step
         ops.append(
@@ -1626,15 +1705,41 @@ def _build_5axis_mill_project(
     for h_idx, th_feat in enumerate(reachable_holes, start=1):
         h_orig = (round(float(th_feat.x), 3), round(float(th_feat.y), 3), round(float(th_feat.z), 3))
         h_norm = (round(float(th_feat.axis[0]), 6), round(float(th_feat.axis[1]), 6), round(float(th_feat.axis[2]), 6))
+        # Match drill diameter to actual hole diameter (with 0.15 mm finishing margin)
+        # so small angled holes are never gouged by D8 or tilted edge contact.
+        req_d = round(max(1.0, float(th_feat.diameter) - 0.15), 2)
         z_safe_loc, stock_top_loc = _compute_tilted_stock_clearance(
             h_orig,
             h_norm,
             [(0.0, 0.0)],
             stock_bmin,
             stock_bmax,
-            tool_radius_mm=max(drill_tool.diameter * 0.5, 4.0),
+            tool_radius_mm=max(min(drill_tool.diameter, req_d) * 0.5, 2.0),
         )
-        hole_r_plane = round(min(z_safe_loc - 2.0, max(3.0, stock_top_loc + drill_tool.diameter * 0.5 + 2.5)), 2)
+        needed_drill_fl = round(max(float(th_feat.depth) + 8.0, stock_top_loc + 6.0), 1)
+        if needed_drill_fl > max(40.0, req_d * 18.0):
+            continue
+        hole_tool = drill_tool
+        if req_d < drill_tool.diameter - 0.05 or drill_tool.flute_length < needed_drill_fl:
+            use_d = min(drill_tool.diameter, req_d)
+            sized_id = f"M_DRILL_{int(round(use_d * 10))}_FL{int(math.ceil(needed_drill_fl))}"
+            existing_dr = next((t for t in tools if t.id == sized_id), None)
+            if existing_dr is None:
+                existing_dr = drill_tool.model_copy(
+                    update={
+                        "id": sized_id,
+                        "number": max((t.number for t in tools), default=5) + 1,
+                        "offset": max((t.offset for t in tools), default=5) + 1,
+                        "name": f"Drill D{use_d:g} (3+2 Hole)",
+                        "comment": f"DRILL D{use_d:g}",
+                        "diameter": use_d,
+                        "flute_length": needed_drill_fl,
+                        "overall_length": round(needed_drill_fl + 34.0, 1),
+                    }
+                )
+                tools = list(tools) + [existing_dr]
+            hole_tool = existing_dr
+        hole_r_plane = round(min(z_safe_loc - 2.0, max(3.0, stock_top_loc + hole_tool.diameter * 0.5 + 2.5)), 2)
         ops.append(
             OperationSpec(
                 id=f"m5_op{op_num:02d}_3plus2_hole{h_idx}",
@@ -1643,7 +1748,7 @@ def _build_5axis_mill_project(
                     f"D{th_feat.diameter:g} ({th_feat.tilt_angle_deg:g}deg)"
                 ),
                 kind=OperationKind.MILL_3PLUS2_INDEXED,
-                tool_id="M04_DRILL_8",
+                tool_id=hole_tool.id,
                 params={
                     "feature_type": "drill",
                     "use_canned_cycle": True,
@@ -1659,15 +1764,22 @@ def _build_5axis_mill_project(
         )
         op_num += 1
 
+    ext_swarf_cones = [
+        c
+        for c in analysis.cones
+        if (not c.is_internal) and abs(c.z2 - c.z1) >= 10.0 and max(c.d1, c.d2) >= 20.0
+    ]
+
     # Fallback single tilted pocket when no explicit angled faces/holes were detected (e.g. impeller cone)
     has_indexed_features = bool(ops)
     if not has_indexed_features:
         fb_orig = (0.0, 0.0, round(z_top, 2))
         fb_norm = (0.0, 0.5, 0.866025)
         fb_contour = [(-12.0, -12.0), (12.0, -12.0), (12.0, 12.0), (-12.0, 12.0)]
-        fb_z_safe, _ = _compute_tilted_stock_clearance(
+        fb_z_safe, fb_stock_top = _compute_tilted_stock_clearance(
             fb_orig, fb_norm, fb_contour, stock_bmin, stock_bmax, tool_radius_mm=6.0
         )
+        fb_z_top = round(max(2.0, fb_stock_top + 1.0), 2)
         ops.append(
             OperationSpec(
                 id=f"m5_op{op_num:02d}_3plus2",
@@ -1678,9 +1790,9 @@ def _build_5axis_mill_project(
                     "plane_normal": list(fb_norm),
                     "plane_origin": list(fb_orig),
                     "contour": fb_contour,
-                    "z_top": 2.0,
+                    "z_top": fb_z_top,
                     "z_bottom": 0.0,
-                    "z_step": 2.0,
+                    "z_step": round(max(2.0, fb_z_top / 4.0), 2),
                     "z_safe": max(24.0, fb_z_safe),
                     "world_z_safe": world_z_safe,
                 },
@@ -1701,18 +1813,12 @@ def _build_5axis_mill_project(
                 "v_steps": 12 if pmi_fine else 8,
                 "dome_radius": round(min(w, d) * 0.35, 2),
                 "dome_height": round(min(12.0, h * 0.35), 2),
-                "z_base": round(z_top, 2) if (has_indexed_features and not analysis.cones) else round(z_top - min(12.0, h * 0.35), 2),
+                "z_base": round(z_top, 2) if (not ext_swarf_cones) else round(z_top - min(12.0, h * 0.35), 2),
                 "z_safe": z_safe,
             },
         )
     )
     op_num += 1
-
-    ext_swarf_cones = [
-        c
-        for c in analysis.cones
-        if (not c.is_internal) and abs(c.z2 - c.z1) >= 10.0 and max(c.d1, c.d2) >= 20.0
-    ]
     if ext_swarf_cones:
         sc = max(ext_swarf_cones, key=lambda c: abs(c.z2 - c.z1) * max(c.d1, c.d2))
         if sc.z1 <= sc.z2:
