@@ -64,6 +64,8 @@ const _TREE_ICON_PART = '<svg width="12" height="12" viewBox="0 0 16 16" fill="n
 const _TREE_ICON_STOCK = '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-dasharray="2 1.5" aria-hidden="true"><rect x="2.5" y="3" width="11" height="10"/></svg>';
 const _TREE_ICON_FIX = '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M2 12h12"/><path d="M3.5 12V7h3v5"/><path d="M9.5 12V7h3v5"/><path d="M6.5 9h3"/></svg>';
 const _RECALC_SVG = '<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9"/><path d="M13.5 2.5v3h-3"/></svg>';
+const _MOVE_UP_SVG = '<svg width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 10L8 5.5l4.5 4.5"/></svg>';
+const _MOVE_DOWN_SVG = '<svg width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 6L8 10.5 12.5 6"/></svg>';
 
 export function initPanels({
   onSelectSetup,
@@ -150,7 +152,7 @@ export function renderProjectTree(tpSummary) {
 
   const list = document.getElementById("opList");
   list.innerHTML = specOps
-    .map((op) => {
+    .map((op, opIdx) => {
       const m = tpById.get(op.id);
       const tool = (state.project?.tools || []).find((t) => t.id === op.tool_id);
       const tnum = m ? m.tool_number : (tool ? tool.number : 1);
@@ -168,6 +170,8 @@ export function renderProjectTree(tpSummary) {
           <span class="op-controls">
             ${isExp ? '<span class="badge badge-exp">EXP</span>' : ""}
             <span class="badge ${isLive ? "badge-live" : ""}">T${String(tnum).padStart(2, "0")}${isPolar ? " C" : ""}</span>
+            <button type="button" class="op-move-btn" data-op-id="${escAttr(op.id)}" data-dir="up" title="Move operation up" aria-label="Move operation up" ${opIdx === 0 ? "disabled" : ""}>${_MOVE_UP_SVG}</button>
+            <button type="button" class="op-move-btn" data-op-id="${escAttr(op.id)}" data-dir="down" title="Move operation down" aria-label="Move operation down" ${opIdx === specOps.length - 1 ? "disabled" : ""}>${_MOVE_DOWN_SVG}</button>
             <button type="button" class="op-recalc-btn" data-op-id="${escAttr(op.id)}" title="Recalculate this operation only" aria-label="Recalculate operation">${_RECALC_SVG}</button>
           </span>
         </div>
@@ -179,6 +183,37 @@ export function renderProjectTree(tpSummary) {
       </div>`;
     })
     .join("");
+
+  list.querySelectorAll(".op-move-btn").forEach((btn) => {
+    btn.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      if (!state.projectId || !state.activeSetupId) return;
+      const opId = btn.dataset.opId;
+      const dir = btn.dataset.dir;
+      btn.disabled = true;
+      let pushed = false;
+      try {
+        onBeforeMutateFn?.(`Move operation ${opId} ${dir}`);
+        pushed = true;
+        const res = await apiJson(
+          `/api/projects/${state.projectId}/setups/${state.activeSetupId}/operations/${encodeURIComponent(opId)}/move`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ direction: dir }),
+          }
+        );
+        state.project = res.project;
+        renderProjectTree(res.toolpath);
+        window.dispatchEvent(new CustomEvent("opencam:project-updated", { detail: res }));
+      } catch (err) {
+        if (pushed) onRollbackMutateFn?.(false);
+        window.dispatchEvent(new CustomEvent("opencam:error", { detail: err?.message || String(err) }));
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  });
 
   list.querySelectorAll(".op-toggle").forEach((chk) => {
     chk.addEventListener("click", (ev) => ev.stopPropagation());
@@ -582,9 +617,25 @@ export async function renderOperationEditor() {
     .map((t) => `<option value="${t.id}" ${t.id === op.tool_id ? "selected" : ""}>T${String(t.number).padStart(2, "0")} — ${t.name}</option>`)
     .join("");
 
+  const leadKeys = new Set([
+    "entry_mode",
+    "lead_in_type",
+    "lead_out_type",
+    "lead_in_radius_mm",
+    "lead_out_radius_mm",
+    "ramp_angle_deg",
+    "helix_radius_mm",
+    "helix_pitch_mm",
+    "entry_x",
+    "entry_y",
+  ]);
   const editableKeys = Object.entries(op.params || {}).filter(
-    ([, v]) => typeof v === "number" || typeof v === "string" || typeof v === "boolean"
+    ([k, v]) => !leadKeys.has(k) && (typeof v === "number" || typeof v === "string" || typeof v === "boolean")
   );
+  const p = op.params || {};
+  const entryMode = p.entry_mode || "plunge";
+  const leadInType = p.lead_in_type || "none";
+  const leadOutType = p.lead_out_type || "none";
 
   const paramRows = editableKeys
     .map(([k, v]) => {
@@ -604,6 +655,47 @@ export async function renderOperationEditor() {
       <div class="form-row"><label>Tool</label><select id="edOpTool">${toolOpts}</select></div>
     </div>
     <div id="powerMeterCard" class="stat-card mono" style="font-size:11px">Calculating Kienzle spindle load...</div>
+    <div class="stat-card" id="leadInOutCard">
+      <div style="font-weight:700;margin-bottom:6px">Entry / Lead-In &amp; Lead-Out</div>
+      <div class="form-row"><label>Entry Mode</label>
+        <select id="edEntryMode">
+          <option value="plunge" ${entryMode === "plunge" ? "selected" : ""}>Plunge</option>
+          <option value="ramp" ${entryMode === "ramp" ? "selected" : ""}>Ramp (zig-zag)</option>
+          <option value="helix" ${entryMode === "helix" ? "selected" : ""}>Helix (spiral)</option>
+          <option value="tangent_arc" ${entryMode === "tangent_arc" ? "selected" : ""}>Tangent Arc</option>
+        </select>
+      </div>
+      <div class="form-row"><label>Lead-In</label>
+        <select id="edLeadIn">
+          <option value="none" ${leadInType === "none" ? "selected" : ""}>None</option>
+          <option value="tangent_arc" ${leadInType === "tangent_arc" ? "selected" : ""}>Tangent Arc</option>
+          <option value="linear" ${leadInType === "linear" ? "selected" : ""}>Linear</option>
+          <option value="helical" ${leadInType === "helical" ? "selected" : ""}>Helical</option>
+        </select>
+      </div>
+      <div class="form-row"><label>Lead-In R (mm)</label><input id="edLeadInR" type="number" step="0.2" min="0.2" value="${p.lead_in_radius_mm ?? 3.0}" /></div>
+      <div class="form-row"><label>Lead-Out</label>
+        <select id="edLeadOut">
+          <option value="none" ${leadOutType === "none" ? "selected" : ""}>None</option>
+          <option value="tangent_arc" ${leadOutType === "tangent_arc" ? "selected" : ""}>Tangent Arc</option>
+          <option value="linear" ${leadOutType === "linear" ? "selected" : ""}>Linear</option>
+        </select>
+      </div>
+      <div class="form-row"><label>Lead-Out R (mm)</label><input id="edLeadOutR" type="number" step="0.2" min="0.2" value="${p.lead_out_radius_mm ?? 3.0}" /></div>
+      <div class="form-row"><label>Ramp Angle (deg)</label><input id="edRampDeg" type="number" step="0.5" min="0.5" max="30" value="${p.ramp_angle_deg ?? 3.0}" /></div>
+      <div class="form-row"><label>Helix R / Pitch</label>
+        <span class="mono" style="display:flex;gap:4px">
+          <input id="edHelixR" type="number" step="0.2" min="0.2" value="${p.helix_radius_mm ?? 2.0}" style="width:58px" />
+          <input id="edHelixPitch" type="number" step="0.2" min="0.1" value="${p.helix_pitch_mm ?? 1.5}" style="width:58px" />
+        </span>
+      </div>
+      <div class="form-row"><label>Entry X / Y (mm)</label>
+        <span class="mono" style="display:flex;gap:4px">
+          <input id="edEntryX" type="number" step="0.5" placeholder="auto" value="${p.entry_x ?? ""}" style="width:58px" />
+          <input id="edEntryY" type="number" step="0.5" placeholder="auto" value="${p.entry_y ?? ""}" style="width:58px" />
+        </span>
+      </div>
+    </div>
     <div class="stat-card">
       <div style="font-weight:700;margin-bottom:6px">Operation Parameters</div>
       ${paramRows || '<div style="color:#556171">Geometry-driven parameters</div>'}
@@ -623,6 +715,20 @@ export async function renderOperationEditor() {
         else if (t === "number") nextParams[k] = Number(inp.value);
         else nextParams[k] = inp.value;
       });
+      nextParams.entry_mode = document.getElementById("edEntryMode")?.value || "plunge";
+      nextParams.lead_in_type = document.getElementById("edLeadIn")?.value || "none";
+      nextParams.lead_in_radius_mm = Number(document.getElementById("edLeadInR")?.value || 3.0);
+      nextParams.lead_out_type = document.getElementById("edLeadOut")?.value || "none";
+      nextParams.lead_out_radius_mm = Number(document.getElementById("edLeadOutR")?.value || 3.0);
+      nextParams.ramp_angle_deg = Number(document.getElementById("edRampDeg")?.value || 3.0);
+      nextParams.helix_radius_mm = Number(document.getElementById("edHelixR")?.value || 2.0);
+      nextParams.helix_pitch_mm = Number(document.getElementById("edHelixPitch")?.value || 1.5);
+      const exRaw = document.getElementById("edEntryX")?.value;
+      const eyRaw = document.getElementById("edEntryY")?.value;
+      if (exRaw !== "" && exRaw != null) nextParams.entry_x = Number(exRaw);
+      else delete nextParams.entry_x;
+      if (eyRaw !== "" && eyRaw != null) nextParams.entry_y = Number(eyRaw);
+      else delete nextParams.entry_y;
       const updatedOp = {
         ...op,
         name: document.getElementById("edOpName").value,

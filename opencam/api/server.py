@@ -67,6 +67,17 @@ class FaceOperationRequest(BaseModel):
     action: Optional[str] = None
 
 
+class EdgeOperationRequest(BaseModel):
+    setup_id: str = "setup_1"
+    edge_id: int
+    action: Optional[str] = None
+
+
+class MoveOperationRequest(BaseModel):
+    direction: Optional[str] = None
+    target_index: Optional[int] = None
+
+
 class CuttingCalcRequest(BaseModel):
     tool: ToolSpec
     material: str = "steel_45"
@@ -517,6 +528,40 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
                 setup_id=req.setup_id,
                 face_id=req.face_id,
                 action=req.action,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/projects/{project_id}/operations/from-edge")
+    def api_add_operation_from_edge(project_id: str, req: EdgeOperationRequest) -> dict[str, Any]:
+        try:
+            return svc.add_operation_from_edge(
+                project_id=project_id,
+                setup_id=req.setup_id,
+                edge_id=req.edge_id,
+                action=req.action,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/projects/{project_id}/setups/{setup_id}/operations/{op_id}/move")
+    def api_move_operation(
+        project_id: str,
+        setup_id: str,
+        op_id: str,
+        req: MoveOperationRequest,
+    ) -> dict[str, Any]:
+        try:
+            return svc.move_operation(
+                project_id=project_id,
+                setup_id=setup_id,
+                op_id=op_id,
+                direction=req.direction,
+                target_index=req.target_index,
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc

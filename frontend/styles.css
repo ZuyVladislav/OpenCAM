@@ -433,7 +433,8 @@ html, body {
   accent-color: var(--accent);
   flex-shrink: 0;
 }
-.op-recalc-btn {
+.op-recalc-btn,
+.op-move-btn {
   background: var(--bg-1);
   border: 1px solid var(--border);
   color: var(--muted);
@@ -445,10 +446,15 @@ html, body {
   display: grid;
   place-items: center;
 }
-.op-recalc-btn:hover {
+.op-recalc-btn:hover,
+.op-move-btn:hover:not(:disabled) {
   border-color: var(--accent);
   background: var(--accent-soft);
   color: var(--accent);
+}
+.op-move-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
 }
 .op-meta {
   display: flex;

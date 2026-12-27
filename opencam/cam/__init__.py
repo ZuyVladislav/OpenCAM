@@ -27,6 +27,12 @@ from .hsm import (
     generate_rest_machining_toolpath,
     generate_trochoidal_slot_toolpath,
 )
+from .lead_in_out import (
+    LeadInOutConfig,
+    apply_lead_in_out,
+    apply_lead_in_out_from_params,
+    lead_config_from_params,
+)
 from .milling import (
     compute_constant_scallop_stepover,
     generate_3d_constant_scallop_toolpath,
@@ -55,6 +61,7 @@ from .path_optimizer import (
 __all__ = [
     "FeedOptimizationStats",
     "FeedOptimizerConfig",
+    "LeadInOutConfig",
     "NestedPlacement",
     "NestingConfig",
     "NestingResult",
@@ -64,6 +71,8 @@ __all__ = [
     "ToolAxisOptimizationConfig",
     "ToolAxisOptimizationReport",
     "aggregate_feed_optimization_stats",
+    "apply_lead_in_out",
+    "apply_lead_in_out_from_params",
     "build_auto_project",
     "build_nested_setup_toolpath",
     "calculate_operation",
@@ -83,6 +92,7 @@ __all__ = [
     "generate_plunge_roughing_toolpath",
     "generate_rest_machining_toolpath",
     "generate_trochoidal_slot_toolpath",
+    "lead_config_from_params",
     "link_pocket_layers",
     "nest_setup_toolpath",
     "optimize_5axis_tool_axes",

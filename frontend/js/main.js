@@ -811,6 +811,9 @@ document.getElementById("btnCopyGCode")?.addEventListener("click", async () => {
 window.addEventListener("opencam:open-tab", (e) => {
   if (e?.detail) openRightTab(String(e.detail));
 });
+window.addEventListener("opencam:project-updated", async () => {
+  await selectSetup(state.activeSetupId);
+});
 
 document.querySelectorAll(".rtab").forEach((btn) => {
   btn.addEventListener("click", () => {
