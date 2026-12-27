@@ -20,12 +20,15 @@ from opencam.models.materials import MaterialSpec, get_material
 from opencam.models.project import OperationSpec, ProjectSpec, SetupSpec, StockKind
 from opencam.models.tools import HolderSpec, ToolSpec, compute_cutting_conditions
 from opencam.postprocessors.verifier import GCodeVerificationReport
+from opencam.simulation.cycle_time import estimate_cldata_cycle_time
 
 
 class SetupSheetToolRow(BaseModel):
     tool_id: str
     number: int
     offset: int
+    length_offset_h: int = 1
+    radius_offset_d: int = 1
     turret_station: int
     name: str
     category: str
@@ -90,6 +93,19 @@ class SetupSheetSafetySummary(BaseModel):
     issues: list[str] = Field(default_factory=list)
 
 
+class SetupSheetWcsRow(BaseModel):
+    wcs_code: str
+    setup_id: str
+    setup_name: str
+    program_number: int
+    origin_x_mm: float = 0.0
+    origin_y_mm: float = 0.0
+    origin_z_mm: float = 0.0
+    part_z_length_mm: float = 0.0
+    chuck_z_limit_mm: Optional[float] = None
+    flipped: bool = False
+
+
 class SetupSheetSetupData(BaseModel):
     setup_id: str
     setup_name: str
@@ -109,6 +125,8 @@ class SetupSheetSetupData(BaseModel):
     face_allowance_mm: float
     total_cutting_length_mm: float
     total_time_sec: float
+    trapezoidal_cycle_time_sec: float = 0.0
+    cycle_time_breakdown: dict[str, float] = Field(default_factory=dict)
     operations: list[SetupSheetOpRow] = Field(default_factory=list)
     safety: SetupSheetSafetySummary = Field(default_factory=SetupSheetSafetySummary)
 
@@ -132,6 +150,7 @@ class SetupSheetData(BaseModel):
     total_time_sec: float
     total_cutting_length_mm: float
     tools: list[SetupSheetToolRow] = Field(default_factory=list)
+    wcs_table: list[SetupSheetWcsRow] = Field(default_factory=list)
     setups: list[SetupSheetSetupData] = Field(default_factory=list)
     pmi: Optional[dict[str, Any]] = None
     workholding_plan: Optional[dict[str, Any]] = None
@@ -269,6 +288,20 @@ _I18N: dict[str, dict[str, str]] = {
         "hrs_unit": "h",
         "kg_unit": "kg",
         "min_unit": "min",
+        "wcs_section": "Work Coordinate System Offsets (G54-G59)",
+        "col_h": "H",
+        "col_d_corr": "D",
+        "col_origin_xyz": "Origin X / Y / Z (mm)",
+        "col_orient": "Orientation",
+        "cycle_breakdown_lbl": "Cycle Time Model (trapezoidal <=1%)",
+        "gost_stamp_doc": "Document",
+        "gost_stamp_part": "Part / Assembly",
+        "gost_stamp_mat": "Material",
+        "gost_stamp_mass": "Scale / Sheet",
+        "gost_stamp_dev": "Developed",
+        "gost_stamp_chk": "Checked",
+        "gost_stamp_tctrl": "Tech. Ctrl",
+        "gost_stamp_appr": "Approved",
     },
     "ru": {
         "doc_title_prefix": "Ведомость наладки",
@@ -397,6 +430,20 @@ _I18N: dict[str, dict[str, str]] = {
         "hrs_unit": "ч",
         "kg_unit": "кг",
         "min_unit": "мин",
+        "wcs_section": "Привязки рабочих систем координат (G54-G59)",
+        "col_h": "H",
+        "col_d_corr": "D",
+        "col_origin_xyz": "Ноль X / Y / Z (мм)",
+        "col_orient": "Ориентация",
+        "cycle_breakdown_lbl": "Модель времени цикла (трапеция <=1%)",
+        "gost_stamp_doc": "Обозначение (ГОСТ 2.104)",
+        "gost_stamp_part": "Наименование",
+        "gost_stamp_mat": "Материал",
+        "gost_stamp_mass": "Лист / Листов",
+        "gost_stamp_dev": "Разраб.",
+        "gost_stamp_chk": "Пров.",
+        "gost_stamp_tctrl": "Т.контр.",
+        "gost_stamp_appr": "Утв.",
     },
 }
 
@@ -543,6 +590,8 @@ def build_setup_sheet_data(
                 tool_id=t.id,
                 number=t.number,
                 offset=t.offset,
+                length_offset_h=t.offset,
+                radius_offset_d=t.offset,
                 turret_station=t.turret_station,
                 name=t.name,
                 category=t.category.value,
@@ -561,6 +610,7 @@ def build_setup_sheet_data(
 
     tool_by_id = {t.id: t for t in project.tools}
     setup_rows: list[SetupSheetSetupData] = []
+    wcs_rows: list[SetupSheetWcsRow] = []
     total_time = 0.0
     total_cut_len = 0.0
 
@@ -625,8 +675,37 @@ def build_setup_sheet_data(
 
         s_time = stp.total_time_sec if stp else 0.0
         s_len = stp.total_cutting_length_mm if stp else 0.0
+        trap_time = s_time
+        ct_breakdown: dict[str, float] = {}
+        if stp is not None and stp.operations:
+            ct = estimate_cldata_cycle_time(stp, machine=mach)
+            trap_time = round(ct.total_time_sec, 2)
+            ct_breakdown = {
+                "cutting_sec": round(ct.cutting_time_sec, 2),
+                "rapid_sec": round(ct.rapid_time_sec, 2),
+                "accel_overhead_sec": round(ct.accel_overhead_sec, 2),
+                "tool_change_sec": round(ct.tool_change_time_sec, 2),
+                "spindle_sec": round(ct.spindle_time_sec, 2),
+                "dwell_sec": round(ct.dwell_time_sec, 2),
+            }
+            s_time = trap_time
         total_time += s_time
         total_cut_len += s_len
+
+        wcs_rows.append(
+            SetupSheetWcsRow(
+                wcs_code=s.wcs.code,
+                setup_id=s.id,
+                setup_name=s.name,
+                program_number=s.program_number,
+                origin_x_mm=0.0,
+                origin_y_mm=0.0,
+                origin_z_mm=round(s.wcs.origin_z, 3),
+                part_z_length_mm=round(s.wcs.part_z_length, 3),
+                chuck_z_limit_mm=round(s.wcs.chuck_z_limit, 3) if mach.chuck is not None else None,
+                flipped=s.wcs.flipped,
+            )
+        )
 
         rep = reps.get(s.id) or reps.get(f"{s.id}:{project.postprocessor}")
         sim = sims.get(s.id)
@@ -652,6 +731,8 @@ def build_setup_sheet_data(
                 face_allowance_mm=s.stock.face_allowance,
                 total_cutting_length_mm=round(s_len, 2),
                 total_time_sec=round(s_time, 2),
+                trapezoidal_cycle_time_sec=trap_time,
+                cycle_time_breakdown=ct_breakdown,
                 operations=op_rows,
                 safety=safety,
             )
@@ -694,6 +775,7 @@ def build_setup_sheet_data(
         total_time_sec=round(total_time, 2),
         total_cutting_length_mm=round(total_cut_len, 2),
         tools=tool_rows,
+        wcs_table=wcs_rows,
         setups=setup_rows,
         pmi=pmi_summary,
         workholding_plan=wh_plan,
@@ -956,7 +1038,8 @@ def _render_setup_3d_sketch_svg(s: SetupSheetSetupData, lang: str) -> str:
     is_mill = s.stock_kind == StockKind.BOX.value
     is_hex = s.stock_kind == StockKind.HEX_BAR.value
     title = _esc(tr["sketch_title"])
-    wcs_lbl = _esc(f"{tr['sketch_wcs']} ({s.wcs_code})")
+    flip_tag = f" / {tr['flipped_word']}" if s.flipped else ""
+    wcs_lbl = _esc(f"{tr['sketch_wcs']} ({s.wcs_code}, O{s.program_number}{flip_tag})")
     stock_lbl = _esc(f"{tr['sketch_stock']}: {_localize_stock_summary(s.stock_summary, lang)}")
 
     if is_mill:
@@ -1094,7 +1177,8 @@ def generate_setup_sheet_html(
         f"""
         <tr>
           <td class="num">T{t.number:02d}</td>
-          <td class="num">{t.offset:02d}</td>
+          <td class="num">H{t.length_offset_h:02d}</td>
+          <td class="num">D{t.radius_offset_d:02d}</td>
           <td class="num">{t.turret_station}</td>
           <td>{_esc(t.name)}</td>
           <td>{_esc(t.category)}</td>
@@ -1105,9 +1189,21 @@ def generate_setup_sheet_html(
           <td class="num">{t.max_rpm}</td>
         </tr>"""
         for t in data.tools
-    ) or f'<tr><td colspan="10" class="center">{_esc(tr["no_tools"])}</td></tr>'
+    ) or f'<tr><td colspan="11" class="center">{_esc(tr["no_tools"])}</td></tr>'
 
     mm_u = _esc(tr["mm_unit"])
+    wcs_rows_html = "\n".join(
+        f"""
+        <tr>
+          <td class="center mono"><strong>{_esc(w.wcs_code)}</strong></td>
+          <td>{_esc(w.setup_name)} (O{w.program_number})</td>
+          <td class="mono num">{w.origin_x_mm:g} / {w.origin_y_mm:g} / {w.origin_z_mm:g}</td>
+          <td class="num">{w.part_z_length_mm:g} {mm_u}</td>
+          <td class="num">{f"{w.chuck_z_limit_mm:g}" if w.chuck_z_limit_mm is not None else "-"}</td>
+          <td class="center">{_esc(tr['flipped_word'] if w.flipped else tr['primary_word'])}</td>
+        </tr>"""
+        for w in data.wcs_table
+    )
     setups_overview_rows = "\n".join(
         f"""
         <tr>
@@ -1176,6 +1272,7 @@ def generate_setup_sheet_html(
                     <th>{_esc(tr['total_cycle_lbl'])}</th>
                     <td><strong>{_esc(_format_time_mm_ss(s.total_time_sec, tr['sec_unit']))}</strong></td>
                   </tr>
+                  {f'<tr><th>{_esc(tr["cycle_breakdown_lbl"])}</th><td colspan="3" class="mono">Cut {s.cycle_time_breakdown.get("cutting_sec", 0):.2f}{tr["sec_unit"]} | G00 {s.cycle_time_breakdown.get("rapid_sec", 0):.2f}{tr["sec_unit"]} | Accel {s.cycle_time_breakdown.get("accel_overhead_sec", 0):.2f}{tr["sec_unit"]} | ATC {s.cycle_time_breakdown.get("tool_change_sec", 0):.2f}{tr["sec_unit"]} | Spindle {s.cycle_time_breakdown.get("spindle_sec", 0):.2f}{tr["sec_unit"]} | G04 {s.cycle_time_breakdown.get("dwell_sec", 0):.2f}{tr["sec_unit"]}</td></tr>' if s.cycle_time_breakdown else ''}
                 </tbody>
               </table>
 
@@ -1449,12 +1546,30 @@ def generate_setup_sheet_html(
     {pmi_html}
     {wh_html}
 
+    <h2>{_esc(tr['wcs_section'])}</h2>
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th class="center">{_esc(tr['col_wcs'])}</th>
+          <th>{_esc(tr['col_setup_prog'])}</th>
+          <th class="num">{_esc(tr['col_origin_xyz'])}</th>
+          <th class="num">{_esc(tr['length_word'])}</th>
+          <th class="num">{_esc(tr['col_chuck_limit'])}</th>
+          <th class="center">{_esc(tr['col_orient'])}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {wcs_rows_html}
+      </tbody>
+    </table>
+
     <h2>{_esc(tr['tooling_list'])}</h2>
     <table class="data-table">
       <thead>
         <tr>
           <th class="num">{_esc(tr['col_tool'])}</th>
-          <th class="num">{_esc(tr['col_offset'])}</th>
+          <th class="num">{_esc(tr['col_h'])}</th>
+          <th class="num">{_esc(tr['col_d_corr'])}</th>
           <th class="num">{_esc(tr['col_stn'])}</th>
           <th>{_esc(tr['col_desc'])}</th>
           <th>{_esc(tr['col_cat'])}</th>
@@ -1476,7 +1591,17 @@ def generate_setup_sheet_html(
 
     <table class="sign-grid">
       <tbody>
-        <tr><td>{_esc(tr['sign_prepared'])}</td><td>{_esc(tr['sign_checked'])}</td><td>{_esc(tr['sign_operator'])}</td><td>{_esc(tr['sign_date'])}</td></tr>
+        <tr>
+          <td><strong>{_esc(tr['gost_stamp_doc'])}</strong><div class="mono">OC-{_esc(data.project_name[:18])}</div></td>
+          <td colspan="2"><strong>{_esc(tr['gost_stamp_part'])}</strong><div>{_esc(data.part_filename)} | {_esc(data.machine_name)}</div></td>
+          <td><strong>{_esc(tr['gost_stamp_mass'])}</strong><div class="mono">1 / 1</div></td>
+        </tr>
+        <tr>
+          <td>{_esc(tr['gost_stamp_dev'])}<div class="sub">{_esc(tr['sign_prepared'])}</div></td>
+          <td>{_esc(tr['gost_stamp_chk'])}<div class="sub">{_esc(tr['sign_checked'])}</div></td>
+          <td>{_esc(tr['gost_stamp_tctrl'])}<div class="sub">{_esc(tr['sign_operator'])}</div></td>
+          <td>{_esc(tr['gost_stamp_appr'])}<div class="sub">{_esc(tr['sign_date'])}</div></td>
+        </tr>
       </tbody>
     </table>
 
