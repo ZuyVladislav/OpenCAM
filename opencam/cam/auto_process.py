@@ -928,12 +928,29 @@ def build_auto_project(
                 idx2 += 1
 
         if hex_f and not hex_bar_stock and machine.supports_c_axis:
+            hex_tool_id = "T05_ENDMILL_10"
+            hex_tool = next((t for t in tools if t.id == hex_tool_id), None)
+            needed_hex_reach = round(max(0.0, -float(z_hex_u2_bot)) + 6.0, 1)
+            if hex_tool is not None and hex_tool.flute_length < needed_hex_reach:
+                hex_long = hex_tool.model_copy(
+                    update={
+                        "id": "T05_ENDMILL_10_LONG",
+                        "number": max((t.number for t in tools), default=9) + 1,
+                        "offset": max((t.offset for t in tools), default=9) + 1,
+                        "name": f"Endmill D{hex_tool.diameter:g} Reach {needed_hex_reach:g}mm",
+                        "comment": f"EM D{hex_tool.diameter:g} L{int(math.ceil(needed_hex_reach))}",
+                        "flute_length": needed_hex_reach,
+                        "overall_length": round(needed_hex_reach + 35.0, 1),
+                    }
+                )
+                tools = list(tools) + [hex_long]
+                hex_tool_id = hex_long.id
             u2_ops.append(
                 OperationSpec(
                     id=f"u2_op{idx2:02d}_hex_mill",
                     name=f"{idx2:02d} C-Axis Hex Milling S{hex_f.across_flats:g}",
                     kind=OperationKind.MILLTURN_HEX_C_AXIS,
-                    tool_id="T05_ENDMILL_10",
+                    tool_id=hex_tool_id,
                     params={
                         "sides": hex_f.sides,
                         "across_flats": hex_f.across_flats,
@@ -1232,8 +1249,13 @@ def _build_3axis_mill_project(
     w = round(max(40.0, analysis.max_outer_diameter * 0.78), 1)
     d = round(max(35.0, w * 0.8), 1)
     z_top = round(analysis.max_z, 3)
-    h = round(max(10.0, analysis.total_length), 1)
+    h = round(max(2.0, analysis.total_length), 1)
+    z_stock_bot = round(z_top - h, 3)
     z_safe = round(z_top + 12.0, 3)
+    contour_z_bot = round(max(z_stock_bot + 0.1, z_top - min(h * 0.5, 10.0)), 3)
+    contour_z_step = round(max(0.5, min(3.5, max(0.5, (z_top - contour_z_bot) / 2.0))), 3)
+    pocket_z_bot = round(max(z_stock_bot + 0.2, z_top - min(h * 0.4, 8.0)), 3)
+    pocket_z_step = round(max(0.5, min(2.5, max(0.5, (z_top - pocket_z_bot) / 2.0))), 3)
     pmi = analysis.pmi
     pmi_fine = bool(
         pmi
@@ -1254,8 +1276,8 @@ def _build_3axis_mill_project(
                 "contour": [(-w / 2, -d / 2), (w / 2, -d / 2), (w / 2, d / 2), (-w / 2, d / 2)],
                 "side": "outside",
                 "z_top": z_top,
-                "z_bottom": round(z_top - min(h * 0.5, 10.0), 3),
-                "z_step": 3.5,
+                "z_bottom": contour_z_bot,
+                "z_step": contour_z_step,
                 "z_safe": z_safe,
             },
         ),
@@ -1267,8 +1289,8 @@ def _build_3axis_mill_project(
             params={
                 "boundary": [(-w * 0.32, -d * 0.28), (w * 0.32, -d * 0.28), (w * 0.32, d * 0.28), (-w * 0.32, d * 0.28)],
                 "z_top": z_top,
-                "z_bottom": round(z_top - min(h * 0.4, 8.0), 3),
-                "z_step": 2.5,
+                "z_bottom": pocket_z_bot,
+                "z_step": pocket_z_step,
                 "z_safe": z_safe,
             },
         ),
@@ -1305,7 +1327,7 @@ def _build_3axis_mill_project(
         id="setup_1",
         name="Setup 1 (3-Axis Vertical Mill)",
         program_number=program_base,
-        wcs=WorkpieceCoordinateSystem(code="G54", origin_z=analysis.min_z, part_z_length=h),
+        wcs=WorkpieceCoordinateSystem(code="G54", origin_z=z_stock_bot, part_z_length=h),
         stock=StockSpec(kind=StockKind.BOX, width=w + 4.0, depth=d + 4.0, height=h),
         operations=ops,
     )
@@ -1438,14 +1460,15 @@ def _build_5axis_mill_project(
     tools = default_mill_tool_library()
     w = round(max(60.0, analysis.max_outer_diameter * 1.15), 1)
     d = round(max(60.0, w), 1)
-    h = round(max(25.0, analysis.total_length), 1)
+    h = round(max(2.0, analysis.total_length), 1)
     z_top = round(analysis.max_z, 3)
+    z_stock_bot = round(z_top - h, 3)
     z_safe = round(z_top + 25.0, 3)
     world_z_safe = round(z_top + 32.0, 3)
     stock_w = w + 6.0
     stock_d = d + 6.0
-    stock_bmin = (-stock_w * 0.5, -stock_d * 0.5, float(analysis.min_z))
-    stock_bmax = (stock_w * 0.5, stock_d * 0.5, float(analysis.min_z) + h)
+    stock_bmin = (-stock_w * 0.5, -stock_d * 0.5, z_stock_bot)
+    stock_bmax = (stock_w * 0.5, stock_d * 0.5, z_top)
 
     pmi = analysis.pmi
     pmi_fine = bool(
@@ -1486,6 +1509,48 @@ def _build_5axis_mill_project(
 
     for f_idx, tp_feat in enumerate(reachable_planes, start=1):
         face_contour = _build_3plus2_face_contour(tp_feat)
+        us = [float(pt[0]) for pt in face_contour]
+        vs = [float(pt[1]) for pt in face_contour]
+        span_u = (max(us) - min(us)) if us else 0.0
+        span_v = (max(vs) - min(vs)) if vs else 0.0
+        min_span = min(span_u, span_v)
+        # Skip degenerate slivers too tiny for endmill profiling without gouging neighbors
+        if min_span < 1.2:
+            continue
+
+        # Pick a cutter sized to fit inside the face contour instead of blindly using D12
+        face_tool = mill_tool
+        if min_span < mill_tool.diameter * 1.25:
+            target_d = round(max(0.8, min(6.0, min_span * 0.4)), 1)
+            compact_id = f"M_ENDMILL_{int(round(target_d * 10))}"
+            existing = next((t for t in tools if t.id == compact_id), None)
+            if existing is None:
+                existing = mill_tool.model_copy(
+                    update={
+                        "id": compact_id,
+                        "number": max((t.number for t in tools), default=5) + 1,
+                        "offset": max((t.offset for t in tools), default=5) + 1,
+                        "name": f"Endmill D{target_d:g} (3+2 Face)",
+                        "comment": f"EM D{target_d:g}",
+                        "diameter": target_d,
+                        "flute_length": round(max(12.0, min(40.0, max(h * 0.5, target_d * 4.0))), 1),
+                        "overall_length": round(max(45.0, target_d * 8.0), 1),
+                    }
+                )
+                tools = list(tools) + [existing]
+            face_tool = existing
+
+        # Shrink contour inward by tool radius so the cutter periphery stays inside the face
+        tool_r = face_tool.diameter * 0.5
+        if len(face_contour) >= 3 and min_span > 2.0 * tool_r + 0.1:
+            cu = (min(us) + max(us)) * 0.5
+            cv = (min(vs) + max(vs)) * 0.5
+            scale = max(0.05, (min_span - 2.0 * tool_r) / min_span)
+            face_contour = [
+                [round(cu + (float(pt[0]) - cu) * scale, 3), round(cv + (float(pt[1]) - cv) * scale, 3)]
+                for pt in face_contour
+            ]
+
         p_orig = (round(float(tp_feat.origin[0]), 3), round(float(tp_feat.origin[1]), 3), round(float(tp_feat.origin[2]), 3))
         p_norm = (round(float(tp_feat.normal[0]), 6), round(float(tp_feat.normal[1]), 6), round(float(tp_feat.normal[2]), 6))
         z_safe_loc, stock_top_loc = _compute_tilted_stock_clearance(
@@ -1494,7 +1559,7 @@ def _build_5axis_mill_project(
             [(pt[0], pt[1]) for pt in face_contour],
             stock_bmin,
             stock_bmax,
-            tool_radius_mm=max(mill_tool.diameter * 0.5, 6.0),
+            tool_radius_mm=max(tool_r, 2.0),
         )
         face_z_top = round(max(2.0, stock_top_loc + 1.0), 2)
         base_step = 1.0 if pmi_fine else 2.0
@@ -1507,7 +1572,7 @@ def _build_5axis_mill_project(
                     f"({tp_feat.tilt_angle_deg:g}deg, C{tp_feat.c_angle_deg:g}deg)"
                 ),
                 kind=OperationKind.MILL_3PLUS2_INDEXED,
-                tool_id="M02_ENDMILL_12",
+                tool_id=face_tool.id,
                 params={
                     "feature_type": "contour",
                     "plane_normal": list(p_norm),
@@ -1667,7 +1732,7 @@ def _build_5axis_mill_project(
         id="setup_1",
         name="Setup 1 (5-Axis 3+2 Indexed & Simultaneous RTCP)",
         program_number=program_base,
-        wcs=WorkpieceCoordinateSystem(code="G54", origin_z=analysis.min_z, part_z_length=h),
+        wcs=WorkpieceCoordinateSystem(code="G54", origin_z=z_stock_bot, part_z_length=h),
         stock=StockSpec(kind=StockKind.BOX, width=w + 6.0, depth=d + 6.0, height=h),
         operations=ops,
     )
