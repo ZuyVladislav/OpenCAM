@@ -188,6 +188,8 @@ class DetectedTiltedPlane(BaseModel):
     is_pocket: bool = False
     depth: float = 1.5
     contour_2d: list[tuple[float, float]] = Field(default_factory=list)
+    has_inner_wires: bool = False
+    inner_contours_2d: list[list[tuple[float, float]]] = Field(default_factory=list)
 
 
 class PartAnalysis(BaseModel):
@@ -1568,6 +1570,7 @@ def _detect_tilted_baxis_features(
                 v_ax = np.cross(n_vec, u_ax)
 
                 wire_count = 0
+                outer_wire = None
                 outer_pts_3d: list[tuple[float, float, float]] = []
                 # Use OpenCASCADE OuterWire_s so an inner circular hole wire (many tessellated vertices)
                 # never overrides a 4-vertex rectangular outer flat/pocket boundary!
@@ -1575,20 +1578,27 @@ def _detect_tilted_baxis_features(
                     outer_wire = BRepTools.OuterWire_s(face)
                     outer_pts_3d = _sample_wire_polyline_3d(outer_wire, face, deflection=0.05)
                 except Exception:
+                    outer_wire = None
                     outer_pts_3d = []
+                inner_wires_3d: list[list[tuple[float, float, float]]] = []
                 best_area_2d = -1.0
                 w_exp = TopExp_Explorer(face, TopAbs_WIRE)
                 while w_exp.More():
                     wire_count += 1
-                    if len(outer_pts_3d) < 3:
-                        pts3 = _sample_wire_polyline_3d(_as_wire(w_exp.Current()), face, deflection=0.05)
+                    cur_w = _as_wire(w_exp.Current())
+                    is_outer = outer_wire is not None and cur_w.IsSame(outer_wire)
+                    if not is_outer:
+                        pts3 = _sample_wire_polyline_3d(cur_w, face, deflection=0.05)
                         if len(pts3) >= 3:
-                            u_tmp = [float(np.dot(np.array(p) - origin_v, u_ax)) for p in pts3]
-                            v_tmp = [float(np.dot(np.array(p) - origin_v, v_ax)) for p in pts3]
-                            a2d = (max(u_tmp) - min(u_tmp)) * (max(v_tmp) - min(v_tmp))
-                            if a2d > best_area_2d:
-                                best_area_2d = a2d
-                                outer_pts_3d = pts3
+                            if outer_wire is None:
+                                u_tmp = [float(np.dot(np.array(p) - origin_v, u_ax)) for p in pts3]
+                                v_tmp = [float(np.dot(np.array(p) - origin_v, v_ax)) for p in pts3]
+                                a2d = (max(u_tmp) - min(u_tmp)) * (max(v_tmp) - min(v_tmp))
+                                if a2d > best_area_2d:
+                                    best_area_2d = a2d
+                                    outer_pts_3d = pts3
+                            else:
+                                inner_wires_3d.append(pts3)
                     w_exp.Next()
 
                 if len(outer_pts_3d) >= 3:
@@ -1602,6 +1612,14 @@ def _detect_tilted_baxis_features(
                         us.append(lu)
                         vs.append(lv)
                         contour_2d.append((round(lu, 3), round(lv, 3)))
+                    inner_contours_2d: list[list[tuple[float, float]]] = []
+                    for ipts in inner_wires_3d:
+                        ic2: list[tuple[float, float]] = []
+                        for px, py, pz in ipts:
+                            rel = np.array([px, py, pz], dtype=np.float64) - origin_v
+                            ic2.append((round(float(np.dot(rel, u_ax)), 3), round(float(np.dot(rel, v_ax)), 3)))
+                        if len(ic2) >= 3:
+                            inner_contours_2d.append(ic2)
                     width = round(max(us) - min(us), 3)
                     length = round(max(vs) - min(vs), 3)
                     if width >= 2.0 and length >= 2.0:
@@ -1624,6 +1642,8 @@ def _detect_tilted_baxis_features(
                                 "is_pocket": is_pocket,
                                 "depth": round(est_depth, 3),
                                 "contour_2d": contour_2d,
+                                "has_inner_wires": wire_count > 1,
+                                "inner_contours_2d": inner_contours_2d,
                             }
                         )
 
@@ -1746,6 +1766,8 @@ def _detect_tilted_baxis_features(
                     is_pocket=p["is_pocket"],
                     depth=p["depth"],
                     contour_2d=p["contour_2d"],
+                    has_inner_wires=bool(p.get("has_inner_wires", False)),
+                    inner_contours_2d=list(p.get("inner_contours_2d", [])),
                 )
             )
 
