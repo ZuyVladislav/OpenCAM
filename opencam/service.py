@@ -528,6 +528,7 @@ class OpenCAMService:
         max_call_depth: int = 16,
         max_expanded_blocks: int = 50000,
         reset_g52_on_wcs_change: bool = False,
+        filename: Optional[str] = None,
     ) -> BackplotResult:
         """Independently parse raw NC G-code text, reconstruct 3D toolpath frames, validate arcs & build optional mesh."""
         if not gcode or not gcode.strip():
@@ -543,6 +544,7 @@ class OpenCAMService:
             max_call_depth=max_call_depth,
             max_expanded_blocks=max_expanded_blocks,
             reset_g52_on_wcs_change=reset_g52_on_wcs_change,
+            filename=filename,
         )
 
     def _resolve_postprocessor(self, post_key: str) -> tuple[PostProcessor, str]:

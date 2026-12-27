@@ -248,7 +248,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "cam_list_postprocessors",
-            "description": "List available clean-room CNC postprocessors (HAAS, Fanuc, Sinumerik).",
+            "description": "List available clean-room CNC postprocessors (HAAS, Fanuc, Sinumerik, Heidenhain, Mazak, Okuma, Brother, Syntec, and custom YAML definitions).",
             "inputSchema": {"type": "object", "properties": {}},
         },
         {
@@ -346,7 +346,7 @@ class OpenCAMMCPServer:
             if req_id is None:
                 return None
             return {"jsonrpc": "2.0", "id": req_id, "result": result}
-        except (ValueError, ValidationError) as exc:
+        except (ValueError, TypeError, ValidationError) as exc:
             if req_id is None:
                 return None
             return {
@@ -363,44 +363,81 @@ class OpenCAMMCPServer:
                 "error": {"code": -32000, "message": str(exc)},
             }
 
+    @staticmethod
+    def _req_str(args: dict[str, Any], key: str) -> str:
+        val = args.get(key)
+        if val is None or (isinstance(val, str) and not val.strip()):
+            raise ValueError(f"Missing required parameter '{key}'")
+        return str(val)
+
+    @staticmethod
+    def _opt_str(args: dict[str, Any], key: str, default: str) -> str:
+        val = args.get(key)
+        return default if val is None else str(val)
+
+    @staticmethod
+    def _opt_bool(args: dict[str, Any], key: str, default: bool) -> bool:
+        val = args.get(key)
+        return default if val is None else bool(val)
+
+    @staticmethod
+    def _opt_int(args: dict[str, Any], key: str, default: int) -> int:
+        val = args.get(key)
+        if val is None:
+            return default
+        if isinstance(val, bool):
+            raise ValueError(f"Parameter '{key}' must be an integer, not boolean")
+        return int(val)
+
+    @staticmethod
+    def _opt_float(args: dict[str, Any], key: str, default: float) -> float:
+        val = args.get(key)
+        if val is None:
+            return default
+        if isinstance(val, bool):
+            raise ValueError(f"Parameter '{key}' must be a number, not boolean")
+        return float(val)
+
     def _dispatch_tool(self, name: str, args: dict[str, Any]) -> Any:
+        if not isinstance(args, dict):
+            raise ValueError("Tool 'arguments' must be a JSON object")
         s = self.service
         if name == "cam_import_step":
-            return s.import_part(args["file_path"]).model_dump()
+            return s.import_part(self._req_str(args, "file_path")).model_dump()
         if name == "cam_generate_reference_part":
             return s.generate_reference_part(
-                family=args.get("family", "fitting"),
+                family=self._opt_str(args, "family", "fitting"),
                 params=args.get("params"),
                 out_path=args.get("out_path"),
             ).model_dump()
         if name == "cam_plan_operations":
             return s.plan_operations(
-                part_id=args["part_id"],
-                machine_key=args.get("machine_key", "haas_sl30"),
+                part_id=self._req_str(args, "part_id"),
+                machine_key=self._opt_str(args, "machine_key", "haas_sl30"),
                 postprocessor=args.get("postprocessor"),
-                hex_bar_stock=bool(args.get("hex_bar_stock", False)),
-                engraving_text=str(args.get("engraving_text", "OC-2026")),
-                use_g71=bool(args.get("use_g71", False)),
-                use_g76=bool(args.get("use_g76", False)),
-                use_tnrc=bool(args.get("use_tnrc", False)),
-                optimize_feedrates=bool(args.get("optimize_feedrates", False)),
-                program_base=int(args.get("program_base", 2021)),
+                hex_bar_stock=self._opt_bool(args, "hex_bar_stock", False),
+                engraving_text=self._opt_str(args, "engraving_text", "OC-2026"),
+                use_g71=self._opt_bool(args, "use_g71", False),
+                use_g76=self._opt_bool(args, "use_g76", False),
+                use_tnrc=self._opt_bool(args, "use_tnrc", False),
+                optimize_feedrates=self._opt_bool(args, "optimize_feedrates", False),
+                program_base=self._opt_int(args, "program_base", 2021),
             ).model_dump()
         if name == "cam_generate_toolpath":
             return s.generate_toolpath(
-                project_id=args["project_id"],
+                project_id=self._req_str(args, "project_id"),
                 setup_id=args.get("setup_id"),
             ).model_dump()
         if name == "cam_simulate":
             return s.simulate(
-                project_id=args["project_id"],
+                project_id=self._req_str(args, "project_id"),
                 setup_id=args.get("setup_id"),
                 render_png_dir=args.get("render_png_dir"),
                 include_mesh=False,
             ).model_dump()
         if name == "cam_postprocess":
             return s.postprocess(
-                project_id=args["project_id"],
+                project_id=self._req_str(args, "project_id"),
                 setup_id=args.get("setup_id"),
                 postprocessor=args.get("postprocessor"),
                 out_dir=args.get("out_dir"),
@@ -408,27 +445,29 @@ class OpenCAMMCPServer:
         if name == "cam_backplot_gcode":
             gcode_text = args.get("gcode")
             file_path = args.get("file_path")
+            filename_hint: Optional[str] = None
             if (not gcode_text or not str(gcode_text).strip()) and file_path:
                 p = Path(str(file_path))
                 if not p.is_file():
                     raise ValueError(f"NC file not found: {p}")
                 gcode_text = p.read_text(encoding="utf-8", errors="replace")
+                filename_hint = p.name
             if not gcode_text or not str(gcode_text).strip():
                 raise ValueError("Provide non-empty 'gcode' text or an existing 'file_path'")
             return s.backplot_gcode(
                 str(gcode_text),
-                dialect=str(args.get("dialect", "auto")),
+                dialect=self._opt_str(args, "dialect", "auto"),
                 machine_key=args.get("machine_key"),
-                include_mesh=bool(args.get("include_mesh", False)),
-                arc_subdiv_deg=float(args.get("arc_subdiv_deg", 15.0)),
+                include_mesh=self._opt_bool(args, "include_mesh", False),
+                arc_subdiv_deg=self._opt_float(args, "arc_subdiv_deg", 15.0),
                 stock_bounds=args.get("stock_bounds"),
-                max_call_depth=int(args.get("max_call_depth", 16)),
-                max_expanded_blocks=int(args.get("max_expanded_blocks", 50000)),
-                reset_g52_on_wcs_change=bool(args.get("reset_g52_on_wcs_change", False)),
+                max_call_depth=self._opt_int(args, "max_call_depth", 16),
+                max_expanded_blocks=self._opt_int(args, "max_expanded_blocks", 50000),
+                reset_g52_on_wcs_change=self._opt_bool(args, "reset_g52_on_wcs_change", False),
+                filename=filename_hint,
             ).model_dump()
         if name == "cam_estimate_economics":
-            if "project_id" not in args:
-                raise ValueError("Missing required parameter 'project_id'")
+            project_id = self._req_str(args, "project_id")
             cost_fields: dict[str, Any] = {}
             for key in (
                 "batch_size",
@@ -448,24 +487,23 @@ class OpenCAMMCPServer:
                 cost_fields["currency"] = str(cost_fields["currency"]).strip().upper()
             cost_params = CostParameters(**cost_fields)
             return s.get_manufacturing_economics(
-                project_id=str(args["project_id"]),
+                project_id=project_id,
                 cost_params=cost_params,
                 setup_id=args.get("setup_id"),
             ).model_dump()
         if name == "cam_generate_setup_sheet":
-            if "project_id" not in args:
-                raise ValueError("Missing required parameter 'project_id'")
-            fmt = str(args.get("format", "html")).strip().lower()
-            lang = str(args.get("lang", "en")).strip().lower()
-            paper = str(args.get("paper", "a4_landscape")).strip().lower()
-            currency = str(args.get("currency", "USD")).strip().upper()
+            project_id = self._req_str(args, "project_id")
+            fmt = self._opt_str(args, "format", "html").strip().lower()
+            lang = self._opt_str(args, "lang", "en").strip().lower()
+            paper = self._opt_str(args, "paper", "a4_landscape").strip().lower()
+            currency = self._opt_str(args, "currency", "USD").strip().upper()
             cost_params = CostParameters(
-                batch_size=int(args.get("batch_size", 100)),
-                machine_hourly_rate=float(args.get("machine_hourly_rate", 65.0)),
+                batch_size=self._opt_int(args, "batch_size", 100),
+                machine_hourly_rate=self._opt_float(args, "machine_hourly_rate", 65.0),
                 currency=currency,
             )
             res = s.generate_setup_sheet(
-                project_id=str(args["project_id"]),
+                project_id=project_id,
                 fmt=fmt,
                 setup_id=args.get("setup_id"),
                 lang=lang,
@@ -481,7 +519,7 @@ class OpenCAMMCPServer:
                     p_out.write_text(res, encoding="utf-8")
                     out_file = str(p_out)
                 return {
-                    "project_id": str(args["project_id"]),
+                    "project_id": project_id,
                     "format": "html",
                     "lang": lang,
                     "paper": paper,
@@ -497,7 +535,7 @@ class OpenCAMMCPServer:
                 p_out.write_text(res.model_dump_json(indent=2), encoding="utf-8")
                 out_file = str(p_out)
             return {
-                "project_id": str(args["project_id"]),
+                "project_id": project_id,
                 "format": "json",
                 "lang": lang,
                 "paper": paper,
@@ -506,8 +544,7 @@ class OpenCAMMCPServer:
                 "setup_sheet": data_dump,
             }
         if name == "cam_nest_project":
-            if "project_id" not in args:
-                raise ValueError("Missing required parameter 'project_id'")
+            project_id = self._req_str(args, "project_id")
             cfg_fields: dict[str, Any] = {}
             for key in (
                 "setup_id",
@@ -533,41 +570,41 @@ class OpenCAMMCPServer:
                 if key in args and args[key] is not None:
                     cfg_fields[key] = args[key]
             cfg = NestingConfig(**cfg_fields)
-            res = s.nest_project(project_id=str(args["project_id"]), config=cfg)
+            res = s.nest_project(project_id=project_id, config=cfg)
             payload = res.model_dump()
             out_dir = args.get("out_dir")
             if out_dir:
-                proj = s.get_project(str(args["project_id"]))
+                proj = s.get_project(project_id)
                 post_obj, _ = s._resolve_postprocessor(cfg.postprocessor or proj.postprocessor)
-                p_out = Path(str(out_dir)) / f"{args['project_id']}_{res.setup_id}_nested{post_obj.file_extension}"
+                p_out = Path(str(out_dir)) / f"{project_id}_{res.setup_id}_nested{post_obj.file_extension}"
                 p_out.parent.mkdir(parents=True, exist_ok=True)
                 p_out.write_text(res.gcode, encoding="utf-8")
                 payload["output_file"] = str(p_out)
             return payload
         if name == "cam_apply_template":
-            if "project_id" not in args or "template_id" not in args:
-                raise ValueError("Missing required parameters 'project_id' and 'template_id'")
+            project_id = self._req_str(args, "project_id")
+            template_id = self._req_str(args, "template_id")
             return s.apply_template(
-                project_id=str(args["project_id"]),
-                template_id=str(args["template_id"]),
+                project_id=project_id,
+                template_id=template_id,
                 setup_id=args.get("setup_id"),
-                replace_operations=bool(args.get("replace_operations", True)),
+                replace_operations=self._opt_bool(args, "replace_operations", True),
                 material_override=args.get("material_override"),
-                adapt_geometry=bool(args.get("adapt_geometry", True)),
+                adapt_geometry=self._opt_bool(args, "adapt_geometry", True),
             ).model_dump()
         if name == "cam_batch_variants":
             return s.batch_variants(
-                out_dir=args["out_dir"],
+                out_dir=self._req_str(args, "out_dir"),
                 variants=args.get("variants"),
-                count=int(args.get("count", 5)),
-                render_snapshots=bool(args.get("render_snapshots", True)),
+                count=self._opt_int(args, "count", 5),
+                render_snapshots=self._opt_bool(args, "render_snapshots", True),
             ).model_dump()
         if name == "cam_list_machines":
             return {"machines": s.list_machines()}
         if name == "cam_list_postprocessors":
             return {"postprocessors": s.list_postprocessors()}
         if name == "cam_inspect_stcp":
-            return s.inspect_stcp_file(args["file_path"]).model_dump()
+            return s.inspect_stcp_file(self._req_str(args, "file_path")).model_dump()
         raise ValueError(f"Unknown MCP tool: {name}")
 
     def run_stdio(self) -> int:

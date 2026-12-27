@@ -162,14 +162,26 @@ def _mat_from_zyx(rz_deg: float, ry_deg: float, rx_deg: float) -> np.ndarray:
     return _rot_z(rz_deg) @ _rot_y(ry_deg) @ _rot_x(rx_deg)
 
 
-def detect_gcode_dialect(gcode: str) -> str:
-    """Heuristically identify CNC controller dialect from raw NC program text."""
+_DIALECT_EXT_HINTS: dict[str, str] = {
+    ".mpf": "sinumerik",
+    ".h": "heidenhain",
+    ".min": "okuma",
+    ".eia": "mazak",
+}
+
+
+def detect_gcode_dialect(gcode: str, *, filename: Optional[str] = None) -> str:
+    """Heuristically identify CNC controller dialect from raw NC program text (with optional filename extension fallback)."""
     upper = gcode.upper()
     if "BEGIN PGM" in upper or "TOOL CALL" in upper or "CYCL DEF" in upper or "PLANE SPATIAL" in upper:
         return "heidenhain"
     if any(tok in upper for tok in ("DIAMON", "DIAMOF", "TRANSMIT", "CYCLE83", "CYCLE800", "TRAORI", "SUPA", "CR=")):
         return "sinumerik"
-    if re.search(r"\bG85\s+N\d+", upper) or any(tok in upper for tok in ("G137", "G169", "G131", "OSP-P300")):
+    if (
+        re.search(r"\bG85\s+N\d+", upper)
+        or re.search(r"\bG15\s+H\d+\b", upper)
+        or any(tok in upper for tok in ("G137", "G169", "G131", "OSP-P300"))
+    ):
         return "okuma"
     if any(tok in upper for tok in ("G112", "G234", "G187", "M154", "HAAS")):
         return "haas"
@@ -179,6 +191,12 @@ def detect_gcode_dialect(gcode: str) -> str:
         return "syntec"
     if any(tok in upper for tok in ("MAZAK", "SMOOTHX", "INTEGREX")):
         return "mazak"
+    if filename:
+        dot = filename.rfind(".")
+        if dot >= 0:
+            hint = _DIALECT_EXT_HINTS.get(filename[dot:].lower())
+            if hint:
+                return hint
     return "fanuc"
 
 
@@ -2504,11 +2522,12 @@ def backplot_gcode(
     max_call_depth: int = 16,
     max_expanded_blocks: int = 50000,
     reset_g52_on_wcs_change: bool = False,
+    filename: Optional[str] = None,
 ) -> BackplotResult:
     """Parse raw NC text independently and reconstruct 3D toolpath, arc checks, and optional Dexel mesh."""
     d_norm = dialect.strip().lower() if dialect else "auto"
     if not d_norm or d_norm == "auto":
-        d_norm = detect_gcode_dialect(gcode)
+        d_norm = detect_gcode_dialect(gcode, filename=filename)
     elif d_norm not in SUPPORTED_BACKPLOT_DIALECTS:
         raise ValueError(
             f"Unsupported G-code dialect '{dialect}'. "

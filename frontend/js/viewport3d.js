@@ -115,12 +115,31 @@ function _resetWorkpieceTransform() {
   workpieceLocalOffset.position.set(0, 0, 0);
 }
 
+function _safeToolAxisVector(f, aRad = 0, bRad = 0, cRad = 0, kinematics = "NONE") {
+  if (f && (f.ax != null || f.ay != null || f.az != null)) {
+    const v = new THREE.Vector3(Number(f.ax || 0), Number(f.ay || 0), f.az != null ? Number(f.az) : 1);
+    if (v.lengthSq() > 1e-12) {
+      return v.normalize();
+    }
+  }
+  if (kinematics === "AC_TABLE") {
+    const sa = Math.sin(aRad);
+    return new THREE.Vector3(sa * Math.sin(cRad), -sa * Math.cos(cRad), Math.cos(aRad)).normalize();
+  }
+  if (kinematics === "BC_TABLE" || kinematics === "BC_HEAD_TABLE" || kinematics === "B_HEAD_TURNMILL") {
+    const sb = Math.sin(bRad);
+    return new THREE.Vector3(sb * Math.cos(cRad), sb * Math.sin(cRad), Math.cos(bRad)).normalize();
+  }
+  return new THREE.Vector3(0, 0, 1);
+}
+
 function _syncMachineWorldControl() {
   const chk = document.getElementById("chkMachineWorld");
   const lbl = document.getElementById("lblMachineWorld");
   const supported = _isMachineWorldSupported();
   if (!supported) {
     state.machineWorldMode = false;
+    _resetWorkpieceTransform();
   }
   if (chk) {
     chk.disabled = !supported;
@@ -1132,6 +1151,36 @@ export function updatePlaybackFrame(idx) {
   const lbl = document.getElementById("simStepLabel");
   if (!frames.length) {
     if (lbl) lbl.textContent = "0 / 0";
+    _resetWorkpieceTransform();
+    if (trunnionCradlePivot) {
+      trunnionCradlePivot.rotation.set(0, 0, 0);
+      if (trunnionPlatterGroup) trunnionPlatterGroup.rotation.set(0, 0, 0);
+      window.__opencamTrunnionState = {
+        active: true,
+        machineWorld: Boolean(state.machineWorldMode && _isMachineWorldSupported()),
+        kinematics: trunnionKinematics,
+        pivotZ: Number(trunnionPivotZ),
+        frameIdx: 0,
+        aDeg: 0,
+        bDeg: 0,
+        cDeg: 0,
+        cradleRotX: 0,
+        cradleRotY: 0,
+        platterRotZ: 0,
+        workpiecePivotRotX: 0,
+        workpiecePivotRotY: 0,
+        workpiecePlatterRotZ: 0,
+        toolWorldPos: [0, 0, 0],
+        toolAxisWorld: [0, 0, 1],
+      };
+    } else {
+      window.__opencamTrunnionState = {
+        active: false,
+        machineWorld: false,
+        kinematics: trunnionKinematics,
+        frameIdx: 0,
+      };
+    }
     return;
   }
   const clamped = Math.max(0, Math.min(frames.length - 1, Math.floor(idx)));
@@ -1198,7 +1247,7 @@ export function updatePlaybackFrame(idx) {
         grpTool.quaternion.identity();
       } else {
         // BC_HEAD_TABLE: rotary table turns by -C around Z; spindle head tilts by B in machine world
-        const tAxis = new THREE.Vector3(f.ax || 0, f.ay || 0, f.az != null ? f.az : 1).normalize();
+        const tAxis = _safeToolAxisVector(f, aRad, bRad, cRad, trunnionKinematics);
         tAxis.applyAxisAngle(new THREE.Vector3(0, 0, 1), -cRad).normalize();
         grpTool.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), tAxis);
       }
@@ -1206,8 +1255,8 @@ export function updatePlaybackFrame(idx) {
       // Workpiece Frame (default): part/stock/vise stay stationary for exact B-Rep picking; tool vector rotates
       _resetWorkpieceTransform();
       grpTool.position.set(f.x, f.y, f.z);
-      if (state.simPayload.is_5axis && (f.ax != null || f.ay != null || f.az != null)) {
-        const tAxis = new THREE.Vector3(f.ax || 0, f.ay || 0, f.az != null ? f.az : 1).normalize();
+      if (state.simPayload.is_5axis) {
+        const tAxis = _safeToolAxisVector(f, aRad, bRad, cRad, trunnionKinematics);
         grpTool.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), tAxis);
       } else {
         grpTool.quaternion.identity();

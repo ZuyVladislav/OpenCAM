@@ -163,6 +163,7 @@ def _cmd_backplot(args: argparse.Namespace) -> int:
                 dialect=args.dialect,
                 machine_key=args.machine,
                 include_mesh=bool(args.include_mesh),
+                filename=nc_path.name,
             )
         except Exception as exc:
             print(f"Error: {exc}", file=sys.stderr)
@@ -263,7 +264,6 @@ def _cmd_nest(args: argparse.Namespace) -> int:
         print(f"Error: CAD file not found: {step_path}", file=sys.stderr)
         return 1
     out_dir = Path(args.out)
-    out_dir.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory(prefix="opencam_cli_nest_") as tmp_ws:
         svc = OpenCAMService(workspace_dir=tmp_ws)
@@ -294,6 +294,7 @@ def _cmd_nest(args: argparse.Namespace) -> int:
             print(f"Error: {exc}", file=sys.stderr)
             return 1
 
+    out_dir.mkdir(parents=True, exist_ok=True)
     nc_path = out_dir / f"{step_path.stem}_nested_{args.mode}{ext}"
     nc_path.write_text(res.gcode, encoding="utf-8")
 
@@ -322,7 +323,7 @@ def _cmd_nest(args: argparse.Namespace) -> int:
         "report_file": str(report_path),
     }
     print(json.dumps(summary, indent=2, ensure_ascii=False))
-    return 0 if (res.verification.valid and res.placed_parts > 0) else 1
+    return 0 if (res.verification.valid and res.backplot_valid and res.placed_parts > 0) else 1
 
 
 def build_parser() -> argparse.ArgumentParser:
