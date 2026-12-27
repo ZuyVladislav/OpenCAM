@@ -65,8 +65,19 @@ from .path_optimizer import (
     optimize_setup_path,
     smooth_hsm_corners_fillet,
 )
+from .specialty import (
+    Deburr3DConfig,
+    ThreadMillConfig,
+    WireEdmConfig,
+    WireEdmVerificationReport,
+    generate_3d_deburr_chamfer_toolpath,
+    generate_thread_milling_toolpath,
+    generate_wire_edm_program,
+    verify_wire_edm_gcode,
+)
 
 __all__ = [
+    "Deburr3DConfig",
     "DeepCavityClearanceReport",
     "FeedOptimizationStats",
     "FeedOptimizerConfig",
@@ -78,8 +89,11 @@ __all__ = [
     "OperationFeedOptSummary",
     "PathOptimizationStats",
     "PathOptimizerConfig",
+    "ThreadMillConfig",
     "ToolAxisOptimizationConfig",
     "ToolAxisOptimizationReport",
+    "WireEdmConfig",
+    "WireEdmVerificationReport",
     "aggregate_feed_optimization_stats",
     "apply_lead_in_out",
     "apply_lead_in_out_from_params",
@@ -96,6 +110,7 @@ __all__ = [
     "detect_concave_pencil_chains",
     "fit_arcs_to_blocks",
     "generate_3d_constant_scallop_toolpath",
+    "generate_3d_deburr_chamfer_toolpath",
     "generate_3d_pencil_toolpath",
     "generate_3d_rest_machining_toolpath",
     "generate_curved_engraving_toolpath",
@@ -105,7 +120,9 @@ __all__ = [
     "generate_rest_machining_toolpath",
     "generate_spiral_morph_finish_toolpath",
     "generate_steep_and_shallow_toolpath",
+    "generate_thread_milling_toolpath",
     "generate_trochoidal_slot_toolpath",
+    "generate_wire_edm_program",
     "lead_config_from_params",
     "link_pocket_layers",
     "nest_setup_toolpath",
@@ -120,4 +137,5 @@ __all__ = [
     "solve_5axis_ik",
     "solve_5axis_ik_within_limits",
     "split_setup_by_channel",
+    "verify_wire_edm_gcode",
 ]
