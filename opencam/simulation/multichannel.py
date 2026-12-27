@@ -1212,3 +1212,251 @@ def simulate_dual_turret_gantt(
         interferences=interferences,
         warnings=warnings,
     )
+
+
+class DualTurretBalanceResult(BaseModel):
+    """Output of automatic CH1/CH2 dual-turret operation load balancing with WAITM safety barriers."""
+
+    setup_id: str
+    balanced_setup_tp: SetupToolpath
+    before_gantt: DualTurretGanttResult
+    after_gantt: DualTurretGanttResult
+    cycle_time_before_sec: float
+    cycle_time_after_sec: float
+    cycle_reduction_pct: float
+    speedup_ratio: float
+    assignments: dict[str, int] = Field(default_factory=dict)
+    barriers_inserted: int = 0
+    interference_free: bool = True
+    warnings: list[str] = Field(default_factory=list)
+
+
+def _balance_stage_rank(op_tp: OperationToolpath) -> int:
+    """Assign precedence stage so roughing/drilling always complete before finishing/threading/handoff."""
+    k = (op_tp.operation_kind or "").lower()
+    if k == "lathe_subspindle_transfer":
+        return 4
+    if any(tok in k for tok in ("face", "rough", "drill")):
+        return 1
+    if any(tok in k for tok in ("finish", "id_bore")):
+        return 2
+    return 3
+
+
+def _clone_op_on_channel(op_tp: OperationToolpath, target_ch: int) -> OperationToolpath:
+    cp = op_tp.model_copy(deep=True)
+    cp.channel = target_ch
+    for b in cp.blocks:
+        if b.motion not in {MotionType.CHANNEL_SYNC, MotionType.SUBSPINDLE_SYNC}:
+            b.channel = target_ch
+    return cp
+
+
+def _strip_leading_trailing_syncs(op_tp: OperationToolpath) -> OperationToolpath:
+    cp = op_tp.model_copy(deep=True)
+    cp.blocks = [b for b in cp.blocks if b.motion != MotionType.CHANNEL_SYNC]
+    return cp
+
+
+def _assemble_balanced_toolpath(
+    setup_tp: SetupToolpath,
+    stage_groups: dict[int, list[tuple[OperationToolpath, int]]],
+    fixed_tail: list[OperationToolpath],
+    sync_base: int,
+) -> tuple[SetupToolpath, int, dict[str, int]]:
+    out_ops: list[OperationToolpath] = []
+    assignments: dict[str, int] = {}
+    sync_cursor = int(sync_base)
+    barriers_inserted = 0
+
+    for stage in sorted(stage_groups.keys()):
+        group = stage_groups[stage]
+        if not group:
+            continue
+        has_ch1 = any(ch == 1 for _, ch in group)
+        has_ch2 = any(ch == 2 for _, ch in group)
+        if has_ch1 and has_ch2 and out_ops:
+            sync_op = OperationToolpath(
+                operation_id=f"balance_sync_{sync_cursor}",
+                operation_name=f"Auto-Balance WAITM({sync_cursor})",
+                operation_kind="channel_sync",
+                tool_id=group[0][0].tool_id,
+                tool_number=group[0][0].tool_number,
+                tool_offset=group[0][0].tool_offset,
+                channel=1,
+                blocks=[
+                    ToolpathBlock(motion=MotionType.CHANNEL_SYNC, sync_code=sync_cursor, channel=1),
+                    ToolpathBlock(motion=MotionType.CHANNEL_SYNC, sync_code=sync_cursor, channel=2),
+                ],
+            )
+            out_ops.append(sync_op)
+            sync_cursor += 1
+            barriers_inserted += 1
+
+        for op_tp, ch in group:
+            assigned_op = _clone_op_on_channel(_strip_leading_trailing_syncs(op_tp), ch)
+            out_ops.append(assigned_op)
+            assignments[op_tp.operation_id] = ch
+
+    if fixed_tail:
+        for tail_op in fixed_tail:
+            out_ops.append(tail_op.model_copy(deep=True))
+            assignments[tail_op.operation_id] = tail_op.channel
+
+    balanced = SetupToolpath(
+        setup_id=setup_tp.setup_id,
+        setup_name=setup_tp.setup_name,
+        program_number=setup_tp.program_number,
+        operations=out_ops,
+    )
+    return balanced, barriers_inserted, assignments
+
+
+def auto_balance_dual_turret_setup(
+    setup_tp: SetupToolpath,
+    machine: Optional[MachineProfile] = None,
+    setup: Optional[SetupSpec] = None,
+    *,
+    ch2_azimuth_deg: float = 180.0,
+    min_clearance_mm: float = 1.5,
+    sync_base: int = 100,
+) -> DualTurretBalanceResult:
+    """Automatically distribute compatible operations between CH1 and CH2 to minimize cycle time.
+
+    Uses stage-ordered Longest Processing Time (LPT) scheduling with paired WAITM barriers and
+    verifies every candidate schedule against `simulate_dual_turret_gantt`. If two concurrently
+    scheduled operations collide dynamically, the conflicting CH2 operation is serialized onto CH1
+    until the schedule is verified 100% interference-free.
+    """
+    before_gantt = simulate_dual_turret_gantt(
+        setup_tp,
+        machine=machine,
+        setup=setup,
+        ch2_azimuth_deg=ch2_azimuth_deg,
+        min_clearance_mm=min_clearance_mm,
+    )
+    if not setup_tp.operations:
+        return DualTurretBalanceResult(
+            setup_id=setup_tp.setup_id,
+            balanced_setup_tp=setup_tp.model_copy(deep=True),
+            before_gantt=before_gantt,
+            after_gantt=before_gantt,
+            cycle_time_before_sec=before_gantt.parallel_cycle_time_sec,
+            cycle_time_after_sec=before_gantt.parallel_cycle_time_sec,
+            cycle_reduction_pct=0.0,
+            speedup_ratio=1.0,
+            interference_free=before_gantt.interference_free,
+        )
+
+    # Separate fixed synchronized operations (e.g. sub-spindle transfer or already paired sync ops)
+    fixed_tail: list[OperationToolpath] = []
+    movable: list[OperationToolpath] = []
+    for op in setup_tp.operations:
+        has_sync = any(b.motion in {MotionType.CHANNEL_SYNC, MotionType.SUBSPINDLE_SYNC} for b in op.blocks)
+        if op.operation_kind == "lathe_subspindle_transfer" or has_sync:
+            fixed_tail.append(op)
+        else:
+            movable.append(op)
+
+    # Measure individual duration of each movable operation using the Gantt timing engine
+    op_durations: dict[str, float] = {}
+    for op in movable:
+        solo = SetupToolpath(
+            setup_id=setup_tp.setup_id,
+            setup_name=setup_tp.setup_name,
+            program_number=setup_tp.program_number,
+            operations=[_clone_op_on_channel(op, 1)],
+        )
+        g_solo = simulate_dual_turret_gantt(solo, machine=machine, setup=setup, ch2_azimuth_deg=ch2_azimuth_deg)
+        op_durations[op.operation_id] = max(0.01, float(g_solo.parallel_cycle_time_sec))
+
+    # Stage-ordered LPT assignment across CH1 and CH2
+    stage_groups: dict[int, list[tuple[OperationToolpath, int]]] = {}
+    by_stage: dict[int, list[OperationToolpath]] = {}
+    for op in movable:
+        by_stage.setdefault(_balance_stage_rank(op), []).append(op)
+
+    for st in sorted(by_stage.keys()):
+        items = sorted(by_stage[st], key=lambda o: op_durations.get(o.operation_id, 0.0), reverse=True)
+        load_ch1 = 0.0
+        load_ch2 = 0.0
+        assigned: list[tuple[OperationToolpath, int]] = []
+        for op in items:
+            dur = op_durations.get(op.operation_id, 0.0)
+            if load_ch1 <= load_ch2:
+                assigned.append((op, 1))
+                load_ch1 += dur
+            else:
+                assigned.append((op, 2))
+                load_ch2 += dur
+        stage_groups[st] = assigned
+
+    warnings: list[str] = []
+    max_repair_iters = max(4, len(movable) + 2)
+    balanced_tp, barriers_cnt, assignments = _assemble_balanced_toolpath(
+        setup_tp, stage_groups, fixed_tail, sync_base
+    )
+    after_gantt = simulate_dual_turret_gantt(
+        balanced_tp,
+        machine=machine,
+        setup=setup,
+        ch2_azimuth_deg=ch2_azimuth_deg,
+        min_clearance_mm=min_clearance_mm,
+    )
+
+    for _ in range(max_repair_iters):
+        if after_gantt.interference_free:
+            break
+        hit = after_gantt.interferences[0]
+        moved = False
+        for st, group in stage_groups.items():
+            for idx, (op_tp, ch) in enumerate(group):
+                if op_tp.operation_id == hit.ch2_op_id and ch == 2:
+                    group[idx] = (op_tp, 1)
+                    warnings.append(
+                        f"Serialized '{op_tp.operation_id}' onto CH1 to prevent turret interference with '{hit.ch1_op_id}'."
+                    )
+                    moved = True
+                    break
+            if moved:
+                break
+        if not moved:
+            break
+        balanced_tp, barriers_cnt, assignments = _assemble_balanced_toolpath(
+            setup_tp, stage_groups, fixed_tail, sync_base
+        )
+        after_gantt = simulate_dual_turret_gantt(
+            balanced_tp,
+            machine=machine,
+            setup=setup,
+            ch2_azimuth_deg=ch2_azimuth_deg,
+            min_clearance_mm=min_clearance_mm,
+        )
+
+    t_before = float(before_gantt.parallel_cycle_time_sec)
+    t_after = float(after_gantt.parallel_cycle_time_sec)
+    # Keep original if original was already interference-free and faster
+    if before_gantt.interference_free and t_before + 1e-4 < t_after:
+        balanced_tp = setup_tp.model_copy(deep=True)
+        after_gantt = before_gantt
+        t_after = t_before
+        barriers_cnt = 0
+        assignments = {op.operation_id: op.channel for op in setup_tp.operations}
+        warnings.append("Kept original schedule because it was already faster and interference-free.")
+
+    red_pct = round(100.0 * max(0.0, t_before - t_after) / max(t_before, 1e-6), 2) if t_before > 1e-6 else 0.0
+    speedup = round(t_before / max(t_after, 1e-6), 3) if t_after > 1e-6 else 1.0
+    return DualTurretBalanceResult(
+        setup_id=setup_tp.setup_id,
+        balanced_setup_tp=balanced_tp,
+        before_gantt=before_gantt,
+        after_gantt=after_gantt,
+        cycle_time_before_sec=round(t_before, 3),
+        cycle_time_after_sec=round(t_after, 3),
+        cycle_reduction_pct=red_pct,
+        speedup_ratio=speedup,
+        assignments=assignments,
+        barriers_inserted=barriers_cnt,
+        interference_free=after_gantt.interference_free,
+        warnings=warnings,
+    )

@@ -32,11 +32,13 @@ from .kinematics import (
     trunnion_world_transform,
 )
 from .multichannel import (
+    DualTurretBalanceResult,
     DualTurretGanttResult,
     GanttSegment,
     MultichannelTimelineFrame,
     SyncBarrierEvent,
     TurretInterferenceEvent,
+    auto_balance_dual_turret_setup,
     simulate_dual_turret_gantt,
 )
 from .snapshot import render_simulation_snapshot
@@ -51,6 +53,7 @@ __all__ = [
     "BackplotResult",
     "BoxFixture",
     "DeviationMapSummary",
+    "DualTurretBalanceResult",
     "DualTurretGanttResult",
     "GanttSegment",
     "MachineKinematicAssembly",
@@ -72,6 +75,7 @@ __all__ = [
     "evaluate_trunnion_clearances_batch",
     "forward_tool_axis",
     "render_simulation_snapshot",
+    "auto_balance_dual_turret_setup",
     "simulate_dual_turret_gantt",
     "simulate_setup",
     "trunnion_cradle_mesh",

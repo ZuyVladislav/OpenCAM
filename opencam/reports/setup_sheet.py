@@ -246,6 +246,12 @@ _I18N: dict[str, dict[str, str]] = {
         "um_unit": "um",
         "feed_min_unit": "mm/min",
         "feed_rev_unit": "mm/rev",
+        "sketch_title": "3D Setup Sketch (Stock & Workholding)",
+        "sketch_chuck": "3-Jaw Chuck",
+        "sketch_vise": "Machine Vise",
+        "sketch_stock": "Stock",
+        "sketch_wcs": "WCS Zero",
+        "sketch_stickout": "Stickout",
         "econ_section": "Taylor Tool Life & Part Manufacturing Cost Estimate",
         "econ_batch": "Batch Size / Total Batch Time",
         "econ_stock_mass": "Stock Mass / Material Price",
@@ -368,6 +374,12 @@ _I18N: dict[str, dict[str, str]] = {
         "um_unit": "мкм",
         "feed_min_unit": "мм/мин",
         "feed_rev_unit": "мм/об",
+        "sketch_title": "3D-эскиз установа (заготовка и зажим)",
+        "sketch_chuck": "Патрон 3-кулачковый",
+        "sketch_vise": "Тиски станочные",
+        "sketch_stock": "Заготовка",
+        "sketch_wcs": "Ноль детали",
+        "sketch_stickout": "Вылет",
         "econ_section": "Стойкость инструмента (Тейлор) и себестоимость обработки",
         "econ_batch": "Партия / Время на партию",
         "econ_stock_mass": "Масса заготовки / Цена материала",
@@ -938,6 +950,109 @@ def _render_economics_section_html(econ: Optional[dict[str, Any]], tr: Mapping[s
     """
 
 
+def _render_setup_3d_sketch_svg(s: SetupSheetSetupData, lang: str) -> str:
+    """Render a strict B&W offline isometric SVG 3D sketch of the setup with stock and workholding."""
+    tr = _I18N[lang]
+    is_mill = s.stock_kind == StockKind.BOX.value
+    is_hex = s.stock_kind == StockKind.HEX_BAR.value
+    title = _esc(tr["sketch_title"])
+    wcs_lbl = _esc(f"{tr['sketch_wcs']} ({s.wcs_code})")
+    stock_lbl = _esc(f"{tr['sketch_stock']}: {_localize_stock_summary(s.stock_summary, lang)}")
+
+    if is_mill:
+        vise_lbl = _esc(tr["sketch_vise"])
+        svg = f"""<svg viewBox="0 0 420 155" width="420" height="155" role="img" aria-label="{title}" style="background:#ffffff;border:1px solid #000000;display:block;">
+  <!-- Machine vise base (isometric B&W wireframe) -->
+  <polygon points="75,112 210,136 335,96 200,72" fill="#ffffff" stroke="#000000" stroke-width="1.2"/>
+  <polygon points="75,112 210,136 210,146 75,122" fill="#ffffff" stroke="#000000" stroke-width="1.2"/>
+  <polygon points="210,136 335,96 335,106 210,146" fill="#ffffff" stroke="#000000" stroke-width="1.2"/>
+  <!-- Fixed rear jaw -->
+  <polygon points="152,66 232,80 250,74 170,60" fill="#ffffff" stroke="#000000" stroke-width="1.2"/>
+  <polygon points="152,66 232,80 232,96 152,82" fill="#ffffff" stroke="#000000" stroke-width="1.1"/>
+  <!-- Box workpiece/stock -->
+  <polygon points="122,74 202,88 264,68 184,54" fill="#ffffff" stroke="#000000" stroke-width="1.6"/>
+  <polygon points="122,74 202,88 202,114 122,100" fill="#ffffff" stroke="#000000" stroke-width="1.6"/>
+  <polygon points="202,88 264,68 264,94 202,114" fill="#ffffff" stroke="#000000" stroke-width="1.6"/>
+  <!-- Hatching lines on right stock face (pure B&W) -->
+  <line x1="214" y1="84" x2="214" y2="110" stroke="#000000" stroke-width="0.6" stroke-dasharray="2,2"/>
+  <line x1="238" y1="76" x2="238" y2="102" stroke="#000000" stroke-width="0.6" stroke-dasharray="2,2"/>
+  <!-- Moving front jaw -->
+  <polygon points="104,88 184,102 198,97 118,83" fill="#ffffff" stroke="#000000" stroke-width="1.2"/>
+  <polygon points="104,88 184,102 184,120 104,106" fill="#ffffff" stroke="#000000" stroke-width="1.2"/>
+  <polygon points="184,102 198,97 198,115 184,120" fill="#ffffff" stroke="#000000" stroke-width="1.1"/>
+  <!-- WCS triad -->
+  <circle cx="193" cy="71" r="2.8" fill="#ffffff" stroke="#000000" stroke-width="1.3"/>
+  <line x1="193" y1="71" x2="193" y2="30" stroke="#000000" stroke-width="1.3"/>
+  <polygon points="193,26 190,33 196,33" fill="#000000"/>
+  <text x="198" y="34" font-family="Arial,sans-serif" font-size="10" font-weight="700" fill="#000000">+Z</text>
+  <line x1="193" y1="71" x2="245" y2="54" stroke="#000000" stroke-width="1.3"/>
+  <polygon points="249,53 241,52 244,58" fill="#000000"/>
+  <text x="251" y="55" font-family="Arial,sans-serif" font-size="10" font-weight="700" fill="#000000">+Y</text>
+  <line x1="193" y1="71" x2="236" y2="79" stroke="#000000" stroke-width="1.3"/>
+  <polygon points="240,80 232,76 232,82" fill="#000000"/>
+  <text x="242" y="83" font-family="Arial,sans-serif" font-size="10" font-weight="700" fill="#000000">+X</text>
+  <!-- Labels -->
+  <text x="10" y="16" font-family="Arial,sans-serif" font-size="10" font-weight="700" fill="#000000">{title}</text>
+  <text x="10" y="146" font-family="Arial,sans-serif" font-size="9" fill="#000000">{vise_lbl} | {wcs_lbl}</text>
+  <text x="268" y="24" font-family="Arial,sans-serif" font-size="9" fill="#000000">{stock_lbl}</text>
+</svg>"""
+    else:
+        chuck_lbl = _esc(tr["sketch_chuck"])
+        stick_lbl = _esc(
+            f"{tr['sketch_stickout']}: {abs(s.chuck_z_limit):g} {tr['mm_unit']}"
+            if s.chuck_z_limit is not None
+            else f"L={s.part_z_length:g} {tr['mm_unit']}"
+        )
+        if is_hex:
+            stock_front = '<polygon points="266,52 280,60 280,84 266,92 252,84 252,60" fill="#ffffff" stroke="#000000" stroke-width="1.5"/>'
+            stock_body = (
+                '<line x1="138" y1="52" x2="266" y2="52" stroke="#000000" stroke-width="1.4"/>'
+                '<line x1="138" y1="60" x2="252" y2="60" stroke="#000000" stroke-width="0.9"/>'
+                '<line x1="138" y1="84" x2="252" y2="84" stroke="#000000" stroke-width="0.9"/>'
+                '<line x1="138" y1="92" x2="266" y2="92" stroke="#000000" stroke-width="1.4"/>'
+            )
+        else:
+            stock_front = '<ellipse cx="266" cy="72" rx="11" ry="22" fill="#ffffff" stroke="#000000" stroke-width="1.5"/>'
+            stock_body = (
+                '<line x1="138" y1="50" x2="266" y2="50" stroke="#000000" stroke-width="1.5"/>'
+                '<line x1="138" y1="94" x2="266" y2="94" stroke="#000000" stroke-width="1.5"/>'
+            )
+        svg = f"""<svg viewBox="0 0 420 155" width="420" height="155" role="img" aria-label="{title}" style="background:#ffffff;border:1px solid #000000;display:block;">
+  <!-- 3-jaw chuck body -->
+  <path d="M58,34 L122,34 A18,38 0 0 1 122,110 L58,110 A18,38 0 0 1 58,34 Z" fill="#ffffff" stroke="#000000" stroke-width="1.4"/>
+  <ellipse cx="122" cy="72" rx="15" ry="38" fill="#ffffff" stroke="#000000" stroke-width="1.4"/>
+  <!-- 3 clamping jaws -->
+  <rect x="120" y="39" width="22" height="12" fill="#ffffff" stroke="#000000" stroke-width="1.3"/>
+  <rect x="120" y="93" width="22" height="12" fill="#ffffff" stroke="#000000" stroke-width="1.3"/>
+  <rect x="118" y="66" width="20" height="12" fill="#ffffff" stroke="#000000" stroke-width="1.1"/>
+  <!-- Centerline -->
+  <line x1="36" y1="72" x2="310" y2="72" stroke="#000000" stroke-width="0.8" stroke-dasharray="8,3,1,3"/>
+  <!-- Workpiece / bar stock -->
+  {stock_body}
+  {stock_front}
+  <!-- Dimension line for stickout / chuck limit -->
+  <line x1="142" y1="108" x2="142" y2="128" stroke="#000000" stroke-width="0.8"/>
+  <line x1="266" y1="96" x2="266" y2="128" stroke="#000000" stroke-width="0.8"/>
+  <line x1="142" y1="122" x2="266" y2="122" stroke="#000000" stroke-width="1.0"/>
+  <polygon points="142,122 149,119 149,125" fill="#000000"/>
+  <polygon points="266,122 259,119 259,125" fill="#000000"/>
+  <text x="204" y="118" text-anchor="middle" font-family="Arial,sans-serif" font-size="9" fill="#000000">{stick_lbl}</text>
+  <!-- WCS Z/X axes -->
+  <circle cx="266" cy="72" r="2.6" fill="#ffffff" stroke="#000000" stroke-width="1.3"/>
+  <line x1="266" y1="72" x2="322" y2="72" stroke="#000000" stroke-width="1.3"/>
+  <polygon points="326,72 319,69 319,75" fill="#000000"/>
+  <text x="329" y="75" font-family="Arial,sans-serif" font-size="10" font-weight="700" fill="#000000">+Z</text>
+  <line x1="266" y1="72" x2="266" y2="28" stroke="#000000" stroke-width="1.3"/>
+  <polygon points="266,24 263,31 269,31" fill="#000000"/>
+  <text x="271" y="33" font-family="Arial,sans-serif" font-size="10" font-weight="700" fill="#000000">+X</text>
+  <!-- Labels -->
+  <text x="10" y="16" font-family="Arial,sans-serif" font-size="10" font-weight="700" fill="#000000">{title}</text>
+  <text x="10" y="146" font-family="Arial,sans-serif" font-size="9" fill="#000000">{chuck_lbl} | {wcs_lbl}</text>
+  <text x="285" y="146" text-anchor="end" font-family="Arial,sans-serif" font-size="9" fill="#000000">{stock_lbl}</text>
+</svg>"""
+    return f'<figure class="setup-sketch" style="margin:6px 0 8px 0;">{svg}</figure>'
+
+
 def generate_setup_sheet_html(
     project: ProjectSpec,
     toolpaths: Mapping[str, SetupToolpath],
@@ -1063,6 +1178,8 @@ def generate_setup_sheet_html(
                   </tr>
                 </tbody>
               </table>
+
+              {_render_setup_3d_sketch_svg(s, l_norm)}
 
               <h3>{_esc(tr['operation_sheet'])}</h3>
               <table class="data-table">
