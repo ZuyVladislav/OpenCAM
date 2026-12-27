@@ -51,7 +51,7 @@ body:
     attributes:
       label: Environment
       description: OS, Python version, Rust/opencam_sim wheel status, OpenCAM version or commit.
-      placeholder: "Ubuntu 24.04 / Windows 11, Python 3.11, Rust wheel enabled, v1.0.0"
+      placeholder: "Ubuntu 24.04 / Windows 11, Python 3.11, Rust wheel enabled, v2.7.0"
   - type: textarea
     id: logs
     attributes:

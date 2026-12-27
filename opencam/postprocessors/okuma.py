@@ -482,7 +482,7 @@ class OkumaPostProcessor(PostProcessor):
 
         words: list[str] = []
         if not ctx.wcs_emitted and not is_mill and m == MotionType.RAPID:
-            words.append(ctx.wcs_code)
+            # Okuma OSP-P300L turning uses ZERO SET instead of ISO G54..G59 (G15 Hxx is mill-only)
             ctx.wcs_emitted = True
 
         if g_code != ctx.modal_g or g_code == "G33":
