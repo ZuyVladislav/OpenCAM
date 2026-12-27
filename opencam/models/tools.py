@@ -70,6 +70,12 @@ class CuttingConditions(BaseModel):
     spindle_power_limit_kw: float = Field(default=18.5, gt=0.0)
     power_utilization_pct: float = Field(default=0.0, ge=0.0)
     spindle_overload: bool = False
+    torque_limit_nm: float = Field(default=0.0, ge=0.0)
+    torque_overload: bool = False
+    recommended_ap_mm: Optional[float] = None
+    recommended_ae_mm: Optional[float] = None
+    recommended_fz_mm: Optional[float] = None
+    derated: bool = False
     warnings: list[str] = Field(default_factory=list)
 
 
@@ -118,8 +124,9 @@ def _kienzle_power_check(
     rpm: int,
     spindle_power_kw: float,
     efficiency: float = 0.82,
+    torque_limit_nm: float = 0.0,
 ) -> tuple[float, float, float, float, bool, list[str]]:
-    """Compute Kienzle cutting force Fc (N), spindle power Pc (kW), torque Mt (Nm), and overload flag."""
+    """Compute Kienzle cutting force Fc (N), spindle power Pc (kW), torque Mt (Nm), and overload flags."""
     hm = max(hm_mm, 0.015)
     kc = kc1_1 * (hm ** (-mc))
     # Pc = (Q [cm^3/min] * kc [N/mm^2]) / (60000 * eta)
@@ -127,14 +134,20 @@ def _kienzle_power_check(
     fc_n = (pc_kw * efficiency * 60000.0) / max(vc_m_min, 1.0)
     torque = (9549.3 * pc_kw) / max(float(rpm), 1.0)
     util_pct = (100.0 * pc_kw) / max(spindle_power_kw, 0.5)
-    overload = pc_kw > spindle_power_kw
+    power_ovl = pc_kw > spindle_power_kw
+    torque_ovl = torque_limit_nm > 0.0 and torque > torque_limit_nm
+    overload = power_ovl or torque_ovl
     warns: list[str] = []
-    if overload:
+    if power_ovl:
         warns.append(
             f"SPINDLE OVERLOAD: required {pc_kw:.2f} kW exceeds machine limit {spindle_power_kw:.1f} kW ({util_pct:.0f}%)"
         )
     elif util_pct > 85.0:
         warns.append(f"High spindle load: {pc_kw:.2f} kW ({util_pct:.0f}% of {spindle_power_kw:.1f} kW)")
+    if torque_ovl:
+        warns.append(
+            f"TORQUE OVERLOAD: required {torque:.1f} Nm exceeds spindle limit {torque_limit_nm:.1f} Nm"
+        )
     return (
         round(fc_n, 1),
         round(pc_kw, 3),
@@ -156,6 +169,7 @@ def compute_cutting_conditions(
     ap_mm: float = 2.0,
     ae_mm: Optional[float] = None,
     spindle_power_kw: float = 18.5,
+    spindle_torque_limit_nm: float = 0.0,
     material_spec: Optional[MaterialSpec] = None,
 ) -> CuttingConditions:
     """Compute realistic CNC cutting speeds, feeds, and Kienzle cutting force/power diagnostics."""
@@ -178,8 +192,16 @@ def compute_cutting_conditions(
         mrr = round(ap_eff * feed * vc, 2)
         hm = feed * math.sin(math.radians(max(20.0, min(90.0, tool.lead_angle_deg))))
         fc, pc, mt, util, ovl, warns = _kienzle_power_check(
-            mat.kc1_1_mpa, mat.mc_exponent, hm, mrr, vc, rpm, spindle_power_kw
+            mat.kc1_1_mpa,
+            mat.mc_exponent,
+            hm,
+            mrr,
+            vc,
+            rpm,
+            spindle_power_kw,
+            torque_limit_nm=spindle_torque_limit_nm,
         )
+        t_ovl = spindle_torque_limit_nm > 0.0 and mt > spindle_torque_limit_nm
         return CuttingConditions(
             use_css=True,
             material_key=mat.key,
@@ -199,6 +221,10 @@ def compute_cutting_conditions(
             spindle_power_limit_kw=spindle_power_kw,
             power_utilization_pct=util,
             spindle_overload=ovl,
+            torque_limit_nm=spindle_torque_limit_nm,
+            torque_overload=t_ovl,
+            recommended_ap_mm=round(ap_eff, 2),
+            recommended_fz_mm=feed,
             warnings=warns,
         )
 
@@ -276,8 +302,16 @@ def compute_cutting_conditions(
     mrr = round((max(ap_mm, 0.1) * max(ae, 0.1) * feed_min) / 1000.0, 2)
     hm = fz * math.sqrt(min(1.0, max(ae, 0.05) / d))
     fc, pc, mt, util, ovl, warns = _kienzle_power_check(
-        mat.kc1_1_mpa, mat.mc_exponent, hm, mrr, vc, rpm, spindle_power_kw
+        mat.kc1_1_mpa,
+        mat.mc_exponent,
+        hm,
+        mrr,
+        vc,
+        rpm,
+        spindle_power_kw,
+        torque_limit_nm=spindle_torque_limit_nm,
     )
+    t_ovl = spindle_torque_limit_nm > 0.0 and mt > spindle_torque_limit_nm
     return CuttingConditions(
         use_css=False,
         material_key=mat.key,
@@ -297,8 +331,77 @@ def compute_cutting_conditions(
         spindle_power_limit_kw=spindle_power_kw,
         power_utilization_pct=util,
         spindle_overload=ovl,
+        torque_limit_nm=spindle_torque_limit_nm,
+        torque_overload=t_ovl,
+        recommended_ap_mm=round(max(ap_mm, 0.1), 2),
+        recommended_ae_mm=round(max(ae, 0.1), 2),
+        recommended_fz_mm=fz,
         warnings=warns,
     )
+
+
+def recommend_safe_cutting_conditions(
+    tool: ToolSpec,
+    material: str = "steel_45",
+    *,
+    diameter_mm: Optional[float] = None,
+    max_rpm: int = 3000,
+    ap_mm: float = 2.0,
+    ae_mm: Optional[float] = None,
+    spindle_power_kw: float = 18.5,
+    spindle_torque_limit_nm: float = 0.0,
+    target_util_pct: float = 82.0,
+) -> CuttingConditions:
+    """Auto-calculate safe Vc/fz/ap/ae/n/F clamped within target spindle power & torque envelope."""
+    base = compute_cutting_conditions(
+        tool,
+        material=material,
+        diameter_mm=diameter_mm,
+        max_rpm=max_rpm,
+        ap_mm=ap_mm,
+        ae_mm=ae_mm,
+        spindle_power_kw=spindle_power_kw,
+        spindle_torque_limit_nm=spindle_torque_limit_nm,
+    )
+    need_derate = (
+        base.power_utilization_pct > target_util_pct
+        or base.torque_overload
+        or (spindle_torque_limit_nm > 0.0 and base.torque_nm > spindle_torque_limit_nm * (target_util_pct / 100.0))
+    )
+    if not need_derate:
+        return base
+
+    ratio_p = (target_util_pct / max(base.power_utilization_pct, 1.0)) if base.power_utilization_pct > target_util_pct else 1.0
+    ratio_t = (
+        (spindle_torque_limit_nm * (target_util_pct / 100.0)) / max(base.torque_nm, 0.1)
+        if spindle_torque_limit_nm > 0.0 and base.torque_nm > spindle_torque_limit_nm * (target_util_pct / 100.0)
+        else 1.0
+    )
+    scale = max(0.15, min(0.95, min(ratio_p, ratio_t)))
+    safe_ap = max(0.25, round(ap_mm * scale, 2))
+    safe_ae = round(ae_mm * scale, 2) if ae_mm is not None else None
+    if ae_mm is not None and safe_ap < 0.5:
+        safe_ap = max(0.3, round(ap_mm * math.sqrt(scale), 2))
+        safe_ae = max(0.2, round(ae_mm * math.sqrt(scale), 2))
+
+    rec = compute_cutting_conditions(
+        tool,
+        material=material,
+        diameter_mm=diameter_mm,
+        max_rpm=max_rpm,
+        ap_mm=safe_ap,
+        ae_mm=safe_ae,
+        spindle_power_kw=spindle_power_kw,
+        spindle_torque_limit_nm=spindle_torque_limit_nm,
+    )
+    rec.derated = True
+    rec.recommended_ap_mm = safe_ap
+    if safe_ae is not None:
+        rec.recommended_ae_mm = safe_ae
+    rec.warnings.append(
+        f"Auto-derated cutting depth ap {ap_mm:.2f} -> {safe_ap:.2f} mm to keep spindle load <= {target_util_pct:.0f}%"
+    )
+    return rec
 
 
 def default_turnmill_tool_library() -> list[ToolSpec]:

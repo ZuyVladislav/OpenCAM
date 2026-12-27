@@ -1052,6 +1052,12 @@ export async function renderOperationEditor() {
       const pct = Math.min(100, calc.power_utilization_pct || 0);
       const cls = calc.spindle_overload ? "err-tag" : (pct > 80 ? "warn-tag" : "ok-tag");
       const matDisp = translateMaterial(calc.material_key, state.materials);
+      const recLine = calc.recommended_ap_mm != null
+        ? `<div style="margin-top:2px;color:#525f70">Рек. ap=${calc.recommended_ap_mm} мм${calc.recommended_ae_mm != null ? ` · ae=${calc.recommended_ae_mm} мм` : ""}${calc.recommended_fz_mm != null ? ` · fz=${calc.recommended_fz_mm} мм` : ""}</div>`
+        : "";
+      const warnLine = calc.spindle_overload || calc.torque_overload
+        ? `<div class="err-tag" style="margin-top:2px">Перегрузка шпинделя — уменьшите ap/fz</div>`
+        : "";
       meterEl.innerHTML = isRu
         ? `
         <div style="font-weight:700;margin-bottom:4px">Режимы резания и мощность шпинделя (${escAttr(matDisp)})</div>
@@ -1059,6 +1065,7 @@ export async function renderOperationEditor() {
         <div>Fc=${calc.cutting_force_n} Н | Q=${calc.mrr_cm3_min} см³/мин | Mкр=${calc.torque_nm} Н·м</div>
         <div class="${cls}">Мощность: ${calc.cutting_power_kw} / ${calc.spindle_power_limit_kw} кВт (${calc.power_utilization_pct}%)</div>
         <div class="power-bar"><div class="power-fill ${calc.spindle_overload ? "over" : ""}" style="width:${pct}%"></div></div>
+        ${recLine}${warnLine}
       `
         : `
         <div style="font-weight:700;margin-bottom:4px">Cutting Regime &amp; Spindle Power (${escAttr(calc.material_key)})</div>
