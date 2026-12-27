@@ -202,6 +202,45 @@ export function setMachineWorldMode(enabled) {
   }
 }
 
+function createCadSkyTexture() {
+  const canvas = document.createElement("canvas");
+  canvas.width = 4;
+  canvas.height = 256;
+  const ctx = canvas.getContext("2d");
+  const g = ctx.createLinearGradient(0, 0, 0, 256);
+  g.addColorStop(0.0, "#eef3f8");
+  g.addColorStop(0.45, "#dbe4ee");
+  g.addColorStop(1.0, "#c1cddb");
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, 4, 256);
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+function buildStudioEnvMap(glRenderer) {
+  const pmrem = new THREE.PMREMGenerator(glRenderer);
+  const envScene = new THREE.Scene();
+  envScene.background = new THREE.Color(0xd2dce8);
+
+  const mkPanel = (color, intensity, w, h, pos, lookAt) => {
+    const mat = new THREE.MeshBasicMaterial({ color: new THREE.Color(color).multiplyScalar(intensity) });
+    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(w, h), mat);
+    mesh.position.set(pos[0], pos[1], pos[2]);
+    mesh.lookAt(lookAt[0], lookAt[1], lookAt[2]);
+    envScene.add(mesh);
+  };
+  // Softbox key (warm overhead-front), cool fill, bright rim
+  mkPanel(0xfffaf0, 2.2, 22, 14, [12, 14, 12], [0, 0, 0]);
+  mkPanel(0xc8dcf4, 1.5, 24, 16, [-14, 6, 8], [0, 0, 0]);
+  mkPanel(0xffffff, 2.0, 20, 10, [0, 10, -16], [0, 0, 0]);
+  mkPanel(0x8894a4, 0.7, 30, 30, [0, -12, 0], [0, 0, 0]);
+
+  const rt = pmrem.fromScene(envScene, 0.04);
+  pmrem.dispose();
+  return rt.texture;
+}
+
 export function initViewport({ onFrameChanged, onOperationAdded, onBeforeMutate, onRollbackMutate, onCollisionMarkerClick }) {
   onFrameChangedCallback = onFrameChanged;
   onOperationAddedCallback = onOperationAdded;
@@ -211,33 +250,33 @@ export function initViewport({ onFrameChanged, onOperationAdded, onBeforeMutate,
 
   container = document.getElementById("viewport3d");
   scene = new THREE.Scene();
-  scene.background = new THREE.Color(0xd7dee7);
-  camera = new THREE.PerspectiveCamera(40, 1, 0.2, 2000);
-  camera.position.set(125, 86, 130);
+  scene.background = createCadSkyTexture();
+  camera = new THREE.PerspectiveCamera(36, 1, 0.2, 2000);
+  camera.position.set(168, 114, 172);
 
   renderer = new THREE.WebGLRenderer({ antialias: true });
   renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = 1.06;
   container.appendChild(renderer.domElement);
+  scene.environment = buildStudioEnvMap(renderer);
 
   controls = new OrbitControls(camera, renderer.domElement);
   controls.enableDamping = true;
   controls.dampingFactor = 0.08;
   controls.target.set(0, 0, -28);
 
-  scene.add(new THREE.HemisphereLight(0xf8fafc, 0x94a3b8, 0.95));
-  scene.add(new THREE.AmbientLight(0xffffff, 0.45));
-  const dir1 = new THREE.DirectionalLight(0xffffff, 1.05);
-  dir1.position.set(140, 160, 130);
-  scene.add(dir1);
-  const dir2 = new THREE.DirectionalLight(0xdbe2ec, 0.55);
-  dir2.position.set(-120, -60, -100);
-  scene.add(dir2);
-
-  const gridHelper = new THREE.GridHelper(220, 22, 0x9aa6b4, 0xbec7d3);
-  gridHelper.rotation.x = Math.PI / 2;
-  gridHelper.position.z = -70;
-  scene.add(gridHelper);
-  scene.add(new THREE.AxesHelper(32));
+  // Studio 3-point lighting for realistic machined metal shading
+  scene.add(new THREE.HemisphereLight(0xf8fafc, 0x7a8796, 0.72));
+  const keyLight = new THREE.DirectionalLight(0xfffaf2, 1.55);
+  keyLight.position.set(135, 165, 125);
+  scene.add(keyLight);
+  const fillLight = new THREE.DirectionalLight(0xd2e0f4, 0.98);
+  fillLight.position.set(-140, 48, 105);
+  scene.add(fillLight);
+  const rimLight = new THREE.DirectionalLight(0xffffff, 1.05);
+  rimLight.position.set(-45, 95, -155);
+  scene.add(rimLight);
 
   _vcCubeEl = document.getElementById("viewCubeInner");
   _triadEls = {
@@ -344,7 +383,7 @@ function animate(ts) {
 }
 
 export function setCameraPreset(mode) {
-  if (mode === "iso") { camera.position.set(125, 86, 130); controls.target.set(0, 0, -28); }
+  if (mode === "iso") { camera.position.set(168, 114, 172); controls.target.set(0, 0, -24); }
   if (mode === "side" || mode === "right") { camera.position.set(150, 0, -25); controls.target.set(0, 0, -25); }
   if (mode === "left") { camera.position.set(-150, 0, -25); controls.target.set(0, 0, -25); }
   if (mode === "front") { camera.position.set(0, 0, 145); controls.target.set(0, 0, -20); }
@@ -384,11 +423,11 @@ function buildMachineFixtures(zFace = -58, outerDiam = 110, asm = null) {
   trunnionPlatterGroup = null;
   trunnionKinematics = asm?.five_axis_kinematics || "NONE";
   trunnionPivotZ = asm?.trunnion_pivot_z ?? -38;
-  const bodyMat = new THREE.MeshStandardMaterial({ color: 0x7b8794, metalness: 0.22, roughness: 0.56 });
-  const jawMat = new THREE.MeshStandardMaterial({ color: 0x9aa5b1, metalness: 0.25, roughness: 0.48 });
-  const accentMat = new THREE.MeshStandardMaterial({ color: 0x5c6773, metalness: 0.2, roughness: 0.62 });
-  const slotMat = new THREE.MeshStandardMaterial({ color: 0x1b5e9f, metalness: 0.15, roughness: 0.5 });
-  const subJawMat = new THREE.MeshStandardMaterial({ color: 0x3f7d5b, metalness: 0.18, roughness: 0.5 });
+  const bodyMat = new THREE.MeshStandardMaterial({ color: 0x464e58, metalness: 0.72, roughness: 0.42 });
+  const jawMat = new THREE.MeshStandardMaterial({ color: 0x677280, metalness: 0.78, roughness: 0.34 });
+  const accentMat = new THREE.MeshStandardMaterial({ color: 0x3b424c, metalness: 0.65, roughness: 0.48 });
+  const slotMat = new THREE.MeshStandardMaterial({ color: 0x1b5e9f, metalness: 0.25, roughness: 0.45 });
+  const subJawMat = new THREE.MeshStandardMaterial({ color: 0x3f7d5b, metalness: 0.35, roughness: 0.42 });
 
   if (asm && asm.has_vise) {
     for (const bx of asm.fixture_boxes || []) {
@@ -529,9 +568,9 @@ function buildMachineFixtures(zFace = -58, outerDiam = 110, asm = null) {
 function buildToolVisual(isLive = false, asm = null) {
   clearGroup(grpTool);
   clearGroup(grpToolCh2);
-  const shankMat = new THREE.MeshStandardMaterial({ color: 0x6e7b8b, metalness: 0.24, roughness: 0.46 });
-  const headMat = new THREE.MeshStandardMaterial({ color: 0x525e6c, metalness: 0.22, roughness: 0.54 });
-  const tipMat = new THREE.MeshStandardMaterial({ color: 0xd97706, metalness: 0.18, roughness: 0.36 });
+  const shankMat = new THREE.MeshStandardMaterial({ color: 0x3b4450, metalness: 0.62, roughness: 0.44 });
+  const headMat = new THREE.MeshStandardMaterial({ color: 0x353e49, metalness: 0.58, roughness: 0.46 });
+  const tipMat = new THREE.MeshStandardMaterial({ color: 0xd4a017, metalness: 0.88, roughness: 0.2 });
 
   if (isLive) {
     const flute = asm?.flute_length_mm || 24;
@@ -586,14 +625,17 @@ function updateStockMesh(vertices, indices) {
   clearGroup(grpStock);
   if (!vertices || !vertices.length) return;
   const stockMat = new THREE.MeshStandardMaterial({
-    color: 0x8ea4ba,
-    metalness: 0.18,
-    roughness: 0.52,
+    color: 0x6f8ca8,
+    metalness: 0.25,
+    roughness: 0.44,
     transparent: true,
-    opacity: 0.58,
+    opacity: 0.22,
+    depthWrite: false,
     side: THREE.DoubleSide,
   });
-  grpStock.add(buildIndexedMesh(vertices, indices, stockMat));
+  const sMesh = buildIndexedMesh(vertices, indices, stockMat);
+  sMesh.renderOrder = 1;
+  grpStock.add(sMesh);
 }
 
 function _computeMarkerScale() {
@@ -972,12 +1014,13 @@ export function renderSceneGeometry() {
     const pm = state.partMeshPayload;
     const useDevColors = showGouge && devMap && devMap.vertex_colors && devMap.vertex_colors.length === pm.vertices.length;
     const partMat = new THREE.MeshStandardMaterial({
-      color: useDevColors ? 0xffffff : 0x527394,
+      color: useDevColors ? 0xffffff : 0xc8d2dc,
       vertexColors: useDevColors,
-      metalness: useDevColors ? 0.12 : 0.2,
-      roughness: useDevColors ? 0.6 : 0.48,
-      transparent: !useDevColors,
-      opacity: useDevColors ? 1.0 : 0.85,
+      metalness: useDevColors ? 0.12 : 0.78,
+      roughness: useDevColors ? 0.55 : 0.28,
+      envMapIntensity: useDevColors ? 0.6 : 1.05,
+      transparent: false,
+      opacity: 1.0,
       side: THREE.DoubleSide,
     });
     const mesh = buildIndexedMesh(pm.vertices, pm.indices, partMat);
@@ -988,15 +1031,23 @@ export function renderSceneGeometry() {
     state.partMeshRef = mesh;
     grpPart.add(mesh);
 
-    // Render crisp graphite B-Rep edges for visual CAD clarity and Shift+Click edge picking
-    const edgeMat = new THREE.LineBasicMaterial({ color: 0x222c38, transparent: true, opacity: 0.65 });
-    for (const eInfo of pm.edges || []) {
-      if (!eInfo.points || eInfo.points.length < 2) continue;
-      const g = new THREE.BufferGeometry().setFromPoints(eInfo.points.map((p) => new THREE.Vector3(p[0], p[1], p[2])));
-      const ln = new THREE.Line(g, edgeMat);
-      ln.userData = { edgeInfo: eInfo };
-      applyPartSetupTransform(ln, sim);
-      grpEdges.add(ln);
+    // Render crisp dark graphite B-Rep edges (always overlay EdgesGeometry crease lines for clear CAD silhouettes)
+    const edgeMat = new THREE.LineBasicMaterial({ color: 0x1a2430, transparent: true, opacity: 0.88 });
+    const creEdges = new THREE.EdgesGeometry(mesh.geometry, 26);
+    const creLines = new THREE.LineSegments(creEdges, edgeMat);
+    creLines.renderOrder = 2;
+    applyPartSetupTransform(creLines, sim);
+    grpEdges.add(creLines);
+    if (pm.edges && pm.edges.length) {
+      for (const eInfo of pm.edges) {
+        if (!eInfo.points || eInfo.points.length < 2) continue;
+        const g = new THREE.BufferGeometry().setFromPoints(eInfo.points.map((p) => new THREE.Vector3(p[0], p[1], p[2])));
+        const ln = new THREE.Line(g, edgeMat);
+        ln.userData = { edgeInfo: eInfo };
+        ln.renderOrder = 3;
+        applyPartSetupTransform(ln, sim);
+        grpEdges.add(ln);
+      }
     }
   }
 
