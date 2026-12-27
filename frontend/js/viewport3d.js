@@ -1436,35 +1436,54 @@ export function renderSceneGeometry() {
   if (legendEl) {
     legendEl.style.display = showGouge && devMap ? "block" : "none";
     if (showGouge && devMap) {
+      const collTxt = sim.collision_free
+        ? (isRu ? "Коллизий: 0 (OK)" : "Collisions: 0 (OK)")
+        : (isRu ? `Коллизий: ${sim.collisions?.length || 0}` : `Collisions: ${sim.collisions?.length || 0}`);
       document.getElementById("devStats").innerHTML = isRu
-        ? `Допуск ±${devMap.tolerance_mm} мм | В доп.: <b>${devMap.in_tolerance_percent}%</b><br/>Зарез: ${devMap.max_gouge_mm} мм | Припуск: ${devMap.max_rest_mm} мм`
-        : `Tol ±${devMap.tolerance_mm}mm | In-Tol: <b>${devMap.in_tolerance_percent}%</b><br/>Max Gouge: ${devMap.max_gouge_mm}mm | Max Rest: ${devMap.max_rest_mm}mm`;
+        ? `Допуск: <b>±${Number(devMap.tolerance_mm).toFixed(2)} мм</b> · В доп.: <b>${devMap.in_tolerance_percent}%</b><br/>` +
+          `Макс. зарез: <b style="color:#b91c1c">${devMap.max_gouge_mm} мм</b> (${devMap.gouge_count} верш.)<br/>` +
+          `Макс. припуск: <b style="color:#1d4ed8">${devMap.max_rest_mm} мм</b> (${devMap.rest_count} верш.)<br/>` +
+          `${collTxt}`
+        : `Tol ±${Number(devMap.tolerance_mm).toFixed(2)}mm · In-Tol: <b>${devMap.in_tolerance_percent}%</b><br/>` +
+          `Max Gouge: <b>${devMap.max_gouge_mm}mm</b> (${devMap.gouge_count})<br/>` +
+          `Max Rest: <b>${devMap.max_rest_mm}mm</b> (${devMap.rest_count})<br/>${collTxt}`;
     }
   }
 
   // 0. Опорная CAD-ось / сетка
   buildCadHelpers(sim, setup);
 
-  // 1. Деталь с сатинированным PBR-металлом и чёткими B-Rep рёбрами
+  // 1. Деталь с сатинированным PBR-металлом и чёткими B-Rep рёбрами (или тепловой картой отклонений)
   if (state.partMeshPayload && state.partMeshPayload.vertices.length) {
     const pm = state.partMeshPayload;
     const useDevColors = showGouge && devMap && devMap.vertex_colors && devMap.vertex_colors.length === pm.vertices.length;
     const preset = getPartMetalPreset(setup?.stock?.material);
     const brushedTex = createBrushedMetalTexture();
-    const partMat = new THREE.MeshStandardMaterial({
-      color: useDevColors ? 0xffffff : preset.color,
-      vertexColors: useDevColors,
-      metalness: useDevColors ? 0.14 : preset.metalness,
-      roughness: useDevColors ? 0.52 : preset.roughness,
-      roughnessMap: useDevColors ? null : brushedTex,
-      bumpMap: useDevColors ? null : brushedTex,
-      bumpScale: useDevColors ? 0 : 0.035,
-      envMapIntensity: useDevColors ? 0.65 : preset.envMapIntensity,
-      polygonOffset: true,
-      polygonOffsetFactor: 1,
-      polygonOffsetUnits: 1,
-      side: THREE.DoubleSide,
-    });
+    const partMat = useDevColors
+      ? new THREE.MeshStandardMaterial({
+          color: 0xffffff,
+          vertexColors: true,
+          metalness: 0.04,
+          roughness: 0.62,
+          envMapIntensity: 0.42,
+          polygonOffset: true,
+          polygonOffsetFactor: 1,
+          polygonOffsetUnits: 1,
+          side: THREE.DoubleSide,
+        })
+      : new THREE.MeshStandardMaterial({
+          color: preset.color,
+          metalness: preset.metalness,
+          roughness: preset.roughness,
+          roughnessMap: brushedTex,
+          bumpMap: brushedTex,
+          bumpScale: 0.035,
+          envMapIntensity: preset.envMapIntensity,
+          polygonOffset: true,
+          polygonOffsetFactor: 1,
+          polygonOffsetUnits: 1,
+          side: THREE.DoubleSide,
+        });
     const mesh = buildIndexedMesh(pm.vertices, pm.indices, partMat);
     if (useDevColors) {
       mesh.geometry.setAttribute("color", new THREE.Float32BufferAttribute(devMap.vertex_colors, 3));
@@ -1519,6 +1538,10 @@ export function renderSceneGeometry() {
   } else if (sim.mesh_vertices && sim.mesh_vertices.length) {
     updateStockMesh(sim.mesh_vertices, sim.mesh_indices);
   }
+
+  // При активной карте отклонений временно приглушаем заготовку IPW, чтобы не искажать цвета
+  const visStockChk = document.getElementById("visStock");
+  grpStock.visible = showGouge ? false : Boolean(visStockChk?.checked ?? true);
 
   // 3. Контрастная 3D-оснастка
   const asm = sim.kinematic_assembly || null;

@@ -825,8 +825,33 @@ document.getElementById("visStock")?.addEventListener("change", (e) => setLayerV
 document.getElementById("visChuck")?.addEventListener("change", (e) => setLayerVisibility("chuck", e.target.checked));
 document.getElementById("visPaths")?.addEventListener("change", (e) => setLayerVisibility("paths", e.target.checked));
 document.getElementById("visTool")?.addEventListener("change", (e) => setLayerVisibility("tool", e.target.checked));
-document.getElementById("chkGougeMap")?.addEventListener("change", () => {
-  if (state.simPayload) renderSceneGeometry();
+async function refreshDeviationMap() {
+  if (!state.projectId || !state.simPayload) return;
+  const tol = Number(document.getElementById("devTolSelect")?.value || 0.01);
+  try {
+    const res = await apiJson(
+      `/api/projects/${state.projectId}/simulation/${state.activeSetupId}/deviation?tolerance_mm=${encodeURIComponent(tol)}`
+    );
+    state.simPayload.deviation_map = res?.deviation_map || res;
+    renderSceneGeometry();
+    renderSimReport();
+  } catch (err) {
+    showToast(err?.message || String(err), true);
+  }
+}
+
+document.getElementById("chkGougeMap")?.addEventListener("change", (e) => {
+  if (!state.simPayload) return;
+  if (e.target.checked) {
+    runSafe(refreshDeviationMap);
+  } else {
+    renderSceneGeometry();
+  }
+});
+document.getElementById("devTolSelect")?.addEventListener("change", () => {
+  if (document.getElementById("chkGougeMap")?.checked) {
+    runSafe(refreshDeviationMap);
+  }
 });
 document.getElementById("chkLiveCut")?.addEventListener("change", () => {
   if (state.simPayload) renderSceneGeometry();

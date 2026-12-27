@@ -186,8 +186,11 @@ def test_sprutcam_pro_ui_ru_icons_pbr_and_toolpath_legend() -> None:
         'id="tpShowRetract"',
         'id="tpShowActive"',
         'id="statusBar"',
+        'id="devTolSelect"',
+        'id="deviationLegend"',
     ):
         assert token in html, f"Missing SprutCAM legend/status element {token}"
+    assert "refreshDeviationMap" in main_js
     assert ".tp-legend" in css
     assert ".status-bar" in css
 
