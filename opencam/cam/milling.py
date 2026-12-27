@@ -686,6 +686,7 @@ def generate_3d_dropcutter_toolpath(
     bmin, bmax = mesh.bounds
     xmin, ymin, zmin = float(bmin[0]), float(bmin[1]), float(bmin[2])
     xmax, ymax = float(bmax[0]), float(bmax[1])
+    z_floor = float(params.get("z_floor", max(zmin, float(setup.wcs.origin_z))))
 
     surf = _mesh_to_ocl_surf(mesh)
     cutter = _build_ocl_cutter(tool)
@@ -693,15 +694,15 @@ def generate_3d_dropcutter_toolpath(
     pdc = ocl.PathDropCutter()
     pdc.setSTL(surf)
     pdc.setCutter(cutter)
-    pdc.setZ(zmin - 1.0)
+    pdc.setZ(z_floor)
     pdc.setSampling(sampling)
 
     path = ocl.Path()
     y = ymin
     direction = 1
     while y <= ymax + 1e-4:
-        p_start = ocl.Point(xmin if direction == 1 else xmax, y, zmin)
-        p_end = ocl.Point(xmax if direction == 1 else xmin, y, zmin)
+        p_start = ocl.Point(xmin if direction == 1 else xmax, y, z_floor)
+        p_end = ocl.Point(xmax if direction == 1 else xmin, y, z_floor)
         path.append(ocl.Line(p_start, p_end))
         y += stepover
         direction *= -1
@@ -715,11 +716,12 @@ def generate_3d_dropcutter_toolpath(
 
     if cl_points:
         p0 = cl_points[0]
+        p0_z = max(z_floor, float(p0.z))
         blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=round(p0.x, 3), y=round(p0.y, 3), z=round(z_safe, 3), live_tool=True))
         blocks.append(
             ToolpathBlock(
                 motion=MotionType.LINEAR,
-                z=round(p0.z, 3),
+                z=round(p0_z, 3),
                 feed=cond.plunge_feed_per_min,
                 live_tool=True,
                 coolant=CoolantMode.FLOOD,
@@ -731,7 +733,7 @@ def generate_3d_dropcutter_toolpath(
                     motion=MotionType.LINEAR,
                     x=round(pt.x, 3),
                     y=round(pt.y, 3),
-                    z=round(pt.z, 3),
+                    z=round(max(z_floor, float(pt.z)), 3),
                     feed=cond.feed_per_min if idx == 0 else None,
                     live_tool=True,
                 )
