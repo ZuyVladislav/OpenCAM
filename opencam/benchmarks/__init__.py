@@ -1,3 +1,10 @@
+from .five_axis_safety_gate import (
+    FiveAxisSafetyCaseResult,
+    FiveAxisSafetyCaseSpec,
+    FiveAxisSafetyGateReport,
+    default_20_5axis_safety_gate_cases,
+    run_5axis_safety_gate,
+)
 from .safety_gate import (
     SafetyGateCaseResult,
     SafetyGateCaseSpec,
@@ -15,15 +22,20 @@ from .step_corpus import (
 )
 
 __all__ = [
+    "FiveAxisSafetyCaseResult",
+    "FiveAxisSafetyCaseSpec",
+    "FiveAxisSafetyGateReport",
     "SafetyGateCaseResult",
     "SafetyGateCaseSpec",
     "SafetyGateReport",
     "StepCorpusCaseResult",
     "StepCorpusCaseSpec",
     "StepCorpusReport",
+    "default_20_5axis_safety_gate_cases",
     "default_20_safety_gate_cases",
     "default_20_step_corpus",
     "default_30_safety_gate_cases",
+    "run_5axis_safety_gate",
     "run_safety_gate",
     "run_step_corpus_benchmark",
 ]
