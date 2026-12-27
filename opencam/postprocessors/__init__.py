@@ -1,3 +1,4 @@
+from .baltsystem import BaltSystemPostProcessor
 from .base import (
     POST_CONFIG_PRESETS,
     PostContext,
@@ -26,6 +27,7 @@ from .syntec import SyntecPostProcessor
 from .verifier import GCodeIssue, GCodeVerificationReport, verify_gcode
 
 __all__ = [
+    "BaltSystemPostProcessor",
     "BrotherPostProcessor",
     "DeclarativePostDefinition",
     "DeclarativePostProcessor",

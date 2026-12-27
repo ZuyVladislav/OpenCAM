@@ -285,6 +285,24 @@ POST_CONFIG_PRESETS: dict[str, PostProcessorConfig] = {
         hsm_mode="finish",
         emit_optional_stop_m01=True,
     ),
+    "baltsystem_nc210_lathe": PostProcessorConfig(
+        arc_format="IJ",
+        retract_mode="G53",
+        use_line_numbers=True,
+        line_number_start=10,
+        line_number_step=10,
+        hsm_smoothing_enabled=False,
+        emit_optional_stop_m01=True,
+    ),
+    "baltsystem_nc310_mill": PostProcessorConfig(
+        arc_format="IJ",
+        retract_mode="G53",
+        use_line_numbers=True,
+        line_number_start=10,
+        line_number_step=10,
+        hsm_smoothing_enabled=False,
+        emit_optional_stop_m01=True,
+    ),
 }
 
 

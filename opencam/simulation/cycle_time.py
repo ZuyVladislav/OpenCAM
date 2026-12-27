@@ -856,6 +856,7 @@ def estimate_gcode_cycle_time(
                 continue
             if key == "T":
                 new_tool_word = int(round(val))
+                word_map[key] = val
                 continue
             if key == "S":
                 if not block_has_g04:
@@ -891,11 +892,20 @@ def estimate_gcode_cycle_time(
         # Skip pure reference-return home blocks (G28/G53) from cutting metrics
         is_ref_return = any(g in {28.0, 53.0, 30.0} for g in g_codes)
 
-        # Tool change detection: explicit M06 or lathe Txxxx with offset change
+        # Tool change detection: explicit M06, Balt-System Tnn.oo, or lathe Txxxx with offset change
         is_m06 = 6 in m_codes
         if new_tool_word is not None:
-            t_num = new_tool_word // 100 if (is_lathe and new_tool_word >= 100) else new_tool_word
-            if is_m06:
+            raw_t_val = word_map.get("T")
+            is_dotted_t = (
+                d_norm == "baltsystem"
+                and raw_t_val is not None
+                and abs(raw_t_val - round(raw_t_val)) > 1e-4
+            )
+            if is_dotted_t and raw_t_val is not None:
+                t_num = int(raw_t_val)
+            else:
+                t_num = new_tool_word // 100 if (is_lathe and new_tool_word >= 100) else new_tool_word
+            if is_m06 or (is_dotted_t and t_num != cur_tool):
                 _flush_cut_chain()
                 dt_tc = _station_index_time(cur_tool, t_num, dyn)
                 tc_time += dt_tc
