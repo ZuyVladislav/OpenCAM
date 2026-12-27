@@ -32,6 +32,8 @@ def test_10_part_sprutcam_parity_suite_and_reports(tmp_path: Path) -> None:
         assert c.collision_free
         assert c.max_gouge_mm <= 0.01
         assert c.opencam_cycle_time_sec > 0.0
+        assert c.path_opt_time_delta_pct <= 0.01
+        assert c.extra_dialects_passed == c.extra_dialects_checked
         assert len(c.gcode_files) >= 1
 
     assert (out_dir / "parity_report.json").exists()
