@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=OpenCAM Studio
+GenericName=CNC CAM Platform
+Comment=Open-source turning, milling, mill-turn and 3+2/5-axis CAM (Apache-2.0)
+Exec=/opt/opencam-studio/opencam-desktop %F
+Icon=opencam-studio
+Terminal=false
+Categories=Graphics;Engineering;Science;
+MimeType=model/step;application/x-opencam-project;text/x-gcode;
+StartupNotify=true

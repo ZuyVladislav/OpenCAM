@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-opencam-project">
+    <comment>OpenCAM Studio Project</comment>
+    <glob pattern="*.ocproj"/>
+  </mime-type>
+  <mime-type type="text/x-gcode">
+    <comment>CNC G-Code Program</comment>
+    <glob pattern="*.nc"/>
+    <glob pattern="*.mpf"/>
+    <glob pattern="*.ptp"/>
+  </mime-type>
+  <mime-type type="model/step">
+    <comment>STEP CAD Model</comment>
+    <glob pattern="*.step"/>
+    <glob pattern="*.stp"/>
+  </mime-type>
+</mime-info>
