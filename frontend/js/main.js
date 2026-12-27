@@ -808,6 +808,126 @@ document.getElementById("btnCopyGCode")?.addEventListener("click", async () => {
   }
 });
 
+// ---- SprutCAM 4-mode tabs, resizable splitters & RU/EN UI i18n ----
+const _UI_I18N = {
+  ru: {
+    mode_model: "Модель",
+    mode_tech: "Технология",
+    mode_sim: "Моделирование",
+    mode_post: "Постпроцессор",
+    btn_load: "Загрузить",
+    btn_open_cad: "Открыть CAD/NC",
+    btn_calc: "Рассчитать",
+    btn_sheet: "Карта",
+    btn_nc: "УП",
+    btn_save: "Сохр.",
+    btn_open: "Откр.",
+    hdr_tree: "Дерево техпроцесса",
+    hdr_props: "Инспектор свойств",
+    hdr_afr: "Элементы (AFR)",
+    rail_tree: "Дерево",
+    col_param: "Параметр",
+    col_val: "Значение",
+    btn_play: "Пуск",
+    btn_reset: "Сброс",
+    btn_max3d: "Макс. 3D",
+  },
+  en: {
+    mode_model: "Model",
+    mode_tech: "Technology",
+    mode_sim: "Simulation",
+    mode_post: "Postprocessor",
+    btn_load: "Load",
+    btn_open_cad: "Open CAD/NC",
+    btn_calc: "Calculate",
+    btn_sheet: "Sheet",
+    btn_nc: "NC Out",
+    btn_save: "Save",
+    btn_open: "Open",
+    hdr_tree: "Technology Tree",
+    hdr_props: "Property Grid",
+    hdr_afr: "AFR Features",
+    rail_tree: "Tree",
+    col_param: "Parameter",
+    col_val: "Value",
+    btn_play: "Play",
+    btn_reset: "Reset",
+    btn_max3d: "Max 3D",
+  },
+};
+
+function applyUiLanguage(lang) {
+  const dict = _UI_I18N[lang] || _UI_I18N.ru;
+  document.documentElement.lang = lang === "en" ? "en" : "ru";
+  document.querySelectorAll("[data-i18n]").forEach((el) => {
+    const key = el.dataset.i18n;
+    if (dict[key]) el.textContent = dict[key];
+  });
+}
+
+document.getElementById("sheetLangSelect")?.addEventListener("change", (e) => {
+  applyUiLanguage(e.target.value);
+});
+
+document.querySelectorAll(".mode-tab").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll(".mode-tab").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    const mode = btn.dataset.mode;
+    if (mode === "model") {
+      setLeftCollapsed(false);
+      setRightCollapsed(true);
+    } else if (mode === "tech") {
+      setLeftCollapsed(false);
+      openRightTab("opedit");
+    } else if (mode === "sim") {
+      openRightTab("sim");
+    } else if (mode === "post") {
+      openRightTab("gcode");
+    }
+  });
+});
+
+function initPanelSplitters() {
+  const grid = document.getElementById("workspaceGrid");
+  const sLeft = document.getElementById("splitterLeft");
+  const sRight = document.getElementById("splitterRight");
+  const rightPanel = document.getElementById("panelRight");
+  if (!grid) return;
+
+  const bindDrag = (handle, onMove) => {
+    if (!handle) return;
+    handle.addEventListener("pointerdown", (ev) => {
+      ev.preventDefault();
+      handle.classList.add("dragging");
+      handle.setPointerCapture?.(ev.pointerId);
+      const move = (e) => {
+        onMove(e.clientX);
+        window.dispatchEvent(new Event("resize"));
+      };
+      const up = () => {
+        handle.classList.remove("dragging");
+        window.removeEventListener("pointermove", move);
+        window.removeEventListener("pointerup", up);
+      };
+      window.addEventListener("pointermove", move);
+      window.addEventListener("pointerup", up);
+    });
+  };
+
+  bindDrag(sLeft, (x) => {
+    const w = Math.max(220, Math.min(440, x));
+    grid.style.setProperty("--left-w", `${w}px`);
+  });
+  bindDrag(sRight, (x) => {
+    if (!rightPanel || rightPanel.classList.contains("collapsed")) return;
+    const w = Math.max(280, Math.min(580, window.innerWidth - x));
+    rightPanel.style.width = `${w}px`;
+  });
+}
+initPanelSplitters();
+applyUiLanguage(document.getElementById("sheetLangSelect")?.value || "ru");
+
 window.addEventListener("opencam:open-tab", (e) => {
   if (e?.detail) openRightTab(String(e.detail));
 });
