@@ -590,11 +590,11 @@ def check_kinematic_bvh_collisions(
             shank_z_shift = 0.0
         else:
             # Standard right-hand lathe OD tool shank extends radially outward (+X);
-            # insert tip sits near the leading -Z face of the shank rather than its centerline.
+            # insert tip sits at the leading -Z face of the shank so the holder body stays at Z >= tip_z.
             ax = (1.0, 0.0, 0.0)
             flute_eff = flute
             h_rad_eff = h_rad
-            shank_z_shift = max(0.0, h_rad_eff - 1.0)
+            shank_z_shift = h_rad_eff
 
         # Build pose list to check: current frame + interpolated mid-segment poses for long milling/B-axis moves
         poses_to_check: list[tuple[tuple[float, float, float], tuple[float, float, float]]] = [(tip, ax)]
@@ -652,7 +652,7 @@ def check_kinematic_bvh_collisions(
             if fix_bvh is not None:
                 fix_caps.append((h0, h1, h_rad_eff))
                 fix_meta.append((f.op_id, idx, "HOLDER_FIXTURE_COLLISION", 0.35))
-                if (is_mill or has_b_tilt) and h_spec is not None:
+                if (is_mill or has_b_tilt) and h_spec is not None and "collet_diameter_mm" in h_spec:
                     collet_r = 0.5 * float(h_spec.get("collet_diameter_mm", h_rad_eff * 2.0))
                     if collet_r > 6.0:
                         for fp0, fp1, fr in _build_collet_face_capsules(cur_tip, cur_ax, h_face, collet_r, shank_z_shift):

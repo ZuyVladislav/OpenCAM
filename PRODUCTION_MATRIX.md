@@ -1,10 +1,10 @@
-# OpenCAM v1.0.0 — Production vs Experimental Capability Matrix
+# OpenCAM v2.7.0 — Production vs Experimental Capability Matrix
 
-OpenCAM explicitly separates **Production 1.0** capabilities (verified by the 30-part Industrial Safety Gate with integrated Independent NC Backplotter cross-verification, the 20-part parametric STEP corpus benchmark, zero-collision Rust Dexel/Voxel/BVH checks, and balanced G-code modal verification) from **Experimental / Preview** modules (clearly badged `[EXP]` in Studio UI).
+OpenCAM explicitly separates **Production 2.7** capabilities (verified by the 30-part Industrial Safety Gate with integrated Independent NC Backplotter cross-verification, the 20-part parametric STEP corpus benchmark, the v2.7 12-part × 8-dialect shop-floor G-code & collision suite, zero-collision Rust Dexel/Voxel/BVH checks, and balanced G-code modal verification) from **Experimental / Preview** modules (clearly badged `[EXP]` in Studio UI).
 
 > **Shop-Floor Safety Rule:** Regardless of CAM software vendor, always run generated NC programs through a controller-certified simulator (SinuTrain, Fanuc NCGuide, HAAS NGC, CIMCO) and a single-block dry run before cutting metal on a new machine setup.
 
-## Production 1.0 (Safety-Gate & Corpus Verified)
+## Production (Safety-Gate & Corpus Verified)
 
 | Subsystem | Scope & Verified Capabilities | Verification Evidence |
 |---|---|---|

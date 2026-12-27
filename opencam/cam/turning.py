@@ -79,6 +79,62 @@ def _eval_arc_r_at_z(z_q: float, zc: float, rc: float, arc_r: float, r_ref: floa
     return cand_a if abs(cand_a - r_ref) <= abs(cand_b - r_ref) else cand_b
 
 
+def _solve_arc_ik_from_endpoints(
+    r0: float,
+    z0: float,
+    r1: float,
+    z1: float,
+    arc_r: float,
+    is_cw: bool,
+    hint_rc: Optional[float] = None,
+    hint_zc: Optional[float] = None,
+) -> tuple[float, float, float]:
+    """Compute exact G18 incremental center (i, k) and effective radius matching (r0, z0) -> (r1, z1).
+
+    In G18 (Z-X turning plane), i = rc - r0 (radial incremental) and k = zc - z0 (axial incremental).
+    Uses (hint_rc, hint_zc) when geometrically consistent with both rounded endpoints; otherwise
+    solves analytically for the circle center matching arc direction (CW/CCW) and radius.
+    """
+    if hint_rc is not None and hint_zc is not None:
+        d0 = math.hypot(r0 - hint_rc, z0 - hint_zc)
+        d1 = math.hypot(r1 - hint_rc, z1 - hint_zc)
+        if d0 > 0.01 and d1 > 0.01 and abs(d0 - d1) <= 0.005:
+            return (round(hint_rc - r0, 4), round(hint_zc - z0, 4), round(0.5 * (d0 + d1), 4))
+
+    dr = r1 - r0
+    dz = z1 - z0
+    chord = math.hypot(dr, dz)
+    if chord < 1e-6:
+        r_eff = max(float(arc_r), 0.01)
+        return (0.0, round(r_eff, 4), round(r_eff, 4))
+
+    r_eff = max(float(arc_r), chord * 0.5 + 1e-4)
+    h = math.sqrt(max(0.0, r_eff * r_eff - (chord * 0.5) ** 2))
+    mr = 0.5 * (r0 + r1)
+    mz = 0.5 * (z0 + z1)
+    # Unit normal perpendicular to chord (dz, dr) in (z, r) plane
+    nz = -dr / chord
+    nr = dz / chord
+
+    candidates = [
+        (mr + h * nr, mz + h * nz),
+        (mr - h * nr, mz - h * nz),
+    ]
+    target_dir = "cw" if is_cw else "ccw"
+    dir_matches = [
+        (rc, zc)
+        for rc, zc in candidates
+        if _arc_dir_zx(z0, r0, z1, r1, zc, rc) == target_dir
+    ]
+    pool = dir_matches if dir_matches else candidates
+    if hint_rc is not None and hint_zc is not None:
+        rc, zc = min(pool, key=lambda c: math.hypot(c[0] - hint_rc, c[1] - hint_zc))
+    else:
+        rc, zc = pool[0]
+
+    return (round(rc - r0, 4), round(zc - z0, 4), round(r_eff, 4))
+
+
 def _clip_profile_items_to_z_limit(
     profile: list[Any],
     z_min_limit: float,
@@ -641,16 +697,30 @@ def generate_od_finish_toolpath(
             arc = item.get("arc")
             arc_r = item.get("arc_r")
             if arc in {"cw", "ccw"} and arc_r:
-                k_val = None
-                if item.get("arc_zc") is not None:
-                    k_val = round(float(item["arc_zc"]) - last_z, 3)
+                r0_rd = round(last_r, 3)
+                z0_rd = round(last_z, 3)
+                r1_rd = round(pr, 3)
+                z1_rd = round(pz, 3)
+                hint_rc = float(item["arc_rc"]) if item.get("arc_rc") is not None else None
+                hint_zc = float(item["arc_zc"]) if item.get("arc_zc") is not None else None
+                i_val, k_val, r_eff = _solve_arc_ik_from_endpoints(
+                    r0_rd,
+                    z0_rd,
+                    r1_rd,
+                    z1_rd,
+                    float(arc_r),
+                    is_cw=(arc == "cw"),
+                    hint_rc=hint_rc,
+                    hint_zc=hint_zc,
+                )
                 blocks.append(
                     ToolpathBlock(
                         motion=MotionType.ARC_CW if arc == "cw" else MotionType.ARC_CCW,
-                        x=round(pr, 3),
-                        z=round(pz, 3),
-                        r=round(float(arc_r), 3),
-                        k=k_val,
+                        x=r1_rd,
+                        z=z1_rd,
+                        r=round(r_eff, 3),
+                        i=round(i_val, 3),
+                        k=round(k_val, 3),
                     )
                 )
             else:

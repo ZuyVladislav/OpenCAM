@@ -440,7 +440,7 @@ def test_curved_engraving_5axis_normal_rtcp_and_zero_collision_sim(surface_type:
         name="V-Bit Engraver D4",
         category=ToolCategory.ENGRAVER,
         diameter=4.0,
-        flute_length=16.0,
+        flute_length=26.0,
         overall_length=60.0,
         live_tool=True,
     )

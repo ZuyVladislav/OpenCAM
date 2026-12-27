@@ -989,12 +989,28 @@ def build_auto_project(
                 [(round(x_sign * float(px), 4), round(float(py), 4)) for px, py in stroke]
                 for stroke in eng.polylines
             ]
+            eng_tool_id = "T06_ENGRAVE_03"
+            eng_tool = next((t for t in tools if t.id == eng_tool_id), None)
+            needed_reach = round(max(0.0, -float(ez_local)) + float(eng.depth) + 6.0, 1)
+            if eng_tool is not None and eng_tool.flute_length < needed_reach:
+                eng_long = eng_tool.model_copy(
+                    update={
+                        "id": "T06_ENGRAVE_03_LONG",
+                        "number": max((t.number for t in tools), default=9) + 1,
+                        "offset": max((t.offset for t in tools), default=9) + 1,
+                        "name": f"Engraver Reach {needed_reach:g}mm",
+                        "comment": f"ENGRAVE L{int(math.ceil(needed_reach))}",
+                        "flute_length": needed_reach,
+                    }
+                )
+                tools = list(tools) + [eng_long]
+                eng_tool_id = eng_long.id
             u2_ops.append(
                 OperationSpec(
                     id=f"u2_op{idx2:02d}_engrave",
                     name=f"{idx2:02d} C-Axis 3D Face Engraving (STEP {eng.face_count} faces)",
                     kind=OperationKind.MILLTURN_ENGRAVE_C_AXIS,
-                    tool_id="T06_ENGRAVE_03",
+                    tool_id=eng_tool_id,
                     params={
                         "polylines": local_polylines,
                         "center_x": round(x_sign * eng.center_x, 3),
@@ -1009,26 +1025,64 @@ def build_auto_project(
             )
             idx2 += 1
         elif engraving_text and machine.supports_c_axis:
-            u2_ops.append(
-                OperationSpec(
-                    id=f"u2_op{idx2:02d}_engrave",
-                    name=f"{idx2:02d} C-Axis Face Engraving ({engraving_text})",
-                    kind=OperationKind.MILLTURN_ENGRAVE_C_AXIS,
-                    tool_id="T06_ENGRAVE_03",
-                    params={
-                        "text": engraving_text,
-                        "char_height": 2.4,
-                        "center_x": 0.0,
-                        "center_y": round((hex_f.across_flats / 2.0) * 0.68, 2) if hex_f else 10.0,
-                        "z_surface": z_hex_u2_top,
-                        "depth": 0.25,
-                        "use_polar": machine.supports_polar_interpolation,
-                        "rpm": 4000,
-                        "feed": 140.0,
-                    },
+            # When no hex shoulder exists, engrave on the accessible front face (Z=0.0)
+            # instead of z_hex_u2_top (which defaults to -L*0.5 inside the solid).
+            if hex_f is not None:
+                eng_z = z_hex_u2_top
+                eng_cy = round((hex_f.across_flats / 2.0) * 0.68, 2)
+                can_engrave = True
+            else:
+                eng_z = 0.0
+                u2_face_r = max(
+                    (
+                        (float(pt["r"]) if isinstance(pt, dict) else float(pt[0]))
+                        for pt in u2_profile
+                        if (float(pt["z"]) if isinstance(pt, dict) else float(pt[1])) >= -0.2
+                    ),
+                    default=0.0,
                 )
-            )
-            idx2 += 1
+                if u2_face_r <= 0.0:
+                    u2_face_r = cut_stock_r
+                annulus_w = u2_face_r - u2_bore_r
+                eng_cy = round(u2_bore_r + annulus_w * 0.52, 2)
+                can_engrave = annulus_w >= 4.0 and (eng_cy + 1.4 <= u2_face_r - 0.5)
+            if can_engrave:
+                eng_tool_id2 = "T06_ENGRAVE_03"
+                eng_tool2 = next((t for t in tools if t.id == eng_tool_id2), None)
+                needed_reach2 = round(max(0.0, -float(eng_z)) + 0.25 + 6.0, 1)
+                if eng_tool2 is not None and eng_tool2.flute_length < needed_reach2:
+                    eng_long2 = eng_tool2.model_copy(
+                        update={
+                            "id": "T06_ENGRAVE_03_LONG",
+                            "number": max((t.number for t in tools), default=9) + 1,
+                            "offset": max((t.offset for t in tools), default=9) + 1,
+                            "name": f"Engraver Reach {needed_reach2:g}mm",
+                            "comment": f"ENGRAVE L{int(math.ceil(needed_reach2))}",
+                            "flute_length": needed_reach2,
+                        }
+                    )
+                    tools = list(tools) + [eng_long2]
+                    eng_tool_id2 = eng_long2.id
+                u2_ops.append(
+                    OperationSpec(
+                        id=f"u2_op{idx2:02d}_engrave",
+                        name=f"{idx2:02d} C-Axis Face Engraving ({engraving_text})",
+                        kind=OperationKind.MILLTURN_ENGRAVE_C_AXIS,
+                        tool_id=eng_tool_id2,
+                        params={
+                            "text": engraving_text,
+                            "char_height": 2.4,
+                            "center_x": 0.0,
+                            "center_y": eng_cy,
+                            "z_surface": eng_z,
+                            "depth": 0.25,
+                            "use_polar": machine.supports_polar_interpolation,
+                            "rpm": 4000,
+                            "feed": 140.0,
+                        },
+                    )
+                )
+                idx2 += 1
 
         if supports_baxis:
             for p_idx, tp_feat in enumerate(u2_baxis_planes, start=1):
@@ -1222,10 +1276,30 @@ def _build_3axis_mill_project(
             id="m_op03_surface",
             name="03 3D Surface DropCutter (OpenCAMLib)",
             kind=OperationKind.MILL_3D_DROPCUTTER,
-            tool_id="M03_BALL_6",
+            tool_id=(
+                "M03_BALL_6_LONG"
+                if next((t for t in tools if t.id == "M03_BALL_6"), None) is not None
+                and next((t for t in tools if t.id == "M03_BALL_6")).flute_length < h + 4.0
+                else "M03_BALL_6"
+            ),
             params={"stepover": stepover_3d, "sampling": 1.0, "z_safe": z_safe},
         ),
     ]
+    ball_tool = next((t for t in tools if t.id == "M03_BALL_6"), None)
+    if ball_tool is not None and ball_tool.flute_length < h + 4.0:
+        ball_reach = round(h + 6.0, 1)
+        tools = list(tools) + [
+            ball_tool.model_copy(
+                update={
+                    "id": "M03_BALL_6_LONG",
+                    "number": max((t.number for t in tools), default=5) + 1,
+                    "offset": max((t.offset for t in tools), default=5) + 1,
+                    "name": f"Ball Endmill D{ball_tool.diameter:g} Long",
+                    "comment": f"BALL D{ball_tool.diameter:g} L{int(math.ceil(ball_reach))}",
+                    "flute_length": ball_reach,
+                }
+            )
+        ]
 
     setup = SetupSpec(
         id="setup_1",
@@ -1534,19 +1608,57 @@ def _build_5axis_mill_project(
     )
     op_num += 1
 
-    if (not has_indexed_features) or bool(analysis.cones):
+    ext_swarf_cones = [
+        c
+        for c in analysis.cones
+        if (not c.is_internal) and abs(c.z2 - c.z1) >= 10.0 and max(c.d1, c.d2) >= 20.0
+    ]
+    if ext_swarf_cones:
+        sc = max(ext_swarf_cones, key=lambda c: abs(c.z2 - c.z1) * max(c.d1, c.d2))
+        if sc.z1 <= sc.z2:
+            sc_z_bot, sc_r_bot = float(sc.z1), float(sc.d1) * 0.5
+            sc_z_top, sc_r_top = float(sc.z2), float(sc.d2) * 0.5
+        else:
+            sc_z_bot, sc_r_bot = float(sc.z2), float(sc.d2) * 0.5
+            sc_z_top, sc_r_top = float(sc.z1), float(sc.d1) * 0.5
+        sc_h = max(sc_z_top - sc_z_bot, 1e-6)
+        # Stay 2 mm clear of the lower cone base shoulder and trim flush at top edge
+        trim_bot = min(2.0, sc_h * 0.1)
+        t_bot = trim_bot / sc_h
+        r_bot_eff = sc_r_bot + (sc_r_top - sc_r_bot) * t_bot
+        z_bot_eff = sc_z_bot + trim_bot
+        # Ensure flute/stickout clears the tapered cone shoulder and holder overhang
+        dr_cone = abs(r_bot_eff - sc_r_top)
+        dz_cone = max(sc_z_top - z_bot_eff, 1e-6)
+        rule_len = math.hypot(dr_cone, dz_cone)
+        tilt_tan = dr_cone / dz_cone if r_bot_eff > sc_r_top else 0.0
+        swarf_tool_id = mill_tool.id
+        min_flute = round(rule_len + 16.0 * tilt_tan + 4.0, 1)
+        if mill_tool.flute_length < min_flute:
+            swarf_tool = mill_tool.model_copy(
+                update={
+                    "id": "M05_ENDMILL_12_LONG",
+                    "number": max((t.number for t in tools), default=4) + 1,
+                    "offset": max((t.offset for t in tools), default=4) + 1,
+                    "name": f"Endmill D{mill_tool.diameter:g} Long Swarf",
+                    "comment": f"D{mill_tool.diameter:g} L{int(math.ceil(min_flute))} SWARF",
+                    "flute_length": min_flute,
+                }
+            )
+            tools = list(tools) + [swarf_tool]
+            swarf_tool_id = swarf_tool.id
         ops.append(
             OperationSpec(
                 id=f"m5_op{op_num:02d}_swarf",
                 name=f"{op_num:02d} 5-Axis Swarf Flank Milling",
                 kind=OperationKind.MILL_5AXIS_SWARF,
-                tool_id="M02_ENDMILL_12",
+                tool_id=swarf_tool_id,
                 params={
                     "steps": 36 if pmi_fine else 24,
-                    "bottom_radius": round(min(w, d) * 0.34, 2),
-                    "top_radius": round(min(w, d) * 0.25, 2),
-                    "z_bottom": round(analysis.min_z + 4.0, 2),
-                    "z_top": round(z_top - 2.0, 2),
+                    "bottom_radius": round(r_bot_eff, 2),
+                    "top_radius": round(sc_r_top, 2),
+                    "z_bottom": round(z_bot_eff, 2),
+                    "z_top": round(sc_z_top, 2),
                     "z_safe": z_safe,
                 },
             )

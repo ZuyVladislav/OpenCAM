@@ -480,7 +480,7 @@ def optimize_5axis_tool_axes(
         h_rad = 0.5 * max(float(holder.body_diameter_mm), float(holder.collet_diameter_mm))
         collet_r: Optional[float] = 0.5 * float(holder.collet_diameter_mm)
     else:
-        flute_len = assembly.flute_length_mm
+        flute_len = float(tool.flute_length) if tool.flute_length > 0 else assembly.flute_length_mm
         h_len = assembly.holder_length_mm
         h_rad = assembly.holder_radius_mm
         collet_r = None
@@ -1472,10 +1472,11 @@ def generate_5axis_swarf_toolpath(
     for i in range(n_pts + 1):
         ang = 2.0 * math.pi * i / n_pts
         ca, sa = math.cos(ang), math.sin(ang)
-        # Ruled flank from bottom circle to top circle; offset radially outward by tool radius
-        p_bot = np.array([(r_bottom + tool_r) * ca, (r_bottom + tool_r) * sa, z_bottom])
-        p_top = np.array([(r_top + tool_r) * ca, (r_top + tool_r) * sa, z_top])
-        rule = p_top - p_bot
+        # Ruled flank from bottom circle to top circle; compute outward normal first
+        # and offset tool centerline strictly along the wall normal by tool_r (no taper gouge!).
+        p_bot_raw = np.array([r_bottom * ca, r_bottom * sa, z_bottom], dtype=np.float64)
+        p_top_raw = np.array([r_top * ca, r_top * sa, z_top], dtype=np.float64)
+        rule = p_top_raw - p_bot_raw
         rule = rule / max(float(np.linalg.norm(rule)), 1e-9)
         axis_vec = (float(rule[0]), float(rule[1]), float(rule[2]))
         # Outward wall normal perpendicular to both feed tangent (-sa, ca, 0) and rule vector
@@ -1488,7 +1489,9 @@ def generate_5axis_swarf_toolpath(
                 wn = -wn
             wall_n_tuple = (float(wn[0]), float(wn[1]), float(wn[2]))
         else:
+            wn = np.array([ca, sa, 0.0], dtype=np.float64)
             wall_n_tuple = (ca, sa, 0.0)
+        p_bot = p_bot_raw + wn * tool_r
         a_deg, b_deg, c_deg = solve_5axis_ik(axis_vec, machine.five_axis_kinematics, prev_a, prev_b, prev_c)
         if a_deg is not None:
             prev_a = a_deg

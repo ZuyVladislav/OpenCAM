@@ -602,6 +602,10 @@ def _resolve_op_holders(
                 "collet_diameter_mm": float(h.collet_diameter_mm),
                 "flute_length_mm": float(tool.flute_length),
             }
+        else:
+            op_holders[op_tp.operation_id] = {
+                "flute_length_mm": float(tool.flute_length),
+            }
     return op_holders
 
 
