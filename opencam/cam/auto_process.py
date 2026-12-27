@@ -419,6 +419,39 @@ def _remap_tilted_contour_2d(
     return out
 
 
+def auto_select_machine(analysis: PartAnalysis) -> str:
+    """Select the smallest built-in CNC machine whose working envelope safely covers the part bbox.
+
+    Accounts for the square stock pad (+6 mm) and conservative tilted swing radius on 3+2 / 5-axis parts
+    so large assemblies are never assigned to compact trunnion machines like dmu50_5axis.
+    """
+    od = max(0.0, float(analysis.max_outer_diameter or 0.0))
+    length = max(0.0, float(analysis.total_length or 0.0))
+    if analysis.is_rotational:
+        if od <= 254.0 and length <= 500.0:
+            return "haas_sl30"
+        if od <= 380.0 and length <= 800.0:
+            return "mazak_integrex_i200"
+        return "dmu200_5axis"
+
+    stock_span = max(60.0, od * 1.15) + 6.0
+    has_tilted = bool(analysis.tilted_holes) or bool(analysis.tilted_planes)
+    if has_tilted:
+        # Worst-case Z excursion of stock corners/fixture under AC/BC trunnion tilt up to ~90 deg
+        tilted_swing_r = math.hypot(stock_span * 0.5, stock_span * 0.5) + length
+        if stock_span <= 300.0 and length <= 180.0 and tilted_swing_r <= 145.0:
+            return "dmu50_5axis"
+        if stock_span <= 420.0 and length <= 220.0 and tilted_swing_r <= 210.0:
+            return "haas_umc750_5axis"
+        if stock_span <= 1150.0 and length <= 800.0:
+            return "dmu200_5axis"
+        return "okuma_mcr_5axis"
+
+    if stock_span <= 380.0 and length <= 240.0:
+        return "haas_vf2_mill"
+    return "okuma_mcr_gantry"
+
+
 def build_auto_project(
     analysis: PartAnalysis,
     part_file: Optional[str] = None,
@@ -433,6 +466,8 @@ def build_auto_project(
     machine_profile: Optional[MachineProfile] = None,
 ) -> ProjectSpec:
     """Automatically generate an orientation-invariant industrial CNC process plan from a PartAnalysis."""
+    if machine_key == "auto":
+        machine_key = auto_select_machine(analysis)
     machine = machine_profile if machine_profile is not None else get_machine_profile(machine_key)
     post = postprocessor or machine.default_postprocessor
 
