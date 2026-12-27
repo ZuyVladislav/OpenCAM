@@ -349,6 +349,14 @@ impl VoxelIpwStock {
         // Inside any finite cutter cylinder/ball, -cutter_sdf <= tool_radius exactly.
         let max_cut_val = sweep.tool_radius as f32;
         let mut rapid_flagged = false;
+        let disp = v_sub(sweep.p1, sweep.p0);
+        let axial_disp = v_dot(disp, a0);
+        let perp_vec = [
+            disp[0] - a0[0] * axial_disp,
+            disp[1] - a0[1] * axial_disp,
+            disp[2] - a0[2] * axial_disp,
+        ];
+        let is_pure_retract = sweep.is_rapid && axial_disp > 0.0 && v_len_sq(perp_vec).sqrt() < 1e-2 && ang_deg < 1.0;
 
         for s in 0..=steps {
             let t = s as f64 / steps as f64;
@@ -364,6 +372,11 @@ impl VoxelIpwStock {
             ]);
 
             if sweep.is_rapid {
+                // Skip the immediate voxel neighborhood at the start of a pure +axis retract
+                // after a G01 cut, while still catching lateral/plunge/rotary rapid hits.
+                if is_pure_retract && axial_disp * t <= cell_min * 1.5 {
+                    continue;
+                }
                 if !rapid_flagged && self.sample_sdf(tip) < -0.5 {
                     self.collisions.push(CollisionEvent {
                         severity: "error".into(),

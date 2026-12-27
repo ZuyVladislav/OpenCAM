@@ -724,9 +724,17 @@ impl MillDexelStock {
         let steps = ((dist / (dx.min(dy) * 0.6).max(0.2)).ceil() as usize).clamp(1, 3000);
         let r2 = tool_radius * tool_radius;
         let mut rapid_reported = false;
+        let xy_move = (x1 - x0).hypot(y1 - y0);
+        let is_pure_retract = is_rapid && (z1 > z0) && xy_move < 1e-3;
+        let center_r2 = (0.5 * dx.max(dy)).powi(2);
 
         for s in 0..=steps {
             let t = (s as f64) / (steps as f64);
+            // Skip start sample of a pure +Z vertical retract to avoid false hits
+            // against discrete stair-stepped side walls left by the preceding G01 cut.
+            if is_pure_retract && s == 0 {
+                continue;
+            }
             let cx = x0 + t * (x1 - x0);
             let cy = y0 + t * (y1 - y0);
             let cz = z0 + t * (z1 - z0);
@@ -753,6 +761,11 @@ impl MillDexelStock {
                     let idx = iy * self.nx + ix;
                     let old_z = self.z_top[idx];
                     if is_rapid {
+                        // On a pure vertical +Z retract out of a cut slot/wall, check only the
+                        // tool centerline cell so untouched adjacent walls don't false-flag.
+                        if is_pure_retract && d2 > center_r2 {
+                            continue;
+                        }
                         if tool_z < old_z - 0.5 && !rapid_reported {
                             self.collisions.push(CollisionEvent {
                                 severity: "error".into(),
