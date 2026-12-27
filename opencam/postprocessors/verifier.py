@@ -32,9 +32,13 @@ class GCodeVerificationReport(BaseModel):
     tilted_plane_balanced: bool = True
     hsm_balanced: bool = True
     tnrc_balanced: bool = True
+    tool_length_balanced: bool = True
     coolant_balanced: bool = True
+    has_safety_header: bool = True
     has_safe_retract: bool = False
     has_program_end: bool = False
+    max_rotary_step_deg: float = 0.0
+    rotary_jumps: int = 0
     arcs_count: int = 0
     sync_codes: list[int] = Field(default_factory=list)
     issues: list[GCodeIssue] = Field(default_factory=list)
@@ -225,6 +229,7 @@ def verify_gcode(
     tilted_active = False
     hsm_active = False
     tnrc_active = False
+    tool_length_active = False
     coolant_on = False
     has_safe_retract = False
     has_m30 = False
@@ -245,6 +250,19 @@ def verify_gcode(
     in_transmit = False
     seen_n_labels: set[int] = set()
     okuma_lap_refs: list[tuple[int, int]] = []
+    pq_cycle_refs: list[tuple[int, int, int]] = []
+    prev_rotary: dict[str, float] = {}
+    max_rotary_step_deg = 0.0
+    rotary_jumps = 0
+    header_head = "\n".join(lines[:25]).upper()
+    has_plane_hdr = bool(re.search(r"\bG1[789]\b", header_head))
+    has_units_hdr = bool(re.search(r"\bG(21|71)\b", header_head))
+    has_cancel_hdr = bool(re.search(r"\bG40\b", header_head)) and (
+        is_sinumerik or bool(re.search(r"\bG80\b", header_head))
+    )
+    has_safety_header = has_plane_hdr and has_units_hdr and (
+        has_cancel_hdr if not is_sinumerik else bool(re.search(r"\bG90\b", header_head))
+    )
 
     for idx, raw in enumerate(lines, start=1):
         if raw.startswith(";") or raw.startswith("%"):
@@ -362,8 +380,14 @@ def verify_gcode(
                         pass
         if "CYCLE84" in code:
             cycles.add("CYCLE84")
+        for cyc_tok in ("CYCLE81", "CYCLE82", "CYCLE85", "CYCLE95"):
+            if cyc_tok in code:
+                cycles.add(cyc_tok)
         if "CYCLE97" in code:
             cycles.add("CYCLE97")
+        m_pq = re.search(r"\bG7[12]\b[^\n]*?\bP(\d+)\b[^\n]*?\bQ(\d+)\b", code)
+        if m_pq:
+            pq_cycle_refs.append((idx, int(m_pq.group(1)), int(m_pq.group(2))))
         if "COUPON" in raw:
             cycles.add("COUPON")
         if "COUPOF" in raw:
@@ -429,9 +453,13 @@ def verify_gcode(
                     polar_depth -= 1
                 elif abs(val - 43.4) < 1e-3 or abs(val - 234.0) < 1e-3 or (is_okuma and abs(val - 169.0) < 1e-3):
                     rtcp_active = True
+                    tool_length_active = True
                     cycles.add(f"G{val:g}")
+                elif abs(val - 43.0) < 1e-3 or abs(val - 43.5) < 1e-3:
+                    tool_length_active = True
                 elif abs(val - 49.0) < 1e-3 or (is_okuma and abs(val - 170.0) < 1e-3):
                     rtcp_active = False
+                    tool_length_active = False
                 elif is_okuma and abs(val - 131.0) < 1e-3:
                     hsm_active = True
                     cycles.add("G131")
@@ -464,13 +492,15 @@ def verify_gcode(
                                 message=f"Brother G{int(val)} sync tapping requires Z depth and I pitch words",
                             )
                         )
-                elif val in {81.0, 83.0, 84.0, 74.0}:
+                elif val in {81.0, 82.0, 83.0, 84.0, 85.0, 74.0}:
                     drill_cycle_open = True
                     cycles.add(f"G{int(val)}")
                 elif val == 71.0:
                     # On Sinumerik 840D and Balt-System NC-210/310, G71 means metric units (mm), NOT rough turning!
                     if not (is_sinumerik or is_baltsystem):
                         cycles.add("G71")
+                elif val == 72.0:
+                    cycles.add("G72")
                 elif val in {32.0, 33.0, 70.0, 76.0}:
                     cycles.add(f"G{int(val)}")
             elif letter == "M":
@@ -507,6 +537,35 @@ def verify_gcode(
             if re.search(r"\b[IJK]\s*=?\s*[+-]?\d|\bR[+-]?\d|\bCR=", code):
                 arcs_count += 1
 
+        # Track rotary axis jumps on simultaneous cutting moves (skip rapid/retract/indexed planes)
+        if is_supa or "G68.2" in code or "CYCLE800" in code:
+            prev_rotary.clear()
+        else:
+            cur_rot: dict[str, float] = {}
+            for r_ax in ("A", "B", "C"):
+                rm = re.search(rf"\b{r_ax}([+-]?\d+(?:\.\d*)?)", code)
+                if rm:
+                    cur_rot[r_ax] = float(rm.group(1))
+            if modal_motion_g in {1, 2, 3} and cur_rot:
+                for r_ax, r_val in cur_rot.items():
+                    if r_ax in prev_rotary:
+                        d_ang = abs(r_val - prev_rotary[r_ax])
+                        if d_ang > 180.0:
+                            d_ang = abs(d_ang - 360.0)
+                        if d_ang > max_rotary_step_deg:
+                            max_rotary_step_deg = d_ang
+                        if d_ang > 45.0:
+                            rotary_jumps += 1
+                            issues.append(
+                                GCodeIssue(
+                                    severity="warning",
+                                    line=idx,
+                                    code="ROTARY_AXIS_JUMP",
+                                    message=f"Axis {r_ax} jumped by {d_ang:.2f} deg in a single cutting block",
+                                )
+                            )
+            prev_rotary.update(cur_rot)
+
     if not has_m30:
         issues.append(GCodeIssue(severity="error", line=len(lines), code="NO_M30", message="Missing M30/M02 program end"))
     if polar_depth != 0:
@@ -539,6 +598,25 @@ def verify_gcode(
                         message=f"Okuma LAP G85 references undefined contour label N{target_n}",
                     )
                 )
+    for ref_line, p_lbl, q_lbl in pq_cycle_refs:
+        if p_lbl not in seen_n_labels or q_lbl not in seen_n_labels:
+            issues.append(
+                GCodeIssue(
+                    severity="error",
+                    line=ref_line,
+                    code="G71_MISSING_PQ_LABEL",
+                    message=f"Turning cycle G71/G72 references undefined block labels P{p_lbl}/Q{q_lbl}",
+                )
+            )
+    if not has_safety_header:
+        issues.append(
+            GCodeIssue(
+                severity="warning",
+                line=1,
+                code="MISSING_SAFETY_HEADER",
+                message="Program header lacks explicit plane/units/cancel safety block",
+            )
+        )
 
     has_errors = any(i.severity == "error" for i in issues)
     return GCodeVerificationReport(
@@ -554,9 +632,13 @@ def verify_gcode(
         tilted_plane_balanced=not tilted_active,
         hsm_balanced=not hsm_active,
         tnrc_balanced=not tnrc_active,
+        tool_length_balanced=not tool_length_active,
         coolant_balanced=not coolant_on,
+        has_safety_header=has_safety_header,
         has_safe_retract=has_safe_retract,
         has_program_end=has_m30,
+        max_rotary_step_deg=round(max_rotary_step_deg, 3),
+        rotary_jumps=rotary_jumps,
         arcs_count=arcs_count,
         sync_codes=sync_codes,
         issues=issues,
