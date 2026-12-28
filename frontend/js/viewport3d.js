@@ -684,6 +684,88 @@ function buildCadHelpers(sim, setup) {
     axisLine.computeLineDistances();
     grpHelpers.add(axisLine);
   }
+
+  // 3D-триада рабочей системы координат (G54..G59) в точке нуля детали
+  _buildWcsDatumTriad(sim, setup);
+}
+
+function _makeWcsLabelSprite(text) {
+  const canvas = document.createElement("canvas");
+  canvas.width = 160;
+  canvas.height = 64;
+  const ctx = canvas.getContext("2d");
+  if (ctx) {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = "rgba(255, 255, 255, 0.94)";
+    ctx.strokeStyle = "#1b5e9f";
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.roundRect(6, 6, canvas.width - 12, canvas.height - 12, 12);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = "#14263d";
+    ctx.font = "bold 32px Consolas, Menlo, monospace";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(text, canvas.width / 2, canvas.height / 2 + 1);
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false, depthWrite: false });
+  const sp = new THREE.Sprite(mat);
+  sp.renderOrder = 26;
+  return sp;
+}
+
+function _buildWcsDatumTriad(sim, setup) {
+  const wcs = setup?.wcs || {};
+  const dx = Number(wcs.datum_x || 0);
+  const dy = Number(wcs.datum_y || 0);
+  const dz = Number(wcs.datum_z || 0);
+  const code = String(wcs.code || "G54");
+
+  const span = sim?.is_mill_3axis
+    ? Math.max(setup?.stock?.width || 80, setup?.stock?.depth || 80, setup?.stock?.height || 24)
+    : Math.max(setup?.stock?.diameter || 40, setup?.wcs?.part_z_length || 60);
+  const axisLen = Math.max(14, Math.min(44, span * 0.28));
+  const headLen = axisLen * 0.24;
+  const headWid = axisLen * 0.12;
+
+  const triadGrp = new THREE.Group();
+  triadGrp.name = "wcs_datum_triad";
+  triadGrp.position.set(dx, dy, dz);
+
+  const mkArrow = (dir, color) => {
+    const arr = new THREE.ArrowHelper(dir, new THREE.Vector3(0, 0, 0), axisLen, color, headLen, headWid);
+    arr.traverse((obj) => {
+      if (obj.material) {
+        obj.material.depthTest = false;
+        obj.material.transparent = true;
+        obj.material.opacity = 0.95;
+      }
+      obj.renderOrder = 24;
+    });
+    return arr;
+  };
+
+  triadGrp.add(mkArrow(new THREE.Vector3(1, 0, 0), 0xdc2626));
+  triadGrp.add(mkArrow(new THREE.Vector3(0, 1, 0), 0x16a34a));
+  triadGrp.add(mkArrow(new THREE.Vector3(0, 0, 1), 0x2563eb));
+
+  const dot = new THREE.Mesh(
+    new THREE.SphereGeometry(Math.max(1.1, axisLen * 0.065), 12, 12),
+    new THREE.MeshBasicMaterial({ color: 0x1b5e9f, depthTest: false })
+  );
+  dot.renderOrder = 25;
+  triadGrp.add(dot);
+
+  const label = _makeWcsLabelSprite(code);
+  label.position.set(axisLen * 0.55, axisLen * 0.45, axisLen * 0.55);
+  label.scale.set(axisLen * 0.9, axisLen * 0.36, 1);
+  triadGrp.add(label);
+
+  grpHelpers.add(triadGrp);
+  window.__opencamWcsTriad = { code, x: dx, y: dy, z: dz, axisLen };
 }
 
 // Фаски только на визуальной модели оснастки. Наружные габариты остаются расчетными.
@@ -1538,11 +1620,13 @@ function highlightBRepFace(faceId) {
   const bindBtnHtml = selOp
     ? `<button class="face-op-btn face-bind-btn" id="btnBindGeomToOp" title="${isRu ? "Ограничить выбранную операцию этой гранью и пересчитать траекторию/УП" : "Restrict selected op to this face"}">${isRu ? "Ограничить:" : "Restrict:"} ${translateOpName(selOp.name)}</button>`
     : "";
+  const wcsCode = state.project?.setups?.find((s) => s.id === state.activeSetupId)?.wcs?.code || "G54";
+  const g54BtnHtml = `<button class="face-op-btn" id="btnFaceSetG54" title="${isRu ? `Перенести ноль рабочей СК ${wcsCode} в центр выбранной грани` : `Relocate ${wcsCode} zero to this face`}">${isRu ? `Ноль ${wcsCode} сюда` : `Set ${wcsCode} here`}</button>`;
   const actionsEl = document.getElementById("faceActions");
   actionsEl.innerHTML =
     ops
       .map((opKey) => `<button class="face-op-btn" data-action="${opKey}">${_opButtonLabel(opKey, isMill, isRu)}</button>`)
-      .join("") + bindBtnHtml;
+      .join("") + bindBtnHtml + g54BtnHtml;
 
   actionsEl.querySelectorAll("[data-action]").forEach((btn) => {
     btn.addEventListener("click", async () => {
@@ -1571,6 +1655,33 @@ function highlightBRepFace(faceId) {
   });
   document.getElementById("btnBindGeomToOp")?.addEventListener("click", () => {
     _bindPickedGeometryToSelectedOp({ faceId: faceInfo.face_id });
+  });
+  document.getElementById("btnFaceSetG54")?.addEventListener("click", async () => {
+    if (!state.projectId) return;
+    let pushed = false;
+    try {
+      onBeforeMutateCallback?.(`${isRu ? `Перенос ${wcsCode} на грань` : `Set ${wcsCode} on face`} №${faceInfo.face_id}`);
+      pushed = true;
+      const res = await apiJson(`/api/projects/${state.projectId}/setups/${state.activeSetupId}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ datum_preset: "picked_face", datum_face_id: faceInfo.face_id }),
+      });
+      state.project = res.project;
+      if (onOperationAddedCallback) await onOperationAddedCallback();
+      const s = state.project?.setups?.find((x) => x.id === state.activeSetupId);
+      const w = s?.wcs || {};
+      window.dispatchEvent(
+        new CustomEvent("opencam:toast", {
+          detail: isRu
+            ? `Ноль ${w.code || "G54"} перенесён на грань №${faceInfo.face_id} (X${Number(w.datum_x || 0).toFixed(2)} Y${Number(w.datum_y || 0).toFixed(2)} Z${Number(w.datum_z || 0).toFixed(2)})`
+            : `${w.code || "G54"} moved to face #${faceInfo.face_id}`,
+        })
+      );
+    } catch (err) {
+      if (pushed) onRollbackMutateCallback?.(false);
+      window.dispatchEvent(new CustomEvent("opencam:error", { detail: err?.message || String(err) }));
+    }
   });
 }
 
@@ -1955,9 +2066,20 @@ export function renderSceneGeometry() {
   // 3. Контрастная 3D-оснастка
   const asm = sim.kinematic_assembly || null;
   if (!sim.is_mill_3axis) {
-    buildMachineFixtures(asm?.chuck_z_face ?? (setup?.wcs?.part_z_length || 60) * -1 - 2, asm?.chuck_outer_diameter ?? 108, asm);
+    const stickZ = setup?.stock?.stickout_mm != null
+      ? -Math.abs(Number(setup.stock.stickout_mm))
+      : (asm?.chuck_z_face ?? (setup?.wcs?.part_z_length || 60) * -1 - 2);
+    buildMachineFixtures(stickZ, asm?.chuck_outer_diameter ?? 108, asm);
   } else {
     buildMachineFixtures(0, 100, asm);
+    if (setup?.stock?.stickout_mm != null && grpVise) {
+      const stockH = Number(setup?.stock?.height || 24);
+      const defaultStick = Math.max(5, stockH * 0.65);
+      const dzVise = defaultStick - Number(setup.stock.stickout_mm);
+      grpVise.position.z = Math.max(-stockH * 0.6, Math.min(stockH * 0.4, dzVise));
+    } else if (grpVise) {
+      grpVise.position.z = 0;
+    }
   }
 
   // 4. Контрастная цветовая кодировка траекторий СПРУТКАМ 20

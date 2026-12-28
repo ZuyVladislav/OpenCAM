@@ -400,6 +400,19 @@ class OpenCAMService:
             return json.dumps([t.model_dump(mode="json") for t in tools], indent=2, ensure_ascii=False)
         raise ValueError(f"Unsupported export format '{fmt}'. Choose: json, csv")
 
+    def export_project_tools(self, project_id: str, fmt: str = "csv") -> tuple[str, str, str]:
+        """Export the active project tool table as CSV or JSON."""
+        if project_id not in self._projects:
+            raise KeyError(f"Unknown project_id '{project_id}'")
+        tools = self._projects[project_id].project.tools
+        norm = fmt.strip().lower()
+        if norm == "csv":
+            return export_tools_csv(tools), "text/csv; charset=utf-8", f"{project_id}_tools.csv"
+        if norm == "json":
+            payload = json.dumps([t.model_dump(mode="json") for t in tools], indent=2, ensure_ascii=False) + "\n"
+            return payload, "application/json; charset=utf-8", f"{project_id}_tools.json"
+        raise ValueError(f"Unsupported export format '{fmt}'. Choose: json, csv")
+
     def export_library_holders(self, fmt: str = "json") -> str:
         norm = fmt.strip().lower()
         holders = self.libraries.list_holders()
@@ -852,9 +865,22 @@ class OpenCAMService:
         stock_depth: Optional[float] = None,
         stock_height: Optional[float] = None,
         face_allowance: Optional[float] = None,
+        radial_allowance: Optional[float] = None,
+        allow_x_pos: Optional[float] = None,
+        allow_x_neg: Optional[float] = None,
+        allow_y_pos: Optional[float] = None,
+        allow_y_neg: Optional[float] = None,
+        allow_z_top: Optional[float] = None,
+        allow_z_bottom: Optional[float] = None,
+        stickout_mm: Optional[float] = None,
         chuck_z_limit: Optional[float] = None,
+        datum_x: Optional[float] = None,
+        datum_y: Optional[float] = None,
+        datum_z: Optional[float] = None,
+        datum_preset: Optional[str] = None,
+        datum_face_id: Optional[int] = None,
     ) -> PlanOperationsResponse:
-        """Update WCS (G54-G59), workpiece material, stock geometry, or fixture limit for a setup."""
+        """Update WCS (G54-G59), datum origin, stock allowances, fixture stickout, or material for a setup."""
         if project_id not in self._projects:
             raise KeyError(f"Unknown project_id '{project_id}'")
         sess = self._projects[project_id]
@@ -866,14 +892,49 @@ class OpenCAMService:
             if not re.fullmatch(r"G5[4-9](\.1\s*P([1-9]|[1-9]\d))?", clean_wcs):
                 raise ValueError(f"Invalid WCS code '{wcs_code}'. Allowed: G54..G59 or G54.1 P1..P99")
             setup.wcs.code = clean_wcs
-        if chuck_z_limit is not None:
-            setup.wcs.chuck_z_limit = float(chuck_z_limit)
         if material:
             setup.stock.material = material.strip().lower()
         if stock_kind:
             from opencam.models.project import StockKind
 
             setup.stock.kind = StockKind(stock_kind)
+
+        side_allow_updated = False
+        for attr, val in (
+            ("allow_x_pos", allow_x_pos),
+            ("allow_x_neg", allow_x_neg),
+            ("allow_y_pos", allow_y_pos),
+            ("allow_y_neg", allow_y_neg),
+            ("allow_z_top", allow_z_top),
+            ("allow_z_bottom", allow_z_bottom),
+        ):
+            if val is not None:
+                if val < 0:
+                    raise ValueError(f"{attr} must be >= 0")
+                setattr(setup.stock, attr, float(val))
+                side_allow_updated = True
+
+        if radial_allowance is not None:
+            if radial_allowance < 0:
+                raise ValueError("radial_allowance must be >= 0")
+            setup.stock.radial_allowance = float(radial_allowance)
+            if stock_diameter is None and sess.part_id and sess.part_id in self._parts:
+                ps = self._parts[sess.part_id]
+                base_od = float(ps.analysis.max_outer_diameter or (ps.loaded.bbox_max[0] - ps.loaded.bbox_min[0]))
+                setup.stock.diameter = round(max(1.0, base_od + 2.0 * float(radial_allowance)), 3)
+
+        if side_allow_updated and sess.part_id and sess.part_id in self._parts:
+            ps = self._parts[sess.part_id]
+            part_w = max(1.0, float(ps.loaded.bbox_max[0] - ps.loaded.bbox_min[0]))
+            part_d = max(1.0, float(ps.loaded.bbox_max[1] - ps.loaded.bbox_min[1]))
+            part_h = max(1.0, float(ps.loaded.bbox_max[2] - ps.loaded.bbox_min[2]))
+            if stock_width is None:
+                setup.stock.width = round(part_w + setup.stock.allow_x_pos + setup.stock.allow_x_neg, 3)
+            if stock_depth is None:
+                setup.stock.depth = round(part_d + setup.stock.allow_y_pos + setup.stock.allow_y_neg, 3)
+            if stock_height is None:
+                setup.stock.height = round(part_h + setup.stock.allow_z_top + setup.stock.allow_z_bottom, 3)
+
         if stock_diameter is not None:
             if stock_diameter <= 0:
                 raise ValueError("stock_diameter must be > 0")
@@ -894,6 +955,75 @@ class OpenCAMService:
             if face_allowance < 0:
                 raise ValueError("face_allowance must be >= 0")
             setup.stock.face_allowance = float(face_allowance)
+
+        if stickout_mm is not None:
+            if stickout_mm <= 0:
+                raise ValueError("stickout_mm must be > 0")
+            setup.stock.stickout_mm = float(stickout_mm)
+            if chuck_z_limit is None and setup.stock.kind.value in {"cylinder", "hex_bar"}:
+                setup.wcs.chuck_z_limit = round(-abs(float(stickout_mm)), 3)
+        if chuck_z_limit is not None:
+            setup.wcs.chuck_z_limit = float(chuck_z_limit)
+
+        if datum_preset is not None:
+            preset_norm = datum_preset.strip().lower()
+            setup.wcs.datum_preset = preset_norm
+            is_box = setup.stock.kind.value == "box"
+            if preset_norm == "default":
+                setup.wcs.datum_x, setup.wcs.datum_y, setup.wcs.datum_z = 0.0, 0.0, 0.0
+            elif preset_norm == "part_top_center":
+                setup.wcs.datum_x = 0.0
+                setup.wcs.datum_y = 0.0
+                setup.wcs.datum_z = round(setup.wcs.origin_z + setup.stock.height, 3) if is_box else 0.0
+            elif preset_norm == "part_bottom_center":
+                setup.wcs.datum_x = 0.0
+                setup.wcs.datum_y = 0.0
+                setup.wcs.datum_z = round(setup.wcs.origin_z, 3) if is_box else round(-setup.wcs.part_z_length, 3)
+            elif preset_norm == "stock_corner":
+                if is_box:
+                    setup.wcs.datum_x = round(-0.5 * setup.stock.width, 3)
+                    setup.wcs.datum_y = round(-0.5 * setup.stock.depth, 3)
+                    setup.wcs.datum_z = round(setup.wcs.origin_z + setup.stock.height, 3)
+                else:
+                    setup.wcs.datum_x = 0.0
+                    setup.wcs.datum_y = 0.0
+                    setup.wcs.datum_z = round(setup.stock.face_allowance, 3)
+            elif preset_norm == "picked_face":
+                if datum_face_id is None:
+                    raise ValueError("datum_face_id is required when datum_preset='picked_face'")
+                if not sess.part_id or sess.part_id not in self._parts:
+                    raise ValueError("Project has no attached CAD part for face datum selection")
+                ps = self._parts[sess.part_id]
+                face = next((f for f in ps.loaded.face_catalog if f.face_id == datum_face_id), None)
+                if face is None:
+                    raise KeyError(f"B-Rep face_id {datum_face_id} not found")
+                cx = 0.5 * (ps.loaded.bbox_min[0] + ps.loaded.bbox_max[0])
+                cy = 0.5 * (ps.loaded.bbox_min[1] + ps.loaded.bbox_max[1])
+                fx, fy, fz = face.center
+                if is_box:
+                    setup.wcs.datum_x = round(float(fx - cx), 3)
+                    setup.wcs.datum_y = round(float(fy - cy), 3)
+                    setup.wcs.datum_z = round(float(fz), 3)
+                else:
+                    max_z = float(ps.loaded.bbox_max[2])
+                    min_z = float(ps.loaded.bbox_min[2])
+                    local_z = (fz - min_z) - setup.wcs.part_z_length if setup.wcs.flipped else (fz - max_z)
+                    setup.wcs.datum_x = 0.0
+                    setup.wcs.datum_y = 0.0
+                    setup.wcs.datum_z = round(float(local_z), 3)
+            elif preset_norm != "custom":
+                raise ValueError(
+                    f"Unknown datum_preset '{datum_preset}'. "
+                    "Use default, part_top_center, part_bottom_center, stock_corner, picked_face, or custom."
+                )
+
+        if datum_x is not None:
+            setup.wcs.datum_x = round(float(datum_x), 3)
+        if datum_y is not None:
+            setup.wcs.datum_y = round(float(datum_y), 3)
+        if datum_z is not None:
+            setup.wcs.datum_z = round(float(datum_z), 3)
+
         sess.toolpaths.clear()
         sess.simulations.clear()
         sess.gcodes.clear()
@@ -2222,6 +2352,56 @@ class OpenCAMService:
             "deviation_map": sim.deviation_map.model_dump() if sim.deviation_map else None,
         }
 
+    @staticmethod
+    def _shift_toolpath_for_wcs_datum(
+        stp: SetupToolpath,
+        setup: Any,
+        machine: MachineProfile,
+    ) -> SetupToolpath:
+        """Translate CLData coordinates into shifted WCS G54..G59 datum origin without mutating cached simulation."""
+        dx_raw = float(getattr(setup.wcs, "datum_x", 0.0) or 0.0)
+        dy_raw = float(getattr(setup.wcs, "datum_y", 0.0) or 0.0)
+        dz = float(getattr(setup.wcs, "datum_z", 0.0) or 0.0)
+        if abs(dx_raw) < 1e-6 and abs(dy_raw) < 1e-6 and abs(dz) < 1e-6:
+            return stp
+        is_mill = machine.kind in {MachineKind.MILL_3AXIS, MachineKind.MILL_5AXIS}
+        dx = dx_raw if is_mill else 0.0
+        dy = dy_raw if is_mill else 0.0
+
+        shifted = stp.model_copy(deep=True)
+        for op in shifted.operations:
+            for blk in op.blocks:
+                if blk.x is not None and (is_mill or blk.is_polar_coords):
+                    blk.x = round(blk.x - dx, 4)
+                if blk.y is not None and is_mill:
+                    blk.y = round(blk.y - dy, 4)
+                if blk.z is not None:
+                    blk.z = round(blk.z - dz, 4)
+                if blk.drill_cycle is not None:
+                    blk.drill_cycle.z_bottom = round(blk.drill_cycle.z_bottom - dz, 4)
+                    blk.drill_cycle.r_plane = round(blk.drill_cycle.r_plane - dz, 4)
+                if blk.tap_cycle is not None:
+                    blk.tap_cycle.z_bottom = round(blk.tap_cycle.z_bottom - dz, 4)
+                    blk.tap_cycle.r_plane = round(blk.tap_cycle.r_plane - dz, 4)
+                if blk.thread_cycle is not None:
+                    blk.thread_cycle.z_start = round(blk.thread_cycle.z_start - dz, 4)
+                    blk.thread_cycle.z_end = round(blk.thread_cycle.z_end - dz, 4)
+                if blk.rough_cycle is not None and blk.rough_cycle.profile_points:
+                    blk.rough_cycle.profile_points = [
+                        (r, round(z - dz, 4)) for (r, z) in blk.rough_cycle.profile_points
+                    ]
+        if shifted.operations:
+            from opencam.models.cldata import MotionType, ToolpathBlock
+
+            shifted.operations[0].blocks.insert(
+                0,
+                ToolpathBlock(
+                    motion=MotionType.COMMENT,
+                    comment=f"WCS {setup.wcs.code} DATUM SHIFT X{dx:.3f} Y{dy:.3f} Z{dz:.3f}",
+                ),
+            )
+        return shifted
+
     def postprocess(
         self,
         project_id: str,
@@ -2262,7 +2442,7 @@ class OpenCAMService:
         for setup in sess.project.setups:
             if setup_id and setup.id != setup_id:
                 continue
-            stp = sess.toolpaths[setup.id]
+            stp = self._shift_toolpath_for_wcs_datum(sess.toolpaths[setup.id], setup, machine)
             gcode = post.post_process(stp, machine, wcs_code=setup.wcs.code, config=cfg)
             if not isinstance(post, DeclarativePostProcessor):
                 gcode = apply_post_config_transforms(gcode, cfg, dialect=verify_dialect)
@@ -2324,7 +2504,7 @@ class OpenCAMService:
         setup = next((s for s in sess.project.setups if not setup_id or s.id == setup_id), None)
         if setup is None:
             raise KeyError(f"Setup '{setup_id}' not found in project '{project_id}'")
-        stp = sess.toolpaths[setup.id]
+        stp = self._shift_toolpath_for_wcs_datum(sess.toolpaths[setup.id], setup, machine)
 
         post_key = (postprocessor or sess.project.postprocessor or "haas").strip().lower()
         cfg = PostProcessorConfig.model_validate(post_config or {})

@@ -784,15 +784,29 @@ export function renderSetupConfigPanel() {
     const dimsEl = document.getElementById("stockDimsFields");
     if (!dimsEl) return;
     if (kindVal === "box") {
+      const stickoutVal = setup.stock.stickout_mm ?? Math.max(5, Math.round((setup.stock.height || 22) * 0.65));
       dimsEl.innerHTML = `
         <div class="form-row"><label>${pt("widthX")}</label><input id="cfgStockW" type="number" step="1" min="1" value="${setup.stock.width || 100}" /></div>
         <div class="form-row"><label>${pt("depthY")}</label><input id="cfgStockD" type="number" step="1" min="1" value="${setup.stock.depth || 80}" /></div>
         <div class="form-row"><label>${pt("heightZ")}</label><input id="cfgStockH" type="number" step="1" min="1" value="${setup.stock.height || 22}" /></div>
+        <div class="allow-section-lbl">${isRu ? "Припуски по сторонам (мм)" : "Side allowances (mm)"}</div>
+        <div class="allow-grid-3 mono">
+          <label>+X<input id="cfgAllowXp" type="number" step="0.5" min="0" value="${setup.stock.allow_x_pos ?? 0}" /></label>
+          <label>-X<input id="cfgAllowXn" type="number" step="0.5" min="0" value="${setup.stock.allow_x_neg ?? 0}" /></label>
+          <label>+Y<input id="cfgAllowYp" type="number" step="0.5" min="0" value="${setup.stock.allow_y_pos ?? 0}" /></label>
+          <label>-Y<input id="cfgAllowYn" type="number" step="0.5" min="0" value="${setup.stock.allow_y_neg ?? 0}" /></label>
+          <label>+Z<input id="cfgAllowZp" type="number" step="0.5" min="0" value="${setup.stock.allow_z_top ?? 0}" /></label>
+          <label>-Z<input id="cfgAllowZn" type="number" step="0.5" min="0" value="${setup.stock.allow_z_bottom ?? 0}" /></label>
+        </div>
+        <div class="form-row" style="margin-top:5px"><label>${isRu ? "Вылет над тисками (мм)" : "Vise stickout (mm)"}</label><input id="cfgStickout" type="number" step="1" min="1" value="${stickoutVal}" /></div>
       `;
     } else {
+      const stickoutVal = setup.stock.stickout_mm ?? Math.max(10, Math.round(Math.abs(setup.wcs.chuck_z_limit || 45)));
       dimsEl.innerHTML = `
         <div class="form-row"><label>${pt("stockDiam")}</label><input id="cfgStockDiam" type="number" step="0.5" min="1" value="${setup.stock.diameter || 40}" /></div>
+        <div class="form-row"><label>${isRu ? "Припуск на радиус (мм)" : "Radial allowance (mm)"}</label><input id="cfgRadialAllow" type="number" step="0.5" min="0" value="${setup.stock.radial_allowance ?? 0}" /></div>
         <div class="form-row"><label>${pt("faceAllow")}</label><input id="cfgFaceAllow" type="number" step="0.2" min="0" value="${setup.stock.face_allowance ?? 1.0}" /></div>
+        <div class="form-row"><label>${isRu ? "Вылет из патрона (мм)" : "Chuck stickout (mm)"}</label><input id="cfgStickout" type="number" step="1" min="5" value="${stickoutVal}" /></div>
         <div class="form-row"><label>${pt("chuckZ")}</label><input id="cfgChuckZ" type="number" step="1" value="${setup.wcs.chuck_z_limit}" /></div>
       `;
     }
@@ -875,6 +889,20 @@ export function renderSetupConfigPanel() {
       <div class="form-row"><label>${pt("stockKind")}</label><select id="cfgStockKind">${kindOpts}</select></div>
       <div id="stockDimsFields"></div>
     </div>
+    <div id="wcsDatumCard" class="stat-card">
+      <div style="font-weight:700;margin-bottom:5px">${isRu ? `Ноль детали (${setup.wcs.code || "G54"}) в 3D` : `Work Zero (${setup.wcs.code || "G54"}) in 3D`}</div>
+      <div class="datum-xyz-row mono">
+        <label>X<input id="cfgDatumX" type="number" step="0.5" value="${setup.wcs.datum_x ?? 0}" /></label>
+        <label>Y<input id="cfgDatumY" type="number" step="0.5" value="${setup.wcs.datum_y ?? 0}" /></label>
+        <label>Z<input id="cfgDatumZ" type="number" step="0.5" value="${setup.wcs.datum_z ?? 0}" /></label>
+      </div>
+      <div class="datum-presets">
+        <button id="btnDatumTopCenter" type="button" class="mini-btn" data-datum-preset="part_top_center">${isRu ? "Центр верха" : "Top center"}</button>
+        <button id="btnDatumBotCenter" type="button" class="mini-btn" data-datum-preset="part_bottom_center">${isRu ? "Центр низа" : "Bottom center"}</button>
+        <button id="btnDatumCorner" type="button" class="mini-btn" data-datum-preset="stock_corner">${isRu ? "Угол заготовки" : "Stock corner"}</button>
+        <button id="btnDatumPickedFace" type="button" class="mini-btn" data-datum-preset="picked_face">${isRu ? "По выбранной грани" : "From picked face"}</button>
+      </div>
+    </div>
     <button id="btnApplySetup" class="btn btn-accent" style="width:100%;margin-bottom:8px">${pt("applySetup")}</button>
 
     <div id="templatesCard" class="stat-card">
@@ -938,15 +966,55 @@ export function renderSetupConfigPanel() {
         wcs_code: document.getElementById("cfgWcs").value,
         material: document.getElementById("cfgMat").value,
         stock_kind: selectedKind,
+        datum_x: Number(document.getElementById("cfgDatumX")?.value ?? 0),
+        datum_y: Number(document.getElementById("cfgDatumY")?.value ?? 0),
+        datum_z: Number(document.getElementById("cfgDatumZ")?.value ?? 0),
+        datum_preset: "custom",
       };
+      const stickEl = document.getElementById("cfgStickout");
+      const stickVal = stickEl ? Number(stickEl.value) : NaN;
+      if (Number.isFinite(stickVal) && stickVal > 0) {
+        body.stickout_mm = stickVal;
+      }
       if (selectedKind === "box") {
-        body.stock_width = Number(document.getElementById("cfgStockW").value);
-        body.stock_depth = Number(document.getElementById("cfgStockD").value);
-        body.stock_height = Number(document.getElementById("cfgStockH").value);
+        const axp = Number(document.getElementById("cfgAllowXp")?.value ?? 0);
+        const axn = Number(document.getElementById("cfgAllowXn")?.value ?? 0);
+        const ayp = Number(document.getElementById("cfgAllowYp")?.value ?? 0);
+        const ayn = Number(document.getElementById("cfgAllowYn")?.value ?? 0);
+        const azp = Number(document.getElementById("cfgAllowZp")?.value ?? 0);
+        const azn = Number(document.getElementById("cfgAllowZn")?.value ?? 0);
+        const allowChanged =
+          axp !== (setup.stock.allow_x_pos ?? 0) ||
+          axn !== (setup.stock.allow_x_neg ?? 0) ||
+          ayp !== (setup.stock.allow_y_pos ?? 0) ||
+          ayn !== (setup.stock.allow_y_neg ?? 0) ||
+          azp !== (setup.stock.allow_z_top ?? 0) ||
+          azn !== (setup.stock.allow_z_bottom ?? 0);
+        body.allow_x_pos = axp;
+        body.allow_x_neg = axn;
+        body.allow_y_pos = ayp;
+        body.allow_y_neg = ayn;
+        body.allow_z_top = azp;
+        body.allow_z_bottom = azn;
+        if (!allowChanged) {
+          body.stock_width = Number(document.getElementById("cfgStockW").value);
+          body.stock_depth = Number(document.getElementById("cfgStockD").value);
+          body.stock_height = Number(document.getElementById("cfgStockH").value);
+        }
       } else {
-        body.stock_diameter = Number(document.getElementById("cfgStockDiam").value);
+        const radAllow = Number(document.getElementById("cfgRadialAllow")?.value ?? 0);
+        const radChanged = radAllow !== (setup.stock.radial_allowance ?? 0);
+        body.radial_allowance = radAllow;
+        if (!radChanged) {
+          body.stock_diameter = Number(document.getElementById("cfgStockDiam").value);
+        }
         body.face_allowance = Number(document.getElementById("cfgFaceAllow").value);
-        body.chuck_z_limit = Number(document.getElementById("cfgChuckZ").value);
+        const chuckEl = document.getElementById("cfgChuckZ");
+        const chuckVal = chuckEl ? Number(chuckEl.value) : NaN;
+        const stickChanged = Number.isFinite(stickVal) && stickVal !== (setup.stock.stickout_mm ?? Math.round(Math.abs(setup.wcs.chuck_z_limit || 45)));
+        if (!stickChanged && Number.isFinite(chuckVal)) {
+          body.chuck_z_limit = chuckVal;
+        }
       }
       const res = await apiJson(`/api/projects/${state.projectId}/setups/${state.activeSetupId}`, {
         method: "PUT",
@@ -956,10 +1024,52 @@ export function renderSetupConfigPanel() {
       state.project = res.project;
       state.nestingResult = null;
       await onSelectSetupFn?.(state.activeSetupId);
+      window.dispatchEvent(new CustomEvent("opencam:toast", { detail: isRu ? "Параметры заготовки и нуля G54 обновлены" : "Stock & G54 datum updated" }));
     } catch (err) {
       if (pushed) onRollbackMutateFn?.(false);
       window.dispatchEvent(new CustomEvent("opencam:error", { detail: err?.message || String(err) }));
     }
+  });
+
+  box.querySelectorAll("[data-datum-preset]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const preset = btn.dataset.datumPreset;
+      if (preset === "picked_face" && state.selectedFaceId == null) {
+        window.dispatchEvent(
+          new CustomEvent("opencam:toast", {
+            detail: isRu ? "Сначала кликните грань B-Rep в 3D-вьюпорте" : "Pick a B-Rep face in the 3D viewport first",
+          })
+        );
+        return;
+      }
+      let pushed = false;
+      try {
+        onBeforeMutateFn?.(isRu ? `Перенос нуля ${setup.wcs.code || "G54"}` : "Relocate WCS datum");
+        pushed = true;
+        const payload = { datum_preset: preset };
+        if (preset === "picked_face") payload.datum_face_id = Number(state.selectedFaceId);
+        const res = await apiJson(`/api/projects/${state.projectId}/setups/${state.activeSetupId}`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        state.project = res.project;
+        state.nestingResult = null;
+        await onSelectSetupFn?.(state.activeSetupId);
+        const updatedSetup = state.project?.setups?.find((s) => s.id === state.activeSetupId);
+        const w = updatedSetup?.wcs || {};
+        window.dispatchEvent(
+          new CustomEvent("opencam:toast", {
+            detail: isRu
+              ? `Ноль ${w.code || "G54"} перенесён: X${Number(w.datum_x || 0).toFixed(2)} Y${Number(w.datum_y || 0).toFixed(2)} Z${Number(w.datum_z || 0).toFixed(2)}`
+              : `WCS ${w.code || "G54"} moved to X${w.datum_x || 0} Y${w.datum_y || 0} Z${w.datum_z || 0}`,
+          })
+        );
+      } catch (err) {
+        if (pushed) onRollbackMutateFn?.(false);
+        window.dispatchEvent(new CustomEvent("opencam:error", { detail: err?.message || String(err) }));
+      }
+    });
   });
 
   document.getElementById("btnSaveTemplate")?.addEventListener("click", async () => {
@@ -1538,6 +1648,8 @@ export function renderToolTable() {
         ${pt("importTools")}
         <input id="toolCatalogUpload" type="file" accept=".csv,.json,.xml" hidden />
       </label>
+      <button id="btnExportToolsCsv" type="button" class="btn btn-ghost" title="${isRu ? "Экспорт таблицы инструмента проекта в CSV" : "Export project tool table as CSV"}">${isRu ? "Экспорт CSV" : "Export CSV"}</button>
+      <button id="btnExportToolsJson" type="button" class="btn btn-ghost" title="${isRu ? "Экспорт таблицы инструмента проекта в JSON" : "Export project tool table as JSON"}">${isRu ? "Экспорт JSON" : "Export JSON"}</button>
       <label class="btn btn-ghost file-btn" title="${isRu ? "Импорт каталога оправок (CSV, JSON, ISO 13399 XML)" : "Import CSV, JSON, or ISO 13399 XML tool holder catalog"}">
         ${pt("importHolders")}
         <input id="holderCatalogUpload" type="file" accept=".csv,.json,.xml" hidden />
@@ -1620,6 +1732,18 @@ export function renderToolTable() {
       btn.disabled = false;
       window.dispatchEvent(new CustomEvent("opencam:error", { detail: err?.message || String(err) }));
     }
+  });
+
+  document.getElementById("btnExportToolsCsv")?.addEventListener("click", () => {
+    if (!state.projectId) return;
+    window.open(`/api/projects/${encodeURIComponent(state.projectId)}/tools/export?format=csv`, "_blank");
+    window.dispatchEvent(new CustomEvent("opencam:toast", { detail: isRu ? "Таблица инструмента экспортирована в CSV" : "Tool table exported to CSV" }));
+  });
+
+  document.getElementById("btnExportToolsJson")?.addEventListener("click", () => {
+    if (!state.projectId) return;
+    window.open(`/api/projects/${encodeURIComponent(state.projectId)}/tools/export?format=json`, "_blank");
+    window.dispatchEvent(new CustomEvent("opencam:toast", { detail: isRu ? "Таблица инструмента экспортирована в JSON" : "Tool table exported to JSON" }));
   });
 
   document.getElementById("toolCatalogUpload")?.addEventListener("change", async (e) => {

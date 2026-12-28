@@ -1356,6 +1356,53 @@ input[type="range"]::-moz-range-thumb { width: 7px; height: 14px; border: 0; bor
   color: var(--accent);
   font-weight: 600;
 }
+.allow-section-lbl {
+  font-size: 10px;
+  color: var(--text-muted);
+  margin: 5px 0 3px;
+  font-weight: 600;
+}
+.allow-grid-3 {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 4px 6px;
+}
+.allow-grid-3 label,
+.datum-xyz-row label {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 10px;
+  color: var(--text-muted);
+}
+.allow-grid-3 input,
+.datum-xyz-row input {
+  width: 100%;
+  box-sizing: border-box;
+  height: 22px;
+  padding: 2px 5px;
+  font-size: 10.5px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-sm);
+  background: var(--bg-2);
+  color: var(--text);
+}
+.datum-xyz-row {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 5px;
+  margin-bottom: 6px;
+}
+.datum-presets {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+}
+.datum-presets .mini-btn {
+  width: 100%;
+  text-align: center;
+  padding: 3px 5px;
+}
 .gcode-meta {
   padding: 4px 8px;
   border-bottom: 1px solid var(--border);
