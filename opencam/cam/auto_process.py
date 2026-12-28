@@ -1421,10 +1421,12 @@ def _build_3axis_mill_project(
     h = round(max(2.0, analysis.total_length), 1)
     z_stock_bot = round(z_top - h, 3)
     z_safe = round(z_top + 12.0, 3)
-    contour_z_bot = round(max(z_stock_bot + 0.1, z_top - min(h * 0.5, 10.0)), 3)
-    contour_z_step = round(max(0.5, min(3.5, max(0.5, (z_top - contour_z_bot) / 2.0))), 3)
-    pocket_z_bot = round(max(z_stock_bot + 0.2, z_top - min(h * 0.4, 8.0)), 3)
-    pocket_z_step = round(max(0.5, min(2.5, max(0.5, (z_top - pocket_z_bot) / 2.0))), 3)
+    contour_depth = min(h * 0.5, 10.0) if max(w, d) <= 800.0 else min(h * 0.4, 24.0)
+    contour_z_bot = round(max(z_stock_bot + 0.1, z_top - contour_depth), 3)
+    contour_z_step = round(max(0.5, contour_depth / (2.0 if max(w, d) <= 800.0 else 3.0)), 3)
+    pocket_depth = min(h * 0.4, 8.0) if max(w, d) <= 800.0 else min(h * 0.35, 20.0)
+    pocket_z_bot = round(max(z_stock_bot + 0.2, z_top - pocket_depth), 3)
+    pocket_z_step = round(max(0.5, pocket_depth / (2.0 if max(w, d) <= 800.0 else 3.0)), 3)
     pmi = analysis.pmi
     pmi_fine = bool(
         pmi
@@ -1434,13 +1436,44 @@ def _build_3axis_mill_project(
             or (pmi.tightest_tolerance_mm is not None and pmi.tightest_tolerance_mm <= 0.05)
         )
     )
-    stepover_3d = 2.4 if pmi_fine else 4.0
+    max_span = max(w, d)
+    if max_span <= 250.0:
+        stepover_3d = 2.4 if pmi_fine else 4.0
+        sampling_3d = 1.0
+    else:
+        stepover_3d = round(max(4.0, max_span / 28.0), 2)
+        sampling_3d = round(max(1.0, max_span / 60.0), 2)
+
+    # Use a proportionally sized face/endmill on large gantry parts (>600 mm) so concentric pocket
+    # clearing and G-code stay compact instead of emitting tens of thousands of D12 passes.
+    pocket_tool_id = "M02_ENDMILL_12"
+    contour_tool_id = "M02_ENDMILL_12"
+    if max_span > 600.0:
+        base_em = next((t for t in tools if t.id == "M02_ENDMILL_12"), tools[0])
+        big_d = round(max(50.0, min(500.0, max_span * 0.08)), 0)
+        big_id = f"M_FACEMILL_{int(big_d)}"
+        big_tool = base_em.model_copy(
+            update={
+                "id": big_id,
+                "number": max((t.number for t in tools), default=5) + 1,
+                "offset": max((t.offset for t in tools), default=5) + 1,
+                "name": f"Facemill D{big_d:g} (Large Gantry)",
+                "comment": f"FM D{big_d:g}",
+                "diameter": big_d,
+                "flute_length": round(max(40.0, min(h + 10.0, big_d * 0.8)), 1),
+                "overall_length": round(max(90.0, big_d * 1.4), 1),
+            }
+        )
+        tools = list(tools) + [big_tool]
+        pocket_tool_id = big_id
+        contour_tool_id = big_id
+
     ops: list[OperationSpec] = [
         OperationSpec(
             id="m_op01_contour",
             name="01 2.5D Outer Profile Contour",
             kind=OperationKind.MILL_2D_CONTOUR,
-            tool_id="M02_ENDMILL_12",
+            tool_id=contour_tool_id,
             params={
                 "contour": [(-w / 2, -d / 2), (w / 2, -d / 2), (w / 2, d / 2), (-w / 2, d / 2)],
                 "side": "outside",
@@ -1454,7 +1487,7 @@ def _build_3axis_mill_project(
             id="m_op02_pocket",
             name="02 2.5D Pocket Clearing",
             kind=OperationKind.MILL_2D_POCKET,
-            tool_id="M02_ENDMILL_12",
+            tool_id=pocket_tool_id,
             params={
                 "boundary": [(-w * 0.32, -d * 0.28), (w * 0.32, -d * 0.28), (w * 0.32, d * 0.28), (-w * 0.32, d * 0.28)],
                 "z_top": z_top,
@@ -1473,7 +1506,7 @@ def _build_3axis_mill_project(
                 and next((t for t in tools if t.id == "M03_BALL_6")).flute_length < h + 4.0
                 else "M03_BALL_6"
             ),
-            params={"stepover": stepover_3d, "sampling": 1.0, "z_safe": z_safe},
+            params={"stepover": stepover_3d, "sampling": sampling_3d, "z_safe": z_safe},
         ),
     ]
     ball_tool = next((t for t in tools if t.id == "M03_BALL_6"), None)

@@ -41,7 +41,7 @@ export const UI_STRINGS = {
     lbl_engrave: "Гравировка (ось C)",
     lbl_hex: "Шестигр. пруток",
     lbl_g71: "Циклы G71 / G76",
-    lbl_tnrc: "Корр. G42 / Опт. F",
+    lbl_tnrc: "G42 / Оптим.",
     btn_play: "Пуск",
     btn_pause: "Пауза",
     btn_reset: "Сброс",
@@ -307,14 +307,25 @@ const _OP_NAME_RULES = [
   [/\bChamfer\b/gi, "Фаска"],
   [/\bBoss\b/gi, "Бобышка"],
   [/\bSlot\b/gi, "Паз"],
+  [/\b5-Axis Swarf Flank Milling\b/gi, "5-ось по боковой кромке"],
   [/\b5-Axis Swarf\b/gi, "5-ось по боковой кромке"],
   [/\b5-Axis Flowline\b/gi, "5-ось по направляющим"],
+  [/\b5-Axis Simultaneous RTCP Surface Finish\b/gi, "5-ось чистовая поверхность RTCP"],
   [/\b5-Axis Surface\b/gi, "5-ось по поверхности"],
+  [/\b3\+2 Indexed Tilted Plane Pocket\b/gi, "3+2 Наклонный карман"],
+  [/\b3\+2 Indexed Angled Hole\b/gi, "3+2 Наклонное отв."],
+  [/\b3\+2 Indexed Face\b/gi, "3+2 Наклонная грань"],
   [/\b3\+2 Indexed\b/gi, "3+2 Индексная"],
+  [/\bB-Axis Angled Hole\b/gi, "Ось B: наклонное отв."],
+  [/\bB-Axis Tilted Pocket\b/gi, "Ось B: наклонный карман"],
+  [/\bB-Axis Tilted Flat\b/gi, "Ось B: наклонная лыска"],
   [/\bWire EDM\b/gi, "Проволочная электроэрозия"],
   [/\bSub-?Spindle Transfer\b/gi, "Перехват в противошпиндель"],
   [/\bContour from Edge\b/gi, "Контур по кромке"],
   [/\bEngrave Edge\b/gi, "Гравировка по кромке"],
+  [/(\d+(?:\.\d+)?)\s*deg\b/gi, "$1°"],
+  [/\bD(\d+(?:\.\d+)?)\b/g, "Ø$1"],
+  [/#(\d+)/g, "№$1"],
 ];
 
 export function translateOpName(rawName) {
@@ -397,7 +408,7 @@ export function translateMaterial(matKey, materials = []) {
 }
 
 export function translatePartName(rawName) {
-  const s = String(rawName || "");
+  let s = String(rawName || "").replace(/^upload_[0-9a-f]{6,12}_/i, "");
   if (getLang() === "en") return s;
   if (/^ref_fitting_/i.test(s)) return "Штуцер M27×1.5 S32";
   if (/^ref_shaft_/i.test(s)) return "Ступенчатый вал L90";
