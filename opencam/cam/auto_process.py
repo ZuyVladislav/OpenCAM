@@ -538,7 +538,9 @@ def auto_select_machine(analysis: PartAnalysis) -> str:
             return "dmu200_5axis"
         if od <= 2200.0 and length <= 1400.0:
             return "okuma_vtm_2000"
-        return "okuma_mcr_gantry"
+        if od <= 2400.0 and length <= 900.0:
+            return "okuma_mcr_gantry"
+        return "waldrich_gantry_xl"
 
     stock_span = max(60.0, od * 1.15) + 6.0
     has_tilted = _has_reachable_3plus2_features(analysis)
@@ -553,11 +555,15 @@ def auto_select_machine(analysis: PartAnalysis) -> str:
             return "dmu200_5axis"
         if stock_span <= 2400.0 and length <= 650.0:
             return "okuma_mcr_5axis"
-        return "okuma_mcr_gantry"
+        if stock_span <= 2400.0 and length <= 900.0:
+            return "okuma_mcr_gantry"
+        return "waldrich_gantry_xl"
 
     if stock_span <= 380.0 and length <= 240.0:
         return "haas_vf2_mill"
-    return "okuma_mcr_gantry"
+    if stock_span <= 2400.0 and length <= 900.0:
+        return "okuma_mcr_gantry"
+    return "waldrich_gantry_xl"
 
 
 def build_auto_project(
