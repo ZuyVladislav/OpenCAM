@@ -5,8 +5,12 @@
 import { WasmStockSimulator } from "/static/wasm_sim.js";
 import {
   buildGCodeQueryParams,
+  buildPostBuilderDefinition,
   highlightActiveGCodeLine,
   initGCodeSync,
+  isPostBuilderOpen,
+  populatePostBuilderFromEntry,
+  previewPostBuilderGCode,
   refreshGCode,
   renderGCodeListing,
 } from "./gcode_sync.js";
@@ -260,6 +264,7 @@ function syncPostConfigControls(postKey) {
   if (retEl && cfg.retract_mode) retEl.value = cfg.retract_mode;
   if (lnEl && typeof cfg.use_line_numbers === "boolean") lnEl.checked = cfg.use_line_numbers;
   if (hsmEl && typeof cfg.hsm_smoothing_enabled === "boolean") hsmEl.checked = cfg.hsm_smoothing_enabled;
+  if (entry) populatePostBuilderFromEntry(entry);
 }
 
 const _POST_LABELS_RU = {
@@ -757,10 +762,134 @@ document.getElementById("postDefUpload")?.addEventListener("change", async (e) =
     });
     const key = res.definition.key;
     await refreshPostprocessorSelect(key);
+    populatePostBuilderFromEntry({ ...res.definition, declarative: true });
     await refreshGCode();
     showToast(`Загружен постпроцессор «${res.definition.name}» (${key})`);
   });
   e.target.value = "";
+});
+
+// ---- Конструктор постпроцессоров в Studio UI v4 ----
+let _pbDebounceTimer = null;
+function schedulePostBuilderPreview() {
+  if (!isPostBuilderOpen() || !state.projectId) return;
+  if (_pbDebounceTimer) clearTimeout(_pbDebounceTimer);
+  _pbDebounceTimer = setTimeout(() => {
+    runSafe(previewPostBuilderGCode);
+  }, 200);
+}
+
+function serializePostDefYaml(defn) {
+  const esc = (v) => {
+    if (typeof v === "boolean" || typeof v === "number") return String(v);
+    const s = String(v ?? "");
+    if (!s || /[:#{}\[\]"'\n\r]|^\s|\s$/.test(s) || /^(true|false|null|yes|no|on|off)$/i.test(s)) {
+      return JSON.stringify(s);
+    }
+    return s;
+  };
+  const lines = [
+    `key: ${esc(defn.key)}`,
+    `name: ${esc(defn.name)}`,
+    `base_dialect: ${esc(defn.base_dialect)}`,
+    "config:",
+  ];
+  for (const [k, v] of Object.entries(defn.config || {})) {
+    if (Array.isArray(v)) {
+      if (!v.length) {
+        lines.push(`  ${k}: []`);
+      } else {
+        lines.push(`  ${k}:`);
+        for (const item of v) lines.push(`    - ${esc(item)}`);
+      }
+    } else {
+      lines.push(`  ${k}: ${esc(v)}`);
+    }
+  }
+  return lines.join("\n") + "\n";
+}
+
+function triggerTextDownload(filename, content, mimeType) {
+  const blob = new Blob([content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+document.getElementById("btnTogglePostBuilder")?.addEventListener("click", () => {
+  const box = document.getElementById("postBuilderBox");
+  const btn = document.getElementById("btnTogglePostBuilder");
+  if (!box) return;
+  const willOpen = box.style.display === "none";
+  box.style.display = willOpen ? "flex" : "none";
+  btn?.classList.toggle("active", willOpen);
+  if (willOpen) {
+    const curKey = document.getElementById("postSelect")?.value;
+    const entry = (state.postprocessors || []).find((p) => p.key === curKey);
+    if (entry) populatePostBuilderFromEntry(entry);
+    runSafe(previewPostBuilderGCode);
+  } else {
+    runSafe(refreshGCode);
+  }
+});
+
+[
+  "pbDialect",
+  "pbToolChange",
+  "pbCoolantOn",
+  "pbCoolantOff",
+  "pbLineStep",
+  "pbDecimalPoint",
+  "pbEmitM01",
+  "pbHeader",
+  "pbFooter",
+].forEach((id) => {
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.addEventListener("change", schedulePostBuilderPreview);
+  if (el.tagName === "INPUT" || el.tagName === "TEXTAREA") {
+    el.addEventListener("input", schedulePostBuilderPreview);
+  }
+});
+
+document.getElementById("btnPbSave")?.addEventListener("click", () => {
+  runSafe(async () => {
+    const defn = buildPostBuilderDefinition();
+    const res = await apiJson("/api/postprocessors/definitions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ definition: defn }),
+    });
+    const savedKey = res.definition.key;
+    await refreshPostprocessorSelect(savedKey);
+    populatePostBuilderFromEntry({ ...res.definition, declarative: true });
+    await previewPostBuilderGCode();
+    showToast(`Профиль постпроцессора «${res.definition.name}» сохранён (${savedKey})`);
+  });
+});
+
+document.getElementById("btnPbExportYaml")?.addEventListener("click", () => {
+  const defn = buildPostBuilderDefinition();
+  triggerTextDownload(`${defn.key}.yaml`, serializePostDefYaml(defn), "text/yaml;charset=utf-8");
+  showToast(`Экспортирован профиль ${defn.key}.yaml`);
+});
+
+document.getElementById("btnPbExportJson")?.addEventListener("click", () => {
+  const defn = buildPostBuilderDefinition();
+  triggerTextDownload(`${defn.key}.json`, JSON.stringify(defn, null, 2) + "\n", "application/json;charset=utf-8");
+  showToast(`Экспортирован профиль ${defn.key}.json`);
+});
+
+document.getElementById("btnPbReset")?.addEventListener("click", () => {
+  const curKey = document.getElementById("postSelect")?.value;
+  syncPostConfigControls(curKey);
+  runSafe(previewPostBuilderGCode);
+  showToast("Параметры конструктора сброшены к профилю стойки");
 });
 
 document.getElementById("machineSelect").addEventListener("change", (e) => {

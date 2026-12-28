@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Literal, Optional
@@ -147,6 +148,10 @@ class PostProcessorConfig(BaseModel):
     hsm_tolerance_mm: float = Field(default=0.01, gt=0.0, le=0.5)
     hsm_mode: Literal["rough", "semi", "finish"] = "finish"
     emit_optional_stop_m01: bool = True
+    force_decimal_point: bool = True
+    tool_change_style: Literal["auto", "T_M06", "M06_T", "T_4DIGIT"] = "auto"
+    coolant_on_code: str = "M08"
+    coolant_off_code: str = "M09"
     program_header_lines: list[str] = Field(default_factory=list)
     program_footer_lines: list[str] = Field(default_factory=list)
 
@@ -350,6 +355,94 @@ def apply_line_numbers(lines: list[str], cfg: PostProcessorConfig) -> list[str]:
             out.append(f"N{n} {ln}")
             n += cfg.line_number_step
     return out
+
+
+_DECIMAL_AXIS_RE = re.compile(r"([XYZABCUVWRIJKFSPQ]-?\d+)\.(?!\d)")
+_TOOL_TM06_RE = re.compile(r"(?<![A-Za-z0-9_.])T0*(\d{1,3})\s+M0?6(?![A-Za-z0-9_.])")
+_TOOL_M06T_RE = re.compile(r"(?<![A-Za-z0-9_.])M0?6\s+T0*(\d{1,3})(?![A-Za-z0-9_.])")
+_TOOL_4D_RE = re.compile(r"(?<![A-Za-z0-9_.])T(\d{2})(\d{2})(?!\d)")
+_M08_RE = re.compile(r"(?<![A-Za-z0-9_.])M0?8(?![A-Za-z0-9_.])")
+_M09_RE = re.compile(r"(?<![A-Za-z0-9_.])M0?9(?![A-Za-z0-9_.])")
+
+
+def _transform_code_segment(segment: str, cfg: PostProcessorConfig, dialect: str) -> str:
+    s = segment
+    cool_on = (cfg.coolant_on_code or "").strip().upper()
+    if cool_on != "M08":
+        s = _M08_RE.sub(cool_on, s)
+    cool_off = (cfg.coolant_off_code or "").strip().upper()
+    if cool_off != "M09":
+        s = _M09_RE.sub(cool_off, s)
+
+    if cfg.tool_change_style != "auto" and dialect != "heidenhain":
+        def _fmt_tc(num: int) -> str:
+            if cfg.tool_change_style == "T_M06":
+                return f"T{num:02d} M06"
+            if cfg.tool_change_style == "M06_T":
+                return f"M06 T{num:02d}"
+            return f"T{num:02d}{num:02d}"
+
+        if _TOOL_TM06_RE.search(s):
+            s = _TOOL_TM06_RE.sub(lambda m: _fmt_tc(int(m.group(1))), s)
+        elif _TOOL_M06T_RE.search(s):
+            s = _TOOL_M06T_RE.sub(lambda m: _fmt_tc(int(m.group(1))), s)
+        elif _TOOL_4D_RE.search(s):
+            s = _TOOL_4D_RE.sub(lambda m: _fmt_tc(int(m.group(1))), s)
+
+    if not cfg.force_decimal_point:
+        s = _DECIMAL_AXIS_RE.sub(r"\1", s)
+
+    return re.sub(r" {2,}", " ", s)
+
+
+def apply_post_config_transforms(
+    gcode: str,
+    cfg: Optional[PostProcessorConfig],
+    dialect: str = "fanuc",
+) -> str:
+    """Apply shop-level PostProcessorConfig transforms (coolant, tool-change syntax, decimal point) outside comments."""
+    if cfg is None:
+        return gcode
+    cool_on = (cfg.coolant_on_code or "").strip().upper()
+    cool_off = (cfg.coolant_off_code or "").strip().upper()
+    needs_work = (
+        (not cfg.force_decimal_point)
+        or (cfg.tool_change_style != "auto")
+        or (cool_on != "M08")
+        or (cool_off != "M09")
+    )
+    if not needs_work:
+        return gcode
+
+    trailing_nl = gcode.endswith("\n")
+    out_lines: list[str] = []
+    for line in gcode.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith(";") or (stripped.startswith("(") and stripped.endswith(")")):
+            out_lines.append(line)
+            continue
+
+        if dialect in {"sinumerik", "heidenhain"}:
+            if ";" in line:
+                idx = line.index(";")
+                new_code = _transform_code_segment(line[:idx], cfg, dialect).rstrip()
+                comment = line[idx:]
+                new_line = f"{new_code} {comment}".strip() if new_code else comment
+            else:
+                new_line = _transform_code_segment(line, cfg, dialect).strip()
+        else:
+            parts = re.split(r"(\([^)]*\))", line)
+            for i in range(0, len(parts), 2):
+                if parts[i]:
+                    parts[i] = _transform_code_segment(parts[i], cfg, dialect)
+            new_line = "".join(parts).strip()
+
+        # Drop lines that became empty (or only an N-number) after removing coolant token
+        if not new_line or re.fullmatch(r"N\d+", new_line):
+            continue
+        out_lines.append(new_line)
+
+    return "\n".join(out_lines) + ("\n" if trailing_nl else "")
 
 
 @dataclass

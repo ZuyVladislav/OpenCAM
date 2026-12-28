@@ -88,6 +88,7 @@ from opencam.postprocessors import (
     GCodeVerificationReport,
     PostProcessor,
     PostProcessorConfig,
+    apply_post_config_transforms,
     dump_post_definition_yaml,
     get_post_config_preset,
     get_postprocessor,
@@ -95,6 +96,7 @@ from opencam.postprocessors import (
     list_postprocessors,
     parse_post_definition_text,
     verify_gcode,
+    verify_iso6983,
 )
 from opencam.reports import SetupSheetData, build_setup_sheet_data, generate_setup_sheet_html
 from opencam.simulation import (
@@ -667,6 +669,31 @@ class OpenCAMService:
 
     def delete_post_definition(self, key: str) -> list[dict[str, Any]]:
         return [d.model_dump() for d in self.libraries.delete_post_definition(key)]
+
+    def export_post_definition(self, key: str, fmt: str = "yaml") -> tuple[str, str, str]:
+        """Export a custom declarative postprocessor or synthesized built-in profile as YAML or JSON."""
+        k = key.strip().lower()
+        defn: Optional[DeclarativePostDefinition] = None
+        for item in self.libraries.list_post_definitions():
+            if item.key == k:
+                defn = item
+                break
+        if defn is None:
+            builtin = get_postprocessor(k)
+            defn = DeclarativePostDefinition(
+                key=f"{builtin.key}_shop",
+                name=f"{builtin.display_name} (Shop)",
+                base_dialect=builtin.key,  # type: ignore[arg-type]
+                file_extension=builtin.file_extension,
+                config=builtin.default_config(),
+            )
+        norm_fmt = fmt.strip().lower()
+        if norm_fmt == "json":
+            content = json.dumps(defn.model_dump(exclude_none=True), ensure_ascii=False, indent=2) + "\n"
+            return content, "application/json", f"{defn.key}.json"
+        if norm_fmt in {"yaml", "yml"}:
+            return dump_post_definition_yaml(defn), "text/yaml; charset=utf-8", f"{defn.key}.yaml"
+        raise ValueError(f"Unsupported postprocessor export format '{fmt}'. Use 'yaml' or 'json'.")
 
     def list_post_config_presets(self) -> dict[str, dict[str, Any]]:
         return list_post_config_presets()
@@ -2237,6 +2264,8 @@ class OpenCAMService:
                 continue
             stp = sess.toolpaths[setup.id]
             gcode = post.post_process(stp, machine, wcs_code=setup.wcs.code, config=cfg)
+            if not isinstance(post, DeclarativePostProcessor):
+                gcode = apply_post_config_transforms(gcode, cfg, dialect=verify_dialect)
             sess.gcodes[f"{setup.id}:{post_key}"] = gcode
             rep = verify_gcode(gcode, dialect=verify_dialect, machine=machine)
             if not rep.valid:
@@ -2273,6 +2302,85 @@ class OpenCAMService:
             all_valid=all_valid,
             setups=results,
         )
+
+    def preview_postprocess(
+        self,
+        project_id: str,
+        setup_id: Optional[str] = None,
+        postprocessor: Optional[str] = None,
+        base_dialect: Optional[str] = None,
+        post_config: Optional[dict[str, Any]] = None,
+        code_replacements: Optional[dict[str, str]] = None,
+        comment_banner: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Generate live G-code preview for the Studio Postprocessor Builder without persisting files."""
+        if project_id not in self._projects:
+            raise KeyError(f"Unknown project_id '{project_id}'")
+        sess = self._projects[project_id]
+        if not sess.toolpaths:
+            self.generate_toolpath(project_id)
+
+        machine = self._resolve_machine(sess.project.machine_key)
+        setup = next((s for s in sess.project.setups if not setup_id or s.id == setup_id), None)
+        if setup is None:
+            raise KeyError(f"Setup '{setup_id}' not found in project '{project_id}'")
+        stp = sess.toolpaths[setup.id]
+
+        post_key = (postprocessor or sess.project.postprocessor or "haas").strip().lower()
+        cfg = PostProcessorConfig.model_validate(post_config or {})
+
+        if base_dialect:
+            dialect = base_dialect.strip().lower()
+            temp_defn = DeclarativePostDefinition(
+                key="preview_profile",
+                name="Preview Profile",
+                base_dialect=dialect,  # type: ignore[arg-type]
+                config=cfg,
+                code_replacements=code_replacements or {},
+                comment_banner=(comment_banner or None),
+            )
+            post = DeclarativePostProcessor(temp_defn)
+            verify_dialect = dialect
+            gcode = post.post_process(stp, machine, wcs_code=setup.wcs.code, config=cfg)
+        else:
+            post, verify_dialect = self._resolve_postprocessor(post_key)
+            if code_replacements or comment_banner:
+                temp_defn = DeclarativePostDefinition(
+                    key="preview_profile",
+                    name="Preview Profile",
+                    base_dialect=verify_dialect,  # type: ignore[arg-type]
+                    config=cfg,
+                    code_replacements=code_replacements or {},
+                    comment_banner=(comment_banner or None),
+                )
+                post = DeclarativePostProcessor(temp_defn)
+                gcode = post.post_process(stp, machine, wcs_code=setup.wcs.code, config=cfg)
+            else:
+                gcode = post.post_process(stp, machine, wcs_code=setup.wcs.code, config=cfg)
+                if not isinstance(post, DeclarativePostProcessor):
+                    gcode = apply_post_config_transforms(gcode, cfg, dialect=verify_dialect)
+
+        rep = verify_gcode(gcode, dialect=verify_dialect, machine=machine)
+        iso_rep = verify_iso6983(gcode, dialect=verify_dialect, machine=machine)
+        frame_lines: list[Optional[int]] = []
+        if setup.id in sess.simulations:
+            frame_lines = bind_frames_to_gcode_lines(
+                sess.simulations[setup.id].frames, gcode, dialect=verify_dialect
+            )
+
+        return {
+            "project_id": project_id,
+            "setup_id": setup.id,
+            "dialect": base_dialect or post_key,
+            "base_dialect": verify_dialect,
+            "file_extension": post.file_extension,
+            "gcode": gcode,
+            "line_count": len(gcode.splitlines()),
+            "effective_config": cfg.model_dump(),
+            "verification": rep.model_dump(),
+            "iso_verification": iso_rep.model_dump(),
+            "frame_gcode_lines": frame_lines,
+        }
 
     def batch_variants(
         self,

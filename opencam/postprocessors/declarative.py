@@ -17,6 +17,7 @@ from .base import (
     POST_CONFIG_PRESETS,
     PostProcessor,
     PostProcessorConfig,
+    apply_post_config_transforms,
     get_post_config_preset,
     get_postprocessor,
     sanitize_comment,
@@ -208,6 +209,7 @@ class DeclarativePostProcessor(PostProcessor):
             inject_banner_post = False
 
         raw_gcode = base_post.post_process(setup_tp, machine, wcs_code=wcs_code, config=eff_cfg)
+        raw_gcode = apply_post_config_transforms(raw_gcode, eff_cfg, dialect=self.definition.base_dialect)
 
         lines = raw_gcode.splitlines()
         if self.definition.code_replacements:

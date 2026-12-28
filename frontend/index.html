@@ -480,12 +480,86 @@
               + Пост
               <input id="postDefUpload" type="file" accept=".yaml,.yml,.json" hidden />
             </label>
+            <button id="btnTogglePostBuilder" type="button" class="mini-btn" title="Открыть конструктор постпроцессора">Конструктор</button>
             <button id="btnCopyGCode" type="button" class="mini-btn" title="Копировать УП в буфер обмена" aria-label="Копировать УП">
               <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true">
                 <rect x="5" y="5" width="8.5" height="8.5" rx="1" />
                 <path d="M11 5V3.5a1 1 0 0 0-1-1H3.5a1 1 0 0 0-1 1V10a1 1 0 0 0 1 1H5" />
               </svg>
             </button>
+          </div>
+          <div id="postBuilderBox" class="post-builder-box" style="display:none">
+            <div class="pb-head">
+              <span class="pb-title">Конструктор постпроцессора</span>
+              <span id="pbLiveTag" class="pb-live-tag">Живой предпросмотр</span>
+            </div>
+            <div class="pb-grid">
+              <label class="pb-field">
+                <span>Ключ профиля</span>
+                <input id="pbKey" type="text" placeholder="shop_fanuc_0i" spellcheck="false" />
+              </label>
+              <label class="pb-field">
+                <span>Название станка</span>
+                <input id="pbName" type="text" placeholder="Fanuc 0i Цех №1" />
+              </label>
+              <label class="pb-field">
+                <span>Базовая стойка</span>
+                <select id="pbDialect">
+                  <option value="fanuc">Fanuc 0i/30i</option>
+                  <option value="haas">HAAS NGC</option>
+                  <option value="sinumerik">Sinumerik 840D sl</option>
+                  <option value="baltsystem">Балт-Систем NC-210</option>
+                  <option value="heidenhain">Heidenhain TNC 640</option>
+                  <option value="mazak">Mazak SmoothX</option>
+                  <option value="okuma">Okuma OSP-P300</option>
+                  <option value="brother">Brother Speedio</option>
+                  <option value="syntec">Syntec 22TA/MA</option>
+                </select>
+              </label>
+              <label class="pb-field">
+                <span>Смена инстр.</span>
+                <select id="pbToolChange">
+                  <option value="auto">По стойке</option>
+                  <option value="T_M06">T01 M06</option>
+                  <option value="M06_T">M06 T01</option>
+                  <option value="T_4DIGIT">T0101 (ток.)</option>
+                </select>
+              </label>
+              <label class="pb-field">
+                <span>СОЖ вкл.</span>
+                <input id="pbCoolantOn" type="text" value="M08" placeholder="M08 / M88" spellcheck="false" />
+              </label>
+              <label class="pb-field">
+                <span>СОЖ выкл.</span>
+                <input id="pbCoolantOff" type="text" value="M09" placeholder="M09 / M89" spellcheck="false" />
+              </label>
+              <label class="pb-field">
+                <span>Шаг нумерации N</span>
+                <input id="pbLineStep" type="number" min="1" max="100" step="1" value="10" />
+              </label>
+              <div class="pb-flags">
+                <label class="chk" title="Выводить десятичную точку для целых координат (X10. вместо X10)">
+                  <input type="checkbox" id="pbDecimalPoint" checked /> Точка X10.
+                </label>
+                <label class="chk" title="Добавлять M01 после смены инструмента">
+                  <input type="checkbox" id="pbEmitM01" checked /> M01
+                </label>
+              </div>
+              <label class="pb-field pb-span2">
+                <span>Шапка безопасности (строки в начале УП)</span>
+                <textarea id="pbHeader" rows="2" class="mono" placeholder="G17 G40 G49 G80 G90" spellcheck="false"></textarea>
+              </label>
+              <label class="pb-field pb-span2">
+                <span>Подвал программы (строки перед M30)</span>
+                <textarea id="pbFooter" rows="2" class="mono" placeholder="M05&#10;G53 G00 Z0." spellcheck="false"></textarea>
+              </label>
+            </div>
+            <div class="pb-actions">
+              <button id="btnPbSave" type="button" class="mini-btn pb-btn-primary" title="Сохранить профиль постпроцессора в библиотеку">Сохранить</button>
+              <button id="btnPbExportYaml" type="button" class="mini-btn" title="Скачать профиль в формате YAML">Экспорт YAML</button>
+              <button id="btnPbExportJson" type="button" class="mini-btn" title="Скачать профиль в формате JSON">Экспорт JSON</button>
+              <button id="btnPbReset" type="button" class="mini-btn" title="Сбросить к параметрам стойки">Сброс</button>
+            </div>
           </div>
           <div class="gcode-meta" id="gcodeMeta"></div>
           <div class="gcode-status mono" id="gcodeLineBadge">Строка -- | Кликните кадр для синхронизации в 3D</div>

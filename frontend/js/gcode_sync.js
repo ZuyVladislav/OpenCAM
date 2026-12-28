@@ -20,7 +20,89 @@ export function buildGCodeQueryParams() {
   const retract = document.getElementById("cfgRetract")?.value || "G28";
   const lineNums = document.getElementById("cfgLineNums")?.checked ? "true" : "false";
   const hsmSmooth = document.getElementById("cfgHsmSmooth")?.checked ? "true" : "false";
-  return `postprocessor=${post}&arc_format=${arcFmt}&retract_mode=${retract}&use_line_numbers=${lineNums}&hsm_smoothing_enabled=${hsmSmooth}`;
+  const decPt = document.getElementById("pbDecimalPoint")?.checked !== false ? "true" : "false";
+  const tcStyle = document.getElementById("pbToolChange")?.value || "auto";
+  const coolOn = encodeURIComponent((document.getElementById("pbCoolantOn")?.value ?? "M08").trim());
+  const coolOff = encodeURIComponent((document.getElementById("pbCoolantOff")?.value ?? "M09").trim());
+  const lineStep = Math.max(1, Number(document.getElementById("pbLineStep")?.value || 10));
+  return (
+    `postprocessor=${encodeURIComponent(post)}&arc_format=${arcFmt}&retract_mode=${retract}` +
+    `&use_line_numbers=${lineNums}&line_number_step=${lineStep}&hsm_smoothing_enabled=${hsmSmooth}` +
+    `&force_decimal_point=${decPt}&tool_change_style=${tcStyle}&coolant_on_code=${coolOn}&coolant_off_code=${coolOff}`
+  );
+}
+
+export function isPostBuilderOpen() {
+  const box = document.getElementById("postBuilderBox");
+  return Boolean(box && box.style.display !== "none");
+}
+
+function parseLinesField(raw) {
+  return String(raw || "")
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+export function readPostBuilderConfig() {
+  return {
+    arc_format: document.getElementById("cfgArcFmt")?.value || "R",
+    retract_mode: document.getElementById("cfgRetract")?.value || "G28",
+    use_line_numbers: Boolean(document.getElementById("cfgLineNums")?.checked),
+    line_number_start: Math.max(1, Number(document.getElementById("pbLineStep")?.value || 10)),
+    line_number_step: Math.max(1, Number(document.getElementById("pbLineStep")?.value || 10)),
+    hsm_smoothing_enabled: Boolean(document.getElementById("cfgHsmSmooth")?.checked),
+    force_decimal_point: document.getElementById("pbDecimalPoint")?.checked !== false,
+    tool_change_style: document.getElementById("pbToolChange")?.value || "auto",
+    coolant_on_code: (document.getElementById("pbCoolantOn")?.value ?? "M08").trim(),
+    coolant_off_code: (document.getElementById("pbCoolantOff")?.value ?? "M09").trim(),
+    emit_optional_stop_m01: document.getElementById("pbEmitM01")?.checked !== false,
+    program_header_lines: parseLinesField(document.getElementById("pbHeader")?.value),
+    program_footer_lines: parseLinesField(document.getElementById("pbFooter")?.value),
+  };
+}
+
+export function buildPostBuilderDefinition() {
+  const dialect = document.getElementById("pbDialect")?.value || "fanuc";
+  const rawKey = (document.getElementById("pbKey")?.value || "").trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "_");
+  const reserved = new Set(["haas", "fanuc", "sinumerik", "heidenhain", "mazak", "okuma", "brother", "syntec", "baltsystem"]);
+  const key = rawKey && !reserved.has(rawKey) && /^[a-z]/.test(rawKey) ? rawKey : `${dialect}_shop`;
+  const name = (document.getElementById("pbName")?.value || "").trim() || `${dialect.toUpperCase()} (Цеховой)`;
+  return {
+    key,
+    name,
+    base_dialect: dialect,
+    config: readPostBuilderConfig(),
+  };
+}
+
+export function populatePostBuilderFromEntry(entry) {
+  if (!entry) return;
+  const cfg = entry.effective_config || entry.config || {};
+  const dialect = entry.base_dialect || entry.key || "fanuc";
+  const keyEl = document.getElementById("pbKey");
+  const nameEl = document.getElementById("pbName");
+  const dialEl = document.getElementById("pbDialect");
+  const tcEl = document.getElementById("pbToolChange");
+  const cOnEl = document.getElementById("pbCoolantOn");
+  const cOffEl = document.getElementById("pbCoolantOff");
+  const stepEl = document.getElementById("pbLineStep");
+  const decEl = document.getElementById("pbDecimalPoint");
+  const m01El = document.getElementById("pbEmitM01");
+  const hdrEl = document.getElementById("pbHeader");
+  const ftrEl = document.getElementById("pbFooter");
+
+  if (keyEl) keyEl.value = entry.declarative ? entry.key : `${dialect}_shop`;
+  if (nameEl) nameEl.value = entry.declarative ? entry.name : `${entry.name || dialect.toUpperCase()} (Цеховой)`;
+  if (dialEl && [...dialEl.options].some((o) => o.value === dialect)) dialEl.value = dialect;
+  if (tcEl) tcEl.value = cfg.tool_change_style || "auto";
+  if (cOnEl) cOnEl.value = cfg.coolant_on_code ?? "M08";
+  if (cOffEl) cOffEl.value = cfg.coolant_off_code ?? "M09";
+  if (stepEl) stepEl.value = String(cfg.line_number_step || 10);
+  if (decEl) decEl.checked = cfg.force_decimal_point !== false;
+  if (m01El) m01El.checked = cfg.emit_optional_stop_m01 !== false;
+  if (hdrEl) hdrEl.value = Array.isArray(cfg.program_header_lines) ? cfg.program_header_lines.join("\n") : "";
+  if (ftrEl) ftrEl.value = Array.isArray(cfg.program_footer_lines) ? cfg.program_footer_lines.join("\n") : "";
 }
 
 function escapeHtml(str) {
@@ -38,7 +120,7 @@ function localizeBadgeText(rawBadge, valid) {
   return rawBadge.replace(/^NESTED\s+/i, "РАСКРОЙ ");
 }
 
-export function renderGCodeListing(gcodeText, dialect, meta, frames) {
+export function renderGCodeListing(gcodeText, dialect, meta, frames, isoMeta = null) {
   state.gcodeText = gcodeText || "";
   const valid = Boolean(meta?.valid);
   const lines = state.gcodeText.replace(/\r?\n$/, "").split("\n");
@@ -46,11 +128,17 @@ export function renderGCodeListing(gcodeText, dialect, meta, frames) {
   const arcsCount = Number(meta?.arcs_count ?? 0);
   const cycles = Array.isArray(meta?.cycles_detected) ? meta.cycles_detected : [];
   const badgeText = localizeBadgeText(meta?.badge, valid);
+  const isoBadgeHtml = isoMeta
+    ? `<span id="gcodeIsoBadge" class="${isoMeta.valid ? "ok-tag" : "err-tag"}" title="Независимый ISO-6983 парсер-верификатор">${
+        isoMeta.valid ? "ISO-6983: OK" : `ISO-6983: ${isoMeta.error_count} ош.`
+      }</span>`
+    : "";
 
   const metaEl = document.getElementById("gcodeMeta");
   if (metaEl) {
     metaEl.innerHTML = `
       <span class="${valid ? "ok-tag" : "err-tag"}">${escapeHtml(badgeText)}</span>
+      ${isoBadgeHtml}
       <span class="pill">${escapeHtml(String(dialect || "iso").toUpperCase())}</span>
       <span class="pill">${lineCount} ${escapeHtml(t("unit_lines"))}</span>
       ${arcsCount ? `<span class="pill">${arcsCount} ${escapeHtml(t("unit_arcs"))}</span>` : ""}
@@ -113,8 +201,34 @@ export function renderGCodeListing(gcodeText, dialect, meta, frames) {
   }
 }
 
+export async function previewPostBuilderGCode() {
+  if (!state.projectId) return;
+  const dialect = document.getElementById("pbDialect")?.value || document.getElementById("postSelect")?.value || "fanuc";
+  const cfg = readPostBuilderConfig();
+  const res = await apiJson(`/api/projects/${state.projectId}/gcode/preview`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      setup_id: state.activeSetupId,
+      base_dialect: dialect,
+      post_config: cfg,
+    }),
+  });
+  const frames = state.simPayload?.frames || [];
+  if (Array.isArray(res.frame_gcode_lines) && res.frame_gcode_lines.length === frames.length) {
+    for (let i = 0; i < frames.length; i++) {
+      frames[i].gcode_line = res.frame_gcode_lines[i];
+    }
+  }
+  renderGCodeListing(res.gcode, res.dialect, res.verification, frames, res.iso_verification);
+}
+
 export async function refreshGCode() {
   if (!state.projectId) return;
+  if (isPostBuilderOpen()) {
+    await previewPostBuilderGCode();
+    return;
+  }
   const qs = buildGCodeQueryParams();
   const res = await apiJson(`/api/projects/${state.projectId}/gcode?setup_id=${state.activeSetupId}&${qs}`);
   const s = res.setups[0];

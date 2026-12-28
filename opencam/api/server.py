@@ -144,6 +144,15 @@ class IsoVerifyRequest(BaseModel):
     machine_key: Optional[str] = None
 
 
+class PostPreviewRequest(BaseModel):
+    setup_id: Optional[str] = None
+    postprocessor: Optional[str] = None
+    base_dialect: Optional[str] = None
+    post_config: dict[str, Any] = Field(default_factory=dict)
+    code_replacements: dict[str, str] = Field(default_factory=dict)
+    comment_banner: Optional[str] = None
+
+
 class BackplotRequest(BaseModel):
     gcode: str
     dialect: str = "auto"
@@ -409,6 +418,23 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
     @app.delete("/api/postprocessors/definitions/{key}")
     def api_delete_postprocessor_definition(key: str) -> list[dict[str, Any]]:
         return svc.delete_post_definition(key)
+
+    @app.get("/api/postprocessors/definitions/{key}/export")
+    def api_export_postprocessor_definition(
+        key: str,
+        fmt: str = Query(default="yaml", alias="format"),
+    ) -> PlainTextResponse:
+        try:
+            content, media, fname = svc.export_post_definition(key, fmt=fmt)
+            return PlainTextResponse(
+                content=content,
+                media_type=media,
+                headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @app.get("/api/postprocessors/presets")
     def api_postprocessor_presets() -> dict[str, dict[str, Any]]:
@@ -1046,14 +1072,24 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
         arc_format: Optional[str] = None,
         retract_mode: Optional[str] = None,
         use_line_numbers: Optional[bool] = None,
+        line_number_step: Optional[int] = None,
         hsm_smoothing_enabled: Optional[bool] = None,
+        force_decimal_point: Optional[bool] = None,
+        tool_change_style: Optional[str] = None,
+        coolant_on_code: Optional[str] = None,
+        coolant_off_code: Optional[str] = None,
     ) -> dict[str, Any]:
         try:
             overrides = {
                 "arc_format": arc_format,
                 "retract_mode": retract_mode,
                 "use_line_numbers": use_line_numbers,
+                "line_number_step": line_number_step,
                 "hsm_smoothing_enabled": hsm_smoothing_enabled,
+                "force_decimal_point": force_decimal_point,
+                "tool_change_style": tool_change_style,
+                "coolant_on_code": coolant_on_code,
+                "coolant_off_code": coolant_off_code,
             }
             p_cfg = {k: v for k, v in overrides.items() if v is not None}
             return svc.postprocess(
@@ -1068,6 +1104,23 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
         except (ValueError, ValidationError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    @app.post("/api/projects/{project_id}/gcode/preview")
+    def api_preview_gcode(project_id: str, req: PostPreviewRequest) -> dict[str, Any]:
+        try:
+            return svc.preview_postprocess(
+                project_id,
+                setup_id=req.setup_id,
+                postprocessor=req.postprocessor,
+                base_dialect=req.base_dialect,
+                post_config=req.post_config,
+                code_replacements=req.code_replacements,
+                comment_banner=req.comment_banner,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     @app.get("/api/projects/{project_id}/gcode/{setup_id}/download")
     def api_download_gcode(
         project_id: str,
@@ -1077,14 +1130,24 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
         arc_format: Optional[str] = None,
         retract_mode: Optional[str] = None,
         use_line_numbers: Optional[bool] = None,
+        line_number_step: Optional[int] = None,
         hsm_smoothing_enabled: Optional[bool] = None,
+        force_decimal_point: Optional[bool] = None,
+        tool_change_style: Optional[str] = None,
+        coolant_on_code: Optional[str] = None,
+        coolant_off_code: Optional[str] = None,
     ) -> PlainTextResponse:
         try:
             overrides = {
                 "arc_format": arc_format,
                 "retract_mode": retract_mode,
                 "use_line_numbers": use_line_numbers,
+                "line_number_step": line_number_step,
                 "hsm_smoothing_enabled": hsm_smoothing_enabled,
+                "force_decimal_point": force_decimal_point,
+                "tool_change_style": tool_change_style,
+                "coolant_on_code": coolant_on_code,
+                "coolant_off_code": coolant_off_code,
             }
             p_cfg = {k: v for k, v in overrides.items() if v is not None}
             res = svc.postprocess(
