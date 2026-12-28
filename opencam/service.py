@@ -275,6 +275,312 @@ def _filter_occluded_3plus2_holes(proj: ProjectSpec, shape: Any) -> None:
         setup.operations = kept
 
 
+def _filter_unsafe_3plus2_operations(
+    proj: ProjectSpec,
+    loaded: LoadedPart,
+    machine: MachineProfile,
+) -> None:
+    """Verify 3+2 indexed operations against part/fixture/trunnion BVH; extend reach or drop unreachable faces."""
+    from opencam.cam.five_axis import solve_5axis_ik_within_limits
+    from opencam.models.project import OperationKind
+    from opencam.postprocessors.base import tilted_plane_basis
+    from opencam.simulation.kinematics import (
+        _bvh_check_capsules_batch,
+        boxes_to_mesh,
+        build_machine_assembly,
+        evaluate_tool_assembly_clearances_batch,
+        evaluate_trunnion_clearances_batch,
+        trunnion_cradle_mesh,
+        trunnion_world_transform,
+    )
+
+    has_3p2 = any(
+        op.kind == OperationKind.MILL_3PLUS2_INDEXED
+        for setup in proj.setups
+        for op in setup.operations
+    )
+    if not has_3p2 or loaded.mesh is None or len(loaded.mesh.faces) == 0:
+        return
+
+    try:
+        import opencam_sim as _rust_sim
+    except Exception:  # pragma: no cover
+        return
+
+    verts = loaded.mesh.vertices.astype(float).reshape(-1).tolist()
+    idxs = loaded.mesh.faces.astype(int).reshape(-1).tolist()
+    part_bvh = _rust_sim.TriangleBvh(verts, idxs)
+
+    for setup in proj.setups:
+        if not any(op.kind == OperationKind.MILL_3PLUS2_INDEXED for op in setup.operations):
+            continue
+        assembly = build_machine_assembly(machine, setup)
+        fix_bvh = None
+        if assembly.fixture_boxes:
+            fv, fi = boxes_to_mesh(assembly.fixture_boxes)
+            if fv and fi:
+                fix_bvh = _rust_sim.TriangleBvh(fv, fi)
+        trunnion_bvh = None
+        if assembly.has_trunnion:
+            tv, ti = trunnion_cradle_mesh(assembly)
+            if tv and ti:
+                trunnion_bvh = _rust_sim.TriangleBvh(tv, ti)
+
+        # Bed / column trunnion envelope limits matching check_trunnion_dynamic_collisions
+        trun_corners: list[tuple[float, float, float]] = []
+        if assembly.has_trunnion:
+            r_p = float(assembly.trunnion_diameter) * 0.5
+            z_p = float(assembly.trunnion_pivot_z)
+            t_p = float(assembly.trunnion_platter_thickness_mm)
+            for k_ang in range(8):
+                ang = k_ang * (math.pi / 4.0)
+                rx, ry = r_p * math.cos(ang), r_p * math.sin(ang)
+                trun_corners.append((rx, ry, z_p))
+                trun_corners.append((rx, ry, z_p - t_p))
+            for fb in assembly.fixture_boxes:
+                for bx in (fb.bmin[0], fb.bmax[0]):
+                    for by in (fb.bmin[1], fb.bmax[1]):
+                        for bz in (fb.bmin[2], fb.bmax[2]):
+                            trun_corners.append((bx, by, bz))
+
+        kept_ops = []
+        for op in setup.operations:
+            if op.kind != OperationKind.MILL_3PLUS2_INDEXED:
+                kept_ops.append(op)
+                continue
+
+            orig_raw = op.params.get("plane_origin")
+            norm_raw = op.params.get("plane_normal")
+            if not orig_raw or not norm_raw or len(orig_raw) != 3 or len(norm_raw) != 3:
+                kept_ops.append(op)
+                continue
+
+            ox, oy, oz = float(orig_raw[0]), float(orig_raw[1]), float(orig_raw[2])
+            nx, ny, nz = float(norm_raw[0]), float(norm_raw[1]), float(norm_raw[2])
+            u_vec, v_vec, n_vec = tilted_plane_basis((nx, ny, nz))
+            a_raw, b_raw, c_raw, ok_lim = solve_5axis_ik_within_limits(n_vec, machine)
+            if not ok_lim:
+                continue
+            a_deg = float(a_raw or 0.0)
+            b_deg = float(b_raw or 0.0)
+            c_deg = float(c_raw or 0.0)
+
+            # Check trunnion bed/column world clearance at this tilted angle
+            if assembly.has_trunnion and (abs(a_deg) > 1e-2 or abs(b_deg) > 1e-2):
+                pivot_z = float(assembly.trunnion_pivot_z)
+                bed_z_lim = float(machine.axis_limits.z_min) - 2.0
+                col_x_lim = max(abs(float(machine.axis_limits.x_min)), abs(float(machine.axis_limits.x_max))) + 35.0
+                col_y_lim = max(abs(float(machine.axis_limits.y_min)), abs(float(machine.axis_limits.y_max))) + 35.0
+                trun_oob = False
+                for pt in trun_corners:
+                    wx, wy, wz = trunnion_world_transform(
+                        pt, a_deg, b_deg, c_deg, pivot_z, assembly.five_axis_kinematics
+                    )
+                    if wz < bed_z_lim or abs(wx) > col_x_lim or abs(wy) > col_y_lim:
+                        trun_oob = True
+                        break
+                if trun_oob:
+                    continue
+
+            tool = proj.get_tool(op.tool_id)
+            tool_r = float(tool.diameter) * 0.5
+            flute_len = float(tool.flute_length or 26.0)
+            ftype = str(op.params.get("feature_type", "contour")).lower()
+
+            poses: list[tuple[tuple[float, float, float], tuple[float, float, float]]] = []
+            if ftype == "drill":
+                depth = float(op.params.get("hole_depth", 8.0) or 8.0)
+                r_pl = float(op.params.get("r_plane", 3.0) or 3.0)
+                z_safe_loc = float(op.params.get("z_safe", max(r_pl + 10.0, 20.0)) or 20.0)
+                p_bot = (ox - depth * n_vec[0], oy - depth * n_vec[1], oz - depth * n_vec[2])
+                p_top = (ox + r_pl * n_vec[0], oy + r_pl * n_vec[1], oz + r_pl * n_vec[2])
+                # Check drill body clearance against overhanging/adjacent solid walls along approach & bore
+                drill_caps: list[tuple[tuple[float, float, float], tuple[float, float, float], float]] = []
+                d_r = max(0.15, tool_r - 0.12)
+                app_lo = d_r + 0.35
+                app_hi = max(app_lo + 0.5, z_safe_loc)
+                drill_caps.append(
+                    (
+                        (ox + app_lo * n_vec[0], oy + app_lo * n_vec[1], oz + app_lo * n_vec[2]),
+                        (ox + app_hi * n_vec[0], oy + app_hi * n_vec[1], oz + app_hi * n_vec[2]),
+                        d_r,
+                    )
+                )
+                if depth > 2.0 * d_r + 0.8:
+                    bore_hi = d_r + 0.35
+                    bore_lo = depth - d_r - 0.35
+                    drill_caps.append(
+                        (
+                            (ox - bore_hi * n_vec[0], oy - bore_hi * n_vec[1], oz - bore_hi * n_vec[2]),
+                            (ox - bore_lo * n_vec[0], oy - bore_lo * n_vec[1], oz - bore_lo * n_vec[2]),
+                            max(0.12, tool_r - 0.25),
+                        )
+                    )
+                if any(hit and pen > 0.08 for hit, pen, _ in _bvh_check_capsules_batch(part_bvh, drill_caps)):
+                    continue
+                poses.extend([(p_bot, n_vec), ((ox, oy, oz), n_vec), (p_top, n_vec)])
+            else:
+                contour = op.params.get("contour") or []
+                z_top_loc = float(op.params.get("z_top", 4.0) or 4.0)
+                z_bot_loc = float(op.params.get("z_bottom", 0.0) or 0.0)
+                if not contour:
+                    continue
+                pts_2d: list[tuple[float, float]] = [(float(pt[0]), float(pt[1])) for pt in contour]
+                # Sample vertices, edge midpoints and centroid
+                sample_2d: list[tuple[float, float]] = list(pts_2d)
+                cx2 = sum(p[0] for p in pts_2d) / len(pts_2d)
+                cy2 = sum(p[1] for p in pts_2d) / len(pts_2d)
+                sample_2d.append((cx2, cy2))
+                for i_pt in range(len(pts_2d)):
+                    p_a = pts_2d[i_pt]
+                    p_b = pts_2d[(i_pt + 1) % len(pts_2d)]
+                    sample_2d.append(((p_a[0] + p_b[0]) * 0.5, (p_a[1] + p_b[1]) * 0.5))
+
+                # 1. Cutter body + flat-bottom face clearance check against overhanging/adjacent solid walls
+                body_caps: list[tuple[tuple[float, float, float], tuple[float, float, float], float]] = []
+                cap_r = max(0.15, tool_r - 0.05)
+                z_clear_lo = z_bot_loc + cap_r + 0.18
+                z_clear_hi = max(z_clear_lo + 0.2, z_top_loc + 2.0)
+                flat_r = max(0.0, tool_r - 0.18)
+                z_flat = z_bot_loc + 0.18
+                for lu, lv in sample_2d:
+                    pw_x = ox + lu * u_vec[0] + lv * v_vec[0]
+                    pw_y = oy + lu * u_vec[1] + lv * v_vec[1]
+                    pw_z = oz + lu * u_vec[2] + lv * v_vec[2]
+                    c0 = (
+                        pw_x + z_clear_lo * n_vec[0],
+                        pw_y + z_clear_lo * n_vec[1],
+                        pw_z + z_clear_lo * n_vec[2],
+                    )
+                    c1 = (
+                        pw_x + z_clear_hi * n_vec[0],
+                        pw_y + z_clear_hi * n_vec[1],
+                        pw_z + z_clear_hi * n_vec[2],
+                    )
+                    body_caps.append((c0, c1, cap_r))
+                    # Flat cutter bottom 4-axis star capsules at z_bot + 0.18 mm (catches corners under hemisphere)
+                    if flat_r > 0.3:
+                        fx = pw_x + z_flat * n_vec[0]
+                        fy = pw_y + z_flat * n_vec[1]
+                        fz = pw_z + z_flat * n_vec[2]
+                        d45 = flat_r * 0.70710678
+                        for du_x, du_y, du_z in (
+                            (flat_r * u_vec[0], flat_r * u_vec[1], flat_r * u_vec[2]),
+                            (flat_r * v_vec[0], flat_r * v_vec[1], flat_r * v_vec[2]),
+                            (d45 * (u_vec[0] + v_vec[0]), d45 * (u_vec[1] + v_vec[1]), d45 * (u_vec[2] + v_vec[2])),
+                            (d45 * (u_vec[0] - v_vec[0]), d45 * (u_vec[1] - v_vec[1]), d45 * (u_vec[2] - v_vec[2])),
+                        ):
+                            body_caps.append(
+                                (
+                                    (fx - du_x, fy - du_y, fz - du_z),
+                                    (fx + du_x, fy + du_y, fz + du_z),
+                                    0.14,
+                                )
+                            )
+                    # Bottom-level pose + mid-height pose for holder/fixture checks
+                    p_bot = (
+                        pw_x + z_bot_loc * n_vec[0],
+                        pw_y + z_bot_loc * n_vec[1],
+                        pw_z + z_bot_loc * n_vec[2],
+                    )
+                    poses.append((p_bot, n_vec))
+                    if z_top_loc > z_bot_loc + 2.0:
+                        zm = 0.5 * (z_bot_loc + z_top_loc)
+                        poses.append(
+                            (
+                                (pw_x + zm * n_vec[0], pw_y + zm * n_vec[1], pw_z + zm * n_vec[2]),
+                                n_vec,
+                            )
+                        )
+                # Also sweep each contour edge at flat-bottom height so corners between vertices are caught
+                for i_pt in range(len(pts_2d)):
+                    pa_u, pa_v = pts_2d[i_pt]
+                    pb_u, pb_v = pts_2d[(i_pt + 1) % len(pts_2d)]
+                    e0 = (
+                        ox + pa_u * u_vec[0] + pa_v * v_vec[0] + z_flat * n_vec[0],
+                        oy + pa_u * u_vec[1] + pa_v * v_vec[1] + z_flat * n_vec[1],
+                        oz + pa_u * u_vec[2] + pa_v * v_vec[2] + z_flat * n_vec[2],
+                    )
+                    e1 = (
+                        ox + pb_u * u_vec[0] + pb_v * v_vec[0] + z_flat * n_vec[0],
+                        oy + pb_u * u_vec[1] + pb_v * v_vec[1] + z_flat * n_vec[1],
+                        oz + pb_u * u_vec[2] + pb_v * v_vec[2] + z_flat * n_vec[2],
+                    )
+                    body_caps.append((e0, e1, 0.14))
+                body_res = _bvh_check_capsules_batch(part_bvh, body_caps)
+                if any(hit and pen > 0.04 for hit, pen, _ in body_res):
+                    continue
+
+            # 2. Holder / spindle head / trunnion collision check (with safe reach extension retry)
+            h_len = float(assembly.holder_length_mm)
+            h_rad = float(assembly.holder_radius_mm)
+            collet_r = max(12.0, h_rad * 0.85)
+            head_r = float(assembly.spindle_head_radius_mm)
+            head_h = float(assembly.spindle_head_height_mm)
+
+            def _pose_hits(test_flute: float) -> bool:
+                res_h = evaluate_tool_assembly_clearances_batch(
+                    poses,
+                    fix_bvh=fix_bvh,
+                    part_bvh=part_bvh,
+                    flute_length_mm=test_flute,
+                    holder_length_mm=h_len,
+                    holder_radius_mm=h_rad,
+                    collet_radius_mm=collet_r,
+                    spindle_head_radius_mm=head_r,
+                    spindle_head_height_mm=head_h,
+                    safety_margin_mm=0.35,
+                )
+                if any(hit for hit, _, _ in res_h):
+                    return True
+                if assembly.has_trunnion:
+                    t_poses = [(tip, a_deg, b_deg, c_deg) for tip, _ in poses]
+                    res_t = evaluate_trunnion_clearances_batch(
+                        t_poses,
+                        assembly,
+                        trunnion_bvh=trunnion_bvh,
+                        cutter_radius_mm=tool_r,
+                        flute_length_mm=test_flute,
+                        holder_length_mm=h_len,
+                        holder_radius_mm=h_rad,
+                        safety_margin_mm=0.35,
+                    )
+                    if any(hit for hit, _, _ in res_t):
+                        return True
+                return False
+
+            if _pose_hits(flute_len):
+                # Try extending flute reach (within practical L/D <= 10 and <= 80 mm) before dropping
+                resolved_tool = None
+                max_ext = min(80.0, max(flute_len + 28.0, float(tool.diameter) * 10.0))
+                for cand_fl in (round(flute_len + 14.0, 1), round(flute_len + 28.0, 1)):
+                    if cand_fl > max_ext + 0.5:
+                        continue
+                    if not _pose_hits(cand_fl):
+                        ext_id = f"{tool.id}_EXT{int(math.ceil(cand_fl))}"
+                        existing_ext = next((t for t in proj.tools if t.id == ext_id), None)
+                        if existing_ext is None:
+                            existing_ext = tool.model_copy(
+                                update={
+                                    "id": ext_id,
+                                    "number": max((t.number for t in proj.tools), default=5) + 1,
+                                    "offset": max((t.offset for t in proj.tools), default=5) + 1,
+                                    "name": f"{tool.name} L{int(math.ceil(cand_fl))}",
+                                    "flute_length": cand_fl,
+                                    "overall_length": round(cand_fl + 35.0, 1),
+                                }
+                            )
+                            proj.tools.append(existing_ext)
+                        resolved_tool = existing_ext
+                        break
+                if resolved_tool is None:
+                    continue
+                op = op.model_copy(update={"tool_id": resolved_tool.id})
+
+            kept_ops.append(op)
+        setup.operations = kept_ops
+
+
 class OpenCAMService:
     """Stateful session-managed service facade with stable JSON contracts."""
 
@@ -2110,6 +2416,7 @@ class OpenCAMService:
         )
         if ps.loaded.shape is not None:
             _filter_occluded_3plus2_holes(proj, ps.loaded.shape)
+        _filter_unsafe_3plus2_operations(proj, ps.loaded, mach)
         if feed_optimization is not None:
             proj.feed_optimization = feed_optimization
         elif optimize_feedrates:
