@@ -499,6 +499,28 @@ _BUILTIN_MACHINES: dict[str, MachineProfile] = {
         ),
         chuck=None,
     ),
+    "okuma_vtm_2000": MachineProfile(
+        key="okuma_vtm_2000",
+        name="Heavy Vertical Turn-Mill Center (Okuma VTM-2000 Class, OD <= 2200 mm)",
+        manufacturer="Okuma",
+        kind=MachineKind.MILL_TURN,
+        default_postprocessor="okuma",
+        spindle_max_rpm=600,
+        spindle_power_kw=45.0,
+        live_tool_max_rpm=4500,
+        diameter_programming=True,
+        supports_c_axis=True,
+        supports_polar_interpolation=True,
+        supports_y_axis=True,
+        turret_positions=36,
+        rapid_rate_mm_min=20000.0,
+        tool_change_pos=(1200.0, 0.0, 800.0),
+        axis_limits=AxisLimits(
+            x_min=-100.0, x_max=1250.0, y_min=-400.0, y_max=400.0, z_min=-1400.0, z_max=1400.0,
+            c_continuous=True,
+        ),
+        chuck=ChuckSpec(outer_diameter=2000.0, jaw_length=120.0, jaw_height=100.0, z_face=-600.0),
+    ),
 }
 
 

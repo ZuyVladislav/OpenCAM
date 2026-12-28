@@ -534,7 +534,11 @@ def auto_select_machine(analysis: PartAnalysis) -> str:
             return "haas_sl30"
         if od <= 380.0 and length <= 800.0:
             return "mazak_integrex_i200"
-        return "dmu200_5axis"
+        if od <= 900.0 and length <= 800.0:
+            return "dmu200_5axis"
+        if od <= 2200.0 and length <= 1400.0:
+            return "okuma_vtm_2000"
+        return "okuma_mcr_gantry"
 
     stock_span = max(60.0, od * 1.15) + 6.0
     has_tilted = _has_reachable_3plus2_features(analysis)

@@ -762,7 +762,7 @@ document.getElementById("machineSelect").addEventListener("change", (e) => {
     postSel.value = "heidenhain";
   } else if (mk === "mazak_integrex_i200") {
     postSel.value = "mazak";
-  } else if (mk === "okuma_multus_u3000" || mk === "okuma_mu5000v_5axis") {
+  } else if (mk === "okuma_multus_u3000" || mk === "okuma_mu5000v_5axis" || mk === "okuma_vtm_2000" || mk === "okuma_mcr_gantry" || mk === "okuma_mcr_5axis") {
     postSel.value = "okuma";
   } else if (mk === "brother_speedio_s700") {
     postSel.value = "brother";
