@@ -1,4 +1,4 @@
-"""Milestone 10 verification tests: v3.5.0 version parity and Windows/Linux packaging assets."""
+"""Milestone 10 verification tests: v0.8.0 version parity and Windows/Linux packaging assets."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def test_version_4_0_0_parity() -> None:
+def test_version_parity() -> None:
     pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
     init_py = (ROOT / "opencam" / "__init__.py").read_text(encoding="utf-8")
     sim_cargo = (ROOT / "crates" / "opencam-sim" / "Cargo.toml").read_text(encoding="utf-8")
@@ -16,12 +16,12 @@ def test_version_4_0_0_parity() -> None:
     tauri_conf = (ROOT / "desktop" / "src-tauri" / "tauri.conf.json").read_text(encoding="utf-8")
     main_rs = (ROOT / "desktop" / "src-tauri" / "src" / "main.rs").read_text(encoding="utf-8")
 
-    assert 'version = "5.5.0"' in pyproject
-    assert '__version__ = "5.5.0"' in init_py
-    assert 'version = "5.5.0"' in sim_cargo
-    assert 'version = "5.5.0"' in tauri_cargo
-    assert '"version": "5.5.0"' in tauri_conf
-    assert "v5.5.0" in main_rs
+    assert 'version = "0.8.0"' in pyproject
+    assert '__version__ = "0.8.0"' in init_py
+    assert 'version = "0.8.0"' in sim_cargo
+    assert 'version = "0.8.0"' in tauri_cargo
+    assert '"version": "0.8.0"' in tauri_conf
+    assert "v0.8.0" in main_rs
 
 
 def test_windows_nsis_and_linux_astra_redos_packaging_assets() -> None:
@@ -35,7 +35,7 @@ def test_windows_nsis_and_linux_astra_redos_packaging_assets() -> None:
     assert "opencam-desktop.exe" in nsi
     assert ".ocproj" in nsi and ".step" in nsi and ".nc" in nsi
     assert "WriteUninstaller" in nsi
-    assert "5.5.0" in nsi
+    assert "0.8.0" in nsi
 
     # Linux Astra Linux / RED OS packaging essentials
     assert "[Desktop Entry]" in desktop

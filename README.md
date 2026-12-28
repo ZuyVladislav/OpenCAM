@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/ZuyVladislav/OpenCAM/actions/workflows/ci.yml/badge.svg)](https://github.com/ZuyVladislav/OpenCAM/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/ZuyVladislav/OpenCAM)](https://github.com/ZuyVladislav/OpenCAM/releases)
-[![Status](https://img.shields.io/badge/Production-v3.0.0-10b981.svg)](PRODUCTION_MATRIX.md)
+[![Status](https://img.shields.io/badge/Pre--Release-v0.8.0-blue.svg)](PRODUCTION_MATRIX.md)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](pyproject.toml)
 [![Rust](https://img.shields.io/badge/Rust-opencam--sim-DEA584.svg)](crates/opencam-sim/Cargo.toml)
@@ -14,11 +14,11 @@
 
 ---
 
-## Production 1.0 vs Experimental Scope
+## Current Pre-Release Scope (`v0.8.0`)
 
 See [PRODUCTION_MATRIX.md](PRODUCTION_MATRIX.md) for the complete verification matrix.
 
-- **Production 1.0 (Verified by 30-Part Industrial Safety Gate with Independent NC Backplotter, 0 Collisions):**
+- **Core Verified Scope (Verified by 30-Part Industrial Safety Gate with Independent NC Backplotter, 0 Collisions):**
   - **Turning:** facing, roughing (`G71`/explicit), finishing (analytical B-Rep profiles with real `G02`/`G03` fillet arcs, balanced TNRC `G41`/`G42`/`G40`, `no_plunge`), ID boring & internal micro-chamfer passes, grooving, parting, threading (`G32`/`G76`), peck drilling & rigid tapping (`G81`–`G84` / `CYCLE83`–`CYCLE84`).
   - **C-Axis Mill-Turn:** polar interpolation (`G112`/`G12.1`/`G137`/`TRANSMIT`), radial C-index cross-drilling, planar & curved cylindrical/conical 3D STEP & stroke engraving (`MILL_CURVED_ENGRAVE` 4-axis C-wrap & 5-axis RTCP).
   - **2.5D/3D Milling + HSM, Multi-Part Nesting & Feedrate Optimization:** Clipper2 contours/pockets, constant-engagement HSM adaptive clearing (`MILL_HSM_ADAPTIVE`) with helical ramp entry, geometric Rest Machining (`MILL_REST_MACHINING`), Adaptive Plunge Roughing (`MILL_PLUNGE_ROUGH`), Trochoidal Slot Milling (`MILL_TROCHOIDAL_SLOT`, `G02`/`G03` constant engagement), 3D Pencil / Corner Rest Finishing (`MILL_3D_PENCIL`), OpenCAMLib 3D DropCutter/Waterline, Geodesic / Constant-Scallop 3D surface finishing (`MILL_3D_CONSTANT_SCALLOP`), XY `G02`/`G03` arc fitting (`R` & `I/J`), **Intelligent Feedrate Optimization** (`opencam/cam/feed_optimizer.py` — pre-corner deceleration, concave-only tight-arc edge-feed compensation under `G41`/`G42`, air-cut acceleration & lead-in/lead-out modulation), **Multi-Part Nesting & Multi-WCS Fixture Plate** (`opencam/cam/nesting.py` — `grid`/`compact_2d` mixed-rotation packing, non-centered-safe `single_wcs` & `multi_wcs` `G54..G59` / `G54.1 P1..P24` with **Tool-Change Consolidation** & `z_safe` retracts, `POST /api/projects/{id}/nest`), controller smoothing (`G187` / `G05.1` / `G05 P2` / `G131`/`G130` / `CYCLE832` / `M120`/`CYCL DEF 32`), safe retracts (`G53`/`G28`/`SUPA`/`M91`), and 8 clean-room postprocessors (**HAAS**, **Fanuc**, **Sinumerik 840D sl**, **Heidenhain TNC 640**, **Mazak SmoothX/Integrex**, **Okuma OSP-P300**, **Brother Speedio**, **Syntec 22TA/22MA**) with 17 `PostProcessorConfig` presets and declarative YAML/JSON post definitions.

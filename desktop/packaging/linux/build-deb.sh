@@ -4,7 +4,7 @@
 set -euo pipefail
 
 BUNDLE_DIR="${1:?Usage: build-deb.sh <bundle_dir> [version] [out_dir]}"
-VERSION="${2:-5.5.0}"
+VERSION="${2:-0.8.0}"
 OUT_DIR="${3:-dist}"
 ARCH="amd64"
 PKG_NAME="opencam-studio"
