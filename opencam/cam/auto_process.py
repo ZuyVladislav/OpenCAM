@@ -419,6 +419,80 @@ def _remap_tilted_contour_2d(
     return out
 
 
+def _is_hole_reachable_3plus2(
+    th_feat: Any,
+    stock_bmin: tuple[float, float, float],
+    stock_bmax: tuple[float, float, float],
+    drill_diameter: float = 8.0,
+) -> tuple[bool, float, float, float]:
+    """Check whether an angled/horizontal hole is safely drillable in Setup 1.
+
+    Returns (reachable, z_safe_local, stock_top_local, needed_drill_fl).
+    """
+    ax, ay, az = float(th_feat.axis[0]), float(th_feat.axis[1]), float(th_feat.axis[2])
+    if az < -0.01:
+        return False, 0.0, 0.0, 0.0
+    z_stock_bot = float(stock_bmin[2])
+    req_d = round(max(1.0, float(th_feat.diameter) - 0.15), 2)
+    is_horiz = abs(az) <= 0.175
+    if is_horiz:
+        if float(th_feat.diameter) > 20.0:
+            return False, 0.0, 0.0, 0.0
+        if (float(th_feat.z) - z_stock_bot) < 24.0:
+            return False, 0.0, 0.0, 0.0
+    h_orig = (round(float(th_feat.x), 3), round(float(th_feat.y), 3), round(float(th_feat.z), 3))
+    h_norm = (round(ax, 6), round(ay, 6), round(az, 6))
+    z_safe_loc, stock_top_loc = _compute_tilted_stock_clearance(
+        h_orig,
+        h_norm,
+        [(0.0, 0.0)],
+        stock_bmin,
+        stock_bmax,
+        tool_radius_mm=max(min(drill_diameter, req_d) * 0.5, 2.0),
+    )
+    needed_drill_fl = round(max(float(th_feat.depth) + 8.0, stock_top_loc + 6.0), 1)
+    if needed_drill_fl > max(40.0, req_d * 18.0):
+        return False, z_safe_loc, stock_top_loc, needed_drill_fl
+    # Cap excessive horizontal drill stickout so spindle head cannot swing into vise/fixture
+    if is_horiz and needed_drill_fl > 160.0:
+        return False, z_safe_loc, stock_top_loc, needed_drill_fl
+    return True, z_safe_loc, stock_top_loc, needed_drill_fl
+
+
+def _filter_coaxial_back_counterbores(holes: list[Any]) -> list[Any]:
+    """Exclude larger coaxial holes buried behind a smaller entry hole along +axis.
+
+    A twist drill cannot enter a smaller outer hole and cut a larger internal step
+    behind it without gouging the outer bore wall.
+    """
+    kept: list[Any] = []
+    for h in holes:
+        hx, hy, hz = float(h.x), float(h.y), float(h.z)
+        ax, ay, az = float(h.axis[0]), float(h.axis[1]), float(h.axis[2])
+        d_cur = float(h.diameter)
+        occluded = False
+        for o in holes:
+            if o is h:
+                continue
+            ox, oy, oz = float(o.x), float(o.y), float(o.z)
+            oax, oay, oaz = float(o.axis[0]), float(o.axis[1]), float(o.axis[2])
+            if abs(ax * oax + ay * oay + az * oaz) < 0.99:
+                continue
+            dx, dy, dz = ox - hx, oy - hy, oz - hz
+            proj = dx * ax + dy * ay + dz * az
+            if proj <= 0.5:
+                continue
+            px, py, pz = dx - proj * ax, dy - proj * ay, dz - proj * az
+            if math.sqrt(px * px + py * py + pz * pz) > 0.5:
+                continue
+            if float(o.diameter) < d_cur - 0.15:
+                occluded = True
+                break
+        if not occluded:
+            kept.append(h)
+    return kept
+
+
 def _has_reachable_3plus2_features(analysis: PartAnalysis) -> bool:
     """Return True if at least one millable tilted plane or vise-clear drillable angled/horizontal hole exists."""
     for tp in analysis.tilted_planes:
@@ -433,15 +507,17 @@ def _has_reachable_3plus2_features(analysis: PartAnalysis) -> bool:
             vs = [float(pt[1]) for pt in contour]
             if min(max(us) - min(us), max(vs) - min(vs)) >= 1.2:
                 return True
-    z_stock_bot = float(analysis.max_z) - max(2.0, float(analysis.total_length))
-    for th in analysis.tilted_holes:
-        az = float(th.axis[2])
-        if az < -0.01:
-            continue
-        if abs(az) <= 0.175:
-            if float(th.diameter) > 20.0 or (float(th.z) - z_stock_bot) < 24.0:
-                continue
-        return True
+    w = round(max(60.0, float(analysis.max_outer_diameter or 0.0) * 1.15), 1)
+    h = round(max(2.0, float(analysis.total_length or 0.0)), 1)
+    z_top = round(float(analysis.max_z), 3)
+    z_bot = round(z_top - h, 3)
+    half = (w + 6.0) * 0.5
+    stock_bmin = (-half, -half, z_bot)
+    stock_bmax = (half, half, z_top)
+    for th in _filter_coaxial_back_counterbores(list(analysis.tilted_holes)):
+        ok, _, _, _ = _is_hole_reachable_3plus2(th, stock_bmin, stock_bmax)
+        if ok:
+            return True
     return False
 
 
@@ -514,6 +590,22 @@ def build_auto_project(
         stock_d = analysis.hex_features[0].across_flats
         # Turning rapid/cutting envelopes must clear the circumscribed corner radius of the hex bar!
         cut_stock_r = round(analysis.hex_features[0].circumscribed_diameter / 2.0, 3)
+    # On large-diameter bars/flanges (OD > 170 mm), extend OD turning tool stickout so turret/head clears
+    # the outer stock rim when facing down to spindle center X=0.
+    if cut_stock_r > 85.0:
+        min_turn_fl = round(cut_stock_r - 20.0, 1)
+        min_turn_oal = round(cut_stock_r + 25.0, 1)
+        tools = [
+            t.model_copy(
+                update={
+                    "flute_length": max(t.flute_length, min_turn_fl),
+                    "overall_length": max(t.overall_length, min_turn_oal),
+                }
+            )
+            if t.id in {"T03_OD_ROUGH", "T04_OD_FINISH"}
+            else t
+            for t in tools
+        ]
 
     max_rpm = int(machine.spindle_max_rpm)
 
@@ -1618,17 +1710,11 @@ def _build_5axis_mill_project(
     reachable_planes.sort(key=lambda p: (round(float(p.c_angle_deg), 1), round(float(p.tilt_angle_deg), 1)))
 
     reachable_holes: list[Any] = []
-    for th_feat in analysis.tilted_holes:
+    for th_feat in _filter_coaxial_back_counterbores(list(analysis.tilted_holes)):
         ax, ay, az = float(th_feat.axis[0]), float(th_feat.axis[1]), float(th_feat.axis[2])
-        # Allow strictly horizontal cross-holes (tilt ~90 deg, az ~0) for 3+2 / 4-axis indexed drilling
-        if az < -0.01:
+        ok_reach, _, _, _ = _is_hole_reachable_3plus2(th_feat, stock_bmin, stock_bmax, drill_diameter=8.0)
+        if not ok_reach:
             continue
-        # Horizontal approaches (tilt >= 80 deg) require standard drill diameters and vise/platter Z clearance
-        if abs(az) <= 0.175:
-            if float(th_feat.diameter) > 20.0:
-                continue
-            if (float(th_feat.z) - z_stock_bot) < 24.0:
-                continue
         _, _, _, ok_lim = solve_5axis_ik_within_limits((ax, ay, az), mach)
         if ok_lim:
             reachable_holes.append(th_feat)
@@ -1750,20 +1836,12 @@ def _build_5axis_mill_project(
     for h_idx, th_feat in enumerate(reachable_holes, start=1):
         h_orig = (round(float(th_feat.x), 3), round(float(th_feat.y), 3), round(float(th_feat.z), 3))
         h_norm = (round(float(th_feat.axis[0]), 6), round(float(th_feat.axis[1]), 6), round(float(th_feat.axis[2]), 6))
-        # Match drill diameter to actual hole diameter (with 0.15 mm finishing margin)
-        # so small angled holes are never gouged by D8 or tilted edge contact.
-        req_d = round(max(1.0, float(th_feat.diameter) - 0.15), 2)
-        z_safe_loc, stock_top_loc = _compute_tilted_stock_clearance(
-            h_orig,
-            h_norm,
-            [(0.0, 0.0)],
-            stock_bmin,
-            stock_bmax,
-            tool_radius_mm=max(min(drill_tool.diameter, req_d) * 0.5, 2.0),
+        ok_reach, z_safe_loc, stock_top_loc, needed_drill_fl = _is_hole_reachable_3plus2(
+            th_feat, stock_bmin, stock_bmax, drill_diameter=drill_tool.diameter
         )
-        needed_drill_fl = round(max(float(th_feat.depth) + 8.0, stock_top_loc + 6.0), 1)
-        if needed_drill_fl > max(40.0, req_d * 18.0):
+        if not ok_reach:
             continue
+        req_d = round(max(1.0, float(th_feat.diameter) - 0.15), 2)
         hole_tool = drill_tool
         if req_d < drill_tool.diameter - 0.05 or drill_tool.flute_length < needed_drill_fl:
             use_d = min(drill_tool.diameter, req_d)
