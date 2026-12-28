@@ -41,7 +41,8 @@ function localizeBadgeText(rawBadge, valid) {
 export function renderGCodeListing(gcodeText, dialect, meta, frames) {
   state.gcodeText = gcodeText || "";
   const valid = Boolean(meta?.valid);
-  const lineCount = Number(meta?.line_count ?? state.gcodeText.split("\n").length);
+  const lines = state.gcodeText.replace(/\r?\n$/, "").split("\n");
+  const lineCount = Number(meta?.line_count ?? lines.length);
   const arcsCount = Number(meta?.arcs_count ?? 0);
   const cycles = Array.isArray(meta?.cycles_detected) ? meta.cycles_detected : [];
   const badgeText = localizeBadgeText(meta?.badge, valid);
@@ -79,7 +80,6 @@ export function renderGCodeListing(gcodeText, dialect, meta, frames) {
     }
   }
 
-  const lines = state.gcodeText.split("\n");
   const view = document.getElementById("gcodeView");
   if (!view) return;
   view.innerHTML = lines

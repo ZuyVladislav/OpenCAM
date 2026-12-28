@@ -929,7 +929,7 @@ def _render_pmi_section_html(pmi: Optional[dict[str, Any]], tr: Mapping[str, str
     """
 
 
-def _render_workholding_section_html(wh: Optional[dict[str, Any]], tr: Mapping[str, str]) -> str:
+def _render_workholding_section_html(wh: Optional[dict[str, Any]], tr: Mapping[str, str], lang: str) -> str:
     if not wh or not isinstance(wh.get("setups"), dict):
         return ""
     mm_u = _esc(tr["mm_unit"])
@@ -944,6 +944,7 @@ def _render_workholding_section_html(wh: Optional[dict[str, Any]], tr: Mapping[s
     for sid, info in wh["setups"].items():
         if not isinstance(info, dict):
             continue
+        setup_label = re.sub(r"^setup_(\d+)$", r"№\1", sid) if lang == "ru" else sid
         area = _fmt_num_safe(info.get("clamp_area_mm2", "-"))
         overhang = _fmt_num_safe(info.get("overhang_mm", "-"))
         ld = _fmt_num_safe(info.get("overhang_ld_ratio", "-"))
@@ -951,12 +952,12 @@ def _render_workholding_section_html(wh: Optional[dict[str, Any]], tr: Mapping[s
         rows_html.append(
             f"""
             <tr>
-              <td class="mono">{_esc(sid)}</td>
-              <td>{_esc(info.get('clamp_feature', '-'))} ({_esc(info.get('clamp_side', '-'))})</td>
+              <td class="mono">{_esc(setup_label)}</td>
+              <td>{_esc(_ru_sheet_text(info.get('clamp_feature', '-'), lang))} ({_esc(info.get('clamp_side', '-'))})</td>
               <td class="num">{area}</td>
               <td class="num">{overhang} {mm_u} (L/D {ld})</td>
               <td class="num">{cz} {mm_u}</td>
-              <td>{_esc(info.get('rationale', '-'))}</td>
+              <td>{_esc(_ru_sheet_text(info.get('rationale', '-'), lang))}</td>
             </tr>"""
         )
     if not rows_html:
@@ -968,13 +969,13 @@ def _render_workholding_section_html(wh: Optional[dict[str, Any]], tr: Mapping[s
       <tbody>
         <tr>
           <th>{_esc(tr['wh_strategy'])}</th>
-          <td>{_esc(strat)}</td>
+          <td>{_esc(_ru_sheet_text(strat, lang))}</td>
           <th>{_esc(tr['wh_thread_excl'])}</th>
           <td>{_esc(th_excl)}</td>
         </tr>
         <tr>
           <th>{_esc(tr['wh_rationale'])}</th>
-          <td colspan="3">{_esc(rationale)}</td>
+          <td colspan="3">{_esc(_ru_sheet_text(rationale, lang))}</td>
         </tr>
       </tbody>
     </table>
@@ -996,7 +997,7 @@ def _render_workholding_section_html(wh: Optional[dict[str, Any]], tr: Mapping[s
     """
 
 
-def _render_economics_section_html(econ: Optional[dict[str, Any]], tr: Mapping[str, str]) -> str:
+def _render_economics_section_html(econ: Optional[dict[str, Any]], tr: Mapping[str, str], lang: str) -> str:
     if not econ:
         return ""
     cur = _esc(econ.get("currency", "USD"))
@@ -1021,7 +1022,7 @@ def _render_economics_section_html(econ: Optional[dict[str, Any]], tr: Mapping[s
         tool_rows_html.append(
             f"""
             <tr>
-              <td class="mono">{_esc(t.get('tool_code', ''))} — {_esc(t.get('tool_name', ''))}</td>
+              <td class="mono">{_esc(t.get('tool_code', ''))} · {_esc(_ru_sheet_text(t.get('tool_name', ''), lang))}</td>
               <td class="num">{float(t.get('total_cutting_time_sec_per_part', 0.0)):.1f}</td>
               <td class="num">{float(t.get('effective_tool_life_min', 0.0)):.1f}</td>
               <td class="num">{float(t.get('edge_wear_pct_per_part', 0.0)):.2f}%</td>
@@ -1185,12 +1186,31 @@ def _ru_sheet_text(text: str, lang: str) -> str:
     s = str(text or "")
     if lang != "ru":
         return s
+    s = re.sub(
+        r"Excluded thread (.+?) from Setup 1 chuck jaws; clamping opposite (\w+) datum\.",
+        r"Резьба \1 вне зоны зажима на первом установе. База на противоположном торце \2.",
+        s,
+    )
+    s = re.sub(
+        r"Clamp on (.+?) \((\w+) side, datum area (\d+) mm\^2, grip ([\d.]+) mm\)\.",
+        r"База зажима \1 (торец \2, площадь базы \3 мм², длина зажима \4 мм).",
+        s,
+    )
     replacements = [
+        ("cylinder D", "цилиндр Ø"),
+        ("hex S", "шестигранник S"),
+        ("2-setup part flip", "Два установа с переворотом"),
+        ("1-setup chuck", "Один установ в патроне"),
+        ("Part flipped 180 deg onto Setup 1 finished datum.", "Переворот на 180° по базе первого установа."),
+        ("Use bored soft jaws / collet sleeve to protect finished thread.", "Для защиты резьбы нужны расточенные мягкие кулачки или цанговая втулка."),
+        ("Overhang L/D=", "Вылет L/D="),
+        ("tailstock live center recommended.", "рекомендуется вращающийся центр задней бабки."),
         ("OpenCAM — ref_fitting_", "Штуцер M27×1.5 S32 — "),
         ("OpenCAM — ref_shaft_", "Ступенчатый вал L90 — "),
         ("OpenCAM — ref_flange_", "Фланец Ø90 — "),
         ("OpenCAM — ref_pocket_plate_", "Плита с карманом 2.5D/3D — "),
         ("Balt-System NC-210 Lathe / Turn-Mill (ISO) (Balt-System)", "Балт-Систем NC-210 (Токарно-фрезерный ЧПУ)"),
+        ("Balt-System NC-210 Lathe / Turn-Mill (ISO)", "Балт-Систем NC-210 (ISO)"),
         ("Setup 1 (Threaded & Bore Side)", "Установ 1 (Резьба и отверстие)"),
         ("Setup 2 (Tail, Hex & Engraving)", "Установ 2 (Хвостовик, грани S32 и гравировка)"),
         ("Setup 1", "Установ 1"),
@@ -1226,6 +1246,7 @@ def _ru_sheet_text(text: str, lang: str) -> str:
         ("External Thread", "Резьба наружная"),
         ("Axial Drilling", "Сверление осевое"),
         ("(140 deg)", "(140°)"),
+        ("Steel 45 (Medium Carbon / C45 / AISI 1045)", "AISI 1045, "),
         ("Steel 45 (Medium Carbon / C45), ", ""),
         ("Steel 45 (Medium Carbon / C45)", "Сталь 45"),
     ]
@@ -1428,14 +1449,15 @@ def generate_setup_sheet_html(
         )
 
     pmi_html = _render_pmi_section_html(data.pmi, tr)
-    wh_html = _render_workholding_section_html(data.workholding_plan, tr)
-    econ_html = _render_economics_section_html(data.economics, tr)
+    wh_html = _render_workholding_section_html(data.workholding_plan, tr, l_norm)
+    econ_html = _render_economics_section_html(data.economics, tr, l_norm)
 
     return f"""<!DOCTYPE html>
 <html lang="{_esc(l_norm)}">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <link rel="icon" href="data:," />
   <title>{_esc(tr['doc_title_prefix'])} - {_esc(data.project_name)}</title>
   <style>
     * {{ box-sizing: border-box; }}
@@ -1567,6 +1589,37 @@ def generate_setup_sheet_html(
       font-weight: 700;
       cursor: pointer;
     }}
+    .sheet-overview, .sheet-process {{ display: contents; }}
+    @media screen and (min-width: 1320px) {{
+      .page {{
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        grid-template-rows: auto auto 1fr;
+        column-gap: 24px;
+        max-width: 1840px;
+        padding: 14px 18px;
+        font-size: 10.5px;
+        line-height: 1.14;
+      }}
+      .sheet-overview, .sheet-process {{ display: block; min-width: 0; overflow-x: auto; }}
+      .sheet-process {{ grid-area: 1 / 2 / 4 / 3; }}
+      .sheet-process .setup-block:first-child, .setup-block:first-child h2 {{ margin-top: 0; }}
+      .page .mono {{ font-size: 10px; }}
+      .page h3 {{ margin: 8px 0 4px; }}
+      .page td {{ overflow-wrap: break-word; }}
+      .page th.num {{ white-space: normal; }}
+      .page table.data-table :is(th,td), .page table.meta-table :is(th,td) {{ padding: 2px 3px; }}
+      .page .setup-sketch svg {{ margin: 0 auto; height: auto; width: min(100%, 334px); }}
+      .page .sheet-process .data-table :is(th,td) {{ padding-block: 1.5px; }}
+      .page .sheet-process .mono {{ font-size: 9.5px; }}
+      .page h2 {{ margin: 9px 0 4px; }}
+      .page .sub {{ margin: 0; }}
+      .page .doc-header {{ padding: 7px 9px; }}
+      .page .sign-grid td {{ height: 38px; }}
+      .page .print-bar {{ margin-top: 10px; padding-top: 8px; }}
+      .sign-grid {{ align-self: start; }}
+      .print-bar {{ align-self: start; }}
+    }}
     @page {{
       size: {page_css_size};
       margin: 10mm;
@@ -1595,6 +1648,7 @@ def generate_setup_sheet_html(
 </head>
 <body>
   <div class="page">
+    <div class="sheet-overview">
     <header class="doc-header">
       <div class="doc-header-top">
         <h1>{_esc(tr['h1'])}</h1>
@@ -1683,15 +1737,18 @@ def generate_setup_sheet_html(
       </tbody>
     </table>
 
+    </div>
+    <div class="sheet-process">
     {"".join(setups_detail_html)}
 
     {econ_html}
+    </div>
 
     <table class="sign-grid">
       <tbody>
         <tr>
           <td><strong>{_esc(tr['gost_stamp_doc'])}</strong><div class="mono">OC-{_esc(data.project_name[:18])}</div></td>
-          <td colspan="2"><strong>{_esc(tr['gost_stamp_part'])}</strong><div>{_esc(data.part_filename)} | {_esc(data.machine_name)}</div></td>
+          <td colspan="2"><strong>{_esc(tr['gost_stamp_part'])}</strong><div>{_esc(data.part_filename)} | {_esc(_ru_sheet_text(data.machine_name, l_norm))}</div></td>
           <td><strong>{_esc(tr['gost_stamp_mass'])}</strong><div class="mono">1 / 1</div></td>
         </tr>
         <tr>

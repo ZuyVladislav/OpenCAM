@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/ZuyVladislav/OpenCAM/actions/workflows/ci.yml/badge.svg)](https://github.com/ZuyVladislav/OpenCAM/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/ZuyVladislav/OpenCAM)](https://github.com/ZuyVladislav/OpenCAM/releases)
-[![Status](https://img.shields.io/badge/Pre--Release-v0.8.2-blue.svg)](PRODUCTION_MATRIX.md)
+[![Status](https://img.shields.io/badge/Pre--Release-v0.8.3-blue.svg)](PRODUCTION_MATRIX.md)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](pyproject.toml)
 [![Rust](https://img.shields.io/badge/Rust-opencam--sim-DEA584.svg)](crates/opencam-sim/Cargo.toml)
@@ -14,23 +14,23 @@
 
 ---
 
-## OpenCAM Studio UI Showcase (`v0.8.2`)
+## OpenCAM Studio UI v4 Showcase (`v0.8.3`)
 
-### 1. Mill-Turn 3D PBR Viewport, Technology Tree & Property Grid (Balt-System NC-210)
-![OpenCAM Studio — Mill-Turn 3D PBR Viewport and Technology Tree](docs/images/studio_turnmill_pbr.png)
+### 1. Mill-Turn Machining, Operation Tree and Property Grid
+![A steel fitting in a three-jaw chuck with the turning path and machine coordinates](docs/images/studio_turnmill_pbr.png)
 
-### 2. 5-Axis `3+2` / `RTCP` Trunnion, Volumetric IPW Deviation Map (`±0.01 mm`) & Synchronized G-Code
-![OpenCAM Studio — 5-Axis IPW Deviation Map and Sinumerik CYCLE800 G-Code](docs/images/studio_5axis_ipw_deviation.png)
+### 2. Five-Axis Trunnion, IPW Deviation Map (±0.01 mm) and Synchronized G-Code
+![Indexed machining of a prism alongside the active Sinumerik program block](docs/images/studio_5axis_ipw_deviation.png)
 
-### 3. 3D Mold Finishing, Rounded Ribbon Menus & Tool/Holder Assembly Inspector (`BT40`, `L/D` Rigidity)
-![OpenCAM Studio — 3D Mold Finishing, Ribbon Dropdown and Tool Assembly](docs/images/studio_3d_mold_tooling.png)
+### 3. 3D Mold Finishing, BT40 Tool Assembly and Stickout Check
+![Mold finishing toolpaths and the T06 tool assembly with its length-to-diameter warning](docs/images/studio_3d_mold_tooling.png)
 
-### 4. Printable GOST ESKD / ESTD CNC Setup Sheet (3D Chuck Sketch, Kienzle Power & Taylor Tool-Life Economics)
-![OpenCAM Studio — GOST ESKD/ESTD CNC Setup Sheet](docs/images/studio_gost_setup_sheet.png)
+### 4. GOST ESKD / ESTD Setup Sheet
+![Setup preview with a chuck sketch, cutting parameters, spindle power and tool life](docs/images/studio_gost_setup_sheet.png)
 
 ---
 
-## Current Pre-Release Scope (`v0.8.2`)
+## Current Pre-Release Scope (`v0.8.3`)
 
 See [PRODUCTION_MATRIX.md](PRODUCTION_MATRIX.md) for the complete verification matrix.
 

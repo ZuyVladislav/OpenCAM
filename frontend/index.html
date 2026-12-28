@@ -20,10 +20,14 @@
     <!-- Строка 1: Вкладки режимов СПРУТКАМ 20 и служебные действия -->
     <div class="topbar-row-modes">
       <div class="brand">
-        <span class="brand-badge" aria-hidden="true">OC</span>
+        <svg class="brand-mark" width="23" height="23" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path fill="#1B5AA0" d="M12 1 22 6.5 12 12 2 6.5Z"/>
+          <path fill="#25364C" d="M2 8.5 11 13.5V23L2 18Z"/>
+          <path fill="#477BAF" d="M13 13.5 22 8.5V12L16 15.3V18L22 14.7V18L13 23Z"/>
+        </svg>
         <div class="brand-text">
           <span class="brand-title">OpenCAM Studio</span>
-          <span class="brand-sub mono" id="engineStatus">v0.8.2</span>
+          <span class="brand-sub mono" id="engineStatus">v0.8.3</span>
         </div>
         <nav class="mode-tabs" id="modeTabs" aria-label="Режимы работы">
           <button type="button" class="mode-tab" data-mode="model" data-i18n="mode_model">Модель</button>
@@ -126,7 +130,7 @@
           <span class="rib-ico" data-rib-icon="calculate"></span>
           <span class="rib-lbl" data-i18n="btn_calc">Рассчитать</span>
         </button>
-        <button id="btnRibSim" type="button" class="rib-btn" title="Запустить моделирование съёма материала и открыть отчёт">
+        <button id="btnRibSim" type="button" class="rib-btn" title="Запустить моделирование съема материала и открыть отчет">
           <span class="rib-ico" data-rib-icon="simulate"></span>
           <span class="rib-lbl" data-i18n="rib_sim">Симуляция</span>
         </button>
@@ -162,7 +166,7 @@
       <div class="panel-header">
         <span class="panel-header-title" data-i18n="hdr_tree">Дерево техпроцесса</span>
         <span class="panel-header-actions">
-          <span id="cycleTimeBadge" class="pill mono">-- с</span>
+          <span id="cycleTimeBadge" class="cycle-time mono">-- с</span>
           <button id="btnToggleLeft" class="dock-btn" type="button" title="Свернуть дерево техпроцесса" aria-label="Свернуть дерево">
             <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M10 3L5 8l5 5" />
@@ -176,12 +180,12 @@
       <div class="left-body">
         <div class="setup-tabs" id="setupTabs"></div>
         <div class="tree-summary" id="treeSummaryNodes"></div>
-        <div class="op-list" id="opList"></div>
+        <div class="op-list" id="opList" role="list" aria-label="Операции"></div>
 
         <div class="tech-props-drawer">
           <div class="tech-props-head">
             <span class="tech-props-title" data-i18n="hdr_props">Инспектор свойств</span>
-            <span id="maturityBadge" class="pill pill-prod">СЕРИЙНЫЙ</span>
+            <span id="maturityBadge" class="machine-state">Серийный</span>
           </div>
           <table class="prop-grid">
             <thead>
@@ -280,29 +284,32 @@
 
     <!-- Центр: 3D WebGL PBR Вьюпорт (80-85% площади) + ViewCube + Триада XYZ + Легенда траекторий -->
     <section class="viewport-wrap" id="viewportWrap">
-      <div class="viewport-overlay-top">
+      <div class="viewport-overlay-top" role="toolbar" aria-label="Вид и слои">
         <div class="cam-btns">
-          <button class="mini-btn" data-view="iso" title="Изометрический вид" data-i18n="view_iso">Изо</button>
-          <button class="mini-btn" data-view="side" title="Вид в плоскости XZ">XZ</button>
-          <button class="mini-btn" data-view="front" title="Вид в плоскости XY">XY</button>
-          <button class="mini-btn" data-view="top" title="Вид сверху" data-i18n="view_top">Сверху</button>
+          <button class="mini-btn" type="button" data-view="iso" data-hud="iso" title="Изометрия"></button>
+          <button class="mini-btn" type="button" data-view="side" data-hud="side" title="Вид сбоку"></button>
+          <button class="mini-btn" type="button" data-view="front" data-hud="front" title="Вид спереди"></button>
+          <button class="mini-btn" type="button" data-view="top" data-hud="top" title="Вид сверху"></button>
           <span class="mini-sep"></span>
-          <button id="btnFitView" class="mini-btn" type="button" title="Вписать деталь по размеру экрана" data-i18n="btn_fit3d">По размеру</button>
-          <button id="btnMaxViewport" class="mini-btn" type="button" title="Развернуть 3D-вид на весь экран" data-i18n="btn_max3d">Макс. 3D</button>
+          <button id="btnFitView" class="mini-btn" type="button" data-hud="fit" title="Вписать модель"></button>
+          <button id="btnMaxViewport" class="mini-btn" type="button" data-hud="maximize" aria-pressed="false" title="Развернуть 3D-вид"></button>
         </div>
-        <div class="layer-toggles">
-          <label title="Показать / скрыть 3D-модель детали"><input type="checkbox" id="visPart" checked /> <span data-i18n="vis_part">Деталь</span></label>
-          <label title="B-Rep рёбра детали (Shift+ЛКМ — выбор кромки)"><input type="checkbox" id="visEdges" checked /> <span data-i18n="vis_edges">Рёбра</span></label>
-          <label title="Полупрозрачная заготовка IPW"><input type="checkbox" id="visStock" checked /> <span data-i18n="vis_stock">Заготовка</span></label>
-          <label title="Оснастка: патрон, тиски, поворотный стол"><input type="checkbox" id="visChuck" checked /> <span data-i18n="vis_fix">Оснастка</span></label>
-          <label title="Траектории обработки инструмента"><input type="checkbox" id="visPaths" checked /> <span data-i18n="vis_paths">Траектории</span></label>
-          <label title="Режущий инструмент и оправка"><input type="checkbox" id="visTool" checked /> <span data-i18n="vis_tool">Инструмент</span></label>
-          <label title="Карта зарезов и остаточного припуска"><input type="checkbox" id="chkGougeMap" /> <span data-i18n="vis_gouge">Отклонения</span></label>
-          <label title="Интерактивный съём материала IPW (Rust WASM)"><input type="checkbox" id="chkLiveCut" checked /> <span data-i18n="vis_live">Съём IPW</span></label>
-          <label id="lblMachineWorld" data-en="Machine World" title="Кинематика 5-осевого станка (вращение стола с деталью)"><input type="checkbox" id="chkMachineWorld" disabled /> <span data-i18n="vis_mw">Станок</span></label>
-          <span class="mini-sep"></span>
-          <button id="btnToggleLegend" class="mini-btn active" type="button" title="Показать / скрыть легенду цветов траекторий" data-i18n="vis_legend">Легенда</button>
-        </div>
+        <span class="mini-sep"></span>
+        <details class="layers">
+          <summary data-hud="layers" title="Видимость слоев"><span data-i18n="hud_layers">Слои</span></summary>
+          <div class="layer-toggles">
+            <label title="Показать / скрыть 3D-модель детали"><input type="checkbox" id="visPart" checked /> <span data-i18n="vis_part">Деталь</span></label>
+            <label title="B-Rep ребра детали (Shift+ЛКМ для выбора кромки)"><input type="checkbox" id="visEdges" checked /> <span data-i18n="vis_edges">Ребра</span></label>
+            <label title="Полупрозрачная заготовка IPW"><input type="checkbox" id="visStock" checked /> <span data-i18n="vis_stock">Заготовка</span></label>
+            <label title="Оснастка: патрон, тиски, поворотный стол"><input type="checkbox" id="visChuck" checked /> <span data-i18n="vis_fix">Оснастка</span></label>
+            <label title="Траектории обработки инструмента"><input type="checkbox" id="visPaths" checked /> <span data-i18n="vis_paths">Траектории</span></label>
+            <label title="Режущий инструмент и оправка"><input type="checkbox" id="visTool" checked /> <span data-i18n="vis_tool">Инструмент</span></label>
+            <label title="Карта зарезов и остаточного припуска"><input type="checkbox" id="chkGougeMap" /> <span data-i18n="vis_gouge">Отклонения</span></label>
+            <label title="Интерактивный съем материала IPW (Rust WASM)"><input type="checkbox" id="chkLiveCut" checked /> <span data-i18n="vis_live">Съем IPW</span></label>
+            <label id="lblMachineWorld" data-en="Machine World" title="Кинематика 5-осевого станка (вращение стола с деталью)"><input type="checkbox" id="chkMachineWorld" disabled /> <span data-i18n="vis_mw">Станок</span></label>
+          </div>
+        </details>
+        <button id="btnToggleLegend" class="mini-btn active" type="button" data-hud="legend" aria-pressed="true" title="Легенда траекторий"></button>
       </div>
 
       <div id="viewport3d" class="viewport-3d"></div>
@@ -335,56 +342,58 @@
         </svg>
       </div>
 
-      <!-- Легенда цветовой кодировки траекторий СПРУТКАМ 20 с переключателями подслоёв -->
-      <div id="toolpathLegend" class="tp-legend" aria-label="Легенда траекторий">
-        <div class="tp-legend-head">
-          <span data-i18n="legend_title">Траектории (СПРУТКАМ 20)</span>
-          <button id="btnCloseLegend" type="button" class="tp-legend-close" title="Скрыть легенду" aria-label="Скрыть легенду">×</button>
+      <div class="viewport-legends">
+        <div id="toolpathLegend" class="tp-legend" aria-label="Легенда траекторий">
+          <div class="tp-legend-head">
+            <span data-i18n="legend_title">Траектории</span>
+            <button id="btnCloseLegend" type="button" class="tp-legend-close" title="Скрыть легенду" aria-label="Скрыть легенду">×</button>
+          </div>
+          <label class="tp-legend-row" title="Ускоренные переходы G00 (пунктир)">
+            <input type="checkbox" id="tpShowRapid" checked />
+            <span class="tp-swatch tp-sw-rapid"></span>
+            <span data-i18n="legend_rapid">Ускоренный ход G00</span>
+          </label>
+          <label class="tp-legend-row" title="Подвод (зеленый) и врезание (желтый)">
+            <input type="checkbox" id="tpShowLeadIn" checked />
+            <span class="tp-swatch tp-sw-leadin"></span>
+            <span data-i18n="legend_leadin">Подвод / врезание</span>
+          </label>
+          <label class="tp-legend-row" title="Рабочие проходы G01 / G02 / G03">
+            <input type="checkbox" id="tpShowCut" checked />
+            <span class="tp-swatch tp-sw-cut"></span>
+            <span data-i18n="legend_cut">Резание G01/02/03</span>
+          </label>
+          <label class="tp-legend-row" title="Отвод инструмента из зоны резания">
+            <input type="checkbox" id="tpShowRetract" checked />
+            <span class="tp-swatch tp-sw-retract"></span>
+            <span data-i18n="legend_retract">Отвод</span>
+          </label>
+          <label class="tp-legend-row" title="Подсветка текущего кадра УП в 3D">
+            <input type="checkbox" id="tpShowActive" checked />
+            <span class="tp-swatch tp-sw-active"></span>
+            <span data-i18n="legend_active">Активный кадр</span>
+          </label>
         </div>
-        <label class="tp-legend-row" title="Ускоренные переходы G00 (пунктир)">
-          <input type="checkbox" id="tpShowRapid" checked />
-          <span class="tp-swatch tp-sw-rapid"></span>
-          <span data-i18n="legend_rapid">Ускоренный ход G00</span>
-        </label>
-        <label class="tp-legend-row" title="Подвод (зелёный) и врезание (жёлтый)">
-          <input type="checkbox" id="tpShowLeadIn" checked />
-          <span class="tp-swatch tp-sw-leadin"></span>
-          <span data-i18n="legend_leadin">Подвод / врезание</span>
-        </label>
-        <label class="tp-legend-row" title="Рабочие проходы G01 / G02 / G03">
-          <input type="checkbox" id="tpShowCut" checked />
-          <span class="tp-swatch tp-sw-cut"></span>
-          <span data-i18n="legend_cut">Рабочий ход G01/G02/G03</span>
-        </label>
-        <label class="tp-legend-row" title="Отвод инструмента из зоны резания">
-          <input type="checkbox" id="tpShowRetract" checked />
-          <span class="tp-swatch tp-sw-retract"></span>
-          <span data-i18n="legend_retract">Отвод</span>
-        </label>
-        <label class="tp-legend-row" title="Подсветка текущего кадра УП в 3D">
-          <input type="checkbox" id="tpShowActive" checked />
-          <span class="tp-swatch tp-sw-active"></span>
-          <span data-i18n="legend_active">Активный кадр G-кода</span>
-        </label>
-      </div>
 
-      <div id="deviationLegend" class="dev-legend" style="display:none" aria-label="Карта отклонений IPW vs STEP">
-        <div class="dev-head">
-          <span class="dev-title">Отклонения IPW / STEP</span>
-          <select id="devTolSelect" class="dev-tol-sel" title="Допуск сравнения геометрии">
-            <option value="0.01" selected>±0.01 мм</option>
-            <option value="0.02">±0.02 мм</option>
-            <option value="0.05">±0.05 мм</option>
-            <option value="0.08">±0.08 мм</option>
-            <option value="0.10">±0.10 мм</option>
-          </select>
+        <div id="deviationLegend" class="dev-legend" style="display:none" aria-label="Карта отклонений IPW vs STEP">
+          <div class="dev-head">
+            <span class="dev-title">Отклонения IPW / STEP</span>
+            <select id="devTolSelect" class="dev-tol-sel" title="Допуск сравнения геометрии">
+              <option value="0.01" selected>±0.01 мм</option>
+              <option value="0.02">±0.02 мм</option>
+              <option value="0.05">±0.05 мм</option>
+              <option value="0.08">±0.08 мм</option>
+              <option value="0.10">±0.10 мм</option>
+            </select>
+          </div>
+          <div class="dev-bar">
+            <span class="dev-c-red">Зарез</span>
+            <span class="dev-c-green">В допуске</span>
+            <span class="dev-c-blue">Припуск</span>
+          </div>
+          <div id="devStats" class="mono dev-stats">--</div>
         </div>
-        <div class="dev-bar">
-          <span class="dev-c-red">Зарез</span>
-          <span class="dev-c-green">В допуске</span>
-          <span class="dev-c-blue">Припуск</span>
-        </div>
-        <div id="devStats" class="mono dev-stats">--</div>
+
       </div>
 
       <div id="toastBar" class="toast-bar" style="display:none"></div>
@@ -400,7 +409,7 @@
 
       <div class="sim-bar">
         <div class="sim-controls">
-          <button id="btnPlay" class="btn btn-primary sim-btn-play" title="Пуск / Пауза моделирования" data-i18n="btn_play">Пуск</button>
+          <button id="btnPlay" class="btn sim-btn-play" title="Пуск / Пауза моделирования" data-i18n="btn_play">Пуск</button>
           <button id="btnStepSim" class="btn sim-btn-step" type="button" title="Следующий кадр моделирования (+1)" data-i18n="btn_step">Шаг</button>
           <button id="btnResetSim" class="btn sim-btn-reset" title="Сбросить в начало программы" data-i18n="btn_reset">Сброс</button>
           <select id="simSpeed" title="Скорость моделирования">
@@ -411,7 +420,7 @@
           </select>
           <div class="sim-slider-wrap">
             <div id="simCollisionTrack" class="sim-collision-track" title="Маркеры столкновений на шкале кадров"></div>
-            <input id="simSlider" type="range" min="0" max="100" value="0" />
+            <input id="simSlider" aria-label="Кадр моделирования" type="range" min="0" max="100" value="0" />
           </div>
           <button id="btnPrevIssue" class="mini-btn issue-nav-btn" type="button" style="display:none" title="К предыдущему столкновению">Пред.</button>
           <button id="btnNextIssue" class="mini-btn issue-nav-btn" type="button" style="display:none" title="К следующему столкновению">След.</button>
@@ -422,7 +431,7 @@
           <div title="Координата Y или угол оси C"><span class="dro-k">Y/C</span><span id="droY">0.000</span></div>
           <div title="Координата Z"><span class="dro-k">Z</span><span id="droZ">0.000</span></div>
           <div title="Поворотные оси A/B"><span class="dro-k">A/B</span><span id="droAB">0.000</span></div>
-          <div title="Номер инструмента"><span class="dro-k">T</span><span id="droT">T01</span></div>
+          <div title="Номер инструмента"><span id="droT">T01</span></div>
           <div title="Частота вращения шпинделя (об/мин)"><span class="dro-k">S</span><span id="droS">0</span></div>
           <div title="Рабочая подача"><span class="dro-k">F</span><span id="droF">0.00</span></div>
           <div class="dro-status" id="droCollision">ГОТОВ</div>

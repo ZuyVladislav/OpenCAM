@@ -5,6 +5,13 @@ All notable changes to **OpenCAM Studio** are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 While OpenCAM is in active pre-1.0 engineering development and shop-floor validation, releases follow the `0.x.y` series.
 
+## [0.8.3] - 2026-12-28
+
+### Changed
+- Studio UI v4 uses a compact operation tree with contextual actions, a two-column property grid, viewport layer controls and a single simulation strip with live machine coordinates.
+- The 3D view separates satin steel parts from graphite fixtures with studio reflections, crisp boundary edges and a fading, antialiased grid.
+- Wide screens show the GOST setup sheet in two columns. Print output keeps the original section order.
+
 ## [0.8.2] - 2026-12-28
 
 ### Changed

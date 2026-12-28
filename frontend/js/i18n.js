@@ -51,13 +51,13 @@ export const UI_STRINGS = {
     view_iso: "Изо",
     view_top: "Сверху",
     vis_part: "Деталь",
-    vis_edges: "Рёбра",
+    vis_edges: "Ребра",
     vis_stock: "Заготовка",
     vis_fix: "Оснастка",
     vis_paths: "Траектории",
     vis_tool: "Инструмент",
     vis_gouge: "Отклонения",
-    vis_live: "Съём IPW",
+    vis_live: "Съем IPW",
     vis_mw: "Станок",
     vis_legend: "Легенда",
     rtab_gcode: "УП (G-код)",
@@ -80,12 +80,12 @@ export const UI_STRINGS = {
     fix_vise: "Тиски станочные / Стол",
     fix_chuck: "3-кулачковый патрон",
     fix_trunnion: "5-осевой поворотный стол",
-    prod_badge: "СЕРИЙНЫЙ",
-    exp_badge: "ЭКСП.",
+    prod_badge: "Серийный",
+    exp_badge: "Эксп.",
     dro_ready: "ГОТОВ",
-    dro_ok: "БЕЗ КОЛЛИЗИЙ",
-    dro_stale: "ПЕРЕСЧЁТ",
-    dro_issues: "КОЛЛИЗИИ",
+    dro_ok: "Без коллизий",
+    dro_stale: "Пересчет",
+    dro_issues: "Коллизии",
     unit_mm: "мм",
     unit_sec: "с",
     unit_kg: "кг",
@@ -97,12 +97,13 @@ export const UI_STRINGS = {
     none_lbl: "Нет",
     face_picker_title: "Выбор граней и кромок B-Rep",
     face_picker_hint: "ЛКМ — грань, Shift+ЛКМ — кромка для создания операции",
-    legend_title: "Траектории (СПРУТКАМ 20)",
+    hud_layers: "Слои",
+    legend_title: "Траектории",
     legend_rapid: "Ускоренный ход G00",
     legend_leadin: "Подвод / врезание",
-    legend_cut: "Рабочий ход G01/G02/G03",
+    legend_cut: "Резание G01/02/03",
     legend_retract: "Отвод",
-    legend_active: "Активный кадр G-кода",
+    legend_active: "Активный кадр",
     gcode_hint: "Строка -- | Кликните кадр для синхронизации в 3D",
     gcode_verified: "ПРОВЕРЕНО",
     gcode_errors: "ОШИБКИ УП",
@@ -197,7 +198,7 @@ export const UI_STRINGS = {
     prod_badge: "VERIFIED",
     exp_badge: "EXP",
     dro_ready: "READY",
-    dro_ok: "COLLISION-FREE",
+    dro_ok: "Collision-free",
     dro_stale: "SIM STALE",
     dro_issues: "ISSUES",
     unit_mm: "mm",
@@ -211,10 +212,11 @@ export const UI_STRINGS = {
     none_lbl: "None",
     face_picker_title: "B-Rep Face / Edge Picker",
     face_picker_hint: "Click face or Shift+Click edge in 3D to add CAM operation",
+    hud_layers: "Layers",
     legend_title: "Toolpath Colors",
     legend_rapid: "Rapid G00",
     legend_leadin: "Approach / Plunge",
-    legend_cut: "Cutting Feed G01/G02/G03",
+    legend_cut: "Cut G01/02/03",
     legend_retract: "Retract",
     legend_active: "Active G-Code Block",
     gcode_hint: "Line -- | Click any block to sync 3D view",
@@ -459,6 +461,10 @@ export function translateToolName(name) {
     .replace(/\bTwist Drill\b/gi, "Сверло спир.")
     .replace(/\bCore Drill\b/gi, "Зенкер")
     .replace(/\bCarbide Drill\b/gi, "Сверло тв.-спл.")
+    .replace(/\bBall Endmill\b/gi, "Фреза сфер.")
+    .replace(/\bLong\b/gi, "удл.")
+    .replace(/\bV-Engraver\b/gi, "Гравер V")
+    .replace(/(\d+)deg\b/gi, "$1°")
     .replace(/\bEnd ?Mill\b/gi, "Фреза конц.")
     .replace(/\bBall ?Mill\b/gi, "Фреза сфер.")
     .replace(/\bBallnose\b/gi, "Фреза сфер.")
