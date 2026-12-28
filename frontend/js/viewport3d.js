@@ -493,8 +493,15 @@ function _recomputeSceneBounds() {
   const groups = isMill ? [grpPart, grpStock, grpPaths, grpVise] : [grpPart, grpStock, grpPaths];
   const box = new THREE.Box3();
   for (const g of groups) {
-    if (g && g.children.length) {
+    if (g && g.visible !== false && g.children.length) {
       box.expandByObject(g);
+    }
+  }
+  if (!isMill && grpChuck && grpChuck.visible !== false && grpChuck.children.length && !box.isEmpty()) {
+    const partSphere = new THREE.Sphere();
+    box.getBoundingSphere(partSphere);
+    if (partSphere.radius > 160) {
+      box.expandByObject(grpChuck);
     }
   }
   if (!box.isEmpty()) {

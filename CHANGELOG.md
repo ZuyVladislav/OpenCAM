@@ -5,6 +5,15 @@ All notable changes to **OpenCAM Studio** are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 While OpenCAM is in active pre-1.0 engineering development and shop-floor validation, releases follow the `0.x.y` series.
 
+## [0.8.5] - 2026-12-28
+
+### Added
+- **Heavy Vertical Turn-Mill Machine (`okuma_vtm_2000`):** added built-in `okuma_vtm_2000` (`MachineKind.MILL_TURN`, `OD <= 2200 mm`, `L <= 1400 mm`, Okuma OSP-P postprocessor) to `opencam/models/machines.py`, YAML Machine Builder template `custom_okuma_vtm_2000`, `auto_select_machine()` range (`900 < OD <= 2200 mm`), and Studio UI selector, achieving **100.00% (991/991)** pass rate with **0 collisions**, **0 gouges > 0.01 mm**, **8,919/8,919 NC PASS**, and **0 shopfloor audit issues** across the 1,000-STEP x 9-controller corpus (#121).
+- **High-Precision B-Rep AFR (>= 98% across all 5 classes):** added contiguous coaxial span grouping (`>= 200 deg`) for circular holes (99.60%, 0 FN), axial & angularly contiguous fillet arc grouping (`R <= 200 mm`, torus minor radius `<= 120 mm`, 98.18%), adjacent orthogonal-face chamfer verification with mitered entry funnels & pointed cone tip filtering (98.08%), and invariant `InnerWire` adjacent-wall direction detection for through pockets/windows plus `BRepAdaptor_Curve2d` curved boss normals (98.08% / 98.08%) (#122).
+
+### Fixed
+- **Studio QA Polish:** reset compact turn-mill machine selection (`haas_sl30`) when switching back from heavy machines (`okuma_vtm_2000` / gantry) to compact lathe presets, auto-sync `#postSelect` with the auto-selected machine's default postprocessor on STEP upload, localize edge-created operation names (`Contour`/`Drill`/`Engrave` and curve types) and Russian collision pluralization in the status bar, and include the chuck assembly in turning camera auto-framing (`_recomputeSceneBounds`).
+
 ## [0.8.4] - 2026-12-28
 
 ### Added

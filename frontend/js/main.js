@@ -420,14 +420,14 @@ async function planAndCalculate(preserveSetupPrefs = false, forceAutoMachine = f
   const prevWcs = preserveSetupPrefs ? state.project?.setups?.[0]?.wcs?.code : null;
   const prevMat = preserveSetupPrefs ? state.project?.setups?.[0]?.stock?.material : null;
   const machineKey = forceAutoMachine ? "auto" : document.getElementById("machineSelect").value;
-  const postKey = document.getElementById("postSelect").value;
+  const postKey = forceAutoMachine ? null : document.getElementById("postSelect").value;
   const plan = await apiJson("/api/projects/plan", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       part_id: state.partId,
       machine_key: machineKey,
-      postprocessor: postKey,
+      ...(postKey ? { postprocessor: postKey } : {}),
       hex_bar_stock: document.getElementById("chkHexBar").checked,
       engraving_text: document.getElementById("engraveInput").value || "OC-2026",
       use_g71: document.getElementById("chkG71").checked,
@@ -440,8 +440,18 @@ async function planAndCalculate(preserveSetupPrefs = false, forceAutoMachine = f
   state.project = plan.project;
   const machSel = document.getElementById("machineSelect");
   if (machSel && plan.project?.machine_key && [...machSel.options].some((o) => o.value === plan.project.machine_key)) {
+    const machChanged = machSel.value !== plan.project.machine_key;
     machSel.value = plan.project.machine_key;
     updateMaturityBadge();
+    if (forceAutoMachine && machChanged) {
+      const mInfo = (state.machines || []).find((m) => m.key === plan.project.machine_key);
+      const defPost = plan.project.postprocessor || mInfo?.default_postprocessor || plan.project.default_postprocessor;
+      const postSel = document.getElementById("postSelect");
+      if (postSel && defPost && [...postSel.options].some((o) => o.value === defPost)) {
+        postSel.value = defPost;
+        syncPostConfigControls(defPost);
+      }
+    }
   }
   state.selectedOpId = null;
   state.opCategoryFilter = null;
@@ -481,7 +491,7 @@ async function loadPresetPart() {
     document.getElementById("machineSelect").value = "okuma_mu5000v_5axis";
     document.getElementById("postSelect").value = "okuma";
   } else if (
-    ["haas_vf2_mill", "dmu50_5axis", "okuma_mu5000v_5axis", "haas_umc750_5axis"].includes(
+    !["haas_sl30", "16a20f3_baltsystem", "mazak_integrex_i200", "okuma_multus_u3000", "dual_turret_subspindle"].includes(
       document.getElementById("machineSelect").value
     )
   ) {
