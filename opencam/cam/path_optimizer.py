@@ -527,9 +527,87 @@ def optimize_setup_path(
     cfg = config or PathOptimizerConfig()
     new_ops: list[OperationToolpath] = []
     agg = PathOptimizationStats()
+    prev_tool_id: Optional[str] = None
+    prev_end_z: Optional[float] = None
+    prev_spindle_sig: Optional[tuple[str, float, str, bool]] = None
 
     for op in setup_tp.operations:
         opt_op, st = optimize_operation_path(op, config=cfg, machine=machine)
+        same_tool = prev_tool_id is not None and op.tool_id == prev_tool_id
+        if same_tool and cfg.compress_rapids:
+            cleaned: list[ToolpathBlock] = []
+            seen_motion = False
+            removed_here = 0
+            for b in opt_op.blocks:
+                if b.motion == MotionType.SPINDLE and prev_spindle_sig is not None:
+                    sig = (
+                        str(b.spindle_mode.value),
+                        round(float(b.spindle_speed or 0.0), 1),
+                        str(b.spindle_dir or "CW"),
+                        bool(b.live_tool),
+                    )
+                    if sig == prev_spindle_sig and not seen_motion:
+                        removed_here += 1
+                        continue
+                    prev_spindle_sig = sig
+                elif (
+                    not seen_motion
+                    and b.motion == MotionType.RAPID
+                    and prev_end_z is not None
+                    and b.x is None
+                    and b.y is None
+                    and b.a is None
+                    and b.b is None
+                    and b.c is None
+                    and b.z is not None
+                    and abs(float(b.z) - prev_end_z) < 1e-3
+                ):
+                    removed_here += 1
+                    continue
+                elif b.motion in {
+                    MotionType.RAPID,
+                    MotionType.LINEAR,
+                    MotionType.ARC_CW,
+                    MotionType.ARC_CCW,
+                    MotionType.DRILL_CYCLE,
+                    MotionType.TAP_CYCLE,
+                    MotionType.TILTED_PLANE_ON,
+                }:
+                    seen_motion = True
+                cleaned.append(b)
+            if removed_here:
+                opt_op = opt_op.model_copy(deep=True)
+                opt_op.blocks = cleaned
+                st.rapids_merged += removed_here
+        else:
+            prev_spindle_sig = None
+            for b in opt_op.blocks:
+                if b.motion == MotionType.SPINDLE:
+                    if str(b.spindle_mode.value) == "stop":
+                        prev_spindle_sig = None
+                    else:
+                        prev_spindle_sig = (
+                            str(b.spindle_mode.value),
+                            round(float(b.spindle_speed or 0.0), 1),
+                            str(b.spindle_dir or "CW"),
+                            bool(b.live_tool),
+                        )
+
+        # Update tracking from end of current op
+        prev_tool_id = op.tool_id
+        prev_end_z = None
+        for b in reversed(opt_op.blocks):
+            if b.motion == MotionType.TILTED_PLANE_OFF:
+                break
+            if b.motion == MotionType.RAPID and b.z is not None:
+                prev_end_z = float(b.z)
+                break
+        if prev_end_z is None and opt_op.blocks:
+            for b in reversed(opt_op.blocks):
+                if b.z is not None:
+                    prev_end_z = float(b.z)
+                    break
+
         new_ops.append(opt_op)
         agg.operations_processed += st.operations_processed
         agg.rapids_merged += st.rapids_merged
