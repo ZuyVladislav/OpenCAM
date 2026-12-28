@@ -98,6 +98,23 @@ jobs:
           Compress-Archive -Path dist/OpenCAM-Studio-win64/* -DestinationPath dist-win-zip/OpenCAM-Studio-win64.zip -Force
           Copy-Item $whl.FullName dist-win-zip/
 
+      - name: Build Windows NSIS Installer (OpenCAM-Studio-Setup-win64.exe)
+        shell: pwsh
+        run: |
+          $env:PATH = "C:\Program Files (x86)\NSIS;$env:PATH"
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) {
+            choco install nsis -y --no-progress
+            $env:PATH = "C:\Program Files (x86)\NSIS;$env:PATH"
+          }
+          $appVer = (python -c "import opencam; print(opencam.__version__)").Trim()
+          $distDir = (Resolve-Path "dist/OpenCAM-Studio-win64").Path
+          $outExe = Join-Path (Resolve-Path "dist-win-zip").Path "OpenCAM-Studio-Setup-win64.exe"
+          makensis "/DAPP_VERSION=$appVer" "/DDIST_DIR=$distDir" "/DOUT_FILE=$outExe" desktop/packaging/windows/opencam-installer.nsi
+          if (-not (Test-Path $outExe)) { throw "NSIS installer was not created: $outExe" }
+          $sz = (Get-Item $outExe).Length
+          Write-Host "Built NSIS installer: $outExe ($sz bytes)"
+          if ($sz -lt 5000000) { throw "NSIS installer unexpectedly small ($sz bytes)" }
+
       - name: Upload Windows Standalone Artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -122,6 +139,12 @@ jobs:
         with:
           name: opencam-dist-windows
           path: release-assets
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2

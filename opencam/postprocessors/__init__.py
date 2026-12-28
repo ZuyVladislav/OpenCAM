@@ -20,6 +20,7 @@ from .declarative import (
 from .fanuc import FanucPostProcessor
 from .haas import HaasPostProcessor
 from .heidenhain import HeidenhainPostProcessor
+from .iso_verifier import ISO_MODAL_GROUPS, IsoDiagnostic, IsoVerificationReport, verify_iso6983
 from .mazak import MazakPostProcessor
 from .okuma import OkumaPostProcessor
 from .sinumerik import SinumerikPostProcessor
@@ -36,6 +37,9 @@ __all__ = [
     "GCodeVerificationReport",
     "HaasPostProcessor",
     "HeidenhainPostProcessor",
+    "ISO_MODAL_GROUPS",
+    "IsoDiagnostic",
+    "IsoVerificationReport",
     "MazakPostProcessor",
     "OkumaPostProcessor",
     "POST_CONFIG_PRESETS",
@@ -52,4 +56,5 @@ __all__ = [
     "load_post_definition_file",
     "parse_post_definition_text",
     "verify_gcode",
+    "verify_iso6983",
 ]
