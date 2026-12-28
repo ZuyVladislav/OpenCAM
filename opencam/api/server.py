@@ -138,6 +138,12 @@ class PostDefinitionRequest(BaseModel):
     definition: Optional[dict[str, Any]] = None
 
 
+class IsoVerifyRequest(BaseModel):
+    gcode: str = Field(..., min_length=1)
+    dialect: str = "haas"
+    machine_key: Optional[str] = None
+
+
 class BackplotRequest(BaseModel):
     gcode: str
     dialect: str = "auto"
@@ -407,6 +413,21 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
     @app.get("/api/postprocessors/presets")
     def api_postprocessor_presets() -> dict[str, dict[str, Any]]:
         return svc.list_post_config_presets()
+
+    @app.post("/api/gcode/verify-iso")
+    def api_verify_iso_gcode(req: IsoVerifyRequest) -> dict[str, Any]:
+        """Run independent ISO-6983 / RS-274D modal, arc-geometry, and axis-limit verification."""
+        from opencam.models.machines import get_machine_profile
+        from opencam.postprocessors.iso_verifier import verify_iso6983
+
+        machine = None
+        if req.machine_key:
+            try:
+                machine = get_machine_profile(req.machine_key)
+            except KeyError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+        report = verify_iso6983(req.gcode, dialect=req.dialect, machine=machine)
+        return report.model_dump()
 
     @app.post("/api/gcode/backplot")
     def api_backplot_gcode(req: BackplotRequest) -> dict[str, Any]:
