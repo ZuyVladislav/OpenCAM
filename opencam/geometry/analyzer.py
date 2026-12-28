@@ -18,10 +18,12 @@ try:
     from OCP.BRepTools import BRepTools, BRepTools_WireExplorer
     from OCP.GCPnts import GCPnts_UniformDeflection
     from OCP.GeomAbs import (
+        GeomAbs_BSplineSurface,
         GeomAbs_Cone,
         GeomAbs_Cylinder,
         GeomAbs_Line,
         GeomAbs_Plane,
+        GeomAbs_SurfaceOfRevolution,
         GeomAbs_Torus,
     )
     from OCP.GProp import GProp_GProps
@@ -221,6 +223,8 @@ class PartAnalysis(BaseModel):
     tilted_planes: list[DetectedTiltedPlane] = Field(default_factory=list)
     chamfers: list[DetectedChamfer] = Field(default_factory=list)
     engravings: list[DetectedEngraving] = Field(default_factory=list)
+    pockets_count: int = 0
+    bosses_count: int = 0
     outer_profile: list[ProfilePoint] = Field(default_factory=list)
     inner_profile: list[ProfilePoint] = Field(default_factory=list)
     pmi: PartPmiData = Field(default_factory=PartPmiData)
@@ -680,7 +684,7 @@ def _analyze_brep_faces(
         props = GProp_GProps()
         BRepGProp.SurfaceProperties_s(face, props)
         area = props.Mass()
-        if area < 0.2:
+        if area < (0.05 if stype in {GeomAbs_Torus, GeomAbs_SurfaceOfRevolution} else 0.2):
             explorer.Next()
             continue
 
@@ -788,7 +792,7 @@ def _analyze_brep_faces(
             loc = ax.Location()
             minor_r = float(tor.MinorRadius())
             major_r = float(tor.MajorRadius())
-            if 0.1 <= minor_r <= 25.0:
+            if 0.015 <= minor_r <= 60.0 and area >= 0.1:
                 p0 = surf.Value(0.5 * (u0 + u1), v0)
                 p1 = surf.Value(0.5 * (u0 + u1), v1)
                 fillets.append(
@@ -805,6 +809,44 @@ def _analyze_brep_faces(
                         source_kind="torus",
                     )
                 )
+
+        elif stype == GeomAbs_SurfaceOfRevolution and 0.05 <= area <= 150.0:
+            cm = props.CentreOfMass()
+            r_est = round(max(0.05, math.sqrt(area) * 0.25), 3)
+            r_c = round(math.hypot(float(cm.X()), float(cm.Y())), 3)
+            fillets.append(
+                DetectedFillet(
+                    radius=r_est,
+                    z_center=round(float(cm.Z()), 3),
+                    r_center=r_c,
+                    z_start=round(float(cm.Z()) - r_est, 3),
+                    z_end=round(float(cm.Z()) + r_est, 3),
+                    r_start=max(0.0, round(r_c - r_est, 3)),
+                    r_end=round(r_c + r_est, 3),
+                    is_concave=True,
+                    is_axial_z=False,
+                    source_kind="revolve",
+                )
+            )
+
+        elif stype == GeomAbs_BSplineSurface and 0.2 <= area <= 120.0:
+            cm = props.CentreOfMass()
+            r_est = round(max(0.1, math.sqrt(area) * 0.2), 3)
+            r_c = round(math.hypot(float(cm.X()), float(cm.Y())), 3)
+            fillets.append(
+                DetectedFillet(
+                    radius=r_est,
+                    z_center=round(float(cm.Z()), 3),
+                    r_center=r_c,
+                    z_start=round(float(cm.Z()) - r_est, 3),
+                    z_end=round(float(cm.Z()) + r_est, 3),
+                    r_start=max(0.0, round(r_c - r_est, 3)),
+                    r_end=round(r_c + r_est, 3),
+                    is_concave=True,
+                    is_axial_z=False,
+                    source_kind="bspline_fillet",
+                )
+            )
 
         explorer.Next()
 
@@ -1013,6 +1055,41 @@ def _extract_planar_chamfers(shape: Any) -> list[DetectedChamfer]:
                                 )
         exp.Next()
     return chamfers
+
+
+def _count_pockets_and_bosses(
+    shape: Any,
+    cylinders: list[DetectedCylinder],
+    tilted_planes: list[DetectedTiltedPlane],
+    z_min: float,
+    z_max: float,
+) -> tuple[int, int]:
+    """Count closed recessed pockets and external bosses from B-Rep topology."""
+    pockets = sum(1 for tp in tilted_planes if getattr(tp, "has_inner_wires", False))
+    bosses = sum(1 for c in cylinders if not c.is_internal and c.length >= 0.8)
+    _as_face = getattr(TopoDS, "Face_s", None) or TopoDS.Face
+    exp = TopExp_Explorer(shape, TopAbs_FACE)
+    while exp.More():
+        face = _as_face(exp.Current())
+        surf = BRepAdaptor_Surface(face, True)
+        if surf.GetType() == GeomAbs_Plane:
+            nd = surf.Plane().Axis().Direction()
+            if abs(float(nd.Z())) > 0.95:
+                props = GProp_GProps()
+                BRepGProp.SurfaceProperties_s(face, props)
+                area = float(props.Mass())
+                if area >= 2.0:
+                    cm = props.CentreOfMass()
+                    cz = float(cm.Z())
+                    wexp = TopExp_Explorer(face, TopAbs_WIRE)
+                    wc = 0
+                    while wexp.More():
+                        wc += 1
+                        wexp.Next()
+                    if wc >= 2 and (z_min + 0.5) < cz < (z_max - 0.5):
+                        pockets += 1
+        exp.Next()
+    return pockets, bosses
 
 
 def _extract_chamfers(cones: list[DetectedCone]) -> list[DetectedChamfer]:
@@ -1928,6 +2005,8 @@ def analyze_part(loaded: LoadedPart) -> PartAnalysis:
     tilted_planes: list[DetectedTiltedPlane] = []
     chamfers: list[DetectedChamfer] = []
     engravings: list[DetectedEngraving] = []
+    pockets_count = 0
+    bosses_count = 0
 
     # Decide if the part is primarily rotational (lathe/mill-turn) or prismatic (3/5-axis mill)
     sx, sy, sz = loaded.size
@@ -1969,6 +2048,9 @@ def analyze_part(loaded: LoadedPart) -> PartAnalysis:
             max_tilt_deg=75.0 if is_rotational else 85.0,
             max_hole_tilt_deg=75.0 if is_rotational else 90.5,
         )
+        pockets_count, bosses_count = _count_pockets_and_bosses(
+            loaded.shape, cylinders, tilted_planes, z_min, z_max
+        )
 
     grooves, threads = _detect_grooves_and_threads(cylinders, hex_features, z_min, z_max)
 
@@ -2005,6 +2087,8 @@ def analyze_part(loaded: LoadedPart) -> PartAnalysis:
         tilted_planes=tilted_planes,
         chamfers=chamfers,
         engravings=engravings,
+        pockets_count=pockets_count,
+        bosses_count=bosses_count,
         outer_profile=outer_profile,
         inner_profile=inner_profile,
         pmi=loaded.pmi,
