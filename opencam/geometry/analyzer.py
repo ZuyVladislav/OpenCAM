@@ -27,9 +27,16 @@ try:
         GeomAbs_Torus,
     )
     from OCP.GProp import GProp_GProps
-    from OCP.TopAbs import TopAbs_FACE, TopAbs_REVERSED, TopAbs_WIRE
-    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_REVERSED, TopAbs_WIRE
+    from OCP.TopExp import TopExp, TopExp_Explorer
     from OCP.TopoDS import TopoDS
+
+    try:
+        from OCP.collections import (
+            IndexedDataMap_TopoDS_Shape_List_TopoDS_Shape_TopTools_ShapeMapHasher as _EdgeFaceMap,
+        )
+    except Exception:  # pragma: no cover
+        from OCP.TopTools import TopTools_IndexedDataMapOfShapeListOfShape as _EdgeFaceMap
 
     HAS_OCP = True
 except Exception:  # pragma: no cover
@@ -1057,6 +1064,62 @@ def _extract_planar_chamfers(shape: Any) -> list[DetectedChamfer]:
     return chamfers
 
 
+def _face_outward_normal_at(face: Any, p3: tuple[float, float, float]) -> tuple[float, float, float] | None:
+    """Outward unit normal on planar or cylindrical B-Rep faces."""
+    surf = BRepAdaptor_Surface(face, True)
+    stype = surf.GetType()
+    ori = -1.0 if face.Orientation() == TopAbs_REVERSED else 1.0
+    if stype == GeomAbs_Plane:
+        d = surf.Plane().Axis().Direction()
+        return (float(d.X()) * ori, float(d.Y()) * ori, float(d.Z()) * ori)
+    if stype == GeomAbs_Cylinder:
+        ax = surf.Cylinder().Axis()
+        ox, oy, oz = float(ax.Location().X()), float(ax.Location().Y()), float(ax.Location().Z())
+        dx, dy, dz = float(ax.Direction().X()), float(ax.Direction().Y()), float(ax.Direction().Z())
+        vx, vy, vz = p3[0] - ox, p3[1] - oy, p3[2] - oz
+        t = vx * dx + vy * dy + vz * dz
+        rx, ry, rz = vx - t * dx, vy - t * dy, vz - t * dz
+        ln = math.sqrt(rx * rx + ry * ry + rz * rz)
+        if ln > 1e-9:
+            return (rx / ln * ori, ry / ln * ori, rz / ln * ori)
+    return None
+
+
+def _is_concave_dihedral_edge(edge: Any, f1: Any, f2: Any) -> bool | None:
+    """Return True for concave (pocket floor), False for convex (boss/outer top), None if smooth/unknown."""
+    try:
+        curve = BRepAdaptor_Curve(edge)
+        u1, u2 = float(curve.FirstParameter()), float(curve.LastParameter())
+        if not (-1e6 < u1 < 1e6 and -1e6 < u2 < 1e6):
+            return None
+        p = curve.Value(0.5 * (u1 + u2))
+        p3 = (float(p.X()), float(p.Y()), float(p.Z()))
+        n1 = _face_outward_normal_at(f1, p3)
+        n2 = _face_outward_normal_at(f2, p3)
+        if n1 is None or n2 is None:
+            return None
+        dot = n1[0] * n2[0] + n1[1] * n2[1] + n1[2] * n2[2]
+        if abs(dot) > 0.995:
+            return None
+        pr1 = GProp_GProps()
+        BRepGProp.SurfaceProperties_s(f1, pr1)
+        c1 = pr1.CentreOfMass()
+        pr2 = GProp_GProps()
+        BRepGProp.SurfaceProperties_s(f2, pr2)
+        c2 = pr2.CentreOfMass()
+        v1 = (float(c1.X()) - p3[0], float(c1.Y()) - p3[1], float(c1.Z()) - p3[2])
+        v2 = (float(c2.X()) - p3[0], float(c2.Y()) - p3[1], float(c2.Z()) - p3[2])
+        d12 = v2[0] * n1[0] + v2[1] * n1[1] + v2[2] * n1[2]
+        d21 = v1[0] * n2[0] + v1[1] * n2[1] + v1[2] * n2[2]
+        if d12 > 0.01 and d21 > 0.01:
+            return True
+        if d12 < -0.01 and d21 < -0.01:
+            return False
+    except Exception:
+        return None
+    return None
+
+
 def _count_pockets_and_bosses(
     shape: Any,
     cylinders: list[DetectedCylinder],
@@ -1064,30 +1127,44 @@ def _count_pockets_and_bosses(
     z_min: float,
     z_max: float,
 ) -> tuple[int, int]:
-    """Count closed recessed pockets and external bosses from B-Rep topology."""
-    pockets = sum(1 for tp in tilted_planes if getattr(tp, "has_inner_wires", False))
-    bosses = sum(1 for c in cylinders if not c.is_internal and c.length >= 0.8)
+    """Count closed recessed pockets and protruding prismatic/multi-sided bosses from B-Rep dihedral topology."""
+    del cylinders, tilted_planes, z_min, z_max
     _as_face = getattr(TopoDS, "Face_s", None) or TopoDS.Face
+    _as_edge = getattr(TopoDS, "Edge_s", None) or TopoDS.Edge
+
+    ef_map = _EdgeFaceMap()
+    TopExp.MapShapesAndAncestors_s(shape, TopAbs_EDGE, TopAbs_FACE, ef_map)
+
+    pockets = 0
+    bosses = 0
     exp = TopExp_Explorer(shape, TopAbs_FACE)
     while exp.More():
         face = _as_face(exp.Current())
         surf = BRepAdaptor_Surface(face, True)
         if surf.GetType() == GeomAbs_Plane:
-            nd = surf.Plane().Axis().Direction()
-            if abs(float(nd.Z())) > 0.95:
-                props = GProp_GProps()
-                BRepGProp.SurfaceProperties_s(face, props)
-                area = float(props.Mass())
-                if area >= 2.0:
-                    cm = props.CentreOfMass()
-                    cz = float(cm.Z())
-                    wexp = TopExp_Explorer(face, TopAbs_WIRE)
-                    wc = 0
-                    while wexp.More():
-                        wc += 1
-                        wexp.Next()
-                    if wc >= 2 and (z_min + 0.5) < cz < (z_max - 0.5):
-                        pockets += 1
+            props = GProp_GProps()
+            BRepGProp.SurfaceProperties_s(face, props)
+            if float(props.Mass()) >= 1.5:
+                ow = BRepTools.OuterWire_s(face)
+                concave_cnt = 0
+                convex_cnt = 0
+                eexp = TopExp_Explorer(ow, TopAbs_EDGE)
+                while eexp.More():
+                    edge = _as_edge(eexp.Current())
+                    if ef_map.Contains(edge):
+                        for af in ef_map.FindFromKey(edge):
+                            aff = _as_face(af)
+                            if not aff.IsSame(face):
+                                is_conc = _is_concave_dihedral_edge(edge, face, aff)
+                                if is_conc is True:
+                                    concave_cnt += 1
+                                elif is_conc is False:
+                                    convex_cnt += 1
+                    eexp.Next()
+                if concave_cnt >= 3 and convex_cnt == 0:
+                    pockets += 1
+                elif convex_cnt >= 3 and concave_cnt == 0:
+                    bosses += 1
         exp.Next()
     return pockets, bosses
 
