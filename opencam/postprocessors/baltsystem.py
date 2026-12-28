@@ -34,6 +34,7 @@ from .base import (
     fmt_num,
     register_postprocessor,
     sanitize_comment,
+    tilted_plane_euler_zxz,
 )
 
 _WCS_TO_UAO: dict[str, int] = {
@@ -279,9 +280,26 @@ class BaltSystemPostProcessor(PostProcessor):
                 ctx.reset_motion_modals()
             return
 
+        if m == MotionType.TILTED_PLANE_ON:
+            ox = b.x if b.x is not None else 0.0
+            oy = b.y if b.y is not None else 0.0
+            oz = b.z if b.z is not None else 0.0
+            ia, jb, kc = tilted_plane_euler_zxz(b.tool_axis, b.a, b.b, b.c, ctx.machine.five_axis_kinematics)
+            if not is_mill:
+                ctx.lines.append("G17")
+            ctx.lines.append(
+                f"G68.2 X{fmt_num(ox)} Y{fmt_num(oy)} Z{fmt_num(oz)} I{fmt_num(ia)} J{fmt_num(jb)} K{fmt_num(kc)}"
+            )
+            ctx.lines.append("G53.1")
+            ctx.tilted_plane_active = True
+            ctx.reset_motion_modals()
+            return
+
         if m == MotionType.TILTED_PLANE_OFF:
             if ctx.tilted_plane_active:
                 ctx.lines.append("G69")
+                if not is_mill:
+                    ctx.lines.append("G18")
                 ctx.tilted_plane_active = False
                 ctx.reset_motion_modals()
             return

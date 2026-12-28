@@ -253,6 +253,9 @@ def verify_gcode(
     pq_cycle_refs: list[tuple[int, int, int]] = []
     prev_rotary: dict[str, float] = {}
     max_rotary_step_deg = 0.0
+    tilted_pose_sig = "BASE"
+    seen_drill_poses: dict[tuple[str, float, float, float], int] = {}
+    current_tool_sig = "T0"
     rotary_jumps = 0
     header_head = "\n".join(lines[:25]).upper()
     has_plane_hdr = bool(re.search(r"\bG1[789]\b", header_head))
@@ -538,6 +541,40 @@ def verify_gcode(
                 arcs_count += 1
 
         # Track rotary axis jumps on simultaneous cutting moves (skip rapid/retract/indexed planes)
+        if "G68.2" in code or "CYCLE800(" in code:
+            tilted_pose_sig = code.strip()
+        elif "G69" in code or "CYCLE800()" in code:
+            tilted_pose_sig = "BASE"
+        tm_sig = re.search(r"\bT(\d+(?:\.\d+)?)", code)
+        if tm_sig:
+            current_tool_sig = f"T{tm_sig.group(1)}"
+        dm_cycle = re.search(r"\bG8[1234]\b", code)
+        if dm_cycle:
+            mx_d = re.search(r"\bX([+-]?\d+(?:\.\d+)?)", code)
+            my_d = re.search(r"\bY([+-]?\d+(?:\.\d+)?)", code)
+            mz_d = re.search(r"\bZ([+-]?\d+(?:\.\d+)?)", code)
+            if mx_d and my_d and mz_d:
+                pose_key = (
+                    f"{current_tool_sig}|{tilted_pose_sig}|{dm_cycle.group(0)}",
+                    round(float(mx_d.group(1)), 3),
+                    round(float(my_d.group(1)), 3),
+                    round(float(mz_d.group(1)), 3),
+                )
+                if pose_key in seen_drill_poses:
+                    issues.append(
+                        GCodeIssue(
+                            severity="error",
+                            line=idx,
+                            code="DUPLICATE_DRILL_SAME_POSE",
+                            message=(
+                                f"Repeated {dm_cycle.group(0)} at identical X/Y/Z "
+                                f"({pose_key[1]}, {pose_key[2]}, {pose_key[3]}) without changing tilted plane/tool"
+                            ),
+                        )
+                    )
+                else:
+                    seen_drill_poses[pose_key] = idx
+
         if is_supa or "G68.2" in code or "CYCLE800" in code:
             prev_rotary.clear()
         else:
