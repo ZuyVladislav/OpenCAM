@@ -1930,13 +1930,20 @@ def _build_5axis_mill_project(
         if (not c.is_internal) and abs(c.z2 - c.z1) >= 10.0 and max(c.d1, c.d2) >= 20.0
     ]
 
-    # Fallback single tilted pocket when no explicit angled faces/holes passed filtering,
-    # except on steep-walled B-Rep parts whose only tilted planes exceed 75 deg (causes wall gouging).
+    # Fallback single tilted pocket only when no real steep/underside planes or
+    # horizontal/underside holes were filtered out (keeps synthetic tilted blocks working
+    # without gouging vertical-walled / horizontal-hole B-Rep parts).
     has_indexed_features = bool(ops)
-    has_steep_only_planes = bool(analysis.tilted_planes) and all(
-        float(tp.tilt_angle_deg) > 75.0 for tp in analysis.tilted_planes
+    has_steep_or_underside_planes = bool(analysis.tilted_planes) and all(
+        float(tp.tilt_angle_deg) > 75.0 or float(tp.normal[2]) < 0.05
+        for tp in analysis.tilted_planes
     )
-    if not has_indexed_features and not has_steep_only_planes:
+    has_unreached_holes_only = (
+        not analysis.tilted_planes
+        and bool(analysis.tilted_holes)
+        and all(float(th.axis[2]) < 0.05 for th in analysis.tilted_holes)
+    )
+    if not has_indexed_features and not has_steep_or_underside_planes and not has_unreached_holes_only:
         fb_orig = (0.0, 0.0, round(z_top, 2))
         fb_norm = (0.0, 0.5, 0.866025)
         fb_contour = [(-12.0, -12.0), (12.0, -12.0), (12.0, 12.0), (-12.0, 12.0)]
