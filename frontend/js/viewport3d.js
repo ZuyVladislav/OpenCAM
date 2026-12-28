@@ -238,10 +238,8 @@ function createCadSkyTexture() {
   const ctx = canvas.getContext("2d");
   // Светлый инженерный CAD-фон в стиле СПРУТКАМ 20 / ENCY / Siemens NX 24
   const g = ctx.createLinearGradient(0, 0, 0, 256);
-  g.addColorStop(0.0, "#f5f8fc");
-  g.addColorStop(0.45, "#e7eef6");
-  g.addColorStop(0.84, "#d6e0ec");
-  g.addColorStop(1.0, "#c8d4e3");
+  g.addColorStop(0, "#DCE4EE");
+  g.addColorStop(1, "#F4F6F9");
   ctx.fillStyle = g;
   ctx.fillRect(0, 0, 4, 256);
   const tex = new THREE.CanvasTexture(canvas);
@@ -299,13 +297,13 @@ function getPartMetalPreset(materialKey) {
     return { color: 0x9aa4b0, metalness: 0.65, roughness: 0.42, envMapIntensity: 0.92 };
   }
   // Сатинированная конструкционная / нержавеющая сталь по умолчанию
-  return { color: 0xc4ced9, metalness: 0.82, roughness: 0.28, envMapIntensity: 1.12 };
+  return { color: 0xe0e4e9, metalness: 0.89, roughness: 0.32, envMapIntensity: 1.28 };
 }
 
 function buildStudioEnvMap(glRenderer) {
   const pmrem = new THREE.PMREMGenerator(glRenderer);
   const envScene = new THREE.Scene();
-  envScene.background = new THREE.Color(0xdbe3ee);
+  envScene.background = new THREE.Color(0x8995a3);
 
   const mkPanel = (color, intensity, w, h, pos, lookAt) => {
     const mat = new THREE.MeshBasicMaterial({ color: new THREE.Color(color).multiplyScalar(intensity) });
@@ -314,15 +312,17 @@ function buildStudioEnvMap(glRenderer) {
     mesh.lookAt(lookAt[0], lookAt[1], lookAt[2]);
     envScene.add(mesh);
   };
-  // Студийный 6-панельный CAD-софтбокс (чёткие сатинированные блики на цилиндрах и фасках)
-  mkPanel(0xffffff, 2.35, 24, 15, [13, 15, 13], [0, 0, 0]);
-  mkPanel(0xd4e4f7, 1.65, 26, 16, [-15, 7, 10], [0, 0, 0]);
-  mkPanel(0xffffff, 2.15, 22, 11, [0, 11, -17], [0, 0, 0]);
-  mkPanel(0xeef4fb, 1.4, 24, 10, [16, -4, -10], [0, 0, 0]);
-  mkPanel(0xced8e4, 1.05, 34, 34, [0, -13, 0], [0, 0, 0]);
-  mkPanel(0xf7fafc, 1.5, 26, 12, [0, 18, 0], [0, 0, 0]);
+  // Светлые полосы софтбоксов разделены темными промежутками для читаемых фасок.
+  mkPanel(0xfffcf6, 3.8, 29, 9, [13, 14, 14], [0, 0, 0]);
+  mkPanel(0xe4efff, 2.2, 22, 14, [-15, 7, 10], [0, 0, 0]);
+  mkPanel(0xffffff, 3.4, 22, 7, [0, 11, -17], [0, 0, 0]);
+  mkPanel(0xeef4fb, 2.1, 25, 6, [16, -4, -10], [0, 0, 0]);
+  mkPanel(0xc3cfdd, 0.85, 32, 24, [0, -16, 0], [0, 0, 0]);
+  mkPanel(0xf7fafc, 1.85, 28, 12, [0, 18, 0], [0, 0, 0]);
+  mkPanel(0xffffff, 2.5, 6, 22, [-4, -7, 17], [0, 0, 0]);
 
   const rt = pmrem.fromScene(envScene, 0.035);
+  clearGroup(envScene);
   pmrem.dispose();
   return rt.texture;
 }
@@ -425,6 +425,7 @@ export function initViewport({ onFrameChanged, onOperationAdded, onBeforeMutate,
   raycaster.params.Line.threshold = 1.6;
   pointerNdc = new THREE.Vector2();
 
+  new ResizeObserver(resizeViewport).observe(container);
   window.addEventListener("resize", resizeViewport);
   resizeViewport();
   bindPickingEvents();
@@ -434,6 +435,7 @@ export function initViewport({ onFrameChanged, onOperationAdded, onBeforeMutate,
 function resizeViewport() {
   const w = container.clientWidth || 640;
   const h = container.clientHeight || 480;
+  if (camera.aspect === w / h && renderer.domElement.clientWidth === w && renderer.domElement.clientHeight === h) return;
   camera.aspect = w / h;
   camera.updateProjectionMatrix();
   renderer.setSize(w, h);
@@ -510,8 +512,23 @@ export function fitCameraToScene(preset = "iso") {
     // На токарных станках ось шпинделя Z горизонтальна, +Y вверх
     camera.up.set(0, 1, 0);
   }
-  const c = _sceneCenter;
-  const dist = isMill ? Math.max(125, _sceneRadius * 2.45) : Math.max(135, _sceneRadius * 3.15);
+  // Учитываем высоту шпинделя и вынос револьверной головки в изометрии.
+  const c = _sceneCenter.clone();
+  if (preset === "iso" && state.simPayload?.kinematic_assembly) {
+    if (isMill) {
+      c.z += _sceneRadius * (state.simPayload?.is_5axis ? -0.12 : 0.17);
+    } else {
+      c.x += _sceneRadius * 0.71;
+      c.y -= _sceneRadius * 0.10;
+      c.z -= _sceneRadius * 0.4;
+    }
+  }
+  const aspectScale = Math.max(1, 1.1 / camera.aspect);
+  const millDistance = state.simPayload?.is_5axis ? 3.13 : 2.96;
+  const scale = preset === "iso" ? (isMill ? millDistance : 4.68) : 3.5;
+  const dist = aspectScale * Math.max(125, _sceneRadius * scale);
+  camera.far = Math.max(2400, dist + 4 * _sceneRadius);
+  camera.updateProjectionMatrix();
   if (isMill) {
     if (preset === "iso") {
       camera.position.set(c.x + dist * 0.72, c.y - dist * 0.78, c.z + dist * 0.62);
@@ -530,7 +547,7 @@ export function fitCameraToScene(preset = "iso") {
     }
   } else {
     if (preset === "iso") {
-      camera.position.set(c.x + dist * 0.68, c.y + dist * 0.44, c.z + dist * 0.76);
+      camera.position.set(c.x + dist * 0.69, c.y + dist * 0.28, c.z + dist * 0.83);
     } else if (preset === "side" || preset === "right") {
       camera.position.set(c.x + dist, c.y, c.z);
     } else if (preset === "left") {
@@ -599,20 +616,45 @@ function buildCadHelpers(sim, setup) {
   clearGroup(grpHelpers);
   if (!sim) return;
   if (sim.is_mill_3axis) {
-    // Лёгкая инженерная координатная сетка под фрезерной деталью
-    const w = Math.max(120, (setup?.stock?.width || 100) * 1.8);
-    const d = Math.max(120, (setup?.stock?.depth || 80) * 1.8);
-    const span = Math.ceil(Math.max(w, d) / 20) * 20;
-    const zPlane = (setup?.wcs?.origin_z || 0) - 0.3;
-    const grid = new THREE.GridHelper(span, Math.round(span / 10), 0x8e9fb3, 0xb8c5d4);
-    grid.rotation.x = Math.PI / 2;
-    grid.position.set(0, 0, zPlane);
-    if (Array.isArray(grid.material)) {
-      grid.material.forEach((m) => { m.transparent = true; m.opacity = 0.45; });
-    } else if (grid.material) {
-      grid.material.transparent = true;
-      grid.material.opacity = 0.45;
-    }
+    // Сетка лежит под тисками. Ширина линии зависит от размера пикселя на плоскости.
+    const stockSize = Math.max(100, setup?.stock?.width || 0, setup?.stock?.depth || 0);
+    const span = stockSize * 3.4;
+    const step = 10 * Math.max(1, Math.ceil(stockSize / 300));
+    const assembly = sim.kinematic_assembly;
+    const pedestalBase = assembly?.has_trunnion ? (assembly.trunnion_pivot_z ?? -38) - 38 : Infinity;
+    const floor = Math.min(
+      pedestalBase,
+      (setup?.wcs?.origin_z || 0) - (setup?.stock?.height || 0),
+      ...(assembly?.fixture_boxes || []).map((box) => box.bmin[2])
+    );
+    const grid = new THREE.Mesh(new THREE.PlaneGeometry(span, span), new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      uniforms: { cells: { value: span / step }, ink: { value: new THREE.Color(0x8192a5) } },
+      vertexShader: `
+        varying vec2 plane;
+        void main() {
+          plane = uv - 0.5;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }`,
+      fragmentShader: `
+        varying vec2 plane;
+        uniform float cells;
+        uniform vec3 ink;
+        void main() {
+          vec2 pos = plane * cells;
+          vec2 pixel = max(fwidth(pos), vec2(0.0001));
+          vec2 d = abs(fract(pos + 0.5) - 0.5) / pixel;
+          vec2 lines = (1.0 - smoothstep(vec2(0.0), vec2(0.85), d))
+                     * (1.0 - smoothstep(vec2(0.18), vec2(0.50), pixel));
+          float fade = 1.0 - smoothstep(0.13, 0.50, length(plane));
+          gl_FragColor = vec4(ink, 0.36 * fade * max(lines.x, lines.y));
+          #include <colorspace_fragment>
+        }`,
+    }));
+    grid.position.z = floor - 0.3;
+    grid.renderOrder = -1;
     grpHelpers.add(grid);
   } else {
     // Осевая линия шпинделя Z (штрих-пунктир) для токарных деталей
@@ -632,6 +674,23 @@ function buildCadHelpers(sim, setup) {
   }
 }
 
+// Фаски только на визуальной модели оснастки. Наружные габариты остаются расчетными.
+function fixtureBlock(w, d, h) {
+  const b = Math.min(0.8, Math.min(w, d, h) * 0.08);
+  const x = w / 2 - b;
+  const y = d / 2 - b;
+  const outline = new THREE.Shape();
+  outline.moveTo(-x, -y);
+  outline.lineTo(x, -y);
+  outline.lineTo(x, y);
+  outline.lineTo(-x, y);
+  outline.closePath();
+  const geometry = new THREE.ExtrudeGeometry(outline, {
+    depth: h - 2 * b, bevelSegments: 1, bevelSize: b, bevelThickness: b,
+  });
+  return geometry.center();
+}
+
 function buildMachineFixtures(zFace = -58, outerDiam = 110, asm = null) {
   clearGroup(grpChuck);
   clearGroup(grpVise);
@@ -641,22 +700,14 @@ function buildMachineFixtures(zFace = -58, outerDiam = 110, asm = null) {
   trunnionKinematics = asm?.five_axis_kinematics || "NONE";
   trunnionPivotZ = asm?.trunnion_pivot_z ?? -38;
 
-  // Контрастная станочная оснастка: тёмная воронёная сталь + светло-графитовые закалённые кулачки
   const bodyMat = new THREE.MeshStandardMaterial({
-    color: 0x313944,
-    metalness: 0.68,
-    roughness: 0.44,
-    polygonOffset: true,
-    polygonOffsetFactor: 1,
-    polygonOffsetUnits: 1,
+    color: 0x303947, metalness: 0.81, roughness: 0.35, envMapIntensity: 1.24,
+    polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1,
   });
   const jawMat = new THREE.MeshStandardMaterial({
-    color: 0x5c6877,
-    metalness: 0.78,
-    roughness: 0.30,
-    polygonOffset: true,
-    polygonOffsetFactor: 1,
-    polygonOffsetUnits: 1,
+    color: 0x374151, metalness: 0.84, roughness: 0.27, envMapIntensity: 1.45,
+    roughnessMap: createBrushedMetalTexture(),
+    polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1,
   });
   const accentMat = new THREE.MeshStandardMaterial({
     color: 0x262d36,
@@ -667,21 +718,20 @@ function buildMachineFixtures(zFace = -58, outerDiam = 110, asm = null) {
     polygonOffsetUnits: 1,
   });
   const slotMat = new THREE.MeshStandardMaterial({ color: 0x1b5e9f, metalness: 0.25, roughness: 0.42 });
-  const subJawMat = new THREE.MeshStandardMaterial({ color: 0x2e6f52, metalness: 0.38, roughness: 0.38 });
 
   if (asm && asm.has_vise) {
     for (const bx of asm.fixture_boxes || []) {
       const sx = bx.bmax[0] - bx.bmin[0];
       const sy = bx.bmax[1] - bx.bmin[1];
       const sz = bx.bmax[2] - bx.bmin[2];
-      const m = new THREE.Mesh(new THREE.BoxGeometry(sx, sy, sz), bx.name.includes("jaw") ? jawMat : bodyMat);
+      const m = new THREE.Mesh(fixtureBlock(sx, sy, sz), bx.name.includes("jaw") ? jawMat : bodyMat);
       m.position.set(
         0.5 * (bx.bmin[0] + bx.bmax[0]),
         0.5 * (bx.bmin[1] + bx.bmax[1]),
         0.5 * (bx.bmin[2] + bx.bmax[2])
       );
       grpVise.add(m);
-      addCrispEdges(m, grpVise, 0x141b24, 0.72, 20);
+      addCrispEdges(m, grpVise, 0x141b24, 0.33, 25);
     }
     if (asm.has_trunnion) {
       const platterR = (asm.trunnion_diameter || 200) / 2;
@@ -738,7 +788,7 @@ function buildMachineFixtures(zFace = -58, outerDiam = 110, asm = null) {
 
       trunnionPlatterGroup = new THREE.Group();
       trunnionPlatterGroup.name = "trunnionPlatterGroup";
-      const platter = new THREE.Mesh(new THREE.CylinderGeometry(platterR, platterR, platterH, 48), accentMat);
+      const platter = new THREE.Mesh(new THREE.CylinderGeometry(platterR, platterR, platterH, 128), accentMat);
       platter.rotation.x = Math.PI / 2;
       platter.position.z = -platterH * 0.5;
       trunnionPlatterGroup.add(platter);
@@ -758,26 +808,38 @@ function buildMachineFixtures(zFace = -58, outerDiam = 110, asm = null) {
     return;
   }
 
-  const body = new THREE.Mesh(new THREE.CylinderGeometry(outerDiam / 2, outerDiam / 2, 34, 48), bodyMat);
+  const body = new THREE.Mesh(new THREE.CylinderGeometry(outerDiam / 2, outerDiam / 2, 34, 128), bodyMat);
   body.rotation.x = Math.PI / 2;
   body.position.z = zFace - 17;
   grpChuck.add(body);
   addCrispEdges(body, grpChuck, 0x141b24, 0.68, 28);
 
   // Кольцо-бурт на торце токарного патрона для чёткой читаемости
-  const collar = new THREE.Mesh(new THREE.CylinderGeometry(outerDiam * 0.44, outerDiam * 0.46, 3, 48), accentMat);
+  const collar = new THREE.Mesh(new THREE.CylinderGeometry(outerDiam * 0.44, outerDiam * 0.46, 3, 128), accentMat);
   collar.rotation.x = Math.PI / 2;
   collar.position.z = zFace - 1.2;
   grpChuck.add(collar);
+  // Концентрические проточки и радиальные направляющие кулачков.
+  const groove = new THREE.MeshStandardMaterial({ color: 0x151c24, metalness: 0.76, roughness: 0.37 });
+  for (const fraction of [0.25, 0.38, 0.42]) {
+    const radius = outerDiam * fraction;
+    const ring = new THREE.Mesh(new THREE.RingGeometry(radius - 0.3, radius, 128), groove);
+    ring.position.z = zFace + 0.32;
+    grpChuck.add(ring);
+  }
 
   for (let i = 0; i < 3; i++) {
     const ang = (i * 2 * Math.PI) / 3;
-    const jaw = new THREE.Mesh(new THREE.BoxGeometry(14, 24, 22), jawMat);
+    const guide = new THREE.Mesh(fixtureBlock(16, outerDiam * 0.31, 1.4), groove);
+    guide.rotation.z = ang + Math.PI / 2;
+    guide.position.set(Math.cos(ang) * outerDiam * 0.29, Math.sin(ang) * outerDiam * 0.29, zFace);
+    grpChuck.add(guide);
+    const jaw = new THREE.Mesh(fixtureBlock(14, 24, 22), jawMat);
     const r = outerDiam * 0.28;
     jaw.position.set(Math.cos(ang) * r, Math.sin(ang) * r, zFace + 4);
     jaw.rotation.z = ang + Math.PI / 2;
     grpChuck.add(jaw);
-    addCrispEdges(jaw, grpChuck, 0x141b24, 0.78, 20);
+    addCrispEdges(jaw, grpChuck, 0x141b24, 0.36, 25);
   }
 
   if (asm && asm.has_sub_spindle) {
@@ -790,12 +852,12 @@ function buildMachineFixtures(zFace = -58, outerDiam = 110, asm = null) {
 
     for (let i = 0; i < 3; i++) {
       const ang = (i * 2 * Math.PI) / 3;
-      const jaw = new THREE.Mesh(new THREE.BoxGeometry(12, 20, 14), subJawMat);
+      const jaw = new THREE.Mesh(fixtureBlock(12, 20, 14), jawMat);
       const jr = subR * 0.62;
       jaw.position.set(Math.cos(ang) * jr, Math.sin(ang) * jr, -7);
       jaw.rotation.z = ang + Math.PI / 2;
       grpSubSpindle.add(jaw);
-      addCrispEdges(jaw, grpSubSpindle, 0x141b24, 0.72, 20);
+      addCrispEdges(jaw, grpSubSpindle, 0x141b24, 0.33, 25);
     }
     const initW = state.ganttPayload?.subspindle_home_w ?? 125;
     grpSubSpindle.position.set(0, 0, initW);
@@ -849,20 +911,40 @@ function buildToolVisual(isLive = false, asm = null) {
     spindleNose.rotation.x = Math.PI / 2;
     spindleNose.position.z = flute + hLen + 17;
     grpTool.add(cutter, holder, spindleNose);
+    for (const [radius, z] of [[hRad * 0.77, flute + 2], [hRad * 1.12, flute + hLen - 4], [24.5, flute + hLen + 3]]) {
+      const band = new THREE.Mesh(new THREE.CylinderGeometry(radius, radius, 1.8, 64), headMat);
+      band.rotation.x = Math.PI / 2;
+      band.position.z = z;
+      grpTool.add(band);
+    }
     addCrispEdges(holder, grpTool, 0x141b24, 0.55, 28);
     addCrispEdges(spindleNose, grpTool, 0x141b24, 0.55, 28);
   } else {
     const tip = new THREE.Mesh(new THREE.ConeGeometry(2.6, 8, 4), tipMat);
     tip.rotation.z = Math.PI / 2;
     tip.position.x = 4;
-    const shank = new THREE.Mesh(new THREE.BoxGeometry(28, 8, 8), shankMat);
+    const shank = new THREE.Mesh(fixtureBlock(28, 8, 8), shankMat);
     shank.position.x = 20;
     const turretR = (asm?.turret_disk_radius || 90) * 0.45;
     const turret = new THREE.Mesh(new THREE.CylinderGeometry(turretR, turretR, 22, 12), headMat);
     turret.rotation.x = Math.PI / 2;
     turret.position.set(34 + turretR, 0, -4);
     grpTool.add(tip, shank, turret);
-    addCrispEdges(shank, grpTool, 0x141b24, 0.72, 20);
+    const hub = new THREE.Mesh(new THREE.CylinderGeometry(turretR * 0.69, turretR * 0.73, 1, 96), shankMat);
+    hub.rotation.x = Math.PI / 2;
+    hub.position.copy(turret.position);
+    hub.position.z += 11.5;
+    grpTool.add(hub);
+    addCrispEdges(hub, grpTool, 0x141b24, 0.5);
+    const socketMat = new THREE.MeshStandardMaterial({ color: 0x1d2530, roughness: 0.48, metalness: 0.55 });
+    for (let i = 0; i < 12; i++) {
+      const a = i * Math.PI / 6;
+      const socket = new THREE.Mesh(new THREE.CylinderGeometry(2.2, 2.7, 0.5, 6), socketMat);
+      socket.rotation.x = Math.PI / 2;
+      socket.position.set(turret.position.x + Math.cos(a) * turretR * 0.84, Math.sin(a) * turretR * 0.84, 7.25);
+      grpTool.add(socket);
+    }
+    addCrispEdges(shank, grpTool, 0x141b24, 0.33, 25);
     addCrispEdges(turret, grpTool, 0x141b24, 0.65, 22);
 
     const gantt = state.ganttPayload || state.simPayload?.multichannel_gantt;
@@ -873,7 +955,7 @@ function buildToolVisual(isLive = false, asm = null) {
       const tip2 = new THREE.Mesh(new THREE.ConeGeometry(2.6, 8, 4), ch2TipMat);
       tip2.rotation.z = Math.PI / 2;
       tip2.position.x = 4;
-      const shank2 = new THREE.Mesh(new THREE.BoxGeometry(28, 8, 8), ch2ShankMat);
+      const shank2 = new THREE.Mesh(fixtureBlock(28, 8, 8), ch2ShankMat);
       shank2.position.x = 20;
       const turret2 = new THREE.Mesh(new THREE.CylinderGeometry(turretR * 0.85, turretR * 0.85, 20, 12), ch2HeadMat);
       turret2.rotation.x = Math.PI / 2;
@@ -1499,7 +1581,7 @@ export function renderSceneGeometry() {
     grpPart.add(mesh);
 
     // Чёткие тёмно-графитовые B-Rep рёбра (без z-fighting)
-    const edgeMat = new THREE.LineBasicMaterial({ color: 0x182230, transparent: true, opacity: 0.92 });
+    const edgeMat = new THREE.LineBasicMaterial({ color: 0x202935, transparent: true, opacity: 0.88 });
     const creEdges = new THREE.EdgesGeometry(mesh.geometry, 24);
     const creLines = new THREE.LineSegments(creEdges, edgeMat);
     creLines.renderOrder = 2;
@@ -1768,6 +1850,8 @@ export function updatePlaybackFrame(idx) {
   const lbl = document.getElementById("simStepLabel");
   if (!frames.length) {
     if (lbl) lbl.textContent = "0 / 0";
+    slider.value = "0";
+    slider.parentElement.style.setProperty("--progress", "0%");
     clearGroup(grpActiveSegment);
     _resetWorkpieceTransform();
     if (trunnionCradlePivot) {
@@ -1805,6 +1889,7 @@ export function updatePlaybackFrame(idx) {
   state.frameIdx = clamped;
   slider.max = String(frames.length - 1);
   slider.value = String(clamped);
+  slider.parentElement.style.setProperty("--progress", `${100 * clamped / Math.max(1, frames.length - 1)}%`);
   lbl.textContent = `${clamped + 1} / ${frames.length}`;
 
   const f = frames[clamped];

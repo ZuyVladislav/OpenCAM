@@ -130,8 +130,8 @@ const _PANEL_TEXT = {
     holderLabel: "Оправка",
     holderDefault: "— стандартная —",
     previewTitle: "Эскиз сборки",
-    slenderWarn: "ВНИМАНИЕ: Большой вылет L/D =",
-    slenderWarnEnd: "> 5.0 — высокий риск вибраций и отжима инструмента!",
+    slenderWarn: "Вылет L/D =",
+    slenderWarnEnd: "> 5. Риск вибраций и отжима инструмента",
     rigidOk: "Жёсткая сборка: L/D =",
     engineLabel: "Движок симуляции",
     initStock: "Объём заготовки",
@@ -390,6 +390,7 @@ export function renderProjectTree(tpSummary) {
     const stockLabel = stk.kind === "box"
       ? `${kindLabel} ${stk.width || 0}×${stk.depth || 0}×${stk.height || 0} · ${matLabel}`
       : `${kindLabel} Ø${stk.diameter || 0} · ${matLabel}`;
+    const shortStock = stockLabel.replace(/\s*\(ГОСТ [^)]+\)\s*(?:\/.*)?$/, "");
     const isMill = stk.kind === "box" || (state.analysis ? !state.analysis.is_rotational : Boolean(state.simPayload?.is_mill_3axis));
     const is5Ax = String(state.project?.machine_key || "").includes("5axis");
     const fixLabel = is5Ax ? t("fix_trunnion") : (isMill ? t("fix_vise") : t("fix_chuck"));
@@ -399,7 +400,7 @@ export function renderProjectTree(tpSummary) {
 
     summaryEl.innerHTML = `
       <div class="tree-node" title="${escAttr(partLabel)}">${_TREE_ICON_PART}<span class="tree-node-label">${escAttr(t("tree_part"))}</span><span class="tree-node-val">${escAttr(partLabel)}</span></div>
-      <div class="tree-node" title="${escAttr(stockLabel)}">${_TREE_ICON_STOCK}<span class="tree-node-label">${escAttr(t("tree_stock"))}</span><span class="tree-node-val mono">${escAttr(stockLabel)}</span></div>
+      <div class="tree-node" title="${escAttr(stockLabel)}">${_TREE_ICON_STOCK}<span class="tree-node-label">${escAttr(t("tree_stock"))}</span><span class="tree-node-val mono">${escAttr(shortStock)}</span></div>
       <div class="tree-node" title="${escAttr(fixLabel)}">${_TREE_ICON_FIX}<span class="tree-node-label">${escAttr(t("tree_fix"))}</span><span class="tree-node-val">${escAttr(fixLabel)}</span></div>
       <div class="tree-node" title="${escAttr(translateSetupFullTitle(setup.name, Math.max(0, setupIdx)))}">${_TREE_ICON_WCS}<span class="tree-node-label">${escAttr(t("tree_wcs"))}</span><span class="tree-node-val mono">${escAttr(wcsLabel)}</span></div>
       <div class="tree-node" title="${escAttr(toolSummary)}">${_TREE_ICON_TOOL}<span class="tree-node-label">${escAttr(t("tree_tool_count"))}</span><span class="tree-node-val">${escAttr(toolSummary)}</span></div>
@@ -417,22 +418,27 @@ export function renderProjectTree(tpSummary) {
       const isPolar = m ? m.is_polar : false;
       const isExp = op.kind.includes("5axis") || op.kind.includes("multichannel") || op.kind.includes("subspindle");
       const displayName = translateOpName(op.name);
+      const rowName = displayName
+        .replace("3+2 Наклонная грань", "3+2 Грань")
+        .replace("5-ось чистовая поверхность RTCP", "5 осей, чистовая RTCP")
+        .replace("3+2 Indexed Face", "3+2 Face")
+        .replace("5-Axis Simultaneous RTCP Surface Finish", "5-axis RTCP finish");
       const dimCls = state.opCategoryFilter && !matchesOpCategory(op.kind, state.opCategoryFilter) ? "filtered-dim" : "";
       const tipToggle = isRu ? "Включить / отключить операцию" : "Enable / disable operation";
       const tipUp = isRu ? "Переместить операцию выше" : "Move operation up";
       const tipDown = isRu ? "Переместить операцию ниже" : "Move operation down";
       const tipRecalc = isRu ? "Пересчитать только эту операцию" : "Recalculate this operation only";
       return `
-      <div class="op-card ${op.enabled ? "" : "disabled-op"} ${state.selectedOpId === op.id ? "selected-op" : ""} ${dimCls}" data-op-id="${escAttr(op.id)}">
+      <div role="listitem" class="op-card ${op.enabled ? "" : "disabled-op"} ${state.selectedOpId === op.id ? "selected-op" : ""} ${dimCls}" data-op-id="${escAttr(op.id)}">
         <div class="op-top">
           <div class="op-top-left">
             <input type="checkbox" class="op-toggle" data-op-id="${escAttr(op.id)}" title="${tipToggle}" ${op.enabled ? "checked" : ""} />
             <span class="op-icon">${getOperationIconSvg(op.kind)}</span>
-            <span class="op-name" title="${escAttr(displayName)} (${escAttr(translateOpKind(op.kind))})">${escAttr(displayName)}</span>
+            <button type="button" class="op-name" title="${escAttr(displayName)} (${escAttr(translateOpKind(op.kind))})">${escAttr(rowName)}</button>
           </div>
+          ${isExp ? `<span class="op-exp">${escAttr(t("exp_badge"))}</span>` : ""}
+          <span class="op-tool mono" title="${isLive ? (isRu ? "Приводной инструмент" : "Live tool") : t("tree_tool_count")}">T${String(tnum).padStart(2, "0")}${isPolar ? " C" : ""}</span>
           <span class="op-controls">
-            ${isExp ? `<span class="badge badge-exp">${escAttr(t("exp_badge"))}</span>` : ""}
-            <span class="badge ${isLive ? "badge-live" : ""}">T${String(tnum).padStart(2, "0")}${isPolar ? " C" : ""}</span>
             <button type="button" class="op-move-btn" data-op-id="${escAttr(op.id)}" data-dir="up" title="${tipUp}" aria-label="${tipUp}" ${opIdx === 0 ? "disabled" : ""}>${_MOVE_UP_SVG}</button>
             <button type="button" class="op-move-btn" data-op-id="${escAttr(op.id)}" data-dir="down" title="${tipDown}" aria-label="${tipDown}" ${opIdx === specOps.length - 1 ? "disabled" : ""}>${_MOVE_DOWN_SVG}</button>
             <button type="button" class="op-recalc-btn" data-op-id="${escAttr(op.id)}" title="${tipRecalc}" aria-label="${tipRecalc}">${_RECALC_SVG}</button>
@@ -533,12 +539,14 @@ export function renderProjectTree(tpSummary) {
       list.querySelectorAll(".op-card").forEach((el) => {
         el.classList.toggle("selected-op", el.dataset.opId === state.selectedOpId);
       });
+      card.scrollIntoView({ block: "nearest" });
+      updateOperationStatus();
       renderOperationEditor();
       window.dispatchEvent(new CustomEvent("opencam:open-tab", { detail: "opedit" }));
     });
   });
 
-  if (!state.selectedOpId && specOps.length) {
+  if (specOps.length && !specOps.some((op) => op.id === state.selectedOpId)) {
     state.selectedOpId = specOps[0].id;
     list.querySelector(`.op-card[data-op-id="${state.selectedOpId}"]`)?.classList.add("selected-op");
   }
@@ -551,10 +559,12 @@ export function renderProjectTree(tpSummary) {
     const pName = translatePartName(state.analysis?.part_name || state.project?.name || "--");
     stPart.textContent = `${t("tree_part")}: ${pName}`;
   }
-  if (stOp && setup) {
+  function updateOperationStatus() {
+    if (!stOp || !setup) return;
     const selOp = specOps.find((o) => o.id === state.selectedOpId) || specOps[0];
     stOp.textContent = `${isRu ? "Операций" : "Ops"}: ${specOps.filter((o) => o.enabled).length}/${specOps.length}${selOp ? ` · ${translateOpName(selOp.name)}` : ""}`;
   }
+  updateOperationStatus();
   if (stMetrics && setup) {
     const wcs = setup.wcs?.code || "G54";
     const cyc = activeTp ? `${activeTp.total_time_sec} ${t("unit_sec")}` : "--";
@@ -908,7 +918,7 @@ export async function renderOperationEditor() {
   const isRu = getLang() !== "en";
 
   const toolOpts = (state.project.tools || [])
-    .map((tl) => `<option value="${tl.id}" ${tl.id === op.tool_id ? "selected" : ""}>T${String(tl.number).padStart(2, "0")} — ${escAttr(translateToolName(tl.name))}</option>`)
+    .map((tl) => `<option value="${tl.id}" ${tl.id === op.tool_id ? "selected" : ""}>T${String(tl.number).padStart(2, "0")} · ${escAttr(translateToolName(tl.name))}</option>`)
     .join("");
 
   const leadKeys = new Set([
@@ -1274,10 +1284,10 @@ export function renderToolTable() {
       .map(
         (tl, idx) => `
       <div class="tool-row ${idx === selIdx ? "selected-tool" : ""}" data-tidx="${idx}">
-        <div class="tool-row-head">
-          <span>T${String(tl.number).padStart(2, "0")} — ${escAttr(translateToolName(tl.name))}</span>
+        <button type="button" class="tool-row-head" aria-expanded="${idx === selIdx}">
+          <span>T${String(tl.number).padStart(2, "0")} · ${escAttr(translateToolName(tl.name))}</span>
           <span class="badge">${escAttr(translateToolCategory(tl.category))}</span>
-        </div>
+        </button>
         <div class="tool-fields mono">
           <label>Ø (${t("unit_mm")})<input type="number" step="0.1" data-tf="diameter" value="${tl.diameter}" /></label>
           <label>R (${t("unit_mm")})<input type="number" step="0.05" data-tf="nose_radius" value="${tl.nose_radius}" /></label>
@@ -1293,8 +1303,8 @@ export function renderToolTable() {
       </div>`
       )
       .join("")}
-    <div style="display:flex;gap:6px;margin-top:6px;flex-wrap:wrap">
-      <button id="btnApplyTools" class="btn btn-accent" style="flex:1">${pt("applyTools")}</button>
+    <div class="tool-commands">
+      <button id="btnApplyTools" class="btn btn-accent">${pt("applyTools")}</button>
       <button id="btnSaveUserLib" class="btn btn-ghost" title="${isRu ? "Сохранить инструмент в пользовательскую библиотеку" : "Persist tools to User Library"}">${pt("saveLib")}</button>
       <label class="btn btn-ghost file-btn" title="${isRu ? "Импорт каталога инструмента (CSV, JSON, ISO 13399 XML)" : "Import CSV, JSON, or ISO 13399 XML tool catalog"}">
         ${pt("importTools")}
@@ -1310,7 +1320,9 @@ export function renderToolTable() {
   const refreshPreview = (idx) => {
     state.selectedToolIdx = idx;
     box.querySelectorAll(".tool-row").forEach((r) => {
-      r.classList.toggle("selected-tool", Number(r.dataset.tidx) === idx);
+      const selected = Number(r.dataset.tidx) === idx;
+      r.classList.toggle("selected-tool", selected);
+      r.querySelector(".tool-row-head").setAttribute("aria-expanded", String(selected));
     });
     const row = box.querySelector(`.tool-row[data-tidx="${idx}"]`);
     const baseTool = tools[idx];
@@ -1337,7 +1349,7 @@ export function renderToolTable() {
   document.getElementById("toolFilterInput")?.addEventListener("input", (ev) => {
     const q = String(ev.target.value || "").trim().toLowerCase();
     box.querySelectorAll(".tool-row").forEach((r) => {
-      const txt = r.innerText.toLowerCase();
+      const txt = `${r.querySelector(".tool-row-head").textContent} ${r.querySelector('[data-tf="diameter"]').value}`.toLowerCase();
       r.style.display = !q || txt.includes(q) ? "" : "none";
     });
   });

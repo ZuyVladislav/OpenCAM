@@ -11,7 +11,7 @@ import {
   renderGCodeListing,
 } from "./gcode_sync.js";
 import { UI_STRINGS, getLang, t, translateOpKind, translateOpName } from "./i18n.js";
-import { RIBBON_ICONS_24, getOperationIcon16 } from "./icons.js";
+import { HUD_ICONS, RIBBON_ICONS_24, getOperationIcon16 } from "./icons.js";
 import { initPanels, matchesOpCategory, renderAFR, renderProjectTree, renderSimReport } from "./panels.js";
 import {
   EXPERIMENTAL_MACHINES,
@@ -47,6 +47,52 @@ function mountRibbonIcons() {
   });
 }
 mountRibbonIcons();
+document.querySelectorAll("[data-hud]").forEach((el) => {
+  el.insertAdjacentHTML("afterbegin", HUD_ICONS[el.dataset.hud]);
+});
+
+const layers = document.querySelector(".layers");
+const maximize = document.getElementById("btnMaxViewport");
+const viewport = document.getElementById("viewportWrap");
+
+function updateHudLabels(lang) {
+  const labels = lang === "en"
+    ? { iso: "Isometric", side: "Side", front: "Front", top: "Top", fit: "Fit model",
+        maximize: "Maximize viewport", restore: "Restore layout (Esc)", layers: "Layers", legend: "Toolpath legend" }
+    : { iso: "Изометрия", side: "Вид сбоку", front: "Вид спереди", top: "Вид сверху", fit: "Вписать модель",
+        maximize: "Развернуть 3D-вид", restore: "Восстановить панели (Esc)", layers: "Слои", legend: "Легенда траекторий" };
+  document.querySelectorAll("[data-hud]").forEach((el) => {
+    el.title = labels[el.dataset.hud];
+    el.setAttribute("aria-label", el.title);
+  });
+}
+
+function setMaximized(active) {
+  viewport.classList.toggle("maximized", active);
+  maximize.dataset.hud = active ? "restore" : "maximize";
+  maximize.innerHTML = HUD_ICONS[maximize.dataset.hud];
+  maximize.setAttribute("aria-pressed", String(active));
+  updateHudLabels(getLang());
+  for (const el of document.querySelectorAll(".topbar, .panel, .splitter, .status-bar")) el.inert = active;
+  notifyViewportResize();
+}
+
+maximize.addEventListener("click", () => setMaximized(!viewport.classList.contains("maximized")));
+for (const event of ["pointerdown", "focusin"]) {
+  document.addEventListener(event, (ev) => {
+    if (layers.open && !layers.contains(ev.target)) layers.open = false;
+  });
+}
+document.addEventListener("keydown", (ev) => {
+  if (ev.key !== "Escape") return;
+  if (layers.open) {
+    layers.open = false;
+    layers.querySelector("summary").focus();
+  } else if (viewport.classList.contains("maximized")) {
+    setMaximized(false);
+    maximize.focus();
+  }
+});
 
 let toastTimer = null;
 function showToast(msg, isError = false) {
@@ -237,7 +283,7 @@ function renderPostprocessorOptions(selectedKey = null) {
     .map((p) => {
       const tag = p.declarative ? "[YAML] " : "";
       const lbl = isRu && !p.declarative ? (_POST_LABELS_RU[p.key] || p.name) : p.name;
-      return `<option value="${p.key}">${tag}${lbl} (${p.extension})</option>`;
+      return `<option value="${_escapeHtml(p.key)}" title="${_escapeHtml(p.extension)}">${_escapeHtml(tag + lbl)}</option>`;
     })
     .join("");
   if (state.postprocessors.some((p) => p.key === prev)) {
@@ -261,10 +307,10 @@ function updateMaturityBadge() {
   if (!badge) return;
   if (EXPERIMENTAL_MACHINES.has(mk)) {
     badge.textContent = t("exp_badge");
-    badge.className = "pill pill-exp";
+    badge.className = "machine-state experimental";
   } else {
     badge.textContent = t("prod_badge");
-    badge.className = "pill pill-prod";
+    badge.className = "machine-state";
   }
 }
 
@@ -792,7 +838,8 @@ function _escapeHtml(str) {
   return String(str ?? "")
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
 }
 
 function _inferDialectFromExt(ext) {
@@ -1074,8 +1121,10 @@ document.getElementById("chkMachineWorld")?.addEventListener("change", (e) => {
 function setLegendVisible(visible) {
   const leg = document.getElementById("toolpathLegend");
   const btn = document.getElementById("btnToggleLegend");
-  if (leg) leg.style.display = visible ? "flex" : "none";
-  if (btn) btn.classList.toggle("active", visible);
+  leg.style.display = visible ? "flex" : "none";
+  leg.parentElement.classList.toggle("paths-hidden", !visible);
+  btn.classList.toggle("active", visible);
+  btn.setAttribute("aria-pressed", String(visible));
 }
 document.getElementById("btnToggleLegend")?.addEventListener("click", () => {
   const leg = document.getElementById("toolpathLegend");
@@ -1107,6 +1156,7 @@ function setLeftCollapsed(collapsed) {
 }
 
 function openRightTab(tabId) {
+  if (viewport.classList.contains("maximized")) setMaximized(false);
   const right = document.getElementById("panelRight");
   if (!right) return;
   right.classList.remove("collapsed");
@@ -1132,14 +1182,6 @@ function setRightCollapsed(collapsed) {
 document.getElementById("btnToggleLeft")?.addEventListener("click", () => setLeftCollapsed(true));
 document.getElementById("btnExpandLeft")?.addEventListener("click", () => setLeftCollapsed(false));
 document.getElementById("btnToggleRight")?.addEventListener("click", () => setRightCollapsed(true));
-document.getElementById("btnMaxViewport")?.addEventListener("click", () => {
-  const leftCol = document.getElementById("panelLeft")?.classList.contains("collapsed");
-  const rightCol = document.getElementById("panelRight")?.classList.contains("collapsed");
-  const shouldExpand = Boolean(leftCol && rightCol);
-  setLeftCollapsed(!shouldExpand);
-  setRightCollapsed(true);
-});
-
 document.getElementById("btnCopyGCode")?.addEventListener("click", async () => {
   if (!state.gcodeText) return;
   try {
@@ -1152,6 +1194,7 @@ document.getElementById("btnCopyGCode")?.addEventListener("click", async () => {
 
 // ---- Переключение языка RU / EN и режимы СПРУТКАМ 20 ----
 function applyUiLanguage(lang) {
+  updateHudLabels(lang);
   const dict = UI_STRINGS[lang] || UI_STRINGS.ru;
   document.documentElement.lang = lang === "en" ? "en" : "ru";
   document.querySelectorAll("[data-i18n]").forEach((el) => {
@@ -1323,8 +1366,7 @@ document.querySelectorAll(".rtab").forEach((btn) => {
   state.templates = templates || [];
   state.machines = machines || [];
   await refreshPostprocessorSelect();
-  document.getElementById("engineStatus").textContent =
-    `v${health.version}${state.wasmSim ? " · WASM" : ""}`;
+  document.getElementById("engineStatus").textContent = `v${health.version}`;
   document.getElementById("engineStatus").title =
     `v${health.version} | ${health.rust_sim_enabled ? "Rust Dexel/BVH" : "Python"}${state.wasmSim ? " + WASM" : ""} | OpenCASCADE + OpenCAMLib`;
 

@@ -13,14 +13,35 @@ const _BASE_16 =
 // Палитра строгих инженерных акцентов (без неоновых оттенков)
 export const ICON_ACCENTS = {
   ink: "#2c3748",
-  cad: "#1b5e9f",
-  turning: "#1d4ed8",
-  milling: "#0f766e",
-  drilling: "#b45309",
-  edm: "#6d28d9",
-  sim: "#15803d",
+  cad: "#1B5AA0",
+  turning: "#1B5AA0",
+  milling: "#1B5AA0",
+  drilling: "#1B5AA0",
+  edm: "#1B5AA0",
+  sim: "#1B5AA0",
   collision: "#b91c1c",
   neutral: "#475569",
+};
+
+// Одна проекция куба для всех видов. Подсветка показывает выбранную плоскость.
+const viewCube = (face) => `<svg ${_BASE_16} stroke="currentColor">
+  <path d="M8 1 14.5 4.5 8 8 1.5 4.5Z" fill="${face === "top" ? ICON_ACCENTS.cad : "#ffffff"}"/>
+  <path d="M1.5 4.5 8 8v7l-6.5-3.5Z" fill="${face === "front" ? ICON_ACCENTS.cad : "#e4eaf1"}"/>
+  <path d="M14.5 4.5 8 8v7l6.5-3.5Z" fill="${face === "side" ? ICON_ACCENTS.cad : "#c2cfdd"}"/>
+</svg>`;
+
+const hudPath = (d) => `<svg ${_BASE_16} stroke="currentColor"><path d="${d}"/></svg>`;
+
+export const HUD_ICONS = {
+  iso: viewCube("iso"),
+  side: viewCube("side"),
+  front: viewCube("front"),
+  top: viewCube("top"),
+  fit: hudPath("M2 5V2h3m6 0h3v3m0 6v3h-3m-6 0H2v-3m3-6h6v6H5z"),
+  maximize: hudPath("M9.5 2H14v4.5M14 2 9.5 6.5M2 9.5V14h4.5M2 14l4.5-4.5"),
+  restore: hudPath("M14 6.5H9.5V2M14 2 9.5 6.5M2 9.5h4.5V14M2 14l4.5-4.5"),
+  layers: hudPath("M8 1.5 15 5 8 8.5 1 5zM1 8l7 3.5L15 8M1 11l7 3.5 7-3.5"),
+  legend: hudPath("M2 3h2m3 0h7M2 8h2m3 0h7M2 13h2m3 0h7"),
 };
 
 export const RIBBON_ICONS_24 = {
