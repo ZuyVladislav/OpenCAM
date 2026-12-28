@@ -344,12 +344,12 @@ async function recalculateSingleOperation(opId, updatedOp = null) {
   return res;
 }
 
-async function planAndCalculate(preserveSetupPrefs = false) {
+async function planAndCalculate(preserveSetupPrefs = false, forceAutoMachine = false) {
   if (!state.partId) return;
   updateMaturityBadge();
   const prevWcs = preserveSetupPrefs ? state.project?.setups?.[0]?.wcs?.code : null;
   const prevMat = preserveSetupPrefs ? state.project?.setups?.[0]?.stock?.material : null;
-  const machineKey = document.getElementById("machineSelect").value;
+  const machineKey = forceAutoMachine ? "auto" : document.getElementById("machineSelect").value;
   const postKey = document.getElementById("postSelect").value;
   const plan = await apiJson("/api/projects/plan", {
     method: "POST",
@@ -368,6 +368,11 @@ async function planAndCalculate(preserveSetupPrefs = false) {
   });
   state.projectId = plan.project_id;
   state.project = plan.project;
+  const machSel = document.getElementById("machineSelect");
+  if (machSel && plan.project?.machine_key && [...machSel.options].some((o) => o.value === plan.project.machine_key)) {
+    machSel.value = plan.project.machine_key;
+    updateMaturityBadge();
+  }
   state.selectedOpId = null;
   state.opCategoryFilter = null;
   document.querySelectorAll(".rib-cat-btn").forEach((b) => b.classList.remove("active"));
@@ -830,9 +835,12 @@ document.getElementById("fileUpload").addEventListener("change", async (e) => {
       document.getElementById("machineSelect").value = "haas_vf2_mill";
       document.getElementById("postSelect").value = "haas";
       syncPostConfigControls("haas");
+      renderAFR();
+      await planAndCalculate(false, false);
+    } else {
+      renderAFR();
+      await planAndCalculate(false, true);
     }
-    renderAFR();
-    await planAndCalculate();
   });
   e.target.value = "";
 });
