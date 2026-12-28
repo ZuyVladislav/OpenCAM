@@ -212,7 +212,7 @@ class SinumerikPostProcessor(PostProcessor):
                 mcode = "M3" if (b.spindle_dir or "CW") == "CW" else "M4"
                 ctx.lines.append(f"G97 S{int(round(b.spindle_speed or 3000))} {mcode}")
                 ctx.live_spindle_on = True
-            elif b.spindle_mode == SpindleMode.RPM:
+            elif b.spindle_mode == SpindleMode.RPM or (b.spindle_mode == SpindleMode.LIVE and is_mill):
                 mcode = "M3" if (b.spindle_dir or "CW") == "CW" else "M4"
                 ctx.lines.append(f"G97 S{int(round(b.spindle_speed or 1000))} {mcode}")
                 ctx.spindle_on = True

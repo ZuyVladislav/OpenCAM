@@ -185,6 +185,9 @@ class MazakPostProcessor(PostProcessor):
             tnum = b.tool_number or 1
             toff = b.tool_offset or tnum
             if is_mill:
+                if not is_first_tool and (not ctx.lines or ctx.lines[-1] != "G49"):
+                    ctx.lines.append("G49")
+                    ctx.rtcp_active = False
                 ctx.lines.append(f"T{tnum:02d} M06")
                 if b.comment:
                     ctx.lines.append(f"({sanitize_comment(b.comment)})")
@@ -222,7 +225,7 @@ class MazakPostProcessor(PostProcessor):
                 mcode = "M203" if (b.spindle_dir or "CW") == "CW" else "M204"
                 ctx.lines.append(f"G97 S{int(round(b.spindle_speed or 3000))} {mcode}")
                 ctx.live_spindle_on = True
-            elif b.spindle_mode == SpindleMode.RPM:
+            elif b.spindle_mode == SpindleMode.RPM or (b.spindle_mode == SpindleMode.LIVE and is_mill):
                 mcode = "M03" if (b.spindle_dir or "CW") == "CW" else "M04"
                 if is_mill:
                     ctx.lines.append(f"S{int(round(b.spindle_speed or 2000))} {mcode}")
