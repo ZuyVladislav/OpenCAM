@@ -26,6 +26,14 @@ class StockSpec(BaseModel):
     depth: float = Field(default=100.0, gt=0.0, description="Box Y depth (mm)")
     height: float = Field(default=30.0, gt=0.0, description="Box Z height (mm)")
     face_allowance: float = Field(default=1.0, ge=0.0)
+    radial_allowance: float = Field(default=0.0, ge=0.0)
+    allow_x_pos: float = Field(default=0.0, ge=0.0)
+    allow_x_neg: float = Field(default=0.0, ge=0.0)
+    allow_y_pos: float = Field(default=0.0, ge=0.0)
+    allow_y_neg: float = Field(default=0.0, ge=0.0)
+    allow_z_top: float = Field(default=0.0, ge=0.0)
+    allow_z_bottom: float = Field(default=0.0, ge=0.0)
+    stickout_mm: Optional[float] = Field(default=None, gt=0.0)
     inner_diameter: float = Field(default=0.0, ge=0.0)
     hex_phase_deg: float = Field(default=0.0, description="Hex bar rotation around Z in degrees (0 = corners at k*60 deg)")
     material: str = "steel_45"
@@ -34,6 +42,10 @@ class StockSpec(BaseModel):
 class WorkpieceCoordinateSystem(BaseModel):
     code: str = "G54"
     origin_z: float = 0.0
+    datum_x: float = 0.0
+    datum_y: float = 0.0
+    datum_z: float = 0.0
+    datum_preset: str = "default"
     part_z_length: float = 60.0
     flipped: bool = False
     chuck_z_limit: float = -45.0

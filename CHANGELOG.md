@@ -5,6 +5,14 @@ All notable changes to **OpenCAM Studio** are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 While OpenCAM is in active pre-1.0 engineering development and shop-floor validation, releases follow the `0.x.y` series.
 
+## [0.8.6] - 2026-12-28
+
+### Added
+- **Windows NSIS Installer (`.exe`) & Release SHA-256 Checksums:** completed `desktop/packaging/windows/opencam-installer.nsi` bundling `opencam-desktop.exe` and `opencam-server/` with `.ocproj`/`.step`/`.stp`/`.iges`/`.igs`/`.nc`/`.mpf`/`.eia`/`.min`/`.h` file associations, Start Menu/Desktop shortcuts, and clean uninstaller; wired `OpenCAM-Studio-Setup-win64.exe` (`makensis`) and `SHA256SUMS.txt` into `.github/workflows/release.yml` (#124).
+- **Independent ISO-6983 / RS-274D G-Code Parser-Verifier:** added standalone `opencam/postprocessors/iso_verifier.py` (`verify_iso6983`, `ISO_MODAL_GROUPS`) and `POST /api/gcode/verify-iso` verifying modal-group conflicts, arc `I/J/K/R` geometry across `G17/G18/G19`, `G41/G42/G40` & `G43/G49` balance, canned cycles across all 9 dialects, and machine axis limits (#124).
+- **Studio Postprocessor Builder & Live G-Code Preview:** added `force_decimal_point`, `tool_change_style` (`auto`/`T_M06`/`M06_T`/`T_4DIGIT`), and `coolant_on_code`/`coolant_off_code` to `PostProcessorConfig`, `POST /api/projects/{id}/gcode/preview` (with ISO-6983 status), `GET /api/postprocessors/definitions/{key}/export?format=yaml|json`, and collapsible 100% RU Postprocessor Builder in Studio UI v4 (#125).
+- **3D Stock Allowances, Fixture Stickout, G54 Datum Relocation & Tool CSV/JSON Export:** added per-side allowances (`±X/±Y/±Z`, radial allowance), chuck/vise stickout control, 3D `G54..G59` WCS triad with one-click relocation (`part_top_center`, `part_bottom_center`, `stock_corner`, `picked_face` B-Rep face picking) translating output G-code coordinates, and direct CSV/JSON project tool table export (`GET /api/projects/{id}/tools/export`) in the Tools panel.
+
 ## [0.8.5] - 2026-12-28
 
 ### Added

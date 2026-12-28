@@ -116,7 +116,20 @@ class SetupUpdateRequest(BaseModel):
     stock_depth: Optional[float] = None
     stock_height: Optional[float] = None
     face_allowance: Optional[float] = None
+    radial_allowance: Optional[float] = None
+    allow_x_pos: Optional[float] = None
+    allow_x_neg: Optional[float] = None
+    allow_y_pos: Optional[float] = None
+    allow_y_neg: Optional[float] = None
+    allow_z_top: Optional[float] = None
+    allow_z_bottom: Optional[float] = None
+    stickout_mm: Optional[float] = None
     chuck_z_limit: Optional[float] = None
+    datum_x: Optional[float] = None
+    datum_y: Optional[float] = None
+    datum_z: Optional[float] = None
+    datum_preset: Optional[str] = None
+    datum_face_id: Optional[int] = None
 
 
 class BatchRequest(BaseModel):
@@ -306,6 +319,23 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
             payload = svc.export_library_tools(fmt=fmt)
             media = "text/csv" if fmt.strip().lower() == "csv" else "application/json"
             return PlainTextResponse(content=payload, media_type=media)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.get("/api/projects/{project_id}/tools/export")
+    def api_project_export_tools(
+        project_id: str,
+        fmt: str = Query(default="csv", alias="format"),
+    ) -> PlainTextResponse:
+        try:
+            payload, media, fname = svc.export_project_tools(project_id, fmt=fmt)
+            return PlainTextResponse(
+                content=payload,
+                media_type=media,
+                headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -578,7 +608,20 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
                 stock_depth=req.stock_depth,
                 stock_height=req.stock_height,
                 face_allowance=req.face_allowance,
+                radial_allowance=req.radial_allowance,
+                allow_x_pos=req.allow_x_pos,
+                allow_x_neg=req.allow_x_neg,
+                allow_y_pos=req.allow_y_pos,
+                allow_y_neg=req.allow_y_neg,
+                allow_z_top=req.allow_z_top,
+                allow_z_bottom=req.allow_z_bottom,
+                stickout_mm=req.stickout_mm,
                 chuck_z_limit=req.chuck_z_limit,
+                datum_x=req.datum_x,
+                datum_y=req.datum_y,
+                datum_z=req.datum_z,
+                datum_preset=req.datum_preset,
+                datum_face_id=req.datum_face_id,
             ).model_dump()
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
