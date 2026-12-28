@@ -16,12 +16,12 @@ def test_version_4_0_0_parity() -> None:
     tauri_conf = (ROOT / "desktop" / "src-tauri" / "tauri.conf.json").read_text(encoding="utf-8")
     main_rs = (ROOT / "desktop" / "src-tauri" / "src" / "main.rs").read_text(encoding="utf-8")
 
-    assert 'version = "4.5.0"' in pyproject
-    assert '__version__ = "4.5.0"' in init_py
-    assert 'version = "4.5.0"' in sim_cargo
-    assert 'version = "4.5.0"' in tauri_cargo
-    assert '"version": "4.5.0"' in tauri_conf
-    assert "v4.5.0" in main_rs
+    assert 'version = "5.0.0"' in pyproject
+    assert '__version__ = "5.0.0"' in init_py
+    assert 'version = "5.0.0"' in sim_cargo
+    assert 'version = "5.0.0"' in tauri_cargo
+    assert '"version": "5.0.0"' in tauri_conf
+    assert "v5.0.0" in main_rs
 
 
 def test_windows_nsis_and_linux_astra_redos_packaging_assets() -> None:
@@ -35,7 +35,7 @@ def test_windows_nsis_and_linux_astra_redos_packaging_assets() -> None:
     assert "opencam-desktop.exe" in nsi
     assert ".ocproj" in nsi and ".step" in nsi and ".nc" in nsi
     assert "WriteUninstaller" in nsi
-    assert "4.5.0" in nsi
+    assert "5.0.0" in nsi
 
     # Linux Astra Linux / RED OS packaging essentials
     assert "[Desktop Entry]" in desktop
