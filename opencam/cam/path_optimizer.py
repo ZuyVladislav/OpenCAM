@@ -546,7 +546,11 @@ def optimize_setup_path(
                         str(b.spindle_dir or "CW"),
                         bool(b.live_tool),
                     )
-                    if sig == prev_spindle_sig and not seen_motion:
+                    if (
+                        sig == prev_spindle_sig
+                        and not seen_motion
+                        and str(b.spindle_mode.value) == "rpm"
+                    ):
                         removed_here += 1
                         continue
                     prev_spindle_sig = sig
