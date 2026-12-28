@@ -872,7 +872,7 @@ def build_auto_project(
 
     # Internal entry micro-chamfers accessible from Setup 1 front face (Z ~ 0)
     for ch in analysis.chamfers:
-        if not ch.is_internal:
+        if not ch.is_internal or ch.is_planar:
             continue
         ca = _to_local_z(ch.z_start, u1_at_max_z, analysis.min_z, analysis.max_z)
         cb = _to_local_z(ch.z_end, u1_at_max_z, analysis.min_z, analysis.max_z)
@@ -1130,7 +1130,7 @@ def build_auto_project(
 
         # Internal entry micro-chamfers accessible from Setup 2 front face (Z ~ 0)
         for ch in analysis.chamfers:
-            if not ch.is_internal:
+            if not ch.is_internal or ch.is_planar:
                 continue
             ca = _to_local_z(ch.z_start, u2_at_max_z, analysis.min_z, analysis.max_z)
             cb = _to_local_z(ch.z_end, u2_at_max_z, analysis.min_z, analysis.max_z)

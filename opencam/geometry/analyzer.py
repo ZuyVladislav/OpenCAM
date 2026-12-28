@@ -93,6 +93,8 @@ class DetectedFillet(BaseModel):
     r_start: float
     r_end: float
     is_concave: bool = True
+    is_axial_z: bool = True
+    source_kind: str = "torus"
 
 
 class DetectedGroove(BaseModel):
@@ -143,6 +145,7 @@ class DetectedChamfer(BaseModel):
     z_end: float
     angle_deg: float
     width: float
+    is_planar: bool = False
 
 
 class DetectedEngraving(BaseModel):
@@ -665,6 +668,7 @@ def _analyze_brep_faces(
     cones: list[DetectedCone] = []
     fillets: list[DetectedFillet] = []
     axial_planes: list[tuple[float, float, float, float, float]] = []  # (nx, ny, dist, z0, z1)
+    cyl_arc_candidates: list[dict[str, Any]] = []
 
     _as_face = getattr(TopoDS, "Face_s", None) or TopoDS.Face
     explorer = TopExp_Explorer(shape, TopAbs_FACE)
@@ -690,29 +694,48 @@ def _analyze_brep_faces(
             d = ax.Direction()
             loc = ax.Location()
             r = cyl.Radius()
+            span_deg = math.degrees(abs(float(u1) - float(u0)))
+            p_mid = surf.Value(0.5 * (u0 + u1), 0.5 * (v0 + v1))
+            p_u = surf.DN(0.5 * (u0 + u1), 0.5 * (v0 + v1), 1, 0)
+            p_v = surf.DN(0.5 * (u0 + u1), 0.5 * (v0 + v1), 0, 1)
+            n_vec = np.cross([p_u.X(), p_u.Y(), p_u.Z()], [p_v.X(), p_v.Y(), p_v.Z()])
+            if is_rev:
+                n_vec = -n_vec
+            ax_vec = np.array([float(d.X()), float(d.Y()), float(d.Z())], dtype=np.float64)
+            ax_norm = float(np.linalg.norm(ax_vec)) or 1.0
+            ax_vec /= ax_norm
+            loc_v = np.array([float(loc.X()), float(loc.Y()), float(loc.Z())], dtype=np.float64)
+            diff_v = np.array([float(p_mid.X()), float(p_mid.Y()), float(p_mid.Z())], dtype=np.float64) - loc_v
+            radial_v = diff_v - float(np.dot(diff_v, ax_vec)) * ax_vec
+            is_internal_cyl = float(np.dot(n_vec, radial_v)) < 0.0
+            if 0.1 <= r <= 25.0 and span_deg < 359.0:
+                p_start_a = surf.Value(0.5 * (u0 + u1), v0)
+                p_end_a = surf.Value(0.5 * (u0 + u1), v1)
+                cyl_arc_candidates.append(
+                    {
+                        "r": float(r),
+                        "span_deg": span_deg,
+                        "loc": loc_v,
+                        "axis": ax_vec,
+                        "z_start": min(float(p_start_a.Z()), float(p_end_a.Z())),
+                        "z_end": max(float(p_start_a.Z()), float(p_end_a.Z())),
+                        "r_mid": float(math.hypot(float(p_mid.X()), float(p_mid.Y()))),
+                        "is_concave": is_internal_cyl,
+                        "is_axial_z": abs(d.Z()) > 0.98,
+                    }
+                )
             if abs(d.Z()) > 0.98:
                 p_start = surf.Value(0.5 * (u0 + u1), v0)
                 p_end = surf.Value(0.5 * (u0 + u1), v1)
                 zs = min(p_start.Z(), p_end.Z())
                 ze = max(p_start.Z(), p_end.Z())
-                # Determine normal orientation relative to cylinder axis
-                p_mid = surf.Value(0.5 * (u0 + u1), 0.5 * (v0 + v1))
-                radial = np.array([p_mid.X() - loc.X(), p_mid.Y() - loc.Y()])
-                # Compute surface normal at midpoint via cross product of dP/du and dP/dv
-                p_u = surf.DN(0.5 * (u0 + u1), 0.5 * (v0 + v1), 1, 0)
-                p_v = surf.DN(0.5 * (u0 + u1), 0.5 * (v0 + v1), 0, 1)
-                n_vec = np.cross([p_u.X(), p_u.Y(), p_u.Z()], [p_v.X(), p_v.Y(), p_v.Z()])
-                if is_rev:
-                    n_vec = -n_vec
-                dot_r = float(n_vec[0] * radial[0] + n_vec[1] * radial[1])
-                is_internal = dot_r < 0.0
                 axis_off = float(math.hypot(loc.X(), loc.Y()))
                 cylinders.append(
                     DetectedCylinder(
                         diameter=round(2.0 * r, 3),
                         z_start=round(zs, 3),
                         z_end=round(ze, 3),
-                        is_internal=is_internal,
+                        is_internal=is_internal_cyl,
                         axis_offset=round(axis_off, 3),
                     )
                 )
@@ -762,27 +785,66 @@ def _analyze_brep_faces(
             tor = surf.Torus()
             ax = tor.Axis()
             d = ax.Direction()
-            if abs(d.Z()) > 0.98:
-                loc = ax.Location()
-                minor_r = float(tor.MinorRadius())
-                major_r = float(tor.MajorRadius())
-                if 0.1 <= minor_r <= 25.0:
-                    p0 = surf.Value(0.5 * (u0 + u1), v0)
-                    p1 = surf.Value(0.5 * (u0 + u1), v1)
-                    fillets.append(
-                        DetectedFillet(
-                            radius=round(minor_r, 3),
-                            z_center=round(float(loc.Z()), 3),
-                            r_center=round(major_r, 3),
-                            z_start=round(min(float(p0.Z()), float(p1.Z())), 3),
-                            z_end=round(max(float(p0.Z()), float(p1.Z())), 3),
-                            r_start=round(min(math.hypot(p0.X(), p0.Y()), math.hypot(p1.X(), p1.Y())), 3),
-                            r_end=round(max(math.hypot(p0.X(), p0.Y()), math.hypot(p1.X(), p1.Y())), 3),
-                            is_concave=True,
-                        )
+            loc = ax.Location()
+            minor_r = float(tor.MinorRadius())
+            major_r = float(tor.MajorRadius())
+            if 0.1 <= minor_r <= 25.0:
+                p0 = surf.Value(0.5 * (u0 + u1), v0)
+                p1 = surf.Value(0.5 * (u0 + u1), v1)
+                fillets.append(
+                    DetectedFillet(
+                        radius=round(minor_r, 3),
+                        z_center=round(float(loc.Z()), 3),
+                        r_center=round(major_r, 3),
+                        z_start=round(min(float(p0.Z()), float(p1.Z())), 3),
+                        z_end=round(max(float(p0.Z()), float(p1.Z())), 3),
+                        r_start=round(min(math.hypot(p0.X(), p0.Y()), math.hypot(p1.X(), p1.Y())), 3),
+                        r_end=round(max(math.hypot(p0.X(), p0.Y()), math.hypot(p1.X(), p1.Y())), 3),
+                        is_concave=True,
+                        is_axial_z=abs(d.Z()) > 0.98,
+                        source_kind="torus",
                     )
+                )
 
         explorer.Next()
+
+    # Classify partial cylindrical arc faces (summed coaxial span <= 155 deg) as edge/corner fillets.
+    if cyl_arc_candidates:
+        arc_groups: list[dict[str, Any]] = []
+        for cand in cyl_arc_candidates:
+            matched = False
+            for grp in arc_groups:
+                if abs(grp["r"] - cand["r"]) > 0.05:
+                    continue
+                if abs(float(np.dot(grp["axis"], cand["axis"]))) < 0.995:
+                    continue
+                delta = cand["loc"] - grp["loc"]
+                perp = delta - float(np.dot(delta, grp["axis"])) * grp["axis"]
+                if float(np.linalg.norm(perp)) > 0.15:
+                    continue
+                grp["span_sum"] += cand["span_deg"]
+                matched = True
+                break
+            if not matched:
+                g = dict(cand)
+                g["span_sum"] = cand["span_deg"]
+                arc_groups.append(g)
+        for grp in arc_groups:
+            if grp["span_sum"] <= 155.0:
+                fillets.append(
+                    DetectedFillet(
+                        radius=round(grp["r"], 3),
+                        z_center=round(0.5 * (grp["z_start"] + grp["z_end"]), 3),
+                        r_center=round(grp["r_mid"], 3),
+                        z_start=round(grp["z_start"], 3),
+                        z_end=round(grp["z_end"], 3),
+                        r_start=round(grp["r_mid"], 3),
+                        r_end=round(grp["r_mid"], 3),
+                        is_concave=bool(grp["is_concave"]),
+                        is_axial_z=bool(grp["is_axial_z"]),
+                        source_kind="cyl_arc",
+                    )
+                )
 
     # Merge split cylindrical halves (e.g. 2x180deg B-Rep faces of the same cylinder)
     merged_cyls = _merge_cylinders(cylinders)
@@ -890,6 +952,67 @@ def _dedup_cones(cones: list[DetectedCone]) -> list[DetectedCone]:
             deduped.append(c.model_copy())
     deduped.sort(key=lambda item: (item.is_internal, min(item.z1, item.z2)))
     return deduped
+
+
+def _extract_planar_chamfers(shape: Any) -> list[DetectedChamfer]:
+    """Detect narrow planar prismatic edge chamfers (25..65 deg bevel strips)."""
+    chamfers: list[DetectedChamfer] = []
+    _as_face = getattr(TopoDS, "Face_s", None) or TopoDS.Face
+    _as_wire = getattr(TopoDS, "Wire_s", None) or TopoDS.Wire
+    exp = TopExp_Explorer(shape, TopAbs_FACE)
+    while exp.More():
+        face = _as_face(exp.Current())
+        surf = BRepAdaptor_Surface(face, True)
+        if surf.GetType() == GeomAbs_Plane:
+            pln = surf.Plane()
+            nd = pln.Axis().Direction()
+            n_vec = np.array([float(nd.X()), float(nd.Y()), float(nd.Z())], dtype=np.float64)
+            n_len = float(np.linalg.norm(n_vec))
+            if n_len > 1e-9:
+                n_vec /= n_len
+                max_comp = max(abs(float(n_vec[0])), abs(float(n_vec[1])), abs(float(n_vec[2])))
+                # 35..55 deg bevel relative to nearest principal axis
+                if 0.57 <= max_comp <= 0.82:
+                    props = GProp_GProps()
+                    BRepGProp.SurfaceProperties_s(face, props)
+                    area = float(props.Mass())
+                    if 0.25 <= area <= 450.0:
+                        ref = np.array([0.0, 0.0, 1.0]) if abs(float(n_vec[2])) < 0.9 else np.array([1.0, 0.0, 0.0])
+                        u_ax = np.cross(ref, n_vec)
+                        u_ax = u_ax / (float(np.linalg.norm(u_ax)) or 1.0)
+                        v_ax = np.cross(n_vec, u_ax)
+                        pts_u: list[float] = []
+                        pts_v: list[float] = []
+                        pts_z: list[float] = []
+                        w_exp = TopExp_Explorer(face, TopAbs_WIRE)
+                        while w_exp.More():
+                            for px, py, pz in _sample_wire_polyline_3d(_as_wire(w_exp.Current()), face, deflection=0.1):
+                                pv = np.array([px, py, pz], dtype=np.float64)
+                                pts_u.append(float(np.dot(pv, u_ax)))
+                                pts_v.append(float(np.dot(pv, v_ax)))
+                                pts_z.append(pz)
+                            w_exp.Next()
+                        if pts_u and pts_v:
+                            du = max(pts_u) - min(pts_u)
+                            dv = max(pts_v) - min(pts_v)
+                            strip_w = min(du, dv)
+                            strip_l = max(du, dv)
+                            if 0.12 <= strip_w <= 2.5 and strip_l >= 5.0 * strip_w:
+                                angle_deg = round(math.degrees(math.acos(max(0.0, min(1.0, max_comp)))), 2)
+                                chamfers.append(
+                                    DetectedChamfer(
+                                        is_internal=False,
+                                        diameter_outer=round(strip_l, 3),
+                                        diameter_inner=round(strip_w, 3),
+                                        z_start=round(min(pts_z), 3),
+                                        z_end=round(max(pts_z), 3),
+                                        angle_deg=angle_deg,
+                                        width=round(strip_w, 3),
+                                        is_planar=True,
+                                    )
+                                )
+        exp.Next()
+    return chamfers
 
 
 def _extract_chamfers(cones: list[DetectedCone]) -> list[DetectedChamfer]:
@@ -1541,6 +1664,7 @@ def _detect_tilted_baxis_features(
                                 float(np.dot(np.array([p_b.X(), p_b.Y(), p_b.Z()]) - loc_v, ax_vec)),
                             ]
                         s_lo, s_hi = min(s_vals), max(s_vals)
+                        span_deg = math.degrees(abs(u1 - u0))
                         if s_hi - s_lo >= 0.8:
                             raw_holes.append(
                                 {
@@ -1549,6 +1673,7 @@ def _detect_tilted_baxis_features(
                                     "axis": ax_vec,
                                     "s_lo": s_lo,
                                     "s_hi": s_hi,
+                                    "span_deg": span_deg,
                                 }
                             )
 
@@ -1676,6 +1801,7 @@ def _detect_tilted_baxis_features(
             s_b = float(np.dot(p_hi - m["loc"], m["axis"]))
             m["s_lo"] = min(m["s_lo"], s_a, s_b)
             m["s_hi"] = max(m["s_hi"], s_a, s_b)
+            m["span_deg"] = m.get("span_deg", 360.0) + h.get("span_deg", 360.0)
             matched = True
             break
         if not matched:
@@ -1683,6 +1809,8 @@ def _detect_tilted_baxis_features(
 
     tilted_holes: list[DetectedTiltedHole] = []
     for m in merged_holes_raw:
+        if m.get("span_deg", 360.0) < 155.0:
+            continue
         depth = round(m["s_hi"] - m["s_lo"], 3)
         if depth < 1.0:
             continue
@@ -1809,6 +1937,7 @@ def analyze_part(loaded: LoadedPart) -> PartAnalysis:
     if loaded.shape is not None and HAS_OCP:
         cylinders, cones, fillets, hex_features, holes = _analyze_brep_faces(loaded.shape, z_min, z_max)
         chamfers = _extract_chamfers(cones)
+        chamfers.extend(_extract_planar_chamfers(loaded.shape))
         engravings = _detect_engravings(loaded.shape)
         brep_profile, brep_max_od = _extract_brep_turning_profile(
             loaded.shape, mesh, z_min, z_max, hex_features
