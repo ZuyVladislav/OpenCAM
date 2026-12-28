@@ -37,14 +37,20 @@ from opencam.geometry import (
     BRepEdgeInfo,
     FittingParams,
     FlangeParams,
+    ImpellerConeParams,
     LoadedPart,
+    MultiFacePrismParams,
     PartAnalysis,
     PocketPlateParams,
+    SculptedMoldParams,
     ShaftParams,
     analyze_part,
     generate_fitting_step,
     generate_flange_step,
+    generate_impeller_cone_step,
+    generate_multi_face_prism_step,
     generate_pocket_plate_step,
+    generate_sculpted_mold_step,
     generate_shaft_step,
     load_dxf_contours,
     load_part,
@@ -770,8 +776,17 @@ class OpenCAMService:
             generate_flange_step(target, FlangeParams(**pdict))
         elif fam in {"plate", "pocket_plate"}:
             generate_pocket_plate_step(target, PocketPlateParams(**pdict))
+        elif fam == "multi_face_prism":
+            generate_multi_face_prism_step(target, MultiFacePrismParams(**pdict))
+        elif fam == "sculpted_mold":
+            generate_sculpted_mold_step(target, SculptedMoldParams(**pdict))
+        elif fam == "impeller_cone":
+            generate_impeller_cone_step(target, ImpellerConeParams(**pdict))
         else:
-            raise ValueError(f"Unknown reference part family '{family}'. Choose: fitting, shaft, flange, pocket_plate")
+            raise ValueError(
+                f"Unknown reference part family '{family}'. "
+                "Choose: fitting, shaft, flange, pocket_plate, multi_face_prism, sculpted_mold, impeller_cone"
+            )
         return self.import_part(target)
 
     def get_part_mesh_payload(self, part_id: str) -> dict[str, Any]:

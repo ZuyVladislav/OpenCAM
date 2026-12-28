@@ -100,7 +100,10 @@ export function renderGCodeListing(gcodeText, dialect, meta, frames) {
       if (fStr === "" || !jumpToFrameFn) return;
       state.playing = false;
       const btn = document.getElementById("btnPlay");
-      if (btn) btn.textContent = t("btn_play");
+      if (btn) {
+        btn.textContent = t("btn_play");
+        btn.classList.remove("is-playing");
+      }
       jumpToFrameFn(Number(fStr));
     });
   });

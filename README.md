@@ -4,17 +4,33 @@
 
 [![CI](https://github.com/ZuyVladislav/OpenCAM/actions/workflows/ci.yml/badge.svg)](https://github.com/ZuyVladislav/OpenCAM/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/ZuyVladislav/OpenCAM)](https://github.com/ZuyVladislav/OpenCAM/releases)
-[![Status](https://img.shields.io/badge/Pre--Release-v0.8.1-blue.svg)](PRODUCTION_MATRIX.md)
+[![Status](https://img.shields.io/badge/Pre--Release-v0.8.2-blue.svg)](PRODUCTION_MATRIX.md)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](pyproject.toml)
 [![Rust](https://img.shields.io/badge/Rust-opencam--sim-DEA584.svg)](crates/opencam-sim/Cargo.toml)
 [![MCP](https://img.shields.io/badge/MCP-stdio%20%26%20HTTP-10b981.svg)](opencam/mcp/server.py)
 
-**OpenCAM** is a modular open-source CNC CAM platform combining **OpenCASCADE**, **OpenCAMLib**, **Clipper2**, a native **Rust + WebAssembly 3D Dexel / Volumetric SDF IPW / BVH collision engine (`opencam-sim`)**, an **Independent NC-to-3D Backplotter & Reverse G-Code Verifier** across all 8 controller dialects, a **modular offline Three.js 3D Studio** (with direct `.nc`/`.mpf`/`.eia`/`.min`/`.h` backplot upload), a **GOST/DIN/AISI 18-material & Kienzle spindle-power database**, 8 clean-room postprocessors (**HAAS / Fanuc / Sinumerik / Heidenhain TNC 640 / Mazak SmoothX / Okuma OSP-P300 / Brother Speedio / Syntec**) plus declarative YAML/JSON post definitions, a **30-part Industrial Safety Gate & 20-part STEP corpus**, and a **standalone Windows desktop bundle** (zero manual Python setup).
+**OpenCAM** is a modular open-source CNC CAM platform combining **OpenCASCADE**, **OpenCAMLib**, **Clipper2**, a native **Rust + WebAssembly 3D Dexel / Volumetric SDF IPW / BVH collision engine (`opencam-sim`)**, an **Independent NC-to-3D Backplotter & Reverse G-Code Verifier** across all 9 controller dialects, a **native engineering Three.js 3D Studio** (with PBR metal shaders, crisp B-Rep edges, ViewCube, Property Grid, and direct `.nc`/`.mpf`/`.eia`/`.min`/`.h` backplot upload), a **GOST/DIN/AISI 18-material & Kienzle spindle-power database**, 9 clean-room postprocessors (**Balt-System NC-210/310 / HAAS / Fanuc / Sinumerik / Heidenhain TNC 640 / Mazak SmoothX / Okuma OSP-P300 / Brother Speedio / Syntec**) plus declarative YAML/JSON post definitions, a **30-part Industrial Safety Gate & parametric STEP corpus**, and a **standalone Windows desktop bundle** (zero manual Python setup).
 
 ---
 
-## Current Pre-Release Scope (`v0.8.1`)
+## OpenCAM Studio UI Showcase (`v0.8.2`)
+
+### 1. Mill-Turn 3D PBR Viewport, Technology Tree & Property Grid (Balt-System NC-210)
+![OpenCAM Studio — Mill-Turn 3D PBR Viewport and Technology Tree](docs/images/studio_turnmill_pbr.png)
+
+### 2. 5-Axis `3+2` / `RTCP` Trunnion, Volumetric IPW Deviation Map (`±0.01 mm`) & Synchronized G-Code
+![OpenCAM Studio — 5-Axis IPW Deviation Map and Sinumerik CYCLE800 G-Code](docs/images/studio_5axis_ipw_deviation.png)
+
+### 3. 3D Mold Finishing, Rounded Ribbon Menus & Tool/Holder Assembly Inspector (`BT40`, `L/D` Rigidity)
+![OpenCAM Studio — 3D Mold Finishing, Ribbon Dropdown and Tool Assembly](docs/images/studio_3d_mold_tooling.png)
+
+### 4. Printable GOST ESKD / ESTD CNC Setup Sheet (3D Chuck Sketch, Kienzle Power & Taylor Tool-Life Economics)
+![OpenCAM Studio — GOST ESKD/ESTD CNC Setup Sheet](docs/images/studio_gost_setup_sheet.png)
+
+---
+
+## Current Pre-Release Scope (`v0.8.2`)
 
 See [PRODUCTION_MATRIX.md](PRODUCTION_MATRIX.md) for the complete verification matrix.
 
@@ -91,6 +107,7 @@ Generated directly by OpenCAM's Rust `opencam-sim` 3D Dexel engine and headless 
 - **Fast Rust G-Code Verifier**: Streaming parser checking syntax, tape delimiters, `M30`, modal polar balance (`G112`/`G113`, `G12.1`/`G13.1`, `TRANSMIT`/`TRAFOOF`), coolant balance (`M08`/`M09`), and axis limits.
 
 ### 4. Clean-Room CNC Postprocessors
+- **`baltsystem`**: Balt-System NC-210 / NC-310 (`.nc` — turning & 3/5-axis milling, `G96/G97`, `G71`, `G76`, compact `G83` R-plane, 3+2 tilted working planes `G68.2`/`G53.1`/`G69`, `G41`–`G43`).
 - **`haas`**: HAAS SL-30 / ST / VF / UMC-750 (`.nc` — `G96/G97`, `G50`, `G32/G76`, `G71`, `G83/G84`, `M154/M155`, `M133/M135`, `G112/G113`, 5-axis `G234`/`G68.2`/`G53.1`, multi-channel `M199`/`M200+N`).
 - **`fanuc`**: Fanuc 0i-TF / 0i-MF / 30i-B (`.nc` — 2-block `G71`, 2-block `G76`, micron `G83 Q`, `M29`/`G84`, `G12.1/G13.1`, 5-axis `G43.4`/`G68.2`/`G53.1`, multi-channel `G114.1`/`M200+N`).
 - **`sinumerik`**: Siemens Sinumerik 840D sl (`.mpf` — `DIAMON`, `LIMS=`, `G33`/`CYCLE97`, `CYCLE83`/`CYCLE84`, `SETMS(2)`, `TRANSMIT`/`TRAFOOF`, 5-axis `TRAORI`/`ORIWKS`/`CYCLE800`, multi-channel `COUPON`/`COUPOF`/`WAITM`).

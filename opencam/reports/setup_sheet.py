@@ -1176,9 +1176,62 @@ def _render_setup_3d_sketch_svg(s: SetupSheetSetupData, lang: str) -> str:
   <!-- Labels -->
   <text x="10" y="16" font-family="Arial,sans-serif" font-size="10" font-weight="700" fill="#000000">{title}</text>
   <text x="10" y="146" font-family="Arial,sans-serif" font-size="9" fill="#000000">{chuck_lbl} | {wcs_lbl}</text>
-  <text x="285" y="146" text-anchor="end" font-family="Arial,sans-serif" font-size="9" fill="#000000">{stock_lbl}</text>
+  <text x="10" y="160" font-family="Arial,sans-serif" font-size="9" fill="#000000">{stock_lbl}</text>
 </svg>"""
     return f'<figure class="setup-sketch" style="margin:6px 0 8px 0;">{svg}</figure>'
+
+
+def _ru_sheet_text(text: str, lang: str) -> str:
+    s = str(text or "")
+    if lang != "ru":
+        return s
+    replacements = [
+        ("OpenCAM — ref_fitting_", "Штуцер M27×1.5 S32 — "),
+        ("OpenCAM — ref_shaft_", "Ступенчатый вал L90 — "),
+        ("OpenCAM — ref_flange_", "Фланец Ø90 — "),
+        ("OpenCAM — ref_pocket_plate_", "Плита с карманом 2.5D/3D — "),
+        ("Balt-System NC-210 Lathe / Turn-Mill (ISO) (Balt-System)", "Балт-Систем NC-210 (Токарно-фрезерный ЧПУ)"),
+        ("Setup 1 (Threaded & Bore Side)", "Установ 1 (Резьба и отверстие)"),
+        ("Setup 2 (Tail, Hex & Engraving)", "Установ 2 (Хвостовик, грани S32 и гравировка)"),
+        ("Setup 1", "Установ 1"),
+        ("Setup 2", "Установ 2"),
+        ("Twist Drill", "Сверло спиральное"),
+        ("Core Drill", "Зенкер / сверло"),
+        ("Roughing OD", "проходной черновой"),
+        ("Finishing OD", "проходной чистовой"),
+        ("Grooving Insert", "Резец канавочный"),
+        ("Metric 60deg Threading OD", "Резец резьбовой наружный 60°"),
+        ("Endmill", "Фреза концевая"),
+        ("Engraver", "Гравер конический"),
+        ("Reach ", "вылет "),
+        ("Standard 25 mm", "Державка 25×25 мм (ГОСТ)"),
+        ("turning_rough", "Точение черн."),
+        ("turning_finish", "Точение чист."),
+        ("grooving", "Канавка"),
+        ("threading", "Резьба"),
+        ("endmill", "Концевая фреза"),
+        ("engraver", "Гравировка"),
+        ("lathe_face", "Торец"),
+        ("lathe_od_rough", "Точение черн."),
+        ("lathe_od_finish", "Точение чист."),
+        ("lathe_od_groove", "Канавка"),
+        ("lathe_od_thread", "Резьба"),
+        ("lathe_drill", "Сверление осевое"),
+        ("drill", "Сверление"),
+        ("Facing", "Торцевание"),
+        ("OD Rough Turning", "Точение черн. наруж."),
+        ("OD Finish Turning & Chamfers", "Точение чист. и фаски"),
+        ("OD Finish Turning", "Точение чист. наруж."),
+        ("Thread Relief Groove", "Канавка под резьбу"),
+        ("External Thread", "Резьба наружная"),
+        ("Axial Drilling", "Сверление осевое"),
+        ("(140 deg)", "(140°)"),
+        ("Steel 45 (Medium Carbon / C45), ", ""),
+        ("Steel 45 (Medium Carbon / C45)", "Сталь 45"),
+    ]
+    for src, dst in replacements:
+        s = s.replace(src, dst)
+    return s
 
 
 def generate_setup_sheet_html(
@@ -1225,12 +1278,12 @@ def generate_setup_sheet_html(
           <td class="num">H{t.length_offset_h:02d}</td>
           <td class="num">D{t.radius_offset_d:02d}</td>
           <td class="num">{t.turret_station}</td>
-          <td>{_esc(t.name)}</td>
-          <td>{_esc(t.category)}</td>
+          <td>{_esc(_ru_sheet_text(t.name, l_norm))}</td>
+          <td>{_esc(_ru_sheet_text(t.category, l_norm))}</td>
           <td class="num">{t.diameter_mm:g}</td>
           <td class="num">{t.nose_radius_mm:g}</td>
           <td class="num">{t.overall_length_mm:g}</td>
-          <td>{_esc(t.holder_name)}{f" ({_esc(t.holder_taper)}, L={t.holder_gauge_length_mm:g})" if t.holder_gauge_length_mm else ""}</td>
+          <td>{_esc(_ru_sheet_text(t.holder_name, l_norm))}{f" ({_esc(t.holder_taper)}, L={t.holder_gauge_length_mm:g})" if t.holder_gauge_length_mm else ""}</td>
           <td class="num">{t.max_rpm}</td>
         </tr>"""
         for t in data.tools
@@ -1241,7 +1294,7 @@ def generate_setup_sheet_html(
         f"""
         <tr>
           <td class="center mono"><strong>{_esc(w.wcs_code)}</strong></td>
-          <td>{_esc(w.setup_name)} (O{w.program_number})</td>
+          <td>{_esc(_ru_sheet_text(w.setup_name, l_norm))} (O{w.program_number})</td>
           <td class="mono num">{w.origin_x_mm:g} / {w.origin_y_mm:g} / {w.origin_z_mm:g}</td>
           <td class="num">{w.part_z_length_mm:g} {mm_u}</td>
           <td class="num">{f"{w.chuck_z_limit_mm:g}" if w.chuck_z_limit_mm is not None else "-"}</td>
@@ -1252,7 +1305,7 @@ def generate_setup_sheet_html(
     setups_overview_rows = "\n".join(
         f"""
         <tr>
-          <td><strong>{_esc(s.setup_name)}</strong> (O{s.program_number})</td>
+          <td><strong>{_esc(_ru_sheet_text(s.setup_name, l_norm))}</strong> (O{s.program_number})</td>
           <td class="center">{_esc(s.wcs_code)}</td>
           <td>{_esc(s.material_gost)} [ISO {_esc(s.material_iso_group)}]</td>
           <td>{_esc(_localize_stock_summary(s.stock_summary, l_norm))}</td>
@@ -1268,7 +1321,7 @@ def generate_setup_sheet_html(
             f"""
             <tr class="{'disabled-row' if not op.enabled else ''}">
               <td class="num">{op.index}</td>
-              <td>{_esc(op.name)}<div class="sub">{_esc(op.kind)}{' [OFF]' if not op.enabled else ''}</div></td>
+              <td>{_esc(_ru_sheet_text(op.name, l_norm))}<div class="sub">{_esc(_ru_sheet_text(op.kind, l_norm))}{' [OFF]' if not op.enabled else ''}</div></td>
               <td class="center mono">{_esc(op.tool_code)}</td>
               <td class="mono">{op.vc_m_min:g} / {op.spindle_rpm} / {op.feed_value:g} {_esc(tr['feed_min_unit'] if op.feed_unit == 'mm/min' else tr['feed_rev_unit'])}</td>
               <td class="num mono">{op.cutting_power_kw:.2f} / {op.spindle_power_limit_kw:.1f} ({op.power_utilization_pct:.0f}%){' !' if op.spindle_overload else ''}</td>
@@ -1296,7 +1349,7 @@ def generate_setup_sheet_html(
         setups_detail_html.append(
             f"""
             <section class="setup-block">
-              <h2>{_esc(tr['setup_prefix'])} {_esc(s.setup_name)} &mdash; {_esc(tr['program_word'])} O{s.program_number} ({_esc(s.wcs_code)})</h2>
+              <h2>{_esc(tr['setup_prefix'])} {_esc(_ru_sheet_text(s.setup_name, l_norm))} &mdash; {_esc(tr['program_word'])} O{s.program_number} ({_esc(s.wcs_code)})</h2>
               <table class="meta-table">
                 <tbody>
                   <tr>
@@ -1307,7 +1360,7 @@ def generate_setup_sheet_html(
                   </tr>
                   <tr>
                     <th>{_esc(tr['material_lbl'])}</th>
-                    <td>{_esc(s.material_gost)} ({_esc(s.material_name)}, ISO {_esc(s.material_iso_group)}, {s.material_hardness_hb} HB)</td>
+                    <td>{_esc(s.material_gost)} ({_esc(_ru_sheet_text(s.material_name, l_norm))}ISO {_esc(s.material_iso_group)}, {s.material_hardness_hb} HB)</td>
                     <th>{_esc(tr['stock_lbl'])}</th>
                     <td>{_esc(_localize_stock_summary(s.stock_summary, l_norm))}</td>
                   </tr>
@@ -1317,7 +1370,7 @@ def generate_setup_sheet_html(
                     <th>{_esc(tr['total_cycle_lbl'])}</th>
                     <td><strong>{_esc(_format_time_mm_ss(s.total_time_sec, tr['sec_unit']))}</strong></td>
                   </tr>
-                  {f'<tr><th>{_esc(tr["cycle_breakdown_lbl"])}</th><td colspan="3" class="mono">Cut {s.cycle_time_breakdown.get("cutting_sec", 0):.2f}{tr["sec_unit"]} | G00 {s.cycle_time_breakdown.get("rapid_sec", 0):.2f}{tr["sec_unit"]} | Accel {s.cycle_time_breakdown.get("accel_overhead_sec", 0):.2f}{tr["sec_unit"]} | ATC {s.cycle_time_breakdown.get("tool_change_sec", 0):.2f}{tr["sec_unit"]} | Spindle {s.cycle_time_breakdown.get("spindle_sec", 0):.2f}{tr["sec_unit"]} | G04 {s.cycle_time_breakdown.get("dwell_sec", 0):.2f}{tr["sec_unit"]}</td></tr>' if s.cycle_time_breakdown else ''}
+                  {f'<tr><th>{_esc(tr["cycle_breakdown_lbl"])}</th><td colspan="3" class="mono">{"Резание" if l_norm == "ru" else "Cut"} {s.cycle_time_breakdown.get("cutting_sec", 0):.2f}{tr["sec_unit"]} | G00 {s.cycle_time_breakdown.get("rapid_sec", 0):.2f}{tr["sec_unit"]} | {"Разгон" if l_norm == "ru" else "Accel"} {s.cycle_time_breakdown.get("accel_overhead_sec", 0):.2f}{tr["sec_unit"]} | {"Смена инстр." if l_norm == "ru" else "ATC"} {s.cycle_time_breakdown.get("tool_change_sec", 0):.2f}{tr["sec_unit"]} | {"Шпиндель" if l_norm == "ru" else "Spindle"} {s.cycle_time_breakdown.get("spindle_sec", 0):.2f}{tr["sec_unit"]} | G04 {s.cycle_time_breakdown.get("dwell_sec", 0):.2f}{tr["sec_unit"]}</td></tr>' if s.cycle_time_breakdown else ''}
                 </tbody>
               </table>
 
@@ -1551,9 +1604,9 @@ def generate_setup_sheet_html(
         <tbody>
           <tr>
             <td class="lbl">{_esc(tr['project_part'])}</td>
-            <td><strong>{_esc(data.project_name)}</strong> ({_esc(data.part_filename)})</td>
+            <td><strong>{_esc(_ru_sheet_text(data.project_name, l_norm))}</strong> ({_esc(data.part_filename)})</td>
             <td class="lbl">{_esc(tr['machine'])}</td>
-            <td>{_esc(data.machine_name)} ({_esc(data.machine_manufacturer)})</td>
+            <td>{_esc(_ru_sheet_text(f"{data.machine_name} ({data.machine_manufacturer})", l_norm))}</td>
           </tr>
           <tr>
             <td class="lbl">{_esc(tr['controller_post'])}</td>

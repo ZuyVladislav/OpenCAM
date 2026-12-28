@@ -313,7 +313,11 @@ export function renderAFR() {
       ? `${(a.cones || []).filter((c) => Math.abs((c.half_angle_deg || 0) - 45) < 5).length} шт. (45°)`
       : none);
   const bosses = (a.cylinders || []).filter((c) => !c.is_internal && !a.is_rotational);
-  const pocketsCount = !a.is_rotational ? Math.max(0, (a.holes || []).length ? 1 : 0) : 0;
+  const bossesTotal = Number(a.bosses_count || 0) || bosses.length;
+  const pocketsCount = Number(a.pockets_count || 0) || (!a.is_rotational ? Math.max(0, (a.holes || []).length ? 1 : 0) : 0);
+  const filletsCount = (a.fillets || []).length;
+  const tiltedCount = (a.tilted_planes || []).length + (a.tilted_holes || []).length;
+  const allHoles = [...(a.holes || []), ...(a.tilted_holes || [])];
 
   const rows = isRu
     ? [
@@ -325,10 +329,12 @@ export function renderAFR() {
         ["Резьба", a.threads?.length ? a.threads.map((th) => th.designation).join(", ") : none],
         ["Шестигранник", a.hex_features?.length ? a.hex_features.map((h) => `S${h.across_flats} (L=${h.width})`).join(", ") : none],
         ["Канавки", a.grooves?.length ? a.grooves.map((g) => `Ø${g.bottom_diameter}×${g.width}`).join(", ") : none],
-        ["Отверстия", a.holes?.length ? a.holes.map((h) => `Ø${h.diameter}`).join(", ") : none],
+        ["Отверстия", allHoles.length ? allHoles.slice(0, 5).map((h) => `Ø${h.diameter}`).join(", ") + (allHoles.length > 5 ? ` (+${allHoles.length - 5})` : "") : none],
         ["Фаски", chamfers],
-        ...(bosses.length ? [["Бобышки", bosses.map((b) => `Ø${b.diameter}`).join(", ")]] : []),
-        ...(pocketsCount ? [["Карманы / Пазы", `${pocketsCount} контур`]] : []),
+        ...(filletsCount ? [["Скругления", `${filletsCount} шт.`]] : []),
+        ...(bossesTotal ? [["Бобышки", bosses.length ? bosses.slice(0, 4).map((b) => `Ø${b.diameter}`).join(", ") : `${bossesTotal} эл.`]] : []),
+        ...(pocketsCount ? [["Карманы / Пазы", `${pocketsCount} эл.`]] : []),
+        ...(tiltedCount ? [["Элементы 3+2", `${tiltedCount} накл.`]] : []),
       ]
     : [
         ["Part", a.part_name],
