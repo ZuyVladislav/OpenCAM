@@ -5,6 +5,13 @@ All notable changes to **OpenCAM Studio** are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 While OpenCAM is in active pre-1.0 engineering development and shop-floor validation, releases follow the `0.x.y` series.
 
+## [0.8.2] - 2026-12-28
+
+### Changed
+- **Studio UI v3 Native CAD Redesign:** refined rounded CAD geometry (`5–6px` ribbon buttons, segmented mode tabs, dropdown menus, operation cards, and Property Grid; `8px` floating 3D viewport widgets and inspector cards), custom vector-styled `select`, `checkbox`, and `range` controls (zero raw browser chrome, zero external URLs), subtle multi-layer elevation shadows, responsive container-query simulation player (`Play/Pause`, `Step +1`, `Reset`, collision track, and 8-cell CNC DRO), and full Russian UI/postprocessor/setup-sheet localization.
+- **Built-in 3D & 5-Axis Studio Reference Presets:** exposed `sculpted_mold` (3D surface finishing), `multi_face_prism` (`3+2` / 5-axis AC trunnion), and `impeller_cone` (5-axis RTCP) directly in `OpenCAMService.generate_reference_part` and the Studio ribbon preset selector.
+- **README Visual Showcase:** added 4 clean `1440×900` Studio showcase screenshots (`docs/images/studio_*.png`) generated strictly from built-in parametric reference parts.
+
 ## [0.8.1] - 2026-12-28
 
 ### Fixed

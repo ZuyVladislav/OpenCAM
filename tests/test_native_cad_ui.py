@@ -32,13 +32,14 @@ def test_native_cad_ui_no_ai_styling_or_emoji() -> None:
         assert _EXTERNAL_URL_RE.search(content) is None, f"External URL found in {fp.name}"
         assert _EMOJI_RE.search(content) is None, f"Emoji character found in {fp.name}"
 
-    # Zero glassmorphism, decorative gradients, or pill-shaped buttons/badges in CSS
+    # Zero glassmorphism, decorative gradients, or pill-shaped buttons/badges in CSS;
+    # subtle native CAD elevation shadows (rgba alpha <= 0.25) are permitted, neon glows are forbidden.
     css_lower = css.lower()
     assert "backdrop-filter" not in css_lower
     assert "linear-gradient" not in css_lower
     assert "radial-gradient" not in css_lower
     assert "border-radius: 99" not in css_lower
-    assert "box-shadow" not in css_lower
+    assert re.search(r"box-shadow\s*:[^;]*#[0-9a-f]{3,8}", css_lower) is None
     assert _NEON_HEX_RE.search(css) is None
 
     # No neon accents in HTML or JS UI modules
@@ -193,4 +194,45 @@ def test_sprutcam_pro_ui_ru_icons_pbr_and_toolpath_legend() -> None:
     assert "refreshDeviationMap" in main_js
     assert ".tp-legend" in css
     assert ".status-bar" in css
+
+
+def test_studio_ui_v3_rounded_cad_controls_dropdown_and_presets() -> None:
+    html = (FRONTEND_DIR / "index.html").read_text(encoding="utf-8")
+    css = (FRONTEND_DIR / "styles.css").read_text(encoding="utf-8")
+    i18n_js = (FRONTEND_DIR / "js" / "i18n.js").read_text(encoding="utf-8")
+    main_js = (FRONTEND_DIR / "js" / "main.js").read_text(encoding="utf-8")
+
+    # Native rounded radii (5px, 6px, 8px) and subtle elevation tokens
+    assert "--r-sm: 5px" in css
+    assert "--r-md: 6px" in css
+    assert "--r-lg: 8px" in css
+    assert "--elev-float:" in css
+
+    # Custom styled select, checkbox, and range slider (no raw default browser look)
+    assert "select {" in css and "appearance: none;" in css
+    assert 'input[type="checkbox"]' in css
+    assert 'input[type="range"]' in css
+
+    # Rounded ribbon dropdown menu, frame-step player button, and built-in 3D/5-axis presets
+    assert 'id="ribbonOpMenu"' in html
+    assert ".rib-dropdown-menu" in css and ".rib-menu-item" in css
+    assert "showRibbonOpMenu" in main_js
+    assert 'id="btnStepSim"' in html
+    for preset in ("fitting", "pocket_plate", "sculpted_mold", "multi_face_prism", "impeller_cone"):
+        assert f'value="{preset}"' in html
+    assert "СЕРИЯ 1.0" not in html and "СЕРИЯ 1.0" not in i18n_js
+
+    # README showcase images exist and are linked
+    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    for img_name in (
+        "studio_turnmill_pbr.png",
+        "studio_5axis_ipw_deviation.png",
+        "studio_3d_mold_tooling.png",
+        "studio_gost_setup_sheet.png",
+    ):
+        img_path = REPO_ROOT / "docs" / "images" / img_name
+        assert img_path.is_file() and img_path.stat().st_size > 40_000, f"Missing showcase image {img_name}"
+        assert f"docs/images/{img_name}" in readme, f"Showcase image {img_name} not linked in README.md"
+
+
 

@@ -44,6 +44,7 @@ export const UI_STRINGS = {
     lbl_tnrc: "G42 / Оптим.",
     btn_play: "Пуск",
     btn_pause: "Пауза",
+    btn_step: "Шаг",
     btn_reset: "Сброс",
     btn_max3d: "Макс. 3D",
     btn_fit3d: "По размеру",
@@ -79,7 +80,7 @@ export const UI_STRINGS = {
     fix_vise: "Тиски станочные / Стол",
     fix_chuck: "3-кулачковый патрон",
     fix_trunnion: "5-осевой поворотный стол",
-    prod_badge: "СЕРИЯ 1.0",
+    prod_badge: "СЕРИЙНЫЙ",
     exp_badge: "ЭКСП.",
     dro_ready: "ГОТОВ",
     dro_ok: "БЕЗ КОЛЛИЗИЙ",
@@ -157,6 +158,7 @@ export const UI_STRINGS = {
     lbl_tnrc: "G42 / Feed Opt",
     btn_play: "Play",
     btn_pause: "Pause",
+    btn_step: "Step",
     btn_reset: "Reset",
     btn_max3d: "Max 3D",
     btn_fit3d: "Fit View",
@@ -192,7 +194,7 @@ export const UI_STRINGS = {
     fix_vise: "Vise / Table",
     fix_chuck: "3-Jaw Chuck",
     fix_trunnion: "5-Axis Trunnion",
-    prod_badge: "PROD 1.0",
+    prod_badge: "VERIFIED",
     exp_badge: "EXP",
     dro_ready: "READY",
     dro_ok: "COLLISION-FREE",
@@ -365,8 +367,8 @@ const _OP_KIND_RU = {
   millturn_baxis_feature: "Обработка (ось B)",
   mill_3plus2_indexed: "3+2 Индексная",
   mill_5axis_surface: "5-ось Поверхность",
-  mill_5axis_swarf: "5-ось Swarf",
-  mill_5axis_flowline: "5-ось Flowline",
+  mill_5axis_swarf: "5-ось по кромке",
+  mill_5axis_flowline: "5-ось по направл.",
   wire_edm_2axis: "Электроэрозия 2-ось",
   wire_edm_4axis: "Электроэрозия 4-ось",
 };
@@ -414,6 +416,9 @@ export function translatePartName(rawName) {
   if (/^ref_shaft_/i.test(s)) return "Ступенчатый вал L90";
   if (/^ref_flange_/i.test(s)) return "Фланец Ø90";
   if (/^ref_pocket_plate_/i.test(s)) return "Плита с карманом 2.5D/3D";
+  if (/^ref_sculpted_mold_/i.test(s)) return "Пресс-форма 3D";
+  if (/^ref_multi_face_prism_/i.test(s)) return "Многогранная призма 3+2";
+  if (/^ref_impeller_cone_/i.test(s)) return "Конический ротор 5-ось";
   return s;
 }
 
@@ -452,10 +457,14 @@ export function translateToolName(name) {
     .replace(/\bParting\b/gi, "Отрезной")
     .replace(/\bThreading\b/gi, "Резьбовой")
     .replace(/\bTwist Drill\b/gi, "Сверло спир.")
+    .replace(/\bCore Drill\b/gi, "Зенкер")
     .replace(/\bCarbide Drill\b/gi, "Сверло тв.-спл.")
     .replace(/\bEnd ?Mill\b/gi, "Фреза конц.")
     .replace(/\bBall ?Mill\b/gi, "Фреза сфер.")
+    .replace(/\bBallnose\b/gi, "Фреза сфер.")
     .replace(/\bFace ?Mill\b/gi, "Фреза торц.")
+    .replace(/\bGrooving Insert\b/gi, "Резец канав.")
+    .replace(/\bMetric 60deg Threading\b/gi, "Резец резьб. 60°")
     .replace(/\bEngraver\b/gi, "Гравер")
     .replace(/\bBoring Bar\b/gi, "Расточной резец");
 }

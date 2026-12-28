@@ -10,8 +10,8 @@ import {
   refreshGCode,
   renderGCodeListing,
 } from "./gcode_sync.js";
-import { UI_STRINGS, getLang, t, translateOpName } from "./i18n.js";
-import { RIBBON_ICONS_24 } from "./icons.js";
+import { UI_STRINGS, getLang, t, translateOpKind, translateOpName } from "./i18n.js";
+import { RIBBON_ICONS_24, getOperationIcon16 } from "./icons.js";
 import { initPanels, matchesOpCategory, renderAFR, renderProjectTree, renderSimReport } from "./panels.js";
 import {
   EXPERIMENTAL_MACHINES,
@@ -176,7 +176,10 @@ function jumpToCollision(issue, idx = -1) {
   if (!issue) return;
   state.playing = false;
   const playBtn = document.getElementById("btnPlay");
-  if (playBtn) playBtn.textContent = t("btn_play");
+  if (playBtn) {
+    playBtn.textContent = t("btn_play");
+    playBtn.classList.remove("is-playing");
+  }
   activeIssueIdx = idx;
   const frameIdx = Number(issue.frame_index ?? issue.block_index ?? 0);
   updatePlaybackFrame(frameIdx);
@@ -213,21 +216,42 @@ function syncPostConfigControls(postKey) {
   if (hsmEl && typeof cfg.hsm_smoothing_enabled === "boolean") hsmEl.checked = cfg.hsm_smoothing_enabled;
 }
 
+const _POST_LABELS_RU = {
+  haas: "HAAS NGC",
+  fanuc: "Fanuc 0i/30i",
+  sinumerik: "Sinumerik 840D sl",
+  baltsystem: "Балт-Систем NC-210",
+  heidenhain: "Heidenhain TNC 640",
+  mazak: "Mazak SmoothX",
+  okuma: "Okuma OSP-P300",
+  brother: "Brother Speedio",
+  syntec: "Syntec 22TA/MA",
+};
+
+function renderPostprocessorOptions(selectedKey = null) {
+  const sel = document.getElementById("postSelect");
+  if (!sel || !state.postprocessors?.length) return;
+  const prev = selectedKey || sel.value;
+  const isRu = getLang() !== "en";
+  sel.innerHTML = state.postprocessors
+    .map((p) => {
+      const tag = p.declarative ? "[YAML] " : "";
+      const lbl = isRu && !p.declarative ? (_POST_LABELS_RU[p.key] || p.name) : p.name;
+      return `<option value="${p.key}">${tag}${lbl} (${p.extension})</option>`;
+    })
+    .join("");
+  if (state.postprocessors.some((p) => p.key === prev)) {
+    sel.value = prev;
+  }
+}
+
 async function refreshPostprocessorSelect(selectedKey = null) {
   const sel = document.getElementById("postSelect");
   if (!sel) return;
   const prev = selectedKey || sel.value;
   const list = await apiJson("/api/postprocessors");
   state.postprocessors = list;
-  sel.innerHTML = list
-    .map((p) => {
-      const tag = p.declarative ? "[YAML] " : "";
-      return `<option value="${p.key}">${tag}${p.name} (${p.extension})</option>`;
-    })
-    .join("");
-  if (list.some((p) => p.key === prev)) {
-    sel.value = prev;
-  }
+  renderPostprocessorOptions(prev);
   syncPostConfigControls(sel.value);
 }
 
@@ -401,10 +425,20 @@ async function loadPresetPart() {
   if (family === "__uploaded__") return;
   const upOpt = presetSel.querySelector('option[value="__uploaded__"]');
   if (upOpt) upOpt.remove();
-  if (family === "pocket_plate") {
+  if (family === "pocket_plate" || family === "sculpted_mold") {
     document.getElementById("machineSelect").value = "haas_vf2_mill";
-    document.getElementById("postSelect").value = "fanuc";
-  } else if (document.getElementById("machineSelect").value === "haas_vf2_mill") {
+    document.getElementById("postSelect").value = family === "sculpted_mold" ? "sinumerik" : "fanuc";
+  } else if (family === "multi_face_prism") {
+    document.getElementById("machineSelect").value = "dmu50_5axis";
+    document.getElementById("postSelect").value = "sinumerik";
+  } else if (family === "impeller_cone") {
+    document.getElementById("machineSelect").value = "okuma_mu5000v_5axis";
+    document.getElementById("postSelect").value = "okuma";
+  } else if (
+    ["haas_vf2_mill", "dmu50_5axis", "okuma_mu5000v_5axis", "haas_umc750_5axis"].includes(
+      document.getElementById("machineSelect").value
+    )
+  ) {
     document.getElementById("machineSelect").value = "haas_sl30";
     document.getElementById("postSelect").value = "haas";
   }
@@ -421,7 +455,85 @@ async function loadPresetPart() {
   await planAndCalculate();
 }
 
-// ---- Подключение командной ленты (24px CAD SVG) ----
+// ---- Подключение командной ленты (24px CAD SVG + выпадающее меню операций) ----
+function hideRibbonOpMenu() {
+  const menu = document.getElementById("ribbonOpMenu");
+  if (menu) menu.style.display = "none";
+}
+
+function showRibbonOpMenu(anchorBtn, cat, matchedOps) {
+  const menu = document.getElementById("ribbonOpMenu");
+  if (!menu || !anchorBtn || !matchedOps.length) {
+    hideRibbonOpMenu();
+    return;
+  }
+  const isRu = getLang() !== "en";
+  const catHeaders = {
+    turning: isRu ? "Токарные переходы установа" : "Turning operations",
+    milling: isRu ? "Фрезерные и 5-осевые переходы" : "Milling & 5-axis operations",
+    drilling: isRu ? "Осевые и сверлильные переходы" : "Drilling & boring operations",
+    edm: isRu ? "Переходы электроэрозии" : "Wire EDM operations",
+  };
+  const tools = state.project?.tools || [];
+  const itemsHtml = matchedOps
+    .map((op) => {
+      const tool = tools.find((tl) => tl.id === op.tool_id);
+      const tnum = tool ? `T${String(tool.number).padStart(2, "0")}` : "T01";
+      const activeCls = state.selectedOpId === op.id ? "active" : "";
+      const title = _escapeHtml(translateOpName(op.name));
+      const sub = _escapeHtml(translateOpKind(op.kind));
+      return `
+        <button type="button" class="rib-menu-item ${activeCls}" role="menuitem" data-menu-op-id="${_escapeHtml(op.id)}">
+          <span class="rib-menu-ico">${getOperationIcon16(op.kind)}</span>
+          <span class="rib-menu-body">
+            <span class="rib-menu-name">${title}</span>
+            <span class="rib-menu-sub">${sub}</span>
+          </span>
+          <span class="rib-menu-tag mono">${tnum}</span>
+        </button>`;
+    })
+    .join("");
+  const resetLabel = isRu ? "Показать все операции дерева" : "Show all tree operations";
+  menu.innerHTML = `
+    <div class="rib-menu-head">${_escapeHtml(catHeaders[cat] || "")}</div>
+    <div class="rib-menu-list">${itemsHtml}</div>
+    <div class="rib-menu-foot">
+      <button type="button" class="rib-menu-clear" data-clear-cat="1">${_escapeHtml(resetLabel)}</button>
+    </div>
+  `;
+  const rect = anchorBtn.getBoundingClientRect();
+  const leftPx = Math.max(8, Math.min(window.innerWidth - 280, Math.round(rect.left)));
+  menu.style.left = `${leftPx}px`;
+  menu.style.top = `${Math.round(rect.bottom + 4)}px`;
+  menu.style.display = "block";
+
+  menu.querySelectorAll("[data-menu-op-id]").forEach((item) => {
+    item.addEventListener("click", () => {
+      state.selectedOpId = item.dataset.menuOpId;
+      setLeftCollapsed(false);
+      if (_lastTpSummary) renderProjectTree(_lastTpSummary);
+      openRightTab("opedit");
+      hideRibbonOpMenu();
+    });
+  });
+  menu.querySelector("[data-clear-cat]")?.addEventListener("click", () => {
+    state.opCategoryFilter = null;
+    document.querySelectorAll(".rib-cat-btn").forEach((b) => b.classList.remove("active"));
+    if (_lastTpSummary) renderProjectTree(_lastTpSummary);
+    hideRibbonOpMenu();
+  });
+}
+
+document.addEventListener("pointerdown", (ev) => {
+  const menu = document.getElementById("ribbonOpMenu");
+  if (!menu || menu.style.display === "none") return;
+  if (menu.contains(ev.target) || ev.target.closest?.(".rib-cat-btn")) return;
+  hideRibbonOpMenu();
+});
+document.addEventListener("keydown", (ev) => {
+  if (ev.key === "Escape") hideRibbonOpMenu();
+});
+
 document.querySelectorAll(".rib-cat-btn").forEach((btn) => {
   btn.addEventListener("click", () => {
     const cat = btn.dataset.opCat;
@@ -429,6 +541,7 @@ document.querySelectorAll(".rib-cat-btn").forEach((btn) => {
     if (state.opCategoryFilter === cat) {
       state.opCategoryFilter = null;
       btn.classList.remove("active");
+      hideRibbonOpMenu();
       if (_lastTpSummary) renderProjectTree(_lastTpSummary);
       return;
     }
@@ -436,6 +549,7 @@ document.querySelectorAll(".rib-cat-btn").forEach((btn) => {
     const ops = setup?.operations || [];
     const matched = ops.filter((o) => matchesOpCategory(o.kind, cat));
     if (!matched.length) {
+      hideRibbonOpMenu();
       const catNames = {
         turning: isRu ? "токарных операций" : "turning operations",
         milling: isRu ? "фрезерных 2.5D/3D/5-осевых операций" : "milling operations",
@@ -455,11 +569,18 @@ document.querySelectorAll(".rib-cat-btn").forEach((btn) => {
     setLeftCollapsed(false);
     if (_lastTpSummary) renderProjectTree(_lastTpSummary);
     openRightTab("opedit");
+    showRibbonOpMenu(btn, cat, matched);
   });
 });
 
-document.getElementById("btnRibSetup")?.addEventListener("click", () => openRightTab("setup"));
-document.getElementById("btnRibTools")?.addEventListener("click", () => openRightTab("tools"));
+document.getElementById("btnRibSetup")?.addEventListener("click", () => {
+  document.querySelectorAll(".mode-tab").forEach((b) => b.classList.toggle("active", b.dataset.mode === "tech"));
+  openRightTab("setup");
+});
+document.getElementById("btnRibTools")?.addEventListener("click", () => {
+  document.querySelectorAll(".mode-tab").forEach((b) => b.classList.toggle("active", b.dataset.mode === "tech"));
+  openRightTab("tools");
+});
 document.getElementById("btnRibPost")?.addEventListener("click", () => {
   document.querySelectorAll(".mode-tab").forEach((b) => b.classList.toggle("active", b.dataset.mode === "post"));
   openRightTab("gcode");
@@ -470,7 +591,10 @@ document.getElementById("btnRibSim")?.addEventListener("click", () => {
   if (!state.playing && state.simPayload?.frames?.length) {
     state.playing = true;
     const playBtn = document.getElementById("btnPlay");
-    if (playBtn) playBtn.textContent = t("btn_pause");
+    if (playBtn) {
+      playBtn.textContent = t("btn_pause");
+      playBtn.classList.add("is-playing");
+    }
   }
 });
 document.getElementById("btnRibCollisions")?.addEventListener("click", () => {
@@ -695,7 +819,10 @@ async function loadBackplotFromNCFile(file) {
 
   state.playing = false;
   const playBtn = document.getElementById("btnPlay");
-  if (playBtn) playBtn.textContent = t("btn_play");
+  if (playBtn) {
+    playBtn.textContent = t("btn_play");
+    playBtn.classList.remove("is-playing");
+  }
   state.partId = null;
   state.projectId = null;
   state.project = null;
@@ -864,16 +991,34 @@ document.getElementById("fileUpload").addEventListener("change", async (e) => {
 
 document.getElementById("btnPlay").addEventListener("click", () => {
   state.playing = !state.playing;
-  document.getElementById("btnPlay").textContent = state.playing ? t("btn_pause") : t("btn_play");
+  const playBtn = document.getElementById("btnPlay");
+  playBtn.textContent = state.playing ? t("btn_pause") : t("btn_play");
+  playBtn.classList.toggle("is-playing", state.playing);
+});
+document.getElementById("btnStepSim")?.addEventListener("click", () => {
+  const frames = state.simPayload?.frames || [];
+  if (!frames.length) return;
+  state.playing = false;
+  const playBtn = document.getElementById("btnPlay");
+  if (playBtn) {
+    playBtn.textContent = t("btn_play");
+    playBtn.classList.remove("is-playing");
+  }
+  const nextIdx = Math.min(frames.length - 1, Number(state.frameIdx || 0) + 1);
+  updatePlaybackFrame(nextIdx);
 });
 document.getElementById("btnResetSim").addEventListener("click", () => {
   state.playing = false;
-  document.getElementById("btnPlay").textContent = t("btn_play");
+  const playBtn = document.getElementById("btnPlay");
+  playBtn.textContent = t("btn_play");
+  playBtn.classList.remove("is-playing");
   updatePlaybackFrame(0);
 });
 document.getElementById("simSlider").addEventListener("input", (e) => {
   state.playing = false;
-  document.getElementById("btnPlay").textContent = t("btn_play");
+  const playBtn = document.getElementById("btnPlay");
+  playBtn.textContent = t("btn_play");
+  playBtn.classList.remove("is-playing");
   updatePlaybackFrame(Number(e.target.value));
 });
 document.getElementById("btnPrevIssue")?.addEventListener("click", () => stepCollisionIssue(-1));
@@ -1019,6 +1164,7 @@ function applyUiLanguage(lang) {
     titleEl.textContent = getTabTitle(activeTabBtn.dataset.tab);
   }
   updateMaturityBadge();
+  renderPostprocessorOptions();
   updateUndoRedoButtons();
   if (state.analysis) renderAFR();
   if (_lastTpSummary) renderProjectTree(_lastTpSummary);

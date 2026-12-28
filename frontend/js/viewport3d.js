@@ -236,12 +236,12 @@ function createCadSkyTexture() {
   canvas.width = 4;
   canvas.height = 256;
   const ctx = canvas.getContext("2d");
-  // Светло-серый CAD-градиент в стиле СПРУТКАМ 20 / Siemens NX
+  // Светлый инженерный CAD-фон в стиле СПРУТКАМ 20 / ENCY / Siemens NX 24
   const g = ctx.createLinearGradient(0, 0, 0, 256);
-  g.addColorStop(0.0, "#f1f5f9");
-  g.addColorStop(0.42, "#e3eaf2");
-  g.addColorStop(0.82, "#d1dce7");
-  g.addColorStop(1.0, "#c2cfde");
+  g.addColorStop(0.0, "#f5f8fc");
+  g.addColorStop(0.45, "#e7eef6");
+  g.addColorStop(0.84, "#d6e0ec");
+  g.addColorStop(1.0, "#c8d4e3");
   ctx.fillStyle = g;
   ctx.fillRect(0, 0, 4, 256);
   const tex = new THREE.CanvasTexture(canvas);
@@ -455,7 +455,10 @@ function animate(ts) {
           nextT = totalT;
           state.playing = false;
           const btn = document.getElementById("btnPlay");
-          if (btn) btn.textContent = t("btn_play");
+          if (btn) {
+            btn.textContent = t("btn_play");
+            btn.classList.remove("is-playing");
+          }
         }
         jumpToGanttTime(nextT, null, true);
       } else {
@@ -464,7 +467,10 @@ function animate(ts) {
           next = 0;
           state.playing = false;
           const btn = document.getElementById("btnPlay");
-          if (btn) btn.textContent = t("btn_play");
+          if (btn) {
+            btn.textContent = t("btn_play");
+            btn.classList.remove("is-playing");
+          }
         }
         updatePlaybackFrame(next);
       }
@@ -1724,7 +1730,10 @@ export function jumpToGanttTime(tSec, segMeta = null, keepPlaying = false) {
   if (!keepPlaying) {
     state.playing = false;
     const playBtn = document.getElementById("btnPlay");
-    if (playBtn) playBtn.textContent = t("btn_play");
+    if (playBtn) {
+      playBtn.textContent = t("btn_play");
+      playBtn.classList.remove("is-playing");
+    }
   }
 
   const frames = state.simPayload?.frames || [];

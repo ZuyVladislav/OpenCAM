@@ -23,7 +23,7 @@
         <span class="brand-badge" aria-hidden="true">OC</span>
         <div class="brand-text">
           <span class="brand-title">OpenCAM Studio</span>
-          <span class="brand-sub mono" id="engineStatus">v0.8.1</span>
+          <span class="brand-sub mono" id="engineStatus">v0.8.2</span>
         </div>
         <nav class="mode-tabs" id="modeTabs" aria-label="Режимы работы">
           <button type="button" class="mode-tab" data-mode="model" data-i18n="mode_model">Модель</button>
@@ -73,6 +73,9 @@
             <option value="shaft">Ступенчатый вал L90 (Токарный)</option>
             <option value="flange">Фланец с отверстиями Ø90</option>
             <option value="pocket_plate">Плита с карманом 2.5D/3D (3 оси)</option>
+            <option value="sculpted_mold">Пресс-форма 3D (Формообраз.)</option>
+            <option value="multi_face_prism">Призма 3+2 (5 осей, стол AC)</option>
+            <option value="impeller_cone">Конический ротор (5 осей RTCP)</option>
           </select>
           <span class="ribbon-group-hint" data-i18n="grp_model">Модель</span>
         </div>
@@ -150,6 +153,7 @@
         </button>
       </div>
     </div>
+    <div id="ribbonOpMenu" class="rib-dropdown-menu" role="menu" aria-label="Меню операций категории" style="display:none"></div>
   </header>
 
   <main class="workspace" id="workspaceGrid">
@@ -177,7 +181,7 @@
         <div class="tech-props-drawer">
           <div class="tech-props-head">
             <span class="tech-props-title" data-i18n="hdr_props">Инспектор свойств</span>
-            <span id="maturityBadge" class="pill pill-prod">СЕРИЯ 1.0</span>
+            <span id="maturityBadge" class="pill pill-prod">СЕРИЙНЫЙ</span>
           </div>
           <table class="prop-grid">
             <thead>
@@ -396,8 +400,9 @@
 
       <div class="sim-bar">
         <div class="sim-controls">
-          <button id="btnPlay" class="btn btn-primary" title="Пуск / Пауза моделирования" data-i18n="btn_play">Пуск</button>
-          <button id="btnResetSim" class="btn" title="Сбросить в начало программы" data-i18n="btn_reset">Сброс</button>
+          <button id="btnPlay" class="btn btn-primary sim-btn-play" title="Пуск / Пауза моделирования" data-i18n="btn_play">Пуск</button>
+          <button id="btnStepSim" class="btn sim-btn-step" type="button" title="Следующий кадр моделирования (+1)" data-i18n="btn_step">Шаг</button>
+          <button id="btnResetSim" class="btn sim-btn-reset" title="Сбросить в начало программы" data-i18n="btn_reset">Сброс</button>
           <select id="simSpeed" title="Скорость моделирования">
             <option value="1">1×</option>
             <option value="4" selected>4×</option>
