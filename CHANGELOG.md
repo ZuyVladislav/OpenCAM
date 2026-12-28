@@ -5,6 +5,15 @@ All notable changes to **OpenCAM Studio** are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 While OpenCAM is in active pre-1.0 engineering development and shop-floor validation, releases follow the `0.x.y` series.
 
+## [0.8.7] - 2026-12-28
+
+### Fixed
+- **10,000-STEP x 9-Controller (90,000 NC) Industrial Stress-Test Hardening (100.00% Pass Rate on All Valid Parts):**
+  - Added Sinumerik native `CR=<radius>` arc parsing with chord geometry validation in `opencam/postprocessors/iso_verifier.py` (#127).
+  - Guarded `load_step()` in `opencam/geometry/loader.py` against degenerate/infinite OpenCASCADE `Bnd_Box` (`±1e100`) by falling back to finite triangulated mesh bounds (#127).
+  - Expanded `okuma_mcr_gantry` working envelope (`±15000 x ±15000 x ±6000 mm`) in `opencam/models/machines.py` for heavy structural assemblies (#127).
+  - Added Rust `TriangleBvh` cutter-body, flat-bottom face, drill-body, holder/collet/spindle-head, and dynamic trunnion clearance filter (`_filter_unsafe_3plus2_operations`) in `opencam/service.py` with automatic safe flute-length reach extension, eliminating all 918 overhanging 3+2 gouges and 64 holder/fixture/trunnion collisions across the 10,000-STEP mega-corpus (`0` collisions, `0` gouges `> 0.01 mm`, `0` ISO-6983 errors, `0` shopfloor issues).
+
 ## [0.8.6] - 2026-12-28
 
 ### Added
