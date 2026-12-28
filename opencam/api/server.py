@@ -815,7 +815,76 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
                     "removed_percent": sim.removal_percent,
                 }
             clamped = max(0, min(len(frames) - 1, frame_idx))
-            if sim.is_mill_3axis:
+            if sim.is_volumetric_ipw and hasattr(_rust_sim, "VoxelIpwStock"):
+                from opencam.models.project import StockKind
+
+                asm = sim.kinematic_assembly or {}
+                flute_len = float(asm.get("flute_length_mm") or 28.0)
+                if sim.is_mill_3axis:
+                    w, d, h = setup.stock.width / 2.0, setup.stock.depth / 2.0, setup.stock.height
+                    zb = setup.wcs.origin_z
+                    if setup.stock.kind == StockKind.CYLINDER:
+                        z_hi = zb + max(setup.stock.length, h)
+                        stock = _rust_sim.VoxelIpwStock.new_cylinder(zb, z_hi, max(1.0, setup.stock.diameter / 2.0), 42, 42, 30)
+                    elif setup.stock.kind == StockKind.HEX_BAR:
+                        z_hi = zb + max(setup.stock.length, h)
+                        stock = _rust_sim.VoxelIpwStock.new_hex_bar(
+                            zb, z_hi, max(1.0, setup.stock.diameter / 2.0), 42, 42, 30, setup.stock.hex_phase_deg
+                        )
+                    else:
+                        stock = _rust_sim.VoxelIpwStock.new_box(-w, w, -d, d, zb, zb + h, 42, 42, 30)
+                else:
+                    if setup.stock.kind == StockKind.HEX_BAR:
+                        stock = _rust_sim.VoxelIpwStock.new_hex_bar(
+                            -setup.wcs.part_z_length,
+                            setup.stock.face_allowance,
+                            max(1.0, setup.stock.diameter / 2.0),
+                            42,
+                            42,
+                            34,
+                            setup.stock.hex_phase_deg,
+                        )
+                    else:
+                        stock = _rust_sim.VoxelIpwStock.new_cylinder(
+                            -setup.wcs.part_z_length,
+                            setup.stock.face_allowance,
+                            max(1.0, setup.stock.diameter / 2.0),
+                            42,
+                            42,
+                            34,
+                        )
+                for i in range(clamped + 1):
+                    f = frames[i]
+                    prev = frames[i - 1] if (i > 0 and frames[i - 1].op_id == f.op_id) else f
+                    if f.motion == "rapid":
+                        continue
+                    if sim.is_mill_3axis:
+                        stock.apply_5axis_sweep(
+                            (prev.x, prev.y, prev.z),
+                            (prev.ax, prev.ay, prev.az),
+                            (f.x, f.y, f.z),
+                            (f.ax, f.ay, f.az),
+                            max(f.tool_radius, 0.2),
+                            flute_len,
+                            f.is_ball,
+                            False,
+                            f.op_id,
+                            i,
+                        )
+                    elif f.motion == "drill":
+                        stock.apply_drill(max(setup.stock.face_allowance, 2.0), f.z, f.tool_radius, f.tip_angle_deg)
+                    elif f.is_polar:
+                        stock.apply_polar_mill_segment(
+                            prev.x, prev.c, prev.z, f.x, f.c, f.z, f.tool_radius, False, setup.wcs.chuck_z_limit, f.op_id, i
+                        )
+                    else:
+                        stock.apply_turning_segment(
+                            prev.x, prev.z, f.x, f.z, f.nose_radius, False, f.is_internal, setup.wcs.chuck_z_limit, f.op_id, i
+                        )
+                verts, idxs = stock.to_mesh()
+                pct = round(100.0 * max(0.0, stock.removed_volume_mm3()) / max(stock.initial_volume_mm3(), 1.0), 2)
+                mode_lbl = "voxel"
+            elif sim.is_mill_3axis:
                 w, d, h = setup.stock.width / 2.0, setup.stock.depth / 2.0, setup.stock.height
                 zb = setup.wcs.origin_z
                 stock = _rust_sim.MillDexelStock(-w, w, -d, d, zb, zb + h, 80, 64)
@@ -827,6 +896,7 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
                     )
                 verts, idxs = stock.to_mesh()
                 pct = round(100.0 * stock.removed_volume_mm3() / max(stock.initial_volume_mm3(), 1.0), 2)
+                mode_lbl = "mill"
             else:
                 from opencam.models.project import StockKind
 
@@ -855,8 +925,10 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
                 verts, idxs = stock.to_mesh()
                 init_v = max(stock.initial_volume_mm3(), 1.0)
                 pct = round(100.0 * max(0.0, init_v - stock.current_volume_mm3()) / init_v, 2)
+                mode_lbl = "lathe"
             return {
                 "frame_idx": clamped,
+                "mode": mode_lbl,
                 "vertices": verts,
                 "indices": idxs,
                 "removed_percent": pct,

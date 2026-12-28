@@ -6,6 +6,7 @@
 #![allow(clippy::too_many_arguments, clippy::missing_safety_doc)]
 
 use crate::dexel::{LatheDexelStock, MeshData, MillDexelStock};
+use crate::voxel_ipw::{ToolSweep5Axis, VoxelIpwStock};
 
 pub struct WasmLatheHandle {
     stock: LatheDexelStock,
@@ -14,6 +15,11 @@ pub struct WasmLatheHandle {
 
 pub struct WasmMillHandle {
     stock: MillDexelStock,
+    mesh: MeshData,
+}
+
+pub struct WasmVoxelHandle {
+    stock: VoxelIpwStock,
     mesh: MeshData,
 }
 
@@ -251,4 +257,286 @@ pub unsafe extern "C" fn wasm_mill_indices_ptr(ptr: *const WasmMillHandle) -> *c
 #[no_mangle]
 pub unsafe extern "C" fn wasm_mill_indices_len(ptr: *const WasmMillHandle) -> u32 {
     unsafe { ptr.as_ref().map_or(0, |h| h.mesh.indices.len() as u32) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wasm_mill_removed_percent(ptr: *const WasmMillHandle) -> f64 {
+    unsafe {
+        ptr.as_ref().map_or(0.0, |h| {
+            let init = h.stock.initial_volume_mm3.max(1.0);
+            ((h.stock.removed_volume_mm3.max(0.0) / init) * 100.0).clamp(0.0, 100.0)
+        })
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_voxel_create_box(
+    x_min: f64,
+    x_max: f64,
+    y_min: f64,
+    y_max: f64,
+    z_min: f64,
+    z_max: f64,
+    nx: u32,
+    ny: u32,
+    nz: u32,
+) -> *mut WasmVoxelHandle {
+    let stock = VoxelIpwStock::new_box(
+        x_min,
+        x_max,
+        y_min,
+        y_max,
+        z_min,
+        z_max,
+        nx as usize,
+        ny as usize,
+        nz as usize,
+    );
+    let mesh = stock.to_mesh_arrays();
+    Box::into_raw(Box::new(WasmVoxelHandle { stock, mesh }))
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_voxel_create_cylinder(
+    z_min: f64,
+    z_max: f64,
+    stock_r: f64,
+    nx: u32,
+    ny: u32,
+    nz: u32,
+) -> *mut WasmVoxelHandle {
+    let stock = VoxelIpwStock::new_cylinder(z_min, z_max, stock_r, nx as usize, ny as usize, nz as usize);
+    let mesh = stock.to_mesh_arrays();
+    Box::into_raw(Box::new(WasmVoxelHandle { stock, mesh }))
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_voxel_create_hex(
+    z_min: f64,
+    z_max: f64,
+    apothem: f64,
+    hex_phase_deg: f64,
+    nx: u32,
+    ny: u32,
+    nz: u32,
+) -> *mut WasmVoxelHandle {
+    let stock = VoxelIpwStock::new_hex_bar_with_phase(
+        z_min,
+        z_max,
+        apothem,
+        hex_phase_deg,
+        nx as usize,
+        ny as usize,
+        nz as usize,
+    );
+    let mesh = stock.to_mesh_arrays();
+    Box::into_raw(Box::new(WasmVoxelHandle { stock, mesh }))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wasm_voxel_free(ptr: *mut WasmVoxelHandle) {
+    if !ptr.is_null() {
+        unsafe {
+            drop(Box::from_raw(ptr));
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wasm_voxel_sweep(
+    ptr: *mut WasmVoxelHandle,
+    x0: f64,
+    y0: f64,
+    z0: f64,
+    ax0: f64,
+    ay0: f64,
+    az0: f64,
+    x1: f64,
+    y1: f64,
+    z1: f64,
+    ax1: f64,
+    ay1: f64,
+    az1: f64,
+    tool_r: f64,
+    flute_len: f64,
+    is_ball: u32,
+    is_rapid: u32,
+) {
+    if let Some(h) = unsafe { ptr.as_mut() } {
+        h.stock.apply_5axis_sweep(
+            ToolSweep5Axis {
+                p0: [x0, y0, z0],
+                axis0: [ax0, ay0, az0],
+                p1: [x1, y1, z1],
+                axis1: [ax1, ay1, az1],
+                tool_radius: tool_r.max(0.15),
+                flute_length: flute_len.max(4.0),
+                is_ball: is_ball != 0,
+                is_rapid: is_rapid != 0,
+            },
+            "wasm_voxel",
+            0,
+        );
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wasm_voxel_turn(
+    ptr: *mut WasmVoxelHandle,
+    r0: f64,
+    z0: f64,
+    r1: f64,
+    z1: f64,
+    nose_r: f64,
+    is_rapid: u32,
+    is_internal: u32,
+    chuck_z_limit: f64,
+) {
+    if let Some(h) = unsafe { ptr.as_mut() } {
+        h.stock.apply_turning_segment(
+            r0,
+            z0,
+            r1,
+            z1,
+            nose_r,
+            is_rapid != 0,
+            is_internal != 0,
+            chuck_z_limit,
+            "wasm_voxel_turn",
+            0,
+        );
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wasm_voxel_drill(
+    ptr: *mut WasmVoxelHandle,
+    z_start: f64,
+    z_bottom: f64,
+    drill_r: f64,
+    tip_angle_deg: f64,
+) {
+    if let Some(h) = unsafe { ptr.as_mut() } {
+        h.stock.apply_drill(z_start, z_bottom, drill_r, tip_angle_deg);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wasm_voxel_polar_mill(
+    ptr: *mut WasmVoxelHandle,
+    x0: f64,
+    y0: f64,
+    z0: f64,
+    x1: f64,
+    y1: f64,
+    z1: f64,
+    tool_r: f64,
+    is_rapid: u32,
+    chuck_z_limit: f64,
+) {
+    if let Some(h) = unsafe { ptr.as_mut() } {
+        h.stock.apply_polar_mill_segment(
+            x0,
+            y0,
+            z0,
+            x1,
+            y1,
+            z1,
+            tool_r,
+            is_rapid != 0,
+            chuck_z_limit,
+            "wasm_voxel_polar",
+            0,
+        );
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wasm_voxel_rebuild_mesh(ptr: *mut WasmVoxelHandle) -> u32 {
+    if let Some(h) = unsafe { ptr.as_mut() } {
+        h.mesh = h.stock.to_mesh_arrays();
+        h.mesh.vertices.len() as u32
+    } else {
+        0
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wasm_voxel_vertices_ptr(ptr: *const WasmVoxelHandle) -> *const f32 {
+    unsafe { ptr.as_ref().map_or(std::ptr::null(), |h| h.mesh.vertices.as_ptr()) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wasm_voxel_vertices_len(ptr: *const WasmVoxelHandle) -> u32 {
+    unsafe { ptr.as_ref().map_or(0, |h| h.mesh.vertices.len() as u32) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wasm_voxel_indices_ptr(ptr: *const WasmVoxelHandle) -> *const u32 {
+    unsafe { ptr.as_ref().map_or(std::ptr::null(), |h| h.mesh.indices.as_ptr()) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wasm_voxel_indices_len(ptr: *const WasmVoxelHandle) -> u32 {
+    unsafe { ptr.as_ref().map_or(0, |h| h.mesh.indices.len() as u32) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wasm_voxel_removed_percent(ptr: *const WasmVoxelHandle) -> f64 {
+    unsafe {
+        ptr.as_ref().map_or(0.0, |h| {
+            let init = h.stock.initial_volume_mm3.max(1.0);
+            ((h.stock.removed_volume_mm3.max(0.0) / init) * 100.0).clamp(0.0, 100.0)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_wasm_mill_and_voxel_progressive_removal() {
+        unsafe {
+            let mh = wasm_mill_create(-40.0, 40.0, -30.0, 30.0, 0.0, 20.0, 40, 32);
+            assert!(!mh.is_null());
+            assert_eq!(wasm_mill_removed_percent(mh), 0.0);
+            wasm_mill_cut(mh, -20.0, 0.0, 14.0, 20.0, 0.0, 14.0, 6.0, 0, 0);
+            let vlen = wasm_mill_rebuild_mesh(mh);
+            assert!(vlen > 100);
+            assert!(wasm_mill_indices_len(mh) > 100);
+            assert!(wasm_mill_removed_percent(mh) > 0.5);
+            wasm_mill_free(mh);
+
+            let vh = wasm_voxel_create_box(-30.0, 30.0, -30.0, 30.0, 0.0, 30.0, 24, 24, 20);
+            assert!(!vh.is_null());
+            let init_pct = wasm_voxel_removed_percent(vh);
+            // Tilted 3+2 pass cutting diagonally into top face
+            wasm_voxel_sweep(
+                vh,
+                -15.0,
+                0.0,
+                22.0,
+                0.5,
+                0.0,
+                0.866,
+                15.0,
+                0.0,
+                22.0,
+                0.5,
+                0.0,
+                0.866,
+                6.0,
+                25.0,
+                0,
+                0,
+            );
+            let vvlen = wasm_voxel_rebuild_mesh(vh);
+            assert!(vvlen > 100);
+            assert!(wasm_voxel_indices_len(vh) > 100);
+            let after_pct = wasm_voxel_removed_percent(vh);
+            assert!(after_pct > init_pct + 0.5, "Expected voxel removal, got {init_pct} -> {after_pct}");
+            wasm_voxel_free(vh);
+        }
+    }
 }
