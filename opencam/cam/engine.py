@@ -37,6 +37,7 @@ from .milling import (
     generate_engraving_toolpath,
     generate_millturn_hex_toolpath,
 )
+from .specialty import Deburr3DConfig, generate_3d_deburr_chamfer_toolpath
 from .turning import (
     generate_drill_toolpath,
     generate_face_toolpath,
@@ -128,6 +129,8 @@ def _calculate_operation_raw(
         return generate_2d_contour_toolpath(op, setup, tool, same_tool_as_prev=same_tool_as_prev)
     if k == OperationKind.MILL_2D_POCKET:
         return generate_2d_pocket_toolpath(op, setup, tool, same_tool_as_prev=same_tool_as_prev)
+    if k == OperationKind.MILL_CHAMFER:
+        return _generate_chamfer_operation(op, setup, tool, same_tool_as_prev=same_tool_as_prev)
     if k == OperationKind.MILL_HSM_ADAPTIVE:
         return generate_hsm_adaptive_pocket_toolpath(op, setup, tool, same_tool_as_prev=same_tool_as_prev)
     if k == OperationKind.MILL_REST_MACHINING:
@@ -161,6 +164,57 @@ def _calculate_operation_raw(
         return generate_multichannel_pinch_turn_toolpath(op, setup, tool, same_tool_as_prev=same_tool_as_prev)
 
     raise ValueError(f"Unsupported operation kind: {k}")
+
+
+def _generate_chamfer_operation(
+    op: OperationSpec,
+    setup: SetupSpec,
+    tool,
+    same_tool_as_prev: bool = False,
+) -> OperationToolpath:
+    """Adapter dispatching OperationKind.MILL_CHAMFER to 3D edge deburr/chamfer engine."""
+    from opencam.models.cldata import MotionType, ToolpathBlock
+    from opencam.models.tools import compute_cutting_conditions
+
+    params = op.params or {}
+    z_top = float(params.get("z_top", setup.stock.height if setup.stock.kind.value == "box" else 0.0))
+    z_safe = float(params.get("z_safe", z_top + 12.0))
+    chamfer_size = max(0.1, min(10.0, float(params.get("chamfer_size_mm", 0.8))))
+    raw_xyz = params.get("edge_points_xyz")
+    pts_xyz: list[tuple[float, float, float]] = []
+    if isinstance(raw_xyz, list) and len(raw_xyz) >= 2:
+        pts_xyz = [(float(p[0]), float(p[1]), float(p[2])) for p in raw_xyz if len(p) >= 3]
+    if len(pts_xyz) < 2:
+        raw_xy = params.get("contour") or params.get("boundary") or [(-15.0, -15.0), (15.0, -15.0), (15.0, 15.0), (-15.0, 15.0)]
+        pts_xyz = [(float(p[0]), float(p[1]), z_top) for p in raw_xy if len(p) >= 2]
+        if len(pts_xyz) >= 3 and pts_xyz[0] != pts_xyz[-1]:
+            pts_xyz.append(pts_xyz[0])
+    if len(pts_xyz) < 2:
+        pts_xyz = [(-10.0, 0.0, z_top), (10.0, 0.0, z_top)]
+
+    cond = op.cutting or compute_cutting_conditions(tool, setup.stock.material, tool.diameter)
+    side_sign = -1 if int(params.get("side_offset_sign", 1)) < 0 else 1
+    cfg = Deburr3DConfig(
+        chamfer_size_mm=chamfer_size,
+        tool_diameter_mm=max(0.6, float(tool.diameter)),
+        tool_tip_angle_deg=max(30.0, min(140.0, float(params.get("tool_tip_angle_deg", tool.tip_angle_deg or 90.0)))),
+        z_safe=z_safe,
+        feed_mm_min=max(20.0, float(cond.feed_per_min)),
+        spindle_rpm=max(100, int(cond.rpm)),
+        tool_number=int(tool.number),
+        side_offset_sign=side_sign,
+    )
+    tp = generate_3d_deburr_chamfer_toolpath(pts_xyz, cfg, operation_id=op.id)
+    tp.operation_name = op.name
+    tp.operation_kind = op.kind.value
+    tp.tool_id = tool.id
+    tp.tool_offset = tool.offset
+    tp.tool_comment = tool.comment or tool.name
+    if same_tool_as_prev:
+        tp.blocks = [b for b in tp.blocks if b.motion != MotionType.TOOL_CHANGE]
+    tp.blocks.insert(0, ToolpathBlock(motion=MotionType.COMMENT, comment=op.name))
+    tp.recompute_metrics()
+    return tp
 
 
 def calculate_setup(

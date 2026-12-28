@@ -51,6 +51,7 @@ class OperationKind(str, Enum):
     LATHE_TAP = "lathe_tap"
     MILL_2D_CONTOUR = "mill_2d_contour"
     MILL_2D_POCKET = "mill_2d_pocket"
+    MILL_CHAMFER = "mill_chamfer"
     MILL_HSM_ADAPTIVE = "mill_hsm_adaptive"
     MILL_REST_MACHINING = "mill_rest_machining"
     MILL_PLUNGE_ROUGH = "mill_plunge_rough"

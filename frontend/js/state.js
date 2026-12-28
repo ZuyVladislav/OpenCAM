@@ -110,6 +110,7 @@ export const OP_LABELS = {
   lathe_parting: "+ Отрезка",
   mill_2d_pocket: "+ Карман 2.5D",
   mill_2d_contour: "+ Контур 2.5D",
+  mill_chamfer: "+ Фаска",
   mill_hsm_adaptive: "+ HSM Адаптивная",
   mill_rest_machining: "+ Доработка углов",
   mill_plunge_rough: "+ Плунжерная",

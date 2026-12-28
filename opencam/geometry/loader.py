@@ -20,6 +20,7 @@ try:
     from OCP.BRepBndLib import BRepBndLib
     from OCP.BRepGProp import BRepGProp
     from OCP.BRepMesh import BRepMesh_IncrementalMesh
+    from OCP.BRepTools import BRepTools, BRepTools_WireExplorer
     from OCP.GeomAbs import (
         GeomAbs_BSplineCurve,
         GeomAbs_BSplineSurface,
@@ -53,8 +54,17 @@ class BRepFaceInfo(BaseModel):
     radius: Optional[float] = None
     radius_start: Optional[float] = None
     radius_end: Optional[float] = None
+    x_min: float = 0.0
+    x_max: float = 0.0
+    y_min: float = 0.0
+    y_max: float = 0.0
     z_min: float = 0.0
     z_max: float = 0.0
+    depth_mm: float = 0.0
+    tilt_angle_deg: float = 0.0
+    normal_class: str = "z_planar"  # z_planar | tilted | vertical | axial
+    axis_dir: Optional[tuple[float, float, float]] = None
+    boundary_xy: list[tuple[float, float]] = Field(default_factory=list)
     center: tuple[float, float, float] = (0.0, 0.0, 0.0)
     normal: tuple[float, float, float] = (0.0, 0.0, 1.0)
     is_internal: bool = False
@@ -71,8 +81,12 @@ class BRepEdgeInfo(BaseModel):
     radius: Optional[float] = None
     diameter: Optional[float] = None
     length_mm: float = 0.0
+    z_min: float = 0.0
+    z_max: float = 0.0
+    is_closed: bool = False
     center: tuple[float, float, float] = (0.0, 0.0, 0.0)
     points: list[tuple[float, float, float]] = Field(default_factory=list)
+    suggested_ops: list[str] = Field(default_factory=list)
 
 
 class PmiDimensionalTolerance(BaseModel):
@@ -165,28 +179,106 @@ class LoadedPart:
         )
 
 
+def _extract_face_outer_boundary_xy(face: Any, fallback_verts: list[tuple[float, float, float]]) -> list[tuple[float, float]]:
+    """Extract an ordered 2D XY outer contour of a B-Rep face for associative pocket/contour creation."""
+    pts: list[tuple[float, float]] = []
+    try:
+        outer_wire = BRepTools.OuterWire_s(face)
+        wexp = BRepTools_WireExplorer(outer_wire, face)
+        while wexp.More():
+            edge = wexp.Current()
+            try:
+                curve = BRepAdaptor_Curve(edge)
+                u0 = float(curve.FirstParameter())
+                u1 = float(curve.LastParameter())
+                if math.isfinite(u0) and math.isfinite(u1) and abs(u1 - u0) > 1e-6:
+                    ctype = curve.GetType()
+                    n_seg = 1 if ctype == GeomAbs_Line else (16 if ctype == GeomAbs_Circle else 8)
+                    rev = edge.Orientation() == TopAbs_REVERSED
+                    for k in range(n_seg):
+                        frac = (n_seg - k) / n_seg if rev else k / n_seg
+                        p = curve.Value(u0 + (u1 - u0) * frac)
+                        xy = (round(float(p.X()), 3), round(float(p.Y()), 3))
+                        if not pts or math.hypot(xy[0] - pts[-1][0], xy[1] - pts[-1][1]) > 0.05:
+                            pts.append(xy)
+            except Exception:
+                pass
+            wexp.Next()
+    except Exception:
+        pts = []
+
+    if len(pts) >= 3:
+        if math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) < 0.05:
+            pts.pop()
+        if len(pts) > 64:
+            step = max(1, len(pts) // 48)
+            pts = pts[::step]
+        if len(pts) >= 3:
+            return pts
+
+    if fallback_verts:
+        xs = [v[0] for v in fallback_verts]
+        ys = [v[1] for v in fallback_verts]
+        x0, x1 = round(min(xs), 3), round(max(xs), 3)
+        y0, y1 = round(min(ys), 3), round(max(ys), 3)
+        if (x1 - x0) > 0.2 and (y1 - y0) > 0.2:
+            return [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+    return []
+
+
+def _classify_face_orientation(
+    stype: str,
+    normal: tuple[float, float, float],
+    axis_dir: Optional[tuple[float, float, float]],
+) -> tuple[float, str]:
+    """Return (tilt_angle_deg from +Z, normal_class: z_planar|tilted|vertical|axial)."""
+    ref = axis_dir if (stype in {"cylinder", "cone"} and axis_dir is not None) else normal
+    nz = max(-1.0, min(1.0, abs(float(ref[2]))))
+    tilt_deg = round(math.degrees(math.acos(nz)), 1)
+    if stype in {"cylinder", "cone"}:
+        if tilt_deg <= 5.0:
+            return tilt_deg, "axial"
+        if tilt_deg >= 85.0:
+            return tilt_deg, "vertical"
+        return tilt_deg, "tilted"
+    if tilt_deg <= 5.0:
+        return tilt_deg, "z_planar"
+    if tilt_deg >= 85.0:
+        return tilt_deg, "vertical"
+    return tilt_deg, "tilted"
+
+
 def _suggest_ops_for_face(
     stype: str,
     is_internal: bool,
     diameter: Optional[float],
     z_span: float,
     normal: tuple[float, float, float],
+    tilt_angle_deg: float = 0.0,
 ) -> list[str]:
     if stype == "cylinder":
         if is_internal:
-            ops = ["lathe_id_bore", "lathe_drill"]
+            ops = ["lathe_drill", "lathe_id_bore"]
+            if tilt_angle_deg > 5.0:
+                ops.insert(0, "mill_3plus2_indexed")
+            else:
+                ops.append("mill_2d_pocket")
             if diameter is not None and diameter <= 24.0:
                 ops.append("lathe_tap")
             return ops
         if z_span <= 6.5:
-            return ["lathe_od_groove", "lathe_od_finish", "lathe_parting"]
-        return ["lathe_od_finish", "lathe_od_thread", "lathe_od_groove", "mill_curved_engrave"]
+            return ["lathe_od_groove", "lathe_od_finish", "mill_2d_contour", "lathe_parting"]
+        return ["lathe_od_finish", "lathe_od_thread", "mill_2d_contour", "lathe_od_groove", "mill_curved_engrave"]
     if stype == "plane":
-        if abs(normal[2]) > 0.9:
-            return ["lathe_face", "mill_hsm_adaptive", "mill_rest_machining", "mill_2d_pocket", "mill_2d_contour"]
-        return ["mill_3plus2_indexed", "millturn_hex_c_axis", "millturn_engrave_c_axis"]
+        if tilt_angle_deg <= 5.0:
+            return ["lathe_face", "mill_2d_pocket", "mill_2d_contour", "mill_hsm_adaptive", "mill_rest_machining", "mill_chamfer"]
+        if tilt_angle_deg >= 85.0:
+            return ["mill_2d_contour", "mill_3plus2_indexed", "millturn_hex_c_axis", "mill_chamfer"]
+        return ["mill_3plus2_indexed", "mill_chamfer", "millturn_hex_c_axis", "millturn_engrave_c_axis"]
     if stype in {"cone", "torus"}:
-        return ["lathe_od_finish", "mill_curved_engrave", "mill_3d_constant_scallop", "mill_5axis_swarf"]
+        if stype == "cone" and z_span <= 6.0:
+            return ["mill_chamfer", "lathe_od_finish", "mill_2d_contour", "mill_3d_constant_scallop"]
+        return ["mill_chamfer", "lathe_od_finish", "mill_curved_engrave", "mill_3d_constant_scallop", "mill_5axis_swarf"]
     if stype in {"bspline", "sphere"}:
         return ["mill_3d_constant_scallop", "mill_5axis_surface", "mill_3d_dropcutter"]
     return ["mill_3d_constant_scallop", "mill_5axis_surface", "mill_3d_dropcutter"]
@@ -258,6 +350,8 @@ def extract_brep_face_map(
             BRepBndLib.Add_s(face, fbox)
             fcmin = fbox.CornerMin()
             fcmax = fbox.CornerMax()
+            x_min, x_max = round(float(fcmin.X()), 3), round(float(fcmax.X()), 3)
+            y_min, y_max = round(float(fcmin.Y()), 3), round(float(fcmax.Y()), 3)
             z_min, z_max = round(float(fcmin.Z()), 3), round(float(fcmax.Z()), 3)
 
             props = GProp_GProps()
@@ -273,6 +367,7 @@ def extract_brep_face_map(
             radius_start: Optional[float] = None
             radius_end: Optional[float] = None
             diameter: Optional[float] = None
+            axis_dir: Optional[tuple[float, float, float]] = None
             is_internal = False
             normal = (0.0, 0.0, 1.0)
 
@@ -288,7 +383,25 @@ def extract_brep_face_map(
                 cyl = adaptor.Cylinder()
                 radius = round(float(cyl.Radius()), 3)
                 diameter = round(radius * 2.0, 3)
-                is_internal = bool(radial_dots and (sum(radial_dots) / len(radial_dots)) < 0.0)
+                cax = cyl.Axis().Direction()
+                axis_dir = (round(float(cax.X()), 4), round(float(cax.Y()), 4), round(float(cax.Z()), 4))
+                # Determine internal vs external relative to cylinder axis (works for off-center holes too)
+                cloc = cyl.Axis().Location()
+                ax_p = np.array([float(cloc.X()), float(cloc.Y()), float(cloc.Z())], dtype=np.float64)
+                ax_d = np.array([float(cax.X()), float(cax.Y()), float(cax.Z())], dtype=np.float64)
+                cyl_dots: list[float] = []
+                for j_idx, nu in enumerate(tri_normals):
+                    t_tri = tri.Triangle(j_idx + 1)
+                    i1, i2, i3 = t_tri.Get()
+                    p_mid = (
+                        np.asarray(face_verts[i1 - 1], dtype=np.float64)
+                        + np.asarray(face_verts[i2 - 1], dtype=np.float64)
+                        + np.asarray(face_verts[i3 - 1], dtype=np.float64)
+                    ) / 3.0
+                    rel = p_mid - ax_p
+                    rad_vec = rel - np.dot(rel, ax_d) * ax_d
+                    cyl_dots.append(float(np.dot(nu, rad_vec)))
+                is_internal = bool(cyl_dots and (sum(cyl_dots) / len(cyl_dots)) < 0.0)
             elif gtype == GeomAbs_Plane:
                 stype = "plane"
                 pln = adaptor.Plane()
@@ -299,6 +412,7 @@ def extract_brep_face_map(
                 stype = "cone"
                 cone = adaptor.Cone()
                 ax_dir = cone.Axis().Direction()
+                axis_dir = (round(float(ax_dir.X()), 4), round(float(ax_dir.Y()), 4), round(float(ax_dir.Z()), 4))
                 ax_loc = cone.Axis().Location()
                 ref_r = float(cone.RefRadius())
                 if abs(ax_dir.Z()) > 0.95:
@@ -329,6 +443,15 @@ def extract_brep_face_map(
             elif gtype == GeomAbs_BSplineSurface:
                 stype = "bspline"
 
+            z_span = round(abs(z_max - z_min), 3)
+            depth_mm = z_span
+            if stype == "cylinder" and axis_dir is not None and face_verts:
+                ax_arr = np.asarray(axis_dir, dtype=np.float64)
+                projs = [float(v[0] * ax_arr[0] + v[1] * ax_arr[1] + v[2] * ax_arr[2]) for v in face_verts]
+                depth_mm = round(max(projs) - min(projs), 3)
+            tilt_angle_deg, normal_class = _classify_face_orientation(stype, normal, axis_dir)
+            boundary_xy = _extract_face_outer_boundary_xy(face, face_verts)
+
             face_catalog.append(
                 BRepFaceInfo(
                     face_id=face_id,
@@ -337,14 +460,25 @@ def extract_brep_face_map(
                     radius=radius,
                     radius_start=radius_start,
                     radius_end=radius_end,
+                    x_min=x_min,
+                    x_max=x_max,
+                    y_min=y_min,
+                    y_max=y_max,
                     z_min=z_min,
                     z_max=z_max,
+                    depth_mm=depth_mm,
+                    tilt_angle_deg=tilt_angle_deg,
+                    normal_class=normal_class,
+                    axis_dir=axis_dir,
+                    boundary_xy=boundary_xy,
                     center=center,
                     normal=normal,
                     is_internal=is_internal,
                     area=area,
                     triangle_count=int(n_tris),
-                    suggested_ops=_suggest_ops_for_face(stype, is_internal, diameter, abs(z_max - z_min), normal),
+                    suggested_ops=_suggest_ops_for_face(
+                        stype, is_internal, diameter, z_span, normal, tilt_angle_deg=tilt_angle_deg
+                    ),
                 )
             )
             offset += n_nodes
@@ -428,6 +562,20 @@ def extract_brep_edges(shape: Any, max_edges: int = 240) -> list[BRepEdgeInfo]:
             elif ctype == GeomAbs_BSplineCurve:
                 cname = "bspline"
 
+            ez_vals = [pt[2] for pt in pts]
+            is_closed = bool(
+                ctype == GeomAbs_Circle
+                or math.sqrt(
+                    (pts[0][0] - pts[-1][0]) ** 2
+                    + (pts[0][1] - pts[-1][1]) ** 2
+                    + (pts[0][2] - pts[-1][2]) ** 2
+                )
+                < 0.15
+            )
+            edge_ops = ["mill_2d_contour", "mill_chamfer", "mill_curved_engrave"]
+            if cname == "circle" and diam is not None and diam <= 40.0:
+                edge_ops.insert(1, "lathe_drill")
+
             edges.append(
                 BRepEdgeInfo(
                     edge_id=eid,
@@ -435,8 +583,12 @@ def extract_brep_edges(shape: Any, max_edges: int = 240) -> list[BRepEdgeInfo]:
                     radius=rad,
                     diameter=diam,
                     length_mm=round(length, 3),
+                    z_min=round(min(ez_vals), 3),
+                    z_max=round(max(ez_vals), 3),
+                    is_closed=is_closed,
                     center=center,
                     points=pts,
+                    suggested_ops=edge_ops,
                 )
             )
             eid += 1

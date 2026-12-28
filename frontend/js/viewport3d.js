@@ -9,7 +9,7 @@
 
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
-import { getLang, t, translateSurfaceType } from "./i18n.js";
+import { getLang, t, translateOpName, translateSurfaceType } from "./i18n.js";
 import { OP_LABELS, apiJson, state } from "./state.js";
 
 let scene, camera, renderer, controls, container;
@@ -1155,45 +1155,190 @@ export function clearSelectionUI() {
   document.getElementById("faceActions").innerHTML = "";
 }
 
+function _formatNormalSummary(faceInfo, isRu) {
+  const cls = String(faceInfo.normal_class || "");
+  const tilt = Number(faceInfo.tilt_angle_deg ?? 0);
+  if (cls === "z_planar" || (!cls && Math.abs(faceInfo.normal?.[2] ?? 0) > 0.99)) {
+    return isRu ? "Нормаль Z (торцевая)" : "Normal Z (planar)";
+  }
+  if (cls === "axial") {
+    return isRu ? "Ось Z (осевая)" : "Axis Z (axial)";
+  }
+  if (cls === "vertical") {
+    return isRu ? "Вертикальная (90°)" : "Vertical (90°)";
+  }
+  return isRu ? `Наклонная 3+2 (${tilt.toFixed(1)}°)` : `Tilted 3+2 (${tilt.toFixed(1)}°)`;
+}
+
+function _getSelectedOperation() {
+  const setup = state.project?.setups?.find((s) => s.id === state.activeSetupId);
+  if (!setup?.operations?.length) return null;
+  return setup.operations.find((o) => o.id === state.selectedOpId) || null;
+}
+
+function _filterSuggestedOpsForMachine(rawOps, faceInfo, isMill) {
+  const uniq = [];
+  const push = (k) => {
+    if (k && !uniq.includes(k)) uniq.push(k);
+  };
+  if (isMill) {
+    const allowedMill = new Set([
+      "lathe_face",
+      "mill_2d_pocket",
+      "mill_2d_contour",
+      "mill_hsm_adaptive",
+      "mill_rest_machining",
+      "mill_chamfer",
+      "lathe_drill",
+      "mill_3plus2_indexed",
+      "mill_3d_constant_scallop",
+      "mill_3d_dropcutter",
+      "mill_5axis_surface",
+      "mill_5axis_swarf",
+      "mill_curved_engrave",
+    ]);
+    for (const opKey of rawOps || []) {
+      if (allowedMill.has(opKey)) push(opKey);
+    }
+    if (faceInfo.surface_type === "plane" && faceInfo.normal_class === "z_planar") {
+      push("lathe_face");
+      push("mill_2d_pocket");
+      push("mill_2d_contour");
+      push("mill_chamfer");
+    } else if (faceInfo.normal_class === "tilted") {
+      push("mill_3plus2_indexed");
+    }
+  } else {
+    for (const opKey of rawOps || []) push(opKey);
+  }
+  return uniq.slice(0, 6);
+}
+
+function _opButtonLabel(opKey, isMill, isRu) {
+  if (opKey === "lathe_face") return isRu ? (isMill ? "+ Торцевание" : "+ Торец") : "+ Facing";
+  if (opKey === "lathe_drill") return isRu ? "+ Отверстие" : "+ Drill Hole";
+  if (opKey === "mill_3plus2_indexed") return isRu ? "+ 3+2 Грань" : "+ 3+2 Face";
+  if (opKey === "mill_chamfer") return isRu ? "+ Фаска" : "+ Chamfer";
+  if (opKey === "mill_2d_pocket") return isRu ? "+ Карман" : "+ Pocket";
+  if (opKey === "mill_2d_contour") return isRu ? "+ Контур" : "+ Contour";
+  return OP_LABELS[opKey] || `+ ${opKey}`;
+}
+
+async function _bindPickedGeometryToSelectedOp({ faceId = null, edgeId = null }) {
+  const isRu = getLang() !== "en";
+  const op = _getSelectedOperation();
+  if (!state.projectId || !state.activeSetupId || !op) {
+    window.dispatchEvent(
+      new CustomEvent("opencam:error", {
+        detail: isRu ? "Сначала выберите операцию в дереве техпроцесса" : "Select an operation in the tree first",
+      })
+    );
+    return;
+  }
+  let pushed = false;
+  try {
+    const geomLbl = faceId != null
+      ? (isRu ? `грань №${faceId}` : `face #${faceId}`)
+      : (isRu ? `кромку №${edgeId}` : `edge #${edgeId}`);
+    onBeforeMutateCallback?.(
+      `${isRu ? "Ограничить операцию" : "Bind operation"} ${translateOpName(op.name)} (${geomLbl})`
+    );
+    pushed = true;
+    const res = await apiJson(
+      `/api/projects/${state.projectId}/setups/${encodeURIComponent(state.activeSetupId)}/operations/${encodeURIComponent(op.id)}/bind-geometry`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ face_id: faceId, edge_id: edgeId }),
+      }
+    );
+    state.project = res.project;
+    state.selectedOpId = op.id;
+    if (onOperationAddedCallback) await onOperationAddedCallback();
+    window.dispatchEvent(
+      new CustomEvent("opencam:toast", {
+        detail: isRu
+          ? `Операция «${translateOpName(op.name)}» ограничена по геометрии (${geomLbl}) и пересчитана`
+          : `Operation "${op.name}" bound to ${geomLbl} and recalculated`,
+      })
+    );
+  } catch (err) {
+    if (pushed) onRollbackMutateCallback?.(false);
+    window.dispatchEvent(new CustomEvent("opencam:error", { detail: err?.message || String(err) }));
+  }
+}
+
 function highlightBRepEdge(edgeInfo) {
   clearGroup(grpHighlight);
   state.selectedFaceId = null;
   state.selectedEdgeId = edgeInfo.edge_id;
   const isRu = getLang() !== "en";
 
-  const pts = edgeInfo.points.map((p) => new THREE.Vector3(p[0], p[1], p[2]));
-  const geom = new THREE.BufferGeometry().setFromPoints(pts);
-  const line = new THREE.Line(geom, new THREE.LineBasicMaterial({ color: 0xd97706, linewidth: 2 }));
-  applyPartSetupTransform(line, state.simPayload);
-  grpHighlight.add(line);
+  const pts = (edgeInfo.points || []).map((p) => new THREE.Vector3(p[0], p[1], p[2]));
+  if (pts.length >= 2) {
+    // WebGL на Windows игнорирует LineBasicMaterial.linewidth > 1, поэтому строим 3D-трубку
+    const tubeR = Math.max(0.26, Math.min(0.85, _sceneRadius * 0.0055));
+    const curve = new THREE.CatmullRomCurve3(pts, false, "centripetal", 0.1);
+    const tubeGeom = new THREE.TubeGeometry(curve, Math.max(8, pts.length * 2), tubeR, 8, false);
+    const tubeMat = new THREE.MeshBasicMaterial({ color: 0xd97706, depthTest: false, transparent: true, opacity: 0.95 });
+    const tubeMesh = new THREE.Mesh(tubeGeom, tubeMat);
+    tubeMesh.renderOrder = 12;
+    applyPartSetupTransform(tubeMesh, state.simPayload);
+    grpHighlight.add(tubeMesh);
+
+    const endMat = new THREE.MeshBasicMaterial({ color: 0xb45309, depthTest: false });
+    const endGeom = new THREE.SphereGeometry(tubeR * 1.45, 10, 10);
+    for (const ep of [pts[0], pts[pts.length - 1]]) {
+      const m = new THREE.Mesh(endGeom, endMat);
+      m.position.copy(ep);
+      m.renderOrder = 13;
+      applyPartSetupTransform(m, state.simPayload);
+      grpHighlight.add(m);
+    }
+  }
 
   const box = document.getElementById("faceInspector");
   box.classList.add("picked");
   document.getElementById("faceTitle").textContent =
-    `${isRu ? "Кромка" : "Edge"} #${edgeInfo.edge_id} — ${translateSurfaceType(edgeInfo.curve_type)}`;
+    `${isRu ? "Кромка" : "Edge"} №${edgeInfo.edge_id} — ${translateSurfaceType(edgeInfo.curve_type)}`;
   const dim = edgeInfo.diameter != null
     ? `Ø${edgeInfo.diameter} ${t("unit_mm")} (R${edgeInfo.radius})`
     : `L = ${edgeInfo.length_mm} ${t("unit_mm")}`;
+  const zMin = edgeInfo.z_min ?? edgeInfo.center?.[2] ?? 0;
+  const zMax = edgeInfo.z_max ?? edgeInfo.center?.[2] ?? 0;
+  const closedTag = edgeInfo.is_closed
+    ? (isRu ? "Замкнутая" : "Closed")
+    : (isRu ? "Разомкнутая" : "Open");
   document.getElementById("faceDetails").innerHTML = `
     <div class="face-grid mono">
       <span>${dim}</span>
-      <span>${isRu ? "Длина" : "Len"} ${edgeInfo.length_mm} ${t("unit_mm")}</span>
-      <span>${isRu ? "Центр" : "Center"} (${edgeInfo.center.join(", ")})</span>
-      <span>${edgeInfo.points.length} ${isRu ? "тчк." : "pts"}</span>
+      <span>${closedTag} · L ${edgeInfo.length_mm} ${t("unit_mm")}</span>
+      <span>Z [${zMin} .. ${zMax}]</span>
+      <span>(${edgeInfo.center.join(", ")})</span>
     </div>
   `;
+  const selOp = _getSelectedOperation();
+  const bindBtnHtml = selOp
+    ? `<button class="face-op-btn face-bind-btn" id="btnBindGeomToOp" title="${isRu ? "Ограничить выбранную операцию этой кромкой и пересчитать УП" : "Restrict selected op to this edge"}">${isRu ? "Ограничить:" : "Restrict:"} ${translateOpName(selOp.name).slice(0, 24)}</button>`
+    : "";
+  const circleDrillBtn = edgeInfo.diameter != null && edgeInfo.diameter <= 40
+    ? `<button class="face-op-btn" data-edge-action="lathe_drill">${isRu ? "+ Отверстие" : "+ Drill"}</button>`
+    : "";
   const edgeActionsEl = document.getElementById("faceActions");
   edgeActionsEl.innerHTML = `
-    <button class="face-op-btn" data-edge-action="mill_2d_contour">${isRu ? "+ Контур по кромке" : "+ Contour from Edge"}</button>
-    <button class="face-op-btn" data-edge-action="mill_curved_engrave">${isRu ? "+ Гравировка кромки" : "+ Engrave Edge"}</button>
-    <button class="face-op-btn" id="btnSetEntryFromEdge">${isRu ? "Точка врезания" : "Set Entry"} (${edgeInfo.center[0]}, ${edgeInfo.center[1]})</button>
+    <button class="face-op-btn" data-edge-action="mill_2d_contour">${isRu ? "+ Контур" : "+ Contour"}</button>
+    <button class="face-op-btn" data-edge-action="mill_chamfer">${isRu ? "+ Фаска" : "+ Chamfer"}</button>
+    ${circleDrillBtn}
+    <button class="face-op-btn" data-edge-action="mill_curved_engrave">${isRu ? "+ Гравировка" : "+ Engrave"}</button>
+    <button class="face-op-btn" id="btnSetEntryFromEdge">${isRu ? "Точка врезания" : "Set Entry"}</button>
+    ${bindBtnHtml}
   `;
   edgeActionsEl.querySelectorAll("[data-edge-action]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       if (!state.projectId) return;
       let pushed = false;
       try {
-        onBeforeMutateCallback?.(`${isRu ? "Добавить операцию по кромке" : "Add from edge"} #${edgeInfo.edge_id}`);
+        onBeforeMutateCallback?.(`${isRu ? "Добавить операцию по кромке" : "Add from edge"} №${edgeInfo.edge_id}`);
         pushed = true;
         const res = await apiJson(`/api/projects/${state.projectId}/operations/from-edge`, {
           method: "POST",
@@ -1212,6 +1357,9 @@ function highlightBRepEdge(edgeInfo) {
         window.dispatchEvent(new CustomEvent("opencam:error", { detail: err?.message || String(err) }));
       }
     });
+  });
+  document.getElementById("btnBindGeomToOp")?.addEventListener("click", () => {
+    _bindPickedGeometryToSelectedOp({ edgeId: edgeInfo.edge_id });
   });
   document.getElementById("btnSetEntryFromEdge")?.addEventListener("click", () => {
     const setup = state.project?.setups?.find((s) => s.id === state.activeSetupId);
@@ -1248,6 +1396,7 @@ function highlightBRepFace(faceId) {
   state.selectedFaceId = faceId;
   state.selectedEdgeId = null;
   const isRu = getLang() !== "en";
+  const isMill = Boolean(state.simPayload?.is_mill_3axis || state.simPayload?.is_5axis);
 
   const hiVerts = [];
   const hiIdxs = [];
@@ -1274,9 +1423,9 @@ function highlightBRepFace(faceId) {
     const hiMat = new THREE.MeshStandardMaterial({
       color: 0xd97706,
       emissive: 0x92400e,
-      emissiveIntensity: 0.24,
-      roughness: 0.30,
-      metalness: 0.25,
+      emissiveIntensity: 0.28,
+      roughness: 0.28,
+      metalness: 0.24,
       side: THREE.DoubleSide,
       polygonOffset: true,
       polygonOffsetFactor: -2,
@@ -1291,32 +1440,40 @@ function highlightBRepFace(faceId) {
   const box = document.getElementById("faceInspector");
   box.classList.add("picked");
   const sideTag = faceInfo.surface_type === "cylinder"
-    ? (faceInfo.is_internal ? (isRu ? "(внутр.)" : "Internal") : (isRu ? "(наруж.)" : "External"))
+    ? (faceInfo.is_internal ? (isRu ? "(отв.)" : "Internal") : (isRu ? "(наруж.)" : "External"))
     : "";
   document.getElementById("faceTitle").textContent =
-    `${isRu ? "Грань" : "Face"} #${faceInfo.face_id} — ${translateSurfaceType(faceInfo.surface_type)} ${sideTag}`.trim();
+    `${isRu ? "Грань" : "Face"} №${faceInfo.face_id} — ${translateSurfaceType(faceInfo.surface_type)} ${sideTag}`.trim();
   const dimLine = faceInfo.diameter != null
     ? `Ø${faceInfo.diameter} ${t("unit_mm")} (R${faceInfo.radius})`
-    : `${isRu ? "Площадь" : "Area"} ${faceInfo.area} мм²`;
+    : `S = ${faceInfo.area} мм²`;
+  const depthVal = Number(faceInfo.depth_mm ?? Math.abs((faceInfo.z_max || 0) - (faceInfo.z_min || 0))).toFixed(2);
+  const orientLbl = _formatNormalSummary(faceInfo, isRu);
   document.getElementById("faceDetails").innerHTML = `
     <div class="face-grid mono">
       <span>${dimLine}</span>
+      <span>H = ${depthVal} ${t("unit_mm")}</span>
+      <span>${orientLbl}</span>
       <span>Z [${faceInfo.z_min} .. ${faceInfo.z_max}]</span>
-      <span>N (${faceInfo.normal.map((n) => n.toFixed(2)).join(", ")})</span>
-      <span>${faceInfo.triangle_count} ${isRu ? "треуг." : "tris"}</span>
     </div>
   `;
+  const ops = _filterSuggestedOpsForMachine(faceInfo.suggested_ops, faceInfo, isMill);
+  const selOp = _getSelectedOperation();
+  const bindBtnHtml = selOp
+    ? `<button class="face-op-btn face-bind-btn" id="btnBindGeomToOp" title="${isRu ? "Ограничить выбранную операцию этой гранью и пересчитать траекторию/УП" : "Restrict selected op to this face"}">${isRu ? "Ограничить:" : "Restrict:"} ${translateOpName(selOp.name).slice(0, 24)}</button>`
+    : "";
   const actionsEl = document.getElementById("faceActions");
-  actionsEl.innerHTML = (faceInfo.suggested_ops || [])
-    .map((opKey) => `<button class="face-op-btn" data-action="${opKey}">${OP_LABELS[opKey] || `+ ${opKey}`}</button>`)
-    .join("");
+  actionsEl.innerHTML =
+    ops
+      .map((opKey) => `<button class="face-op-btn" data-action="${opKey}">${_opButtonLabel(opKey, isMill, isRu)}</button>`)
+      .join("") + bindBtnHtml;
 
-  actionsEl.querySelectorAll(".face-op-btn").forEach((btn) => {
+  actionsEl.querySelectorAll("[data-action]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       if (!state.projectId) return;
       let pushed = false;
       try {
-        onBeforeMutateCallback?.(`${isRu ? "Добавить операцию по грани" : "Add from face"} #${faceInfo.face_id}`);
+        onBeforeMutateCallback?.(`${isRu ? "Добавить операцию по грани" : "Add from face"} №${faceInfo.face_id}`);
         pushed = true;
         const res = await apiJson(`/api/projects/${state.projectId}/operations/from-face`, {
           method: "POST",
@@ -1336,15 +1493,30 @@ function highlightBRepFace(faceId) {
       }
     });
   });
+  document.getElementById("btnBindGeomToOp")?.addEventListener("click", () => {
+    _bindPickedGeometryToSelectedOp({ faceId: faceInfo.face_id });
+  });
 }
+
+window.__opencamPickFace = (faceId) => {
+  highlightBRepFace(Number(faceId));
+  return state.selectedFaceId;
+};
+window.__opencamPickEdge = (edgeId) => {
+  const eInfo = (state.partMeshPayload?.edges || []).find((e) => e.edge_id === Number(edgeId));
+  if (!eInfo) return null;
+  highlightBRepEdge(eInfo);
+  return state.selectedEdgeId;
+};
 
 function bindPickingEvents() {
   renderer.domElement.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
     pointerDownPos = { x: e.clientX, y: e.clientY };
   });
 
   renderer.domElement.addEventListener("pointerup", (e) => {
-    if (!pointerDownPos) return;
+    if (!pointerDownPos || e.button !== 0) return;
     const dist = Math.hypot(e.clientX - pointerDownPos.x, e.clientY - pointerDownPos.y);
     pointerDownPos = null;
     if (dist > 5) return;
@@ -1352,12 +1524,14 @@ function bindPickingEvents() {
     const rect = renderer.domElement.getBoundingClientRect();
     pointerNdc.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
     pointerNdc.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+    raycaster.params.Line.threshold = Math.max(1.4, Math.min(6.0, _sceneRadius * 0.03));
     raycaster.setFromCamera(pointerNdc, camera);
 
     if (grpEdges.visible && e.shiftKey && grpEdges.children.length) {
       const edgeHits = raycaster.intersectObjects(grpEdges.children, false);
-      if (edgeHits.length && edgeHits[0].object.userData?.edgeInfo) {
-        highlightBRepEdge(edgeHits[0].object.userData.edgeInfo);
+      const hitWithInfo = edgeHits.find((h) => h.object.userData?.edgeInfo);
+      if (hitWithInfo) {
+        highlightBRepEdge(hitWithInfo.object.userData.edgeInfo);
         return;
       }
     }
