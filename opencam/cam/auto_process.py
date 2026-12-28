@@ -1895,7 +1895,10 @@ def _build_5axis_mill_project(
                 )
                 tools = list(tools) + [existing_dr]
             hole_tool = existing_dr
-        hole_r_plane = round(min(z_safe_loc - 2.0, max(3.0, stock_top_loc + hole_tool.diameter * 0.5 + 2.5)), 2)
+        # Keep G00 clearance at z_safe_loc above the full stock envelope, but set the
+        # local G68.2/CYCLE800 G83 R-plane compactly (3..5 mm) above the hole entry
+        # to eliminate 50..100 mm of air-pecking on large prismatic parts.
+        hole_r_plane = round(min(z_safe_loc - 2.0, max(3.0, min(5.0, hole_tool.diameter * 0.5 + 1.5))), 2)
         ops.append(
             OperationSpec(
                 id=f"m5_op{op_num:02d}_3plus2_hole{h_idx}",
@@ -1912,6 +1915,7 @@ def _build_5axis_mill_project(
                     "plane_origin": list(h_orig),
                     "hole_depth": round(max(2.0, float(th_feat.depth)), 3),
                     "r_plane": hole_r_plane,
+                    "stock_top_local": round(stock_top_loc, 2),
                     "peck_q": round(min(4.0, max(1.5, float(th_feat.diameter) * 0.7)), 2),
                     "z_safe": z_safe_loc,
                     "world_z_safe": world_z_safe,
