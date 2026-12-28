@@ -36,14 +36,11 @@ def test_iso_verifier_accepts_sinumerik_cr_arc_radius() -> None:
 
 def test_gantry_limits_and_xxl_autoselect() -> None:
     gantry = get_machine_profile("okuma_mcr_gantry")
-    assert gantry.axis_limits.z_max >= 1000.0
-    assert gantry.axis_limits.x_max >= 2500.0
+    assert gantry.axis_limits.x_max >= 15000.0
+    assert gantry.axis_limits.y_max >= 15000.0
+    assert gantry.axis_limits.z_max >= 6000.0
 
-    xxl = get_machine_profile("waldrich_gantry_xl")
-    assert xxl.axis_limits.x_max >= 15000.0
-    assert xxl.axis_limits.z_max >= 6000.0
-
-    # Large non-rotational part within MCR gantry envelope
+    # Large non-rotational part routes to heavy gantry envelope
     a_med = PartAnalysis(
         part_name="tank_1600",
         is_rotational=False,
@@ -56,7 +53,7 @@ def test_gantry_limits_and_xxl_autoselect() -> None:
     )
     assert auto_select_machine(a_med) == "okuma_mcr_gantry"
 
-    # Extra-large structural part (>2400 mm span) selects XXL gantry
+    # Extra-large structural part (>2400 mm span) stays within okuma_mcr_gantry limits
     a_xxl = PartAnalysis(
         part_name="bridge_14m",
         is_rotational=False,
@@ -67,4 +64,4 @@ def test_gantry_limits_and_xxl_autoselect() -> None:
         volume_mm3=1e10,
         estimated_mass_kg_steel=78500.0,
     )
-    assert auto_select_machine(a_xxl) == "waldrich_gantry_xl"
+    assert auto_select_machine(a_xxl) == "okuma_mcr_gantry"
