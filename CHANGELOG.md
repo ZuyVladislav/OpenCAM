@@ -5,6 +5,13 @@ All notable changes to **OpenCAM Studio** are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 While OpenCAM is in active pre-1.0 engineering development and shop-floor validation, releases follow the `0.x.y` series.
 
+## [0.8.4] - 2026-12-28
+
+### Added
+- **Interactive B-Rep Face & Edge Picking Workflow:** enriched OpenCASCADE `BRepFaceInfo` (`x/y/z` bounds, `depth_mm`, `tilt_angle_deg`, `normal_class`, `axis_dir`, outer `boundary_xy`) and `BRepEdgeInfo`, added `OperationKind.MILL_CHAMFER` (3D edge chamfer/deburr), and exposed `POST /api/projects/{project_id}/setups/{setup_id}/operations/{op_id}/bind-geometry` to create or restrict operations (facing, pocket, contour, drill, chamfer, 3+2 tilted plane) directly from picked 3D geometry with instant toolpath and G-code recalculation.
+- **Live Frame-by-Frame 3D Material Removal (WebGL + Rust/WASM):** exported `WasmVoxelHandle` (`VoxelIpwStock`) and `wasm_mill_removed_percent` from `crates/opencam-sim`, rebuilt `frontend/wasm/opencam_sim.wasm`, enabled lag-free progressive IPW stock removal during Play and slider scrubbing across rotational lathe, 3-axis mill heightfield, and 3+2 / 5-axis volumetric SDF setups (preserving `±0.01 mm` deviation maps and collision markers), and extended `/simulation/{setup_id}/step/{frame_idx}` for volumetric setups.
+- **Studio Process Management & Rest Machining:** added REST APIs and compact UI v4 tree/editor controls for adding, cloning, suppressing/enabling, deleting, and drag-and-drop reordering operations, plus automatic `Rest Machining` referencing the previous cutter diameter (`source_op_id` / `prev_tool_diameter`) while preserving all 126+ DOM ID contracts.
+
 ## [0.8.3] - 2026-12-28
 
 ### Changed

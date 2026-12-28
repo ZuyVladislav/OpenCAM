@@ -1388,7 +1388,7 @@ function highlightBRepEdge(edgeInfo) {
   `;
   const selOp = _getSelectedOperation();
   const bindBtnHtml = selOp
-    ? `<button class="face-op-btn face-bind-btn" id="btnBindGeomToOp" title="${isRu ? "Ограничить выбранную операцию этой кромкой и пересчитать УП" : "Restrict selected op to this edge"}">${isRu ? "Ограничить:" : "Restrict:"} ${translateOpName(selOp.name).slice(0, 24)}</button>`
+    ? `<button class="face-op-btn face-bind-btn" id="btnBindGeomToOp" title="${isRu ? "Ограничить выбранную операцию этой кромкой и пересчитать УП" : "Restrict selected op to this edge"}">${isRu ? "Ограничить:" : "Restrict:"} ${translateOpName(selOp.name)}</button>`
     : "";
   const circleDrillBtn = edgeInfo.diameter != null && edgeInfo.diameter <= 40
     ? `<button class="face-op-btn" data-edge-action="lathe_drill">${isRu ? "+ Отверстие" : "+ Drill"}</button>`
@@ -1529,7 +1529,7 @@ function highlightBRepFace(faceId) {
   const ops = _filterSuggestedOpsForMachine(faceInfo.suggested_ops, faceInfo, isMill);
   const selOp = _getSelectedOperation();
   const bindBtnHtml = selOp
-    ? `<button class="face-op-btn face-bind-btn" id="btnBindGeomToOp" title="${isRu ? "Ограничить выбранную операцию этой гранью и пересчитать траекторию/УП" : "Restrict selected op to this face"}">${isRu ? "Ограничить:" : "Restrict:"} ${translateOpName(selOp.name).slice(0, 24)}</button>`
+    ? `<button class="face-op-btn face-bind-btn" id="btnBindGeomToOp" title="${isRu ? "Ограничить выбранную операцию этой гранью и пересчитать траекторию/УП" : "Restrict selected op to this face"}">${isRu ? "Ограничить:" : "Restrict:"} ${translateOpName(selOp.name)}</button>`
     : "";
   const actionsEl = document.getElementById("faceActions");
   actionsEl.innerHTML =

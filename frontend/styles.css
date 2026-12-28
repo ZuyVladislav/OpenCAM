@@ -686,6 +686,49 @@ input[type="range"]::-moz-range-thumb { width: 7px; height: 14px; border: 0; bor
 .tree-node-label { color: var(--muted); }
 .tree-node-val { min-width: 0; overflow-wrap: anywhere; }
 .tree-node-val.mono { font-family: inherit; font-variant-numeric: tabular-nums; }
+.tree-ops-bar {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  margin-top: 5px;
+  padding-top: 5px;
+  border-top: 1px solid var(--border-soft);
+}
+.tree-add-sel {
+  flex: 1;
+  min-width: 0;
+  height: 22px;
+  font-size: 11px;
+  border-radius: 3px;
+}
+.tree-act-btn {
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  flex: none;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  background: var(--bg-2);
+  color: #36475a;
+  cursor: pointer;
+}
+.tree-act-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.op-card.dragging-op { opacity: 0.45; }
+.op-card.drag-over-op { box-shadow: inset 0 2px 0 var(--accent); }
+.op-quick-actions {
+  display: flex;
+  gap: 4px;
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-soft);
+}
+.op-quick-actions .mini-btn { flex: 1; }
 .op-list { flex: 0 1 auto; max-height: max(218px, 30vh); min-height: 81px; overflow-y: auto; background: white; padding: 4px 0; }
 .op-card { position: relative; cursor: pointer; padding: 0 10px 0 22px; }
 .op-card::before, .op-card::after {
@@ -730,7 +773,7 @@ input[type="range"]::-moz-range-thumb { width: 7px; height: 14px; border: 0; bor
 .op-tool { color: var(--muted); font-size: 12px; order: 1; white-space: nowrap; }
 .op-controls { display: none; gap: 0; }
 .op-card:is(:hover, :focus-within, .selected-op) .op-controls { display: flex; }
-.op-move-btn, .op-recalc-btn {
+.op-move-btn, .op-clone-btn, .op-recalc-btn {
   display: grid;
   padding: 0;
   place-items: center;
@@ -747,7 +790,7 @@ input[type="range"]::-moz-range-thumb { width: 7px; height: 14px; border: 0; bor
 .op-meta { display: flex; gap: 8px; font-size: 10px; color: var(--muted); }
 .op-card:not(.selected-op) .op-meta { display: none; }
 .op-meta span { white-space: nowrap; }
-.selected-op .op-meta { padding: 0 60px 5px 20px; min-height: 21px; flex-wrap: wrap; gap: 1px 6px; }
+.selected-op .op-meta { padding: 0 88px 5px 20px; min-height: 21px; flex-wrap: wrap; gap: 1px 6px; }
 .selected-op .op-controls { position: absolute; bottom: 3px; right: 6px; }
 .op-item { border-bottom: 1px solid var(--border-soft); padding: 5px 9px; }
 .op-title { font-weight: 600; font-size: 11px; }

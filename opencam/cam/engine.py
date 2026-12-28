@@ -226,12 +226,30 @@ def calculate_setup(
     """Compute CLData for all enabled operations in a setup."""
     ops_tp: list[OperationToolpath] = []
     prev_tool_id: Optional[str] = None
+    enabled_ops_by_id: dict[str, OperationSpec] = {}
+    last_mill_diam: Optional[float] = None
     for op in setup.operations:
         if not op.enabled:
             continue
-        same_tool = prev_tool_id == op.tool_id
+        effective_op = op
+        if op.kind == OperationKind.MILL_REST_MACHINING:
+            cur_tool = project.get_tool(op.tool_id)
+            src_id = op.params.get("source_op_id")
+            inferred_prev_d: Optional[float] = None
+            if src_id and src_id in enabled_ops_by_id:
+                src_tool = project.get_tool(enabled_ops_by_id[src_id].tool_id)
+                if src_tool.diameter > cur_tool.diameter + 0.1:
+                    inferred_prev_d = float(src_tool.diameter)
+            elif op.params.get("auto_prev_tool") and last_mill_diam is not None and last_mill_diam > cur_tool.diameter + 0.1:
+                inferred_prev_d = last_mill_diam
+            if inferred_prev_d is not None:
+                merged_params = dict(op.params)
+                merged_params["prev_tool_diameter"] = round(inferred_prev_d, 3)
+                effective_op = op.model_copy(update={"params": merged_params})
+
+        same_tool = prev_tool_id == effective_op.tool_id
         tp = calculate_operation(
-            op,
+            effective_op,
             setup,
             project,
             mesh=mesh,
@@ -240,7 +258,15 @@ def calculate_setup(
             apply_feed_opt=False,
         )
         ops_tp.append(tp)
-        prev_tool_id = op.tool_id
+        prev_tool_id = effective_op.tool_id
+        enabled_ops_by_id[op.id] = op
+        if op.kind.value.startswith("mill_") and op.kind != OperationKind.MILL_REST_MACHINING:
+            try:
+                t_obj = project.get_tool(op.tool_id)
+                if t_obj.diameter > 0:
+                    last_mill_diam = float(t_obj.diameter)
+            except KeyError:
+                pass
     stp = SetupToolpath(
         setup_id=setup.id,
         setup_name=setup.name,

@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/ZuyVladislav/OpenCAM/actions/workflows/ci.yml/badge.svg)](https://github.com/ZuyVladislav/OpenCAM/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/ZuyVladislav/OpenCAM)](https://github.com/ZuyVladislav/OpenCAM/releases)
-[![Status](https://img.shields.io/badge/Pre--Release-v0.8.3-blue.svg)](PRODUCTION_MATRIX.md)
+[![Status](https://img.shields.io/badge/Pre--Release-v0.8.4-blue.svg)](PRODUCTION_MATRIX.md)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](pyproject.toml)
 [![Rust](https://img.shields.io/badge/Rust-opencam--sim-DEA584.svg)](crates/opencam-sim/Cargo.toml)
@@ -14,7 +14,7 @@
 
 ---
 
-## OpenCAM Studio UI v4 Showcase (`v0.8.3`)
+## OpenCAM Studio UI v4 Showcase (`v0.8.4`)
 
 ### 1. Mill-Turn Machining, Operation Tree and Property Grid
 ![A steel fitting in a three-jaw chuck with the turning path and machine coordinates](docs/images/studio_turnmill_pbr.png)
@@ -30,7 +30,7 @@
 
 ---
 
-## Current Pre-Release Scope (`v0.8.3`)
+## Current Pre-Release Scope (`v0.8.4`)
 
 See [PRODUCTION_MATRIX.md](PRODUCTION_MATRIX.md) for the complete verification matrix.
 

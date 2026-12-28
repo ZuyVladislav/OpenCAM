@@ -52,6 +52,11 @@ const _TREE_ICON_FIX = TREE_ICONS_16.fixture;
 const _TREE_ICON_WCS = TREE_ICONS_16.wcs;
 const _TREE_ICON_TOOL = TREE_ICONS_16.tool;
 const _RECALC_SVG = '<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9"/><path d="M13.5 2.5v3h-3"/></svg>';
+const _CLONE_SVG = '<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1"/><path d="M10.5 5.5V3.5a1 1 0 0 0-1-1h-6a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2"/></svg>';
+const _PLUS_SVG = '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg>';
+const _REST_SVG = '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 13V4.5A1.5 1.5 0 0 1 4.5 3H13"/><path d="M7.5 13V8.5a1 1 0 0 1 1-1H13"/><circle cx="11" cy="11" r="1.8"/></svg>';
+const _SUPPRESS_SVG = '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><path d="M4.2 11.8l7.6-7.6"/></svg>';
+const _DEL_SVG = '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4.5h10M6 4.5V3h4v1.5M5 4.5l.6 8.5h4.8l.6-8.5"/></svg>';
 const _MOVE_UP_SVG = '<svg width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 10L8 5.5l4.5 4.5"/></svg>';
 const _MOVE_DOWN_SVG = '<svg width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 6L8 10.5 12.5 6"/></svg>';
 
@@ -382,6 +387,7 @@ export function renderProjectTree(tpSummary) {
   const tpById = new Map((activeTp?.operations || []).map((o) => [o.id, o]));
 
   const summaryEl = document.getElementById("treeSummaryNodes");
+  const isRu = getLang() !== "en";
   if (summaryEl && setup) {
     const partLabel = translatePartName(state.analysis?.part_name || state.project?.name || t("tree_part"));
     const stk = setup.stock || {};
@@ -397,6 +403,27 @@ export function renderProjectTree(tpSummary) {
     const wcsLabel = `${translateSetupName(setup.name, Math.max(0, setupIdx))} · ${setup.wcs?.code || "G54"}`;
     const toolCount = (state.project?.tools || []).length;
     const toolSummary = getLang() === "en" ? `${toolCount} tools` : `${toolCount} поз. в магазине`;
+    const addKinds = isMill
+      ? [
+          ["mill_2d_pocket", isRu ? "Карман 2.5D" : "2.5D Pocket"],
+          ["mill_2d_contour", isRu ? "Контур 2.5D" : "2.5D Contour"],
+          ["mill_hsm_adaptive", isRu ? "HSM Адаптивная" : "HSM Adaptive"],
+          ["mill_rest_machining", isRu ? "Доработка (Rest)" : "Rest Machining"],
+          ["mill_chamfer", isRu ? "Фаска по кромке" : "Edge Chamfer"],
+          ["lathe_drill", isRu ? "Сверление" : "Drilling"],
+          ["mill_3plus2_indexed", isRu ? "3+2 Наклонная" : "3+2 Indexed"],
+        ]
+      : [
+          ["lathe_face", isRu ? "Торцевание" : "Facing"],
+          ["lathe_od_finish", isRu ? "Точение чист." : "OD Finish"],
+          ["lathe_drill", isRu ? "Сверление" : "Drilling"],
+          ["mill_2d_contour", isRu ? "Контур 2.5D" : "2.5D Contour"],
+          ["mill_rest_machining", isRu ? "Доработка (Rest)" : "Rest Machining"],
+          ["mill_chamfer", isRu ? "Фаска" : "Chamfer"],
+        ];
+    const addOptsHtml = addKinds
+      .map(([k, lbl]) => `<option value="${k}">${escAttr(lbl)}</option>`)
+      .join("");
 
     summaryEl.innerHTML = `
       <div class="tree-node" title="${escAttr(partLabel)}">${_TREE_ICON_PART}<span class="tree-node-label">${escAttr(t("tree_part"))}</span><span class="tree-node-val">${escAttr(partLabel)}</span></div>
@@ -404,11 +431,18 @@ export function renderProjectTree(tpSummary) {
       <div class="tree-node" title="${escAttr(fixLabel)}">${_TREE_ICON_FIX}<span class="tree-node-label">${escAttr(t("tree_fix"))}</span><span class="tree-node-val">${escAttr(fixLabel)}</span></div>
       <div class="tree-node" title="${escAttr(translateSetupFullTitle(setup.name, Math.max(0, setupIdx)))}">${_TREE_ICON_WCS}<span class="tree-node-label">${escAttr(t("tree_wcs"))}</span><span class="tree-node-val mono">${escAttr(wcsLabel)}</span></div>
       <div class="tree-node" title="${escAttr(toolSummary)}">${_TREE_ICON_TOOL}<span class="tree-node-label">${escAttr(t("tree_tool_count"))}</span><span class="tree-node-val">${escAttr(toolSummary)}</span></div>
+      <div class="tree-ops-bar" role="toolbar" aria-label="${isRu ? "Управление техпроцессом" : "Process operations"}">
+        <select id="treeAddOpSelect" class="tree-add-sel" title="${isRu ? "Тип новой операции" : "New operation type"}">${addOptsHtml}</select>
+        <button id="btnTreeAddOp" type="button" class="tree-act-btn" title="${isRu ? "Добавить операцию в техпроцесс" : "Add operation"}">${_PLUS_SVG}</button>
+        <button id="btnTreeAddRest" type="button" class="tree-act-btn" title="${isRu ? "Добавить доработку остаточного материала (Rest) от предыдущего инструмента" : "Add Rest Machining from previous tool"}">${_REST_SVG}</button>
+        <button id="btnTreeCloneOp" type="button" class="tree-act-btn" title="${isRu ? "Клонировать выбранную операцию" : "Clone selected operation"}">${_CLONE_SVG}</button>
+        <button id="btnTreeSuppressOp" type="button" class="tree-act-btn" title="${isRu ? "Подавить / активировать выбранную операцию" : "Suppress / enable selected operation"}">${_SUPPRESS_SVG}</button>
+        <button id="btnTreeDeleteOp" type="button" class="tree-act-btn" title="${isRu ? "Удалить выбранную операцию" : "Delete selected operation"}">${_DEL_SVG}</button>
+      </div>
     `;
   }
 
   const list = document.getElementById("opList");
-  const isRu = getLang() !== "en";
   list.innerHTML = specOps
     .map((op, opIdx) => {
       const m = tpById.get(op.id);
@@ -424,12 +458,16 @@ export function renderProjectTree(tpSummary) {
         .replace("3+2 Indexed Face", "3+2 Face")
         .replace("5-Axis Simultaneous RTCP Surface Finish", "5-axis RTCP finish");
       const dimCls = state.opCategoryFilter && !matchesOpCategory(op.kind, state.opCategoryFilter) ? "filtered-dim" : "";
-      const tipToggle = isRu ? "Включить / отключить операцию" : "Enable / disable operation";
+      const tipToggle = isRu ? "Подавить / активировать операцию" : "Suppress / enable operation";
       const tipUp = isRu ? "Переместить операцию выше" : "Move operation up";
       const tipDown = isRu ? "Переместить операцию ниже" : "Move operation down";
+      const tipClone = isRu ? "Клонировать операцию" : "Clone operation";
       const tipRecalc = isRu ? "Пересчитать только эту операцию" : "Recalculate this operation only";
+      const restMeta = op.kind === "mill_rest_machining" && op.params?.prev_tool_diameter
+        ? `<span>Rest Ø${op.params.prev_tool_diameter}</span>`
+        : "";
       return `
-      <div role="listitem" class="op-card ${op.enabled ? "" : "disabled-op"} ${state.selectedOpId === op.id ? "selected-op" : ""} ${dimCls}" data-op-id="${escAttr(op.id)}">
+      <div role="listitem" draggable="true" class="op-card ${op.enabled ? "" : "disabled-op"} ${state.selectedOpId === op.id ? "selected-op" : ""} ${dimCls}" data-op-id="${escAttr(op.id)}" data-op-idx="${opIdx}">
         <div class="op-top">
           <div class="op-top-left">
             <input type="checkbox" class="op-toggle" data-op-id="${escAttr(op.id)}" title="${tipToggle}" ${op.enabled ? "checked" : ""} />
@@ -441,17 +479,165 @@ export function renderProjectTree(tpSummary) {
           <span class="op-controls">
             <button type="button" class="op-move-btn" data-op-id="${escAttr(op.id)}" data-dir="up" title="${tipUp}" aria-label="${tipUp}" ${opIdx === 0 ? "disabled" : ""}>${_MOVE_UP_SVG}</button>
             <button type="button" class="op-move-btn" data-op-id="${escAttr(op.id)}" data-dir="down" title="${tipDown}" aria-label="${tipDown}" ${opIdx === specOps.length - 1 ? "disabled" : ""}>${_MOVE_DOWN_SVG}</button>
+            <button type="button" class="op-clone-btn" data-op-id="${escAttr(op.id)}" title="${tipClone}" aria-label="${tipClone}">${_CLONE_SVG}</button>
             <button type="button" class="op-recalc-btn" data-op-id="${escAttr(op.id)}" title="${tipRecalc}" aria-label="${tipRecalc}">${_RECALC_SVG}</button>
           </span>
         </div>
         <div class="op-meta mono">
-          <span>${m ? `${m.cutting_length_mm} ${t("unit_mm")}` : t("disabled_lbl")}</span>
+          <span>${m ? `${m.cutting_length_mm} ${t("unit_mm")}` : (isRu ? "подавлена" : t("disabled_lbl"))}</span>
           <span>${m ? `${m.estimated_time_sec} ${t("unit_sec")}` : "--"}</span>
           <span>${m ? `${m.block_count} ${t("unit_blk")}` : ""}</span>
+          ${restMeta}
         </div>
       </div>`;
     })
     .join("");
+
+  const _runOpAction = async (undoLabel, url, method, bodyObj, nextSelectedFn, toastMsg) => {
+    if (!state.projectId || !state.activeSetupId) return;
+    let pushed = false;
+    try {
+      onBeforeMutateFn?.(undoLabel);
+      pushed = true;
+      const opts = { method };
+      if (bodyObj !== undefined) {
+        opts.headers = { "Content-Type": "application/json" };
+        opts.body = JSON.stringify(bodyObj);
+      }
+      const res = await apiJson(url, opts);
+      state.project = res.project;
+      if (nextSelectedFn) {
+        state.selectedOpId = nextSelectedFn(res);
+      }
+      renderProjectTree(res.toolpath);
+      window.dispatchEvent(new CustomEvent("opencam:project-updated", { detail: res }));
+      if (toastMsg) window.dispatchEvent(new CustomEvent("opencam:toast", { detail: toastMsg }));
+    } catch (err) {
+      if (pushed) onRollbackMutateFn?.(false);
+      window.dispatchEvent(new CustomEvent("opencam:error", { detail: err?.message || String(err) }));
+    }
+  };
+
+  document.getElementById("btnTreeAddOp")?.addEventListener("click", () => {
+    const kind = document.getElementById("treeAddOpSelect")?.value || "mill_2d_pocket";
+    const afterOpId = state.selectedOpId || undefined;
+    _runOpAction(
+      `${isRu ? "Добавить операцию" : "Add op"} ${translateOpKind(kind)}`,
+      `/api/projects/${state.projectId}/setups/${encodeURIComponent(state.activeSetupId)}/operations`,
+      "POST",
+      { kind, after_op_id: afterOpId, source_op_id: kind === "mill_rest_machining" ? afterOpId : undefined },
+      (res) => res.added_operation?.id || state.selectedOpId,
+      isRu ? `Добавлена операция: ${translateOpKind(kind)}` : `Added operation: ${kind}`
+    );
+  });
+
+  document.getElementById("btnTreeAddRest")?.addEventListener("click", () => {
+    const srcId = state.selectedOpId || undefined;
+    _runOpAction(
+      isRu ? "Добавить доработку (Rest)" : "Add Rest Machining",
+      `/api/projects/${state.projectId}/setups/${encodeURIComponent(state.activeSetupId)}/operations`,
+      "POST",
+      { kind: "mill_rest_machining", after_op_id: srcId, source_op_id: srcId },
+      (res) => res.added_operation?.id || state.selectedOpId,
+      isRu ? "Добавлена доработка остаточного материала от предыдущего инструмента" : "Rest machining added from previous tool"
+    );
+  });
+
+  document.getElementById("btnTreeCloneOp")?.addEventListener("click", () => {
+    if (!state.selectedOpId) return;
+    _runOpAction(
+      isRu ? "Клонирование операции" : "Clone operation",
+      `/api/projects/${state.projectId}/setups/${encodeURIComponent(state.activeSetupId)}/operations/${encodeURIComponent(state.selectedOpId)}/clone`,
+      "POST",
+      undefined,
+      (res) => res.cloned_operation?.id || state.selectedOpId,
+      isRu ? "Операция клонирована" : "Operation cloned"
+    );
+  });
+
+  document.getElementById("btnTreeSuppressOp")?.addEventListener("click", () => {
+    const target = specOps.find((o) => o.id === state.selectedOpId);
+    if (!target) return;
+    const nextEnabled = !target.enabled;
+    _runOpAction(
+      `${nextEnabled ? (isRu ? "Активировать" : "Enable") : (isRu ? "Подавить" : "Suppress")} ${translateOpName(target.name)}`,
+      `/api/projects/${state.projectId}/setups/${encodeURIComponent(state.activeSetupId)}/operations/${encodeURIComponent(target.id)}/suppress`,
+      "POST",
+      { enabled: nextEnabled },
+      () => target.id,
+      nextEnabled
+        ? (isRu ? "Операция активирована" : "Operation enabled")
+        : (isRu ? "Операция подавлена" : "Operation suppressed")
+    );
+  });
+
+  document.getElementById("btnTreeDeleteOp")?.addEventListener("click", () => {
+    const target = specOps.find((o) => o.id === state.selectedOpId);
+    if (!target) return;
+    _runOpAction(
+      `${isRu ? "Удалить операцию" : "Delete op"} ${translateOpName(target.name)}`,
+      `/api/projects/${state.projectId}/setups/${encodeURIComponent(state.activeSetupId)}/operations/${encodeURIComponent(target.id)}`,
+      "DELETE",
+      undefined,
+      (res) => res.project?.setups?.find((s) => s.id === state.activeSetupId)?.operations?.[0]?.id || null,
+      isRu ? "Операция удалена" : "Operation deleted"
+    );
+  });
+
+  list.querySelectorAll(".op-clone-btn").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const opId = btn.dataset.opId;
+      _runOpAction(
+        isRu ? "Клонирование операции" : "Clone operation",
+        `/api/projects/${state.projectId}/setups/${encodeURIComponent(state.activeSetupId)}/operations/${encodeURIComponent(opId)}/clone`,
+        "POST",
+        undefined,
+        (res) => res.cloned_operation?.id || opId,
+        isRu ? "Операция клонирована" : "Operation cloned"
+      );
+    });
+  });
+
+  // Нативный Drag-and-Drop переупорядочивания операций в дереве
+  let draggedOpId = null;
+  list.querySelectorAll(".op-card").forEach((card) => {
+    card.addEventListener("dragstart", (ev) => {
+      draggedOpId = card.dataset.opId;
+      card.classList.add("dragging-op");
+      if (ev.dataTransfer) {
+        ev.dataTransfer.effectAllowed = "move";
+        ev.dataTransfer.setData("text/plain", draggedOpId);
+      }
+    });
+    card.addEventListener("dragend", () => {
+      draggedOpId = null;
+      list.querySelectorAll(".op-card").forEach((el) => el.classList.remove("dragging-op", "drag-over-op"));
+    });
+    card.addEventListener("dragover", (ev) => {
+      if (!draggedOpId || draggedOpId === card.dataset.opId) return;
+      ev.preventDefault();
+      card.classList.add("drag-over-op");
+    });
+    card.addEventListener("dragleave", () => {
+      card.classList.remove("drag-over-op");
+    });
+    card.addEventListener("drop", (ev) => {
+      ev.preventDefault();
+      card.classList.remove("drag-over-op");
+      const srcId = draggedOpId || ev.dataTransfer?.getData("text/plain");
+      const targetIdx = Number(card.dataset.opIdx);
+      if (!srcId || srcId === card.dataset.opId || !Number.isFinite(targetIdx)) return;
+      _runOpAction(
+        `${isRu ? "Перестановка операции" : "Reorder operation"} ${srcId}`,
+        `/api/projects/${state.projectId}/setups/${encodeURIComponent(state.activeSetupId)}/operations/${encodeURIComponent(srcId)}/move`,
+        "POST",
+        { target_index: targetIdx },
+        () => srcId,
+        isRu ? "Порядок операций обновлён" : "Operation order updated"
+      );
+    });
+  });
 
   list.querySelectorAll(".op-move-btn").forEach((btn) => {
     btn.addEventListener("click", async (ev) => {
@@ -952,12 +1138,31 @@ export async function renderOperationEditor() {
     })
     .join("");
 
+  const restSourceRow = op.kind === "mill_rest_machining"
+    ? (() => {
+        const priorOps = (setup.operations || []).filter((o) => o.id !== op.id && o.kind.startsWith("mill_") && o.kind !== "mill_rest_machining");
+        const srcOpts = `<option value="">${isRu ? "— по диаметру ниже —" : "— manual diameter —"}</option>` +
+          priorOps.map((po) => {
+            const ptObj = (state.project.tools || []).find((tl) => tl.id === po.tool_id);
+            const dStr = ptObj ? `Ø${ptObj.diameter}` : "";
+            return `<option value="${escAttr(po.id)}" ${p.source_op_id === po.id ? "selected" : ""}>${escAttr(translateOpName(po.name))} (${dStr})</option>`;
+          }).join("");
+        return `<div class="form-row"><label>${isRu ? "Источник (Rest)" : "Rest Source Op"}</label><select id="edRestSourceOp">${srcOpts}</select></div>`;
+      })()
+    : "";
+
   box.innerHTML = `
     <div class="stat-card">
       <div class="form-row"><label>${pt("opName")}</label><input id="edOpName" type="text" value="${escAttr(translateOpName(op.name))}" /></div>
       <div class="form-row"><label>${pt("opKind")}</label><span class="mono">${escAttr(translateOpKind(op.kind))}</span></div>
       <div class="form-row"><label>${pt("opEnabled")}</label><input id="edOpEnabled" type="checkbox" ${op.enabled ? "checked" : ""} /></div>
       <div class="form-row"><label>${pt("opTool")}</label><select id="edOpTool">${toolOpts}</select></div>
+      ${restSourceRow}
+      <div class="op-quick-actions">
+        <button id="btnOpClone" type="button" class="mini-btn">${isRu ? "Клонировать" : "Clone"}</button>
+        <button id="btnOpAddRest" type="button" class="mini-btn" title="${isRu ? "Добавить доработку остаточного материала (Rest Machining)" : "Add Rest Machining"}">${isRu ? "+ Доработка" : "+ Rest"}</button>
+        <button id="btnOpDelete" type="button" class="mini-btn">${isRu ? "Удалить" : "Delete"}</button>
+      </div>
     </div>
     <div id="powerMeterCard" class="stat-card mono" style="font-size:11px">${pt("calcPower")}</div>
     <div class="stat-card" id="leadInOutCard">
@@ -1034,6 +1239,19 @@ export async function renderOperationEditor() {
       else delete nextParams.entry_x;
       if (eyRaw !== "" && eyRaw != null) nextParams.entry_y = Number(eyRaw);
       else delete nextParams.entry_y;
+      const restSrcSel = document.getElementById("edRestSourceOp");
+      if (restSrcSel) {
+        if (restSrcSel.value) {
+          nextParams.source_op_id = restSrcSel.value;
+          const refOp = (setup.operations || []).find((o) => o.id === restSrcSel.value);
+          const refTool = refOp ? (state.project.tools || []).find((tl) => tl.id === refOp.tool_id) : null;
+          if (refTool && refTool.diameter > 0) {
+            nextParams.prev_tool_diameter = Number(refTool.diameter);
+          }
+        } else {
+          delete nextParams.source_op_id;
+        }
+      }
       const updatedOp = {
         ...op,
         name: document.getElementById("edOpName").value,
@@ -1059,6 +1277,16 @@ export async function renderOperationEditor() {
       btn.disabled = false;
       window.dispatchEvent(new CustomEvent("opencam:error", { detail: err?.message || String(err) }));
     }
+  });
+
+  document.getElementById("btnOpClone")?.addEventListener("click", () => {
+    document.getElementById("btnTreeCloneOp")?.click();
+  });
+  document.getElementById("btnOpAddRest")?.addEventListener("click", () => {
+    document.getElementById("btnTreeAddRest")?.click();
+  });
+  document.getElementById("btnOpDelete")?.addEventListener("click", () => {
+    document.getElementById("btnTreeDeleteOp")?.click();
   });
 
   // Расчёт режимов резания и нагрузки на шпиндель (Кинцле)

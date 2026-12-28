@@ -83,6 +83,19 @@ class MoveOperationRequest(BaseModel):
     target_index: Optional[int] = None
 
 
+class AddOperationRequest(BaseModel):
+    kind: str
+    name: Optional[str] = None
+    tool_id: Optional[str] = None
+    after_op_id: Optional[str] = None
+    source_op_id: Optional[str] = None
+    params: dict[str, Any] = Field(default_factory=dict)
+
+
+class SuppressOperationRequest(BaseModel):
+    enabled: bool
+
+
 class CuttingCalcRequest(BaseModel):
     tool: ToolSpec
     material: str = "steel_45"
@@ -588,6 +601,73 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
                 direction=req.direction,
                 target_index=req.target_index,
             )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/projects/{project_id}/setups/{setup_id}/operations")
+    def api_add_operation(
+        project_id: str,
+        setup_id: str,
+        req: AddOperationRequest,
+    ) -> dict[str, Any]:
+        try:
+            return svc.add_operation(
+                project_id=project_id,
+                setup_id=setup_id,
+                kind=req.kind,
+                name=req.name,
+                tool_id=req.tool_id,
+                after_op_id=req.after_op_id,
+                source_op_id=req.source_op_id,
+                params=req.params,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/projects/{project_id}/setups/{setup_id}/operations/{op_id}/clone")
+    def api_clone_operation(
+        project_id: str,
+        setup_id: str,
+        op_id: str,
+    ) -> dict[str, Any]:
+        try:
+            return svc.clone_operation(project_id=project_id, setup_id=setup_id, op_id=op_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/projects/{project_id}/setups/{setup_id}/operations/{op_id}/suppress")
+    def api_suppress_operation(
+        project_id: str,
+        setup_id: str,
+        op_id: str,
+        req: SuppressOperationRequest,
+    ) -> dict[str, Any]:
+        try:
+            return svc.set_operation_enabled(
+                project_id=project_id,
+                setup_id=setup_id,
+                op_id=op_id,
+                enabled=req.enabled,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/projects/{project_id}/setups/{setup_id}/operations/{op_id}")
+    def api_delete_operation(
+        project_id: str,
+        setup_id: str,
+        op_id: str,
+    ) -> dict[str, Any]:
+        try:
+            return svc.delete_operation(project_id=project_id, setup_id=setup_id, op_id=op_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except Exception as exc:
