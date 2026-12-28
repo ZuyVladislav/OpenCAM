@@ -420,9 +420,19 @@ def _remap_tilted_contour_2d(
 
 
 def _has_reachable_3plus2_features(analysis: PartAnalysis) -> bool:
-    """Return True if at least one tilted plane or vise-clear drillable angled/horizontal hole exists."""
-    if analysis.tilted_planes:
-        return True
+    """Return True if at least one millable tilted plane or vise-clear drillable angled/horizontal hole exists."""
+    for tp in analysis.tilted_planes:
+        if getattr(tp, "has_inner_wires", False):
+            continue
+        nz = float(tp.normal[2])
+        if nz < 0.05:
+            continue
+        contour = _build_3plus2_face_contour(tp)
+        if len(contour) >= 3:
+            us = [float(pt[0]) for pt in contour]
+            vs = [float(pt[1]) for pt in contour]
+            if min(max(us) - min(us), max(vs) - min(vs)) >= 1.2:
+                return True
     z_stock_bot = float(analysis.max_z) - max(2.0, float(analysis.total_length))
     for th in analysis.tilted_holes:
         az = float(th.axis[2])
@@ -444,7 +454,7 @@ def auto_select_machine(analysis: PartAnalysis) -> str:
     od = max(0.0, float(analysis.max_outer_diameter or 0.0))
     length = max(0.0, float(analysis.total_length or 0.0))
     if analysis.is_rotational:
-        if od <= 254.0 and length <= 500.0:
+        if od <= 200.0 and length <= 500.0:
             return "haas_sl30"
         if od <= 380.0 and length <= 800.0:
             return "mazak_integrex_i200"
@@ -461,7 +471,9 @@ def auto_select_machine(analysis: PartAnalysis) -> str:
             return "haas_umc750_5axis"
         if stock_span <= 1150.0 and length <= 800.0:
             return "dmu200_5axis"
-        return "okuma_mcr_5axis"
+        if stock_span <= 2400.0 and length <= 650.0:
+            return "okuma_mcr_5axis"
+        return "okuma_mcr_gantry"
 
     if stock_span <= 380.0 and length <= 240.0:
         return "haas_vf2_mill"
@@ -685,40 +697,43 @@ def build_auto_project(
             if abs(gw_hi - th_z_end) <= 1.6 and gw_lo < th_z_end - 0.5:
                 th_z_end = round(max(gw_lo + 0.5, th_z_end - 0.4), 3)
                 break
-        pmi_th = None
-        if pmi and pmi.thread_callouts:
-            for tc in pmi.thread_callouts:
-                if (
-                    not tc.is_internal
-                    and tc.nominal_diameter is not None
-                    and abs(tc.nominal_diameter - thread_f.nominal_diameter) <= 0.6
-                ):
-                    pmi_th = tc
-                    break
-        eff_pitch = pmi_th.pitch if (pmi_th and pmi_th.pitch) else thread_f.pitch
-        eff_class = pmi_th.tolerance_class if (pmi_th and pmi_th.tolerance_class) else "6h"
-        eff_desig = f"M{int(round(thread_f.nominal_diameter))}x{eff_pitch:g}"
-        th_params: dict[str, Any] = {
-            "major_diameter": thread_f.nominal_diameter,
-            "pitch": eff_pitch,
-            "z_start": 1.5,
-            "z_end": th_z_end,
-            "use_g76": use_g76,
-            "rpm": 1000,
-        }
-        if pmi_th is not None:
-            th_params["spring_passes"] = 3
-            th_params["pmi_thread_class"] = eff_class
-        u1_ops.append(
-            OperationSpec(
-                id=f"u1_op{op_idx:02d}_thread",
-                name=f"{op_idx:02d} External Thread {eff_desig}-{eff_class}",
-                kind=OperationKind.LATHE_OD_THREAD,
-                tool_id="T08_THREAD_60",
-                params=th_params,
+        # Strictly clamp thread end away from Setup 1 chuck jaws so full-length bars never crash into chuck
+        th_z_end = round(max(th_z_end, z_u1_limit + 0.5), 3)
+        if th_z_end <= -4.0:
+            pmi_th = None
+            if pmi and pmi.thread_callouts:
+                for tc in pmi.thread_callouts:
+                    if (
+                        not tc.is_internal
+                        and tc.nominal_diameter is not None
+                        and abs(tc.nominal_diameter - thread_f.nominal_diameter) <= 0.6
+                    ):
+                        pmi_th = tc
+                        break
+            eff_pitch = pmi_th.pitch if (pmi_th and pmi_th.pitch) else thread_f.pitch
+            eff_class = pmi_th.tolerance_class if (pmi_th and pmi_th.tolerance_class) else "6h"
+            eff_desig = f"M{int(round(thread_f.nominal_diameter))}x{eff_pitch:g}"
+            th_params: dict[str, Any] = {
+                "major_diameter": thread_f.nominal_diameter,
+                "pitch": eff_pitch,
+                "z_start": 1.5,
+                "z_end": th_z_end,
+                "use_g76": use_g76,
+                "rpm": 1000,
+            }
+            if pmi_th is not None:
+                th_params["spring_passes"] = 3
+                th_params["pmi_thread_class"] = eff_class
+            u1_ops.append(
+                OperationSpec(
+                    id=f"u1_op{op_idx:02d}_thread",
+                    name=f"{op_idx:02d} External Thread {eff_desig}-{eff_class}",
+                    kind=OperationKind.LATHE_OD_THREAD,
+                    tool_id="T08_THREAD_60",
+                    params=th_params,
+                )
             )
-        )
-        op_idx += 1
+            op_idx += 1
 
     # Axial holes ordered smallest first (through pilot before large counterbore)
     axial_holes = sorted([h for h in analysis.holes if h.is_axial], key=lambda h: h.diameter)
@@ -978,7 +993,12 @@ def build_auto_project(
                 )
                 idx2 += 1
 
-        if hex_f and not hex_bar_stock and machine.supports_c_axis and z_hex_u2_bot >= -120.0:
+        hex_holder_r = float(next((t.holder_size for t in tools if t.id == "T05_ENDMILL_10"), 25.0)) * 0.5
+        hex_reachable_u2 = (
+            z_hex_u2_bot >= -120.0
+            and not (hex_f is not None and z_hex_u2_top < -15.0 and (hex_f.across_flats * 0.5) < hex_holder_r)
+        )
+        if hex_f and not hex_bar_stock and machine.supports_c_axis and hex_reachable_u2:
             hex_tool_id = "T05_ENDMILL_10"
             hex_tool = next((t for t in tools if t.id == hex_tool_id), None)
             needed_hex_reach = round(max(0.0, -float(z_hex_u2_bot)) + 6.0, 1)
