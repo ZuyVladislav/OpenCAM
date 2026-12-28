@@ -6,6 +6,7 @@ Zero external network/CDN dependencies. Designed for shop-floor printing and Sav
 from __future__ import annotations
 
 import html
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Optional
@@ -646,11 +647,18 @@ def build_setup_sheet_data(
             if tp and tp.warnings:
                 warns.extend(tp.warnings)
 
+            op_time_sec = tp.estimated_time_sec if (tp and op.enabled) else 0.0
+            if tp and op.enabled and tp.blocks:
+                op_ct = estimate_cldata_cycle_time(
+                    SetupToolpath(setup_id=s.id, setup_name=s.name, operations=[tp]),
+                    machine=mach,
+                )
+                op_time_sec = round(op_ct.total_time_sec, 2)
             op_rows.append(
                 SetupSheetOpRow(
                     index=idx,
                     operation_id=op.id,
-                    name=op.name,
+                    name=_localize_op_name(op.name, lang),
                     kind=op.kind.value,
                     enabled=op.enabled,
                     tool_code=f"T{t.number:02d}{t.offset:02d}",
@@ -667,7 +675,7 @@ def build_setup_sheet_data(
                     cutting_force_n=cond.cutting_force_n,
                     mrr_cm3_min=cond.mrr_cm3_min,
                     cutting_length_mm=tp.cutting_length_mm if (tp and op.enabled) else 0.0,
-                    estimated_time_sec=tp.estimated_time_sec if (tp and op.enabled) else 0.0,
+                    estimated_time_sec=op_time_sec,
                     block_count=len(tp.blocks) if (tp and op.enabled) else 0,
                     warnings=warns,
                 )
@@ -688,6 +696,18 @@ def build_setup_sheet_data(
                 "spindle_sec": round(ct.spindle_time_sec, 2),
                 "dwell_sec": round(ct.dwell_time_sec, 2),
             }
+            # Sync operation rows sum strictly to setup trapezoidal total_time_sec
+            raw_sum = sum(r.estimated_time_sec for r in op_rows)
+            if raw_sum > 1e-6 and abs(raw_sum - trap_time) / max(trap_time, 1e-6) > 0.001:
+                scale = trap_time / raw_sum
+                acc = 0.0
+                for j, r in enumerate(op_rows):
+                    if j == len(op_rows) - 1:
+                        r.estimated_time_sec = round(max(0.0, trap_time - acc), 2)
+                    else:
+                        v = round(r.estimated_time_sec * scale, 2)
+                        r.estimated_time_sec = v
+                        acc += v
             s_time = trap_time
         total_time += s_time
         total_cut_len += s_len
@@ -787,6 +807,31 @@ def _bool_label(val: Optional[bool], ok_text: str = "OK", fail_text: str = "FAIL
     if val is None:
         return "N/A"
     return ok_text if val else fail_text
+
+
+def _localize_op_name(name: str, lang: str) -> str:
+    """Translate standard English CAM operation templates into shopfloor Russian."""
+    if lang != "ru":
+        return name
+    out = name
+    replacements = [
+        ("3+2 Indexed Angled Hole", "3+2 Наклонное отв."),
+        ("3+2 Indexed Face", "3+2 Наклонная грань"),
+        ("3+2 Indexed Pocket", "3+2 Наклонный карман"),
+        ("5-Axis Simultaneous RTCP Surface Finish", "5-ось чистовая поверхность RTCP"),
+        ("5-Axis Swarf Cone", "5-ось обработка конуса Swarf"),
+        ("2.5D Outer Profile Contour", "2.5D Наружный контур"),
+        ("2.5D Pocket Clearing", "2.5D Выборка кармана"),
+        ("3D Surface Finish", "3D Чистовая поверхность"),
+        ("3D Roughing Waterline", "3D Черновая по слоям"),
+    ]
+    for src, dst in replacements:
+        out = out.replace(src, dst)
+    out = re.sub(r"#(\d+)", r"№\1", out)
+    out = re.sub(r"\((\d+(?:\.\d+)?)deg\)", r"(\1°)", out)
+    out = re.sub(r"([ABC]?-?\d+(?:\.\d+)?)deg\b", r"\1°", out)
+    out = re.sub(r"\bD(\d+(?:\.\d+)?)\b", lambda m: f"Ø{float(m.group(1)):.2f}".rstrip("0").rstrip("."), out)
+    return out
 
 
 def _esc(val: Any) -> str:

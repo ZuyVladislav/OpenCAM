@@ -1151,13 +1151,27 @@ def generate_3plus2_indexed_toolpath(
     if feature_type == "drill":
         hole_depth = max(1.0, float(params.get("hole_depth", 12.0)))
         r_plane = float(params.get("r_plane", 3.0))
+        stock_top_local = float(params.get("stock_top_local", r_plane))
         peck_q = float(params.get("peck_q", max(1.5, min(4.0, tool.diameter * 0.7))))
         use_canned = bool(params.get("use_canned_cycle", True))
         holes_xy = params.get("holes_xy") or [(0.0, 0.0)]
+        approach_feed = max(float(cond.plunge_feed_per_min) * 4.0, 800.0)
         blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=round(z_safe, 3), live_tool=True))
         for h_idx, h_pt in enumerate(holes_xy):
             hx, hy = float(h_pt[0]), float(h_pt[1])
             blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=round(hx, 3), y=round(hy, 3), live_tool=True))
+            # Feed safely through any unmachined raw stock envelope above the hole entry down
+            # to the compact R-plane so G83/CYCLE83 avoids air-pecking and G00 stays collision-free.
+            if stock_top_local > r_plane + 0.5:
+                blocks.append(
+                    ToolpathBlock(
+                        motion=MotionType.LINEAR,
+                        z=round(r_plane, 3),
+                        feed=round(approach_feed, 1),
+                        live_tool=True,
+                        coolant=CoolantMode.FLOOD if h_idx == 0 else None,
+                    )
+                )
             if use_canned:
                 blocks.append(
                     ToolpathBlock(
@@ -1738,9 +1752,11 @@ def generate_millturn_baxis_feature_toolpath(
     if feature_type == "drill":
         hole_depth = abs(float(params.get("hole_depth", 14.0)))
         peck_q = max(1.0, float(params.get("peck_q", 4.0)))
+        stock_top_local = float(params.get("stock_top_local", r_plane))
         holes_raw = params.get("holes", [(0.0, 0.0)])
         holes = [(float(p[0]), float(p[1])) for p in holes_raw] if holes_raw else [(0.0, 0.0)]
         plunge_feed = max(30.0, float(cond.feed_per_min if cond.feed_mode == "G98" else cond.plunge_feed_per_min))
+        approach_feed = max(plunge_feed * 3.0, 600.0)
         use_canned_cycle = bool(params.get("use_canned_cycle", True))
 
         blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=round(clearance, 3), live_tool=True, channel=op.channel))
@@ -1755,6 +1771,22 @@ def generate_millturn_baxis_feature_toolpath(
                     channel=op.channel,
                 )
             )
+            # When the raw stock envelope stands far above the hole entry, feed once down
+            # to the compact R-plane before G83/CYCLE83 so the canned cycle never pecks air
+            # and rapid moves never crash into unmachined stock allowance.
+            if stock_top_local > r_plane + 0.5:
+                blocks.append(
+                    ToolpathBlock(
+                        motion=MotionType.LINEAR,
+                        x=round(hx, 3),
+                        y=round(hy, 3),
+                        z=round(r_plane, 3),
+                        feed=round(approach_feed, 1),
+                        coolant=CoolantMode.FLOOD if h_idx == 0 else None,
+                        live_tool=True,
+                        channel=op.channel,
+                    )
+                )
             if use_canned_cycle:
                 retract_mode = "chip_breaking" if peck_q < hole_depth - 0.1 else "direct"
                 blocks.append(

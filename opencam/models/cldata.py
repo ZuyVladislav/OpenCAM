@@ -189,7 +189,11 @@ class OperationToolpath(BaseModel):
                 pecks = max(1, math.ceil(depth / max(b.drill_cycle.peck_q, 1.0)))
                 cut_len += depth * 1.15
                 rap_len += depth * pecks * 0.5
-                f_mm_min = max(b.drill_cycle.feed * cur_rpm, 30.0)
+                raw_f = float(b.drill_cycle.feed or 0.0)
+                if b.live_tool or feed_mode == "G98" or raw_f > 5.0:
+                    f_mm_min = max(raw_f, 10.0)
+                else:
+                    f_mm_min = max(raw_f * cur_rpm, 30.0)
                 t_sec += (depth / f_mm_min) * 60.0 + pecks * 0.45
 
             cur_x, cur_y, cur_z = nx, ny, nz
