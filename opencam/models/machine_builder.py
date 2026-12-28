@@ -546,9 +546,57 @@ def machine_builder_templates() -> dict[str, str]:
         ],
         collision_pairs=[("turret", "chuck")],
     )
+    vtm_2000 = MachineBuilderDefinition(
+        key="custom_okuma_vtm_2000",
+        name="Heavy Vertical Turn-Mill (Okuma VTM-2000 Class, OD <= 2200 mm)",
+        manufacturer="Okuma",
+        kind=MachineKind.MILL_TURN,
+        default_postprocessor="okuma",
+        spindle_max_rpm=600,
+        spindle_power_kw=45.0,
+        live_tool_max_rpm=4500,
+        diameter_programming=True,
+        supports_c_axis=True,
+        supports_polar_interpolation=True,
+        supports_y_axis=True,
+        turret_positions=36,
+        rapid_rate_mm_min=20000.0,
+        tool_change_pos=(1200.0, 0.0, 800.0),
+        axis_limits=AxisLimits(
+            x_min=-100.0, x_max=1250.0, y_min=-400.0, y_max=400.0, z_min=-1400.0, z_max=1400.0, c_continuous=True
+        ),
+        chuck=ChuckSpec(outer_diameter=2000.0, jaw_length=120.0, jaw_height=100.0, z_face=-600.0),
+        nodes=[
+            MachineNodeSpec(
+                name="bed",
+                role="bed",
+                parent=None,
+                joint="fixed",
+                fallback_box=((-1400.0, -1400.0, -1600.0), (1400.0, 1400.0, -720.0)),
+            ),
+            MachineNodeSpec(
+                name="chuck",
+                role="chuck",
+                parent="bed",
+                joint="rotary_c",
+                fallback_box=((-1000.0, -1000.0, -720.0), (1000.0, 1000.0, -600.0)),
+            ),
+            MachineNodeSpec(
+                name="ram_head",
+                role="spindle",
+                parent="bed",
+                joint="linear_z",
+                origin_mm=(900.0, 0.0, 600.0),
+                collidable=False,
+                fallback_box=((-140.0, -140.0, 0.0), (140.0, 140.0, 420.0)),
+            ),
+        ],
+        collision_pairs=[("ram_head", "chuck")],
+    )
     return {
         "custom_3axis_mill": dump_machine_definition_yaml(mill_3ax),
         "custom_nc210_lathe": dump_machine_definition_yaml(turn_mill),
+        "custom_okuma_vtm_2000": dump_machine_definition_yaml(vtm_2000),
     }
 
 
