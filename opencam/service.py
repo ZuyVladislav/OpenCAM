@@ -208,6 +208,65 @@ class PostprocessResponse(BaseModel):
     setups: list[PostprocessSetupResult] = Field(default_factory=list)
 
 
+def _filter_occluded_3plus2_holes(proj: ProjectSpec, shape: Any) -> None:
+    """Drop 3+2 indexed drill operations blocked by solid geometry ahead of or inside the bore."""
+    try:
+        import math
+
+        from OCP.BRepClass3d import BRepClass3d_SolidClassifier
+        from OCP.gp import gp_Dir, gp_Lin, gp_Pnt
+        from OCP.IntCurvesFace import IntCurvesFace_ShapeIntersector
+        from OCP.TopAbs import TopAbs_IN
+    except Exception:  # pragma: no cover
+        return
+
+    from opencam.models.project import OperationKind
+
+    has_drill = any(
+        op.kind == OperationKind.MILL_3PLUS2_INDEXED and op.params.get("feature_type") == "drill"
+        for setup in proj.setups
+        for op in setup.operations
+    )
+    if not has_drill:
+        return
+
+    si = IntCurvesFace_ShapeIntersector()
+    si.Load(shape, 1e-3)
+    clf = BRepClass3d_SolidClassifier(shape)
+
+    for setup in proj.setups:
+        kept = []
+        for op in setup.operations:
+            if op.kind == OperationKind.MILL_3PLUS2_INDEXED and op.params.get("feature_type") == "drill":
+                orig = op.params.get("plane_origin")
+                norm = op.params.get("plane_normal")
+                depth = float(op.params.get("hole_depth", 0.0) or 0.0)
+                if orig and norm and len(orig) == 3 and len(norm) == 3:
+                    nx, ny, nz = float(norm[0]), float(norm[1]), float(norm[2])
+                    nlen = math.sqrt(nx * nx + ny * ny + nz * nz)
+                    if nlen > 1e-9:
+                        nx, ny, nz = nx / nlen, ny / nlen, nz / nlen
+                        ox, oy, oz = float(orig[0]), float(orig[1]), float(orig[2])
+                        p0 = gp_Pnt(ox, oy, oz)
+                        # 1. Check approach clearance along +normal (skip holes hidden behind a flange/wall)
+                        si.Perform(gp_Lin(p0, gp_Dir(nx, ny, nz)), 0.5, 500.0)
+                        if si.IsDone() and si.NbPnt() > 0:
+                            continue
+                        # 2. Check bore interior along -normal (skip assembly holes obstructed by a rod/core)
+                        if depth > 0.35:
+                            si.Perform(gp_Lin(p0, gp_Dir(-nx, -ny, -nz)), 0.2, depth - 0.1)
+                            if si.IsDone() and si.NbPnt() > 0:
+                                continue
+                        # 3. Skip features whose bore center just past entry is actually solid material
+                        if depth > 0.6:
+                            p_in = gp_Pnt(ox - 0.5 * nx, oy - 0.5 * ny, oz - 0.5 * nz)
+                            clf.Perform(p_in, 1e-3)
+                            if clf.State() == TopAbs_IN:
+                                continue
+            kept.append(op)
+        setup.operations = kept
+
+
 class OpenCAMService:
     """Stateful session-managed service facade with stable JSON contracts."""
 
@@ -1216,6 +1275,8 @@ class OpenCAMService:
             program_base=program_base,
             machine_profile=mach,
         )
+        if ps.loaded.shape is not None:
+            _filter_occluded_3plus2_holes(proj, ps.loaded.shape)
         if feed_optimization is not None:
             proj.feed_optimization = feed_optimization
         elif optimize_feedrates:

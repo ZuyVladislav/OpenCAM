@@ -1913,7 +1913,7 @@ def _build_5axis_mill_project(
                     "use_canned_cycle": True,
                     "plane_normal": list(h_norm),
                     "plane_origin": list(h_orig),
-                    "hole_depth": round(max(2.0, float(th_feat.depth)), 3),
+                    "hole_depth": round(max(1.0, float(th_feat.depth)), 3),
                     "r_plane": hole_r_plane,
                     "stock_top_local": round(stock_top_loc, 2),
                     "peck_q": round(min(4.0, max(1.5, float(th_feat.diameter) * 0.7)), 2),
