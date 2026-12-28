@@ -31,6 +31,11 @@ let _suppressGanttSync = false;
 let _vcCubeEl = null;
 let _triadEls = null;
 let _brushedMetalTex = null;
+let _stockMat = null;
+let _stockWireMat = null;
+let _stockMeshObj = null;
+let _stockWireObj = null;
+let _stockWireTimer = null;
 let _sceneCenter = new THREE.Vector3(0, 0, -24);
 let _sceneRadius = 70;
 const _invCamQuat = new THREE.Quaternion();
@@ -969,27 +974,91 @@ function buildToolVisual(isLive = false, asm = null) {
   }
 }
 
-function updateStockMesh(vertices, indices) {
-  clearGroup(grpStock);
-  if (!vertices || !vertices.length) return;
-  const stockMat = new THREE.MeshStandardMaterial({
-    color: 0x5c85ad,
-    metalness: 0.18,
-    roughness: 0.38,
-    transparent: true,
-    opacity: 0.19,
-    depthWrite: false,
-    side: THREE.DoubleSide,
-  });
-  const sMesh = buildIndexedMesh(vertices, indices, stockMat);
-  sMesh.renderOrder = 1;
-  grpStock.add(sMesh);
-  // Лёгкий силуэтный каркас IPW-заготовки для чёткого чтения припуска
-  const stockEdges = new THREE.EdgesGeometry(sMesh.geometry, 32);
-  const stockEdgeMat = new THREE.LineBasicMaterial({ color: 0x3b6289, transparent: true, opacity: 0.36 });
-  const stockWire = new THREE.LineSegments(stockEdges, stockEdgeMat);
-  stockWire.renderOrder = 1;
-  grpStock.add(stockWire);
+function _ensureStockMaterials() {
+  if (!_stockMat) {
+    _stockMat = new THREE.MeshStandardMaterial({
+      color: 0x5c85ad,
+      metalness: 0.22,
+      roughness: 0.36,
+      transparent: true,
+      opacity: 0.26,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+  }
+  if (!_stockWireMat) {
+    _stockWireMat = new THREE.LineBasicMaterial({ color: 0x3b6289, transparent: true, opacity: 0.36 });
+  }
+}
+
+function _rebuildStockWireframe() {
+  if (!_stockMeshObj || !_stockMeshObj.geometry || !grpStock) return;
+  if (_stockWireObj) {
+    _stockWireObj.geometry?.dispose();
+    grpStock.remove(_stockWireObj);
+    _stockWireObj = null;
+  }
+  _ensureStockMaterials();
+  const stockEdges = new THREE.EdgesGeometry(_stockMeshObj.geometry, 32);
+  _stockWireObj = new THREE.LineSegments(stockEdges, _stockWireMat);
+  _stockWireObj.renderOrder = 1;
+  grpStock.add(_stockWireObj);
+}
+
+function updateStockMesh(vertices, indices, { deferWireframe = false } = {}) {
+  clearTimeout(_stockWireTimer);
+  if (!vertices || !vertices.length) {
+    if (_stockMeshObj) {
+      _stockMeshObj.geometry?.dispose();
+      grpStock.remove(_stockMeshObj);
+      _stockMeshObj = null;
+    }
+    if (_stockWireObj) {
+      _stockWireObj.geometry?.dispose();
+      grpStock.remove(_stockWireObj);
+      _stockWireObj = null;
+    }
+    return;
+  }
+
+  _ensureStockMaterials();
+  const geom = new THREE.BufferGeometry();
+  const posAttr =
+    vertices instanceof Float32Array
+      ? new THREE.Float32BufferAttribute(vertices, 3)
+      : new THREE.Float32BufferAttribute(Float32Array.from(vertices), 3);
+  geom.setAttribute("position", posAttr);
+  if (indices instanceof Uint32Array) {
+    geom.setIndex(new THREE.Uint32BufferAttribute(indices, 1));
+  } else if (indices instanceof Uint16Array) {
+    geom.setIndex(new THREE.Uint16BufferAttribute(indices, 1));
+  } else if (Array.isArray(indices)) {
+    geom.setIndex(indices);
+  }
+  geom.computeVertexNormals();
+
+  if (_stockMeshObj) {
+    _stockMeshObj.geometry?.dispose();
+    _stockMeshObj.geometry = geom;
+  } else {
+    _stockMeshObj = new THREE.Mesh(geom, _stockMat);
+    _stockMeshObj.renderOrder = 1;
+    grpStock.add(_stockMeshObj);
+  }
+
+  // Силуэтный каркас перестраиваем мгновенно на паузе/остановке и отложенно при быстром проигрывании
+  if (deferWireframe) {
+    if (_stockWireObj) {
+      _stockWireObj.geometry?.dispose();
+      grpStock.remove(_stockWireObj);
+      _stockWireObj = null;
+    }
+    _stockWireTimer = setTimeout(() => {
+      if (!state.playing) _rebuildStockWireframe();
+    }, 170);
+  } else {
+    _rebuildStockWireframe();
+  }
 }
 
 function _computeMarkerScale() {
@@ -1676,6 +1745,17 @@ export function renderSceneGeometry() {
   clearGroup(grpPart);
   clearGroup(grpEdges);
   clearGroup(grpHighlight);
+  clearTimeout(_stockWireTimer);
+  if (_stockMeshObj) {
+    _stockMeshObj.geometry?.dispose();
+    grpStock.remove(_stockMeshObj);
+    _stockMeshObj = null;
+  }
+  if (_stockWireObj) {
+    _stockWireObj.geometry?.dispose();
+    grpStock.remove(_stockWireObj);
+    _stockWireObj = null;
+  }
   clearGroup(grpStock);
   clearGroup(grpHelpers);
   clearGroup(grpPathRapid);
@@ -1774,10 +1854,50 @@ export function renderSceneGeometry() {
     }
   }
 
-  // 2. Полупрозрачная IPW-заготовка (Volumetric SDF или Rust WASM Dexel)
-  const liveCut = document.getElementById("chkLiveCut")?.checked && !sim.is_volumetric_ipw;
+  // 2. Живая полупрозрачная IPW-заготовка (Rust WASM: Lathe Dexel / Mill Heightfield / 3+2 & 5-Axis Voxel SDF)
+  const liveCut = Boolean(document.getElementById("chkLiveCut")?.checked);
   if (state.wasmSim && liveCut && setup) {
-    if (sim.is_mill_3axis) {
+    const asm = sim.kinematic_assembly || null;
+    if (sim.is_volumetric_ipw && state.wasmSim.hasVoxelSupport?.()) {
+      const stkKind = String(setup.stock?.kind || (sim.is_mill_3axis ? "box" : "cylinder")).toLowerCase();
+      const zb = Number(setup.wcs?.origin_z || 0);
+      if (sim.is_mill_3axis) {
+        const w = (setup.stock?.width || 100) / 2;
+        const d = (setup.stock?.depth || 80) / 2;
+        const h = setup.stock?.height || 24;
+        const zHi = stkKind === "box" ? zb + h : zb + Math.max(setup.stock?.length || 0, h);
+        state.wasmSim.initVoxel({
+          stockKind: stkKind,
+          isMill: true,
+          xMin: -w,
+          xMax: w,
+          yMin: -d,
+          yMax: d,
+          zMin: zb,
+          zMax: zHi,
+          stockRadius: (setup.stock?.diameter || 40) / 2,
+          hexPhaseDeg: setup.stock?.hex_phase_deg || 0,
+          fluteLength: asm?.flute_length_mm || 28,
+          nx: 38,
+          ny: 38,
+          nz: 28,
+        });
+      } else {
+        state.wasmSim.initVoxel({
+          stockKind: stkKind,
+          isMill: false,
+          zMin: -(setup.wcs?.part_z_length || 60),
+          zMax: setup.stock?.face_allowance ?? 1.0,
+          stockRadius: (setup.stock?.diameter || 40) / 2,
+          hexPhaseDeg: setup.stock?.hex_phase_deg || 0,
+          chuckZLimit: setup.wcs?.chuck_z_limit ?? -55,
+          fluteLength: asm?.flute_length_mm || 24,
+          nx: 38,
+          ny: 38,
+          nz: 32,
+        });
+      }
+    } else if (sim.is_mill_3axis) {
       const w = (setup.stock?.width || 100) / 2;
       const d = (setup.stock?.depth || 80) / 2;
       const h = setup.stock?.height || 22;
@@ -1796,9 +1916,29 @@ export function renderSceneGeometry() {
       });
     }
     const initMesh = state.wasmSim.extractMesh();
-    if (initMesh) updateStockMesh(initMesh.vertices, initMesh.indices);
+    if (initMesh) {
+      updateStockMesh(initMesh.vertices, initMesh.indices, { deferWireframe: false });
+      window.__opencamLiveIpwState = {
+        active: true,
+        mode: state.wasmSim.mode,
+        frameIdx: 0,
+        totalFrames: (sim.frames || []).length,
+        removedPercent: Number((initMesh.removedPercent || 0).toFixed(2)),
+        vertexCount: Math.floor((initMesh.vertices?.length || 0) / 3),
+        triangleCount: Math.floor((initMesh.indices?.length || 0) / 3),
+      };
+    }
   } else if (sim.mesh_vertices && sim.mesh_vertices.length) {
-    updateStockMesh(sim.mesh_vertices, sim.mesh_indices);
+    updateStockMesh(sim.mesh_vertices, sim.mesh_indices, { deferWireframe: false });
+    window.__opencamLiveIpwState = {
+      active: false,
+      mode: "static",
+      frameIdx: 0,
+      totalFrames: (sim.frames || []).length,
+      removedPercent: Number(sim.removal_percent || 0),
+      vertexCount: Math.floor((sim.mesh_vertices?.length || 0) / 3),
+      triangleCount: Math.floor((sim.mesh_indices?.length || 0) / 3),
+    };
   }
 
   // При активной карте отклонений временно приглушаем заготовку IPW, чтобы не искажать цвета
@@ -2174,11 +2314,26 @@ export function updatePlaybackFrame(idx) {
     }
   }
 
-  if (state.wasmSim && !state.simPayload.is_volumetric_ipw && document.getElementById("chkLiveCut")?.checked) {
+  if (state.wasmSim && document.getElementById("chkLiveCut")?.checked) {
     const stepMesh = hasDualTimeline
       ? state.wasmSim.stepToTime(frames, activeDualTimeSec, dualTimings)
       : state.wasmSim.stepToFrame(frames, clamped);
-    if (stepMesh) updateStockMesh(stepMesh.vertices, stepMesh.indices);
+    if (stepMesh) {
+      if (!stepMesh.unchanged) {
+        updateStockMesh(stepMesh.vertices, stepMesh.indices, { deferWireframe: Boolean(state.playing) });
+      }
+      const remPct = Number((stepMesh.removedPercent || 0).toFixed(1));
+      if (lbl) lbl.textContent = `${clamped + 1} / ${frames.length} · ${remPct}%`;
+      window.__opencamLiveIpwState = {
+        active: true,
+        mode: state.wasmSim.mode,
+        frameIdx: clamped,
+        totalFrames: frames.length,
+        removedPercent: Number((stepMesh.removedPercent || 0).toFixed(2)),
+        vertexCount: Math.floor((stepMesh.vertices?.length || 0) / 3),
+        triangleCount: Math.floor((stepMesh.indices?.length || 0) / 3),
+      };
+    }
   }
 
   if (dualKf) {
