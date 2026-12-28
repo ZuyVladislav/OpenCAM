@@ -836,7 +836,7 @@ def _analyze_brep_faces(
                 )
             )
 
-        elif stype == GeomAbs_BSplineSurface and 0.2 <= area <= 120.0:
+        elif stype == GeomAbs_BSplineSurface and 2.0 <= area <= 120.0:
             cm = props.CentreOfMass()
             r_est = round(max(0.1, math.sqrt(area) * 0.2), 3)
             r_c = round(math.hypot(float(cm.X()), float(cm.Y())), 3)
@@ -1148,6 +1148,7 @@ def _count_pockets_and_bosses(
                 ow = BRepTools.OuterWire_s(face)
                 concave_cnt = 0
                 convex_cnt = 0
+                torus_adj_cnt = 0
                 eexp = TopExp_Explorer(ow, TopAbs_EDGE)
                 while eexp.More():
                     edge = _as_edge(eexp.Current())
@@ -1160,13 +1161,95 @@ def _count_pockets_and_bosses(
                                     concave_cnt += 1
                                 elif is_conc is False:
                                     convex_cnt += 1
+                                elif BRepAdaptor_Surface(aff, True).GetType() == GeomAbs_Torus:
+                                    torus_adj_cnt += 1
                     eexp.Next()
-                if concave_cnt >= 3 and convex_cnt == 0:
+                if convex_cnt == 0 and (concave_cnt >= 3 or (concave_cnt >= 2 and torus_adj_cnt >= 1)):
                     pockets += 1
                 elif convex_cnt >= 3 and concave_cnt == 0:
                     bosses += 1
         exp.Next()
     return pockets, bosses
+
+
+def _extract_non_axial_conical_chamfers(shape: Any) -> list[DetectedChamfer]:
+    """Detect conical chamfers whose axis is not aligned with Z (e.g. cross-holes or side ports)."""
+    chamfers: list[DetectedChamfer] = []
+    seen_keys: list[tuple[float, float, float, float, float, float, float]] = []
+    _as_face = getattr(TopoDS, "Face_s", None) or TopoDS.Face
+    exp = TopExp_Explorer(shape, TopAbs_FACE)
+    while exp.More():
+        face = _as_face(exp.Current())
+        surf = BRepAdaptor_Surface(face, True)
+        if surf.GetType() == GeomAbs_Cone:
+            props = GProp_GProps()
+            BRepGProp.SurfaceProperties_s(face, props)
+            if float(props.Mass()) >= 0.2:
+                cone = surf.Cone()
+                ax = cone.Axis()
+                d = ax.Direction()
+                if abs(float(d.Z())) <= 0.98:
+                    semi = abs(float(cone.SemiAngle()))
+                    ha_deg = math.degrees(semi)
+                    if 15.0 <= ha_deg <= 75.0:
+                        u0, u1 = float(surf.FirstUParameter()), float(surf.LastUParameter())
+                        v0, v1 = float(surf.FirstVParameter()), float(surf.LastVParameter())
+                        u_mid = 0.5 * (u0 + u1)
+                        p_a = surf.Value(u_mid, v0)
+                        p_b = surf.Value(u_mid, v1)
+                        ax_v = np.array([float(d.X()), float(d.Y()), float(d.Z())], dtype=np.float64)
+                        ax_v /= float(np.linalg.norm(ax_v)) or 1.0
+                        dv = np.array(
+                            [float(p_b.X() - p_a.X()), float(p_b.Y() - p_a.Y()), float(p_b.Z() - p_a.Z())],
+                            dtype=np.float64,
+                        )
+                        dz_ax = abs(float(np.dot(dv, ax_v)))
+                        dr_rad = dz_ax * math.tan(semi)
+                        if 0.1 <= dz_ax <= 2.5 and 0.1 <= dr_rad <= 2.5:
+                            loc = ax.Location()
+                            loc_v = np.array([float(loc.X()), float(loc.Y()), float(loc.Z())], dtype=np.float64)
+                            pa_v = np.array([float(p_a.X()), float(p_a.Y()), float(p_a.Z())], dtype=np.float64)
+                            pb_v = np.array([float(p_b.X()), float(p_b.Y()), float(p_b.Z())], dtype=np.float64)
+                            r_a = float(np.linalg.norm((pa_v - loc_v) - float(np.dot(pa_v - loc_v, ax_v)) * ax_v))
+                            r_b = float(np.linalg.norm((pb_v - loc_v) - float(np.dot(pb_v - loc_v, ax_v)) * ax_v))
+                            d_out = round(2.0 * max(r_a, r_b), 3)
+                            d_in = round(2.0 * min(r_a, r_b), 3)
+                            cm = props.CentreOfMass()
+                            cx, cy, cz = float(cm.X()), float(cm.Y()), float(cm.Z())
+                            is_dup = any(
+                                abs(k[0] - cx) < 0.25
+                                and abs(k[1] - cy) < 0.25
+                                and abs(k[2] - cz) < 0.25
+                                and abs(k[3] - d_out) < 0.1
+                                and abs(k[4] - d_in) < 0.1
+                                and abs(k[5] - ha_deg) < 1.0
+                                for k in seen_keys
+                            )
+                            if not is_dup:
+                                seen_keys.append((cx, cy, cz, d_out, d_in, ha_deg, dz_ax))
+                                p_mid = surf.Value(u_mid, 0.5 * (v0 + v1))
+                                p_u = surf.DN(u_mid, 0.5 * (v0 + v1), 1, 0)
+                                p_v = surf.DN(u_mid, 0.5 * (v0 + v1), 0, 1)
+                                n_vec = np.cross([p_u.X(), p_u.Y(), p_u.Z()], [p_v.X(), p_v.Y(), p_v.Z()])
+                                if face.Orientation() == TopAbs_REVERSED:
+                                    n_vec = -n_vec
+                                pm_v = np.array([float(p_mid.X()), float(p_mid.Y()), float(p_mid.Z())], dtype=np.float64)
+                                rad_v = (pm_v - loc_v) - float(np.dot(pm_v - loc_v, ax_v)) * ax_v
+                                is_internal = float(np.dot(n_vec, rad_v)) < 0.0
+                                chamfers.append(
+                                    DetectedChamfer(
+                                        is_internal=is_internal,
+                                        diameter_outer=d_out,
+                                        diameter_inner=d_in,
+                                        z_start=round(min(float(p_a.Z()), float(p_b.Z())), 3),
+                                        z_end=round(max(float(p_a.Z()), float(p_b.Z())), 3),
+                                        angle_deg=round(ha_deg, 2),
+                                        width=round(dz_ax, 3),
+                                        is_planar=False,
+                                    )
+                                )
+        exp.Next()
+    return chamfers
 
 
 def _extract_chamfers(cones: list[DetectedCone]) -> list[DetectedChamfer]:
@@ -2093,6 +2176,7 @@ def analyze_part(loaded: LoadedPart) -> PartAnalysis:
     if loaded.shape is not None and HAS_OCP:
         cylinders, cones, fillets, hex_features, holes = _analyze_brep_faces(loaded.shape, z_min, z_max)
         chamfers = _extract_chamfers(cones)
+        chamfers.extend(_extract_non_axial_conical_chamfers(loaded.shape))
         chamfers.extend(_extract_planar_chamfers(loaded.shape))
         engravings = _detect_engravings(loaded.shape)
         brep_profile, brep_max_od = _extract_brep_turning_profile(
