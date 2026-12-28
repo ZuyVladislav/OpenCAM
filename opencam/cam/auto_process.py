@@ -1930,9 +1930,10 @@ def _build_5axis_mill_project(
         if (not c.is_internal) and abs(c.z2 - c.z1) >= 10.0 and max(c.d1, c.d2) >= 20.0
     ]
 
-    # Fallback single tilted pocket when no explicit angled faces/holes were detected (e.g. impeller cone)
+    # Fallback single tilted pocket only when no angled faces exist at all (e.g. demo plate/cone).
+    # Never synthesize a dummy 30-deg pocket into steep-walled B-Rep parts (causes wall gouging).
     has_indexed_features = bool(ops)
-    if not has_indexed_features:
+    if not has_indexed_features and not analysis.tilted_planes:
         fb_orig = (0.0, 0.0, round(z_top, 2))
         fb_norm = (0.0, 0.5, 0.866025)
         fb_contour = [(-12.0, -12.0), (12.0, -12.0), (12.0, 12.0), (-12.0, 12.0)]
