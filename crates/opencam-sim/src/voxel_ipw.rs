@@ -33,6 +33,174 @@ pub struct ToolSweep5Axis {
     pub is_rapid: bool,
 }
 
+/// Recorded cutting sweep with its conservative world-space AABB for exact gouge verification.
+#[derive(Debug, Clone, Copy)]
+struct RecordedSweep {
+    sweep: ToolSweep5Axis,
+    aabb_min: Vec3,
+    aabb_max: Vec3,
+}
+
+impl RecordedSweep {
+    fn from_sweep(sweep: ToolSweep5Axis) -> Self {
+        let a0 = v_norm(sweep.axis0);
+        let a1 = v_norm(sweep.axis1);
+        let top0 = [
+            sweep.p0[0] + a0[0] * sweep.flute_length,
+            sweep.p0[1] + a0[1] * sweep.flute_length,
+            sweep.p0[2] + a0[2] * sweep.flute_length,
+        ];
+        let top1 = [
+            sweep.p1[0] + a1[0] * sweep.flute_length,
+            sweep.p1[1] + a1[1] * sweep.flute_length,
+            sweep.p1[2] + a1[2] * sweep.flute_length,
+        ];
+        let pad = sweep.tool_radius + 0.05;
+        let aabb_min = [
+            sweep.p0[0].min(sweep.p1[0]).min(top0[0]).min(top1[0]) - pad,
+            sweep.p0[1].min(sweep.p1[1]).min(top0[1]).min(top1[1]) - pad,
+            sweep.p0[2].min(sweep.p1[2]).min(top0[2]).min(top1[2]) - pad,
+        ];
+        let aabb_max = [
+            sweep.p0[0].max(sweep.p1[0]).max(top0[0]).max(top1[0]) + pad,
+            sweep.p0[1].max(sweep.p1[1]).max(top0[1]).max(top1[1]) + pad,
+            sweep.p0[2].max(sweep.p1[2]).max(top0[2]).max(top1[2]) + pad,
+        ];
+        Self {
+            sweep: ToolSweep5Axis {
+                axis0: a0,
+                axis1: a1,
+                ..sweep
+            },
+            aabb_min,
+            aabb_max,
+        }
+    }
+
+    #[inline]
+    fn contains_point(&self, p: Vec3) -> bool {
+        p[0] >= self.aabb_min[0]
+            && p[0] <= self.aabb_max[0]
+            && p[1] >= self.aabb_min[1]
+            && p[1] <= self.aabb_max[1]
+            && p[2] >= self.aabb_min[2]
+            && p[2] <= self.aabb_max[2]
+    }
+
+    /// Exact signed distance from point `p` to this cutting sweep (< 0 means true tool penetration).
+    fn signed_distance(&self, p: Vec3) -> f64 {
+        let s = self.sweep;
+        let ang_cos = v_dot(s.axis0, s.axis1).clamp(-1.0, 1.0);
+        let seg = v_sub(s.p1, s.p0);
+        let seg_len_sq = v_len_sq(seg);
+
+        // Exact analytical projection for constant tool axis (3-axis, 3+2 indexed, drilling).
+        if ang_cos > 0.999_999 {
+            let ax = s.axis0;
+            let t = if seg_len_sq > 1e-12 {
+                // Project onto the segment in the plane perpendicular to the tool axis
+                // when moving laterally; along axial moves, clamp between endpoints.
+                let seg_par = v_dot(seg, ax);
+                let seg_perp = [
+                    seg[0] - ax[0] * seg_par,
+                    seg[1] - ax[1] * seg_par,
+                    seg[2] - ax[2] * seg_par,
+                ];
+                let perp_sq = v_len_sq(seg_perp);
+                if perp_sq > 1e-9 {
+                    let rel0 = v_sub(p, s.p0);
+                    let r0_par = v_dot(rel0, ax);
+                    let r0_perp = [
+                        rel0[0] - ax[0] * r0_par,
+                        rel0[1] - ax[1] * r0_par,
+                        rel0[2] - ax[2] * r0_par,
+                    ];
+                    (v_dot(r0_perp, seg_perp) / perp_sq).clamp(0.0, 1.0)
+                } else {
+                    (v_dot(v_sub(p, s.p0), seg) / seg_len_sq).clamp(0.0, 1.0)
+                }
+            } else {
+                0.0
+            };
+            let tip0 = [
+                s.p0[0] + t * seg[0],
+                s.p0[1] + t * seg[1],
+                s.p0[2] + t * seg[2],
+            ];
+            let d_t = tool_sdf_at(p, tip0, ax, s.tool_radius, s.flute_length, s.is_ball);
+            // For axial plunge/drill moves also test endpoints and tip projection along axis.
+            let d_0 = tool_sdf_at(p, s.p0, ax, s.tool_radius, s.flute_length, s.is_ball);
+            let d_1 = tool_sdf_at(p, s.p1, ax, s.tool_radius, s.flute_length, s.is_ball);
+            let mut best = d_t.min(d_0).min(d_1);
+            if best < 0.05 && seg_len_sq > 1e-12 && !s.is_ball {
+                // Fine local check if near axial plunge or sloped ramp endpoint
+                let par = v_dot(seg, ax).abs();
+                if par > 1e-6 {
+                    let dist = seg_len_sq.sqrt();
+                    let n = ((dist / 0.25).ceil() as usize).clamp(4, 128);
+                    for i in 1..n {
+                        let u = i as f64 / n as f64;
+                        let tip = [
+                            s.p0[0] + u * seg[0],
+                            s.p0[1] + u * seg[1],
+                            s.p0[2] + u * seg[2],
+                        ];
+                        best = best.min(tool_sdf_at(p, tip, ax, s.tool_radius, s.flute_length, false));
+                    }
+                }
+            }
+            return best;
+        }
+
+        // Simultaneous 5-axis tilting segment: dense adaptive sampling along motion + tilt angle.
+        let dist = seg_len_sq.sqrt();
+        let ang_deg = ang_cos.acos().to_degrees();
+        let steps = ((dist / 0.25).ceil() as usize)
+            .max((ang_deg / 1.5).ceil() as usize)
+            .clamp(2, 240);
+        let mut best = f64::INFINITY;
+        for i in 0..=steps {
+            let t = i as f64 / steps as f64;
+            let tip = [
+                s.p0[0] + t * seg[0],
+                s.p0[1] + t * seg[1],
+                s.p0[2] + t * seg[2],
+            ];
+            let ax = v_norm([
+                s.axis0[0] + t * (s.axis1[0] - s.axis0[0]),
+                s.axis0[1] + t * (s.axis1[1] - s.axis0[1]),
+                s.axis0[2] + t * (s.axis1[2] - s.axis0[2]),
+            ]);
+            best = best.min(tool_sdf_at(p, tip, ax, s.tool_radius, s.flute_length, s.is_ball));
+        }
+        best
+    }
+}
+
+#[inline]
+fn tool_sdf_at(p: Vec3, tip: Vec3, axis: Vec3, tool_radius: f64, flute_length: f64, is_ball: bool) -> f64 {
+    let rx = p[0] - tip[0];
+    let ry = p[1] - tip[1];
+    let rz = p[2] - tip[2];
+    let h = rx * axis[0] + ry * axis[1] + rz * axis[2];
+    if is_ball {
+        let ch = h.clamp(tool_radius, flute_length.max(tool_radius));
+        let dx_c = rx - axis[0] * ch;
+        let dy_c = ry - axis[1] * ch;
+        let dz_c = rz - axis[2] * ch;
+        (dx_c * dx_c + dy_c * dy_c + dz_c * dz_c).sqrt() - tool_radius
+    } else {
+        let px = rx - axis[0] * h;
+        let py = ry - axis[1] * h;
+        let pz = rz - axis[2] * h;
+        let dr = (px * px + py * py + pz * pz).sqrt() - tool_radius;
+        let dh = (-h).max(h - flute_length);
+        let outside = dr.max(0.0).hypot(dh.max(0.0));
+        let inside = dr.max(dh).min(0.0);
+        outside + inside
+    }
+}
+
 /// Exact 2D signed distance to a regular hexagon centered at the origin with given apothem
 /// (half of across-flats width S). Orientation matches `LatheDexelStock`: corners at `k * 60°`,
 /// flats perpendicular to `30° + k * 60°` (i.e. flats at `y = ±apothem`).
@@ -75,6 +243,8 @@ pub struct VoxelIpwStock {
     pub initial_volume_mm3: f64,
     pub removed_volume_mm3: f64,
     pub collisions: Vec<CollisionEvent>,
+    recorded_sweeps: Vec<RecordedSweep>,
+    has_turning_cut: bool,
 }
 
 impl VoxelIpwStock {
@@ -154,6 +324,8 @@ impl VoxelIpwStock {
             initial_volume_mm3: init_vol,
             removed_volume_mm3: 0.0,
             collisions: Vec::new(),
+            recorded_sweeps: Vec::new(),
+            has_turning_cut: false,
         }
     }
 
@@ -281,6 +453,8 @@ impl VoxelIpwStock {
             initial_volume_mm3: init_vol,
             removed_volume_mm3: 0.0,
             collisions: Vec::new(),
+            recorded_sweeps: Vec::new(),
+            has_turning_cut: false,
         }
     }
 
@@ -357,6 +531,10 @@ impl VoxelIpwStock {
             disp[2] - a0[2] * axial_disp,
         ];
         let is_pure_retract = sweep.is_rapid && axial_disp > 0.0 && v_len_sq(perp_vec).sqrt() < 1e-2 && ang_deg < 1.0;
+
+        if !sweep.is_rapid {
+            self.recorded_sweeps.push(RecordedSweep::from_sweep(sweep));
+        }
 
         for s in 0..=steps {
             let t = s as f64 / steps as f64;
@@ -543,6 +721,7 @@ impl VoxelIpwStock {
             });
         }
 
+        self.has_turning_cut = true;
         let voxel_vol = self.dx * self.dy * self.dz;
         let is_facing_cut = !is_internal && (z1 - z0).abs() < 0.05 && (r1 - r0).abs() > 0.05;
 
@@ -835,6 +1014,7 @@ impl VoxelIpwStock {
         }
         self.sdf = flipped;
         self.collisions.clear();
+        self.recorded_sweeps.clear();
     }
 
     /// Flip the volumetric IPW 180 degrees around the Y-axis aligned to `part_z_length`:
@@ -869,6 +1049,7 @@ impl VoxelIpwStock {
         }
         self.sdf = flipped;
         self.collisions.clear();
+        self.recorded_sweeps.clear();
     }
 
     pub fn current_volume_mm3(&self) -> f64 {
@@ -1024,7 +1205,27 @@ impl VoxelIpwStock {
             ];
             // sdf < 0 => point is inside remaining stock => positive rest stock (-sdf)
             // sdf > 0 => stock was cut past target surface => negative gouge (-sdf)
-            let err = -self.sample_sdf(p);
+            let mut err = -self.sample_sdf(p);
+            if err < -tol && !self.has_turning_cut && !self.recorded_sweeps.is_empty() {
+                // Re-verify voxel-flagged potential gouges analytically against recorded
+                // 5-axis/3+2 cutting sweeps to eliminate coarse-grid trilinear interpolation
+                // artifacts at sharp steps and off-center stock edges while keeping exact
+                // sensitivity to true physical tool penetration.
+                let mut min_sd = f64::INFINITY;
+                for rs in &self.recorded_sweeps {
+                    if rs.contains_point(p) {
+                        let d = rs.signed_distance(p);
+                        if d < min_sd {
+                            min_sd = d;
+                        }
+                    }
+                }
+                if min_sd >= -1e-4 {
+                    err = 0.0;
+                } else {
+                    err = min_sd;
+                }
+            }
             let rgb = classify_deviation_color(
                 err,
                 tol,
@@ -1210,5 +1411,52 @@ mod tests {
             dev.max_rest_mm
         );
         assert!(lathe.sdf.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn test_analytic_gouge_verification_filters_coarse_voxel_artifacts_only() {
+        // Coarse asymmetric-like box where dx = dy ~ 7.5 mm while part sits off-center.
+        let mut stock = VoxelIpwStock::new_box(-175.0, 175.0, -175.0, 175.0, -23.0, 33.0, 56, 56, 40);
+        // Cut a small 45-deg pocket near [123..127, 7.8, 30.8], leaving [120, 10, 33] ~3 mm untouched.
+        stock.apply_5axis_sweep(
+            ToolSweep5Axis {
+                p0: [126.93, 7.83, 30.83],
+                axis0: [0.0, -std::f64::consts::FRAC_1_SQRT_2, std::f64::consts::FRAC_1_SQRT_2],
+                p1: [123.07, 7.83, 30.83],
+                axis1: [0.0, -std::f64::consts::FRAC_1_SQRT_2, std::f64::consts::FRAC_1_SQRT_2],
+                tool_radius: 1.35,
+                flute_length: 26.0,
+                is_ball: false,
+                is_rapid: false,
+            },
+            "tilted_face",
+            0,
+        );
+        // 1) Untouched vertex [120, 10, 33] must NOT report a false gouge from trilinear smearing.
+        let untouched = [120.0_f32, 10.0, 33.0];
+        let dev_ok = stock.compute_deviation_map(&untouched, 0.08);
+        assert_eq!(dev_ok.gouge_count, 0, "unexpected false gouge: {}", dev_ok.max_gouge_mm);
+        assert_eq!(dev_ok.max_gouge_mm, 0.0);
+
+        // 2) True penetration by a cutter whose voxels intersect the grid MUST still flag precisely.
+        let mut fine = VoxelIpwStock::new_box(110.0, 140.0, -5.0, 25.0, 20.0, 40.0, 40, 40, 30);
+        fine.apply_5axis_sweep(
+            ToolSweep5Axis {
+                p0: [126.93, 7.83, 30.83],
+                axis0: [0.0, -std::f64::consts::FRAC_1_SQRT_2, std::f64::consts::FRAC_1_SQRT_2],
+                p1: [123.07, 7.83, 30.83],
+                axis1: [0.0, -std::f64::consts::FRAC_1_SQRT_2, std::f64::consts::FRAC_1_SQRT_2],
+                tool_radius: 1.35,
+                flute_length: 26.0,
+                is_ball: false,
+                is_rapid: false,
+            },
+            "tilted_face",
+            0,
+        );
+        let penetrated = [125.0_f32, 6.416, 32.244];
+        let dev_bad = fine.compute_deviation_map(&penetrated, 0.08);
+        assert_eq!(dev_bad.gouge_count, 1, "true gouge must be detected, got dev={dev_bad:?}");
+        assert!(dev_bad.max_gouge_mm > 1.2, "expected ~1.35 mm gouge, got {}", dev_bad.max_gouge_mm);
     }
 }
