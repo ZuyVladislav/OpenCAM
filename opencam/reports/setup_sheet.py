@@ -1044,7 +1044,7 @@ def _render_setup_3d_sketch_svg(s: SetupSheetSetupData, lang: str) -> str:
 
     if is_mill:
         vise_lbl = _esc(tr["sketch_vise"])
-        svg = f"""<svg viewBox="0 0 420 155" width="420" height="155" role="img" aria-label="{title}" style="background:#ffffff;border:1px solid #000000;display:block;">
+        svg = f"""<svg viewBox="0 0 420 170" width="420" height="170" role="img" aria-label="{title}" style="background:#ffffff;border:1px solid #000000;display:block;">
   <!-- Machine vise base (isometric B&W wireframe) -->
   <polygon points="75,112 210,136 335,96 200,72" fill="#ffffff" stroke="#000000" stroke-width="1.2"/>
   <polygon points="75,112 210,136 210,146 75,122" fill="#ffffff" stroke="#000000" stroke-width="1.2"/>
@@ -1076,8 +1076,8 @@ def _render_setup_3d_sketch_svg(s: SetupSheetSetupData, lang: str) -> str:
   <text x="242" y="83" font-family="Arial,sans-serif" font-size="10" font-weight="700" fill="#000000">+X</text>
   <!-- Labels -->
   <text x="10" y="16" font-family="Arial,sans-serif" font-size="10" font-weight="700" fill="#000000">{title}</text>
-  <text x="10" y="146" font-family="Arial,sans-serif" font-size="9" fill="#000000">{vise_lbl} | {wcs_lbl}</text>
-  <text x="268" y="24" font-family="Arial,sans-serif" font-size="9" fill="#000000">{stock_lbl}</text>
+  <text x="10" y="162" font-family="Arial,sans-serif" font-size="9" fill="#000000">{vise_lbl} | {wcs_lbl}</text>
+  <text x="410" y="16" text-anchor="end" font-family="Arial,sans-serif" font-size="8.5" fill="#000000">{stock_lbl}</text>
 </svg>"""
     else:
         chuck_lbl = _esc(tr["sketch_chuck"])
@@ -1100,7 +1100,7 @@ def _render_setup_3d_sketch_svg(s: SetupSheetSetupData, lang: str) -> str:
                 '<line x1="138" y1="50" x2="266" y2="50" stroke="#000000" stroke-width="1.5"/>'
                 '<line x1="138" y1="94" x2="266" y2="94" stroke="#000000" stroke-width="1.5"/>'
             )
-        svg = f"""<svg viewBox="0 0 420 155" width="420" height="155" role="img" aria-label="{title}" style="background:#ffffff;border:1px solid #000000;display:block;">
+        svg = f"""<svg viewBox="0 0 420 170" width="420" height="170" role="img" aria-label="{title}" style="background:#ffffff;border:1px solid #000000;display:block;">
   <!-- 3-jaw chuck body -->
   <path d="M58,34 L122,34 A18,38 0 0 1 122,110 L58,110 A18,38 0 0 1 58,34 Z" fill="#ffffff" stroke="#000000" stroke-width="1.4"/>
   <ellipse cx="122" cy="72" rx="15" ry="38" fill="#ffffff" stroke="#000000" stroke-width="1.4"/>
