@@ -292,7 +292,7 @@ class OkumaPostProcessor(PostProcessor):
                 mcode = "M13" if (b.spindle_dir or "CW") == "CW" else "M14"
                 ctx.lines.append(f"SB={int(round(b.spindle_speed or 3000))} {mcode}")
                 ctx.live_spindle_on = True
-            elif b.spindle_mode == SpindleMode.RPM:
+            elif b.spindle_mode == SpindleMode.RPM or (b.spindle_mode == SpindleMode.LIVE and is_mill):
                 mcode = "M03" if (b.spindle_dir or "CW") == "CW" else "M04"
                 if is_mill:
                     ctx.lines.append(f"S{int(round(b.spindle_speed or 2000))} {mcode}")

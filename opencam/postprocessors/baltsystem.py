@@ -227,7 +227,7 @@ class BaltSystemPostProcessor(PostProcessor):
             elif b.spindle_mode == SpindleMode.LIVE and not is_mill:
                 ctx.lines.append(f"G97 S{int(round(b.spindle_speed or 2500))} {mcode}")
                 ctx.live_spindle_on = True
-            elif b.spindle_mode == SpindleMode.RPM:
+            elif b.spindle_mode == SpindleMode.RPM or (b.spindle_mode == SpindleMode.LIVE and is_mill):
                 ctx.lines.append(f"G97 S{int(round(b.spindle_speed or 1000))} {mcode}")
                 ctx.spindle_on = True
             return

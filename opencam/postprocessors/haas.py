@@ -203,7 +203,7 @@ class HaasPostProcessor(PostProcessor):
                 mcode = "M133" if (b.spindle_dir or "CW") == "CW" else "M134"
                 ctx.lines.append(f"{mcode} P{int(round(b.spindle_speed or 3000))}")
                 ctx.live_spindle_on = True
-            elif b.spindle_mode == SpindleMode.RPM:
+            elif b.spindle_mode == SpindleMode.RPM or (b.spindle_mode == SpindleMode.LIVE and is_mill):
                 mcode = "M03" if (b.spindle_dir or "CW") == "CW" else "M04"
                 if is_mill:
                     ctx.lines.append(f"S{int(round(b.spindle_speed or 2000))} {mcode}")
