@@ -1587,6 +1587,335 @@ class OpenCAMService:
             "toolpath": tp_resp.model_dump(),
         }
 
+    def add_operation(
+        self,
+        project_id: str,
+        setup_id: str,
+        kind: str,
+        *,
+        name: Optional[str] = None,
+        tool_id: Optional[str] = None,
+        after_op_id: Optional[str] = None,
+        source_op_id: Optional[str] = None,
+        params: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        """Add a new CAM operation (including Rest Machining referencing a previous cutter) to a setup."""
+        if project_id not in self._projects:
+            raise KeyError(f"Unknown project_id '{project_id}'")
+        sess = self._projects[project_id]
+        setup = next((s for s in sess.project.setups if s.id == setup_id), None)
+        if setup is None:
+            raise KeyError(f"Setup '{setup_id}' not found in project '{project_id}'")
+
+        op_kind = OperationKind(kind.strip().lower())
+        extra_params = dict(params or {})
+
+        def _pick_tool(preferred_cats: tuple[str, ...], max_diam: Optional[float] = None) -> str:
+            for cat in preferred_cats:
+                cands = [t for t in sess.project.tools if t.category.value == cat]
+                if max_diam is not None:
+                    smaller = [t for t in cands if t.diameter < max_diam - 0.1]
+                    if smaller:
+                        smaller.sort(key=lambda t: t.diameter, reverse=True)
+                        return smaller[0].id
+                elif cands:
+                    return cands[0].id
+            if max_diam is not None:
+                # Auto-create a smaller rest-machining endmill so Rest Machining always works cleanly
+                new_d = round(max(2.0, min(max_diam * 0.5, max_diam - 2.0)), 1)
+                next_num = max((t.number for t in sess.project.tools), default=0) + 1
+                new_tid = f"T{next_num:02d}_REST_D{str(new_d).replace('.', '_')}"
+                from opencam.models.tools import ToolCategory
+
+                new_tool = ToolSpec(
+                    id=new_tid,
+                    number=next_num,
+                    offset=next_num,
+                    name=f"Endmill D{new_d:g} (Rest)",
+                    category=ToolCategory.ENDMILL,
+                    diameter=new_d,
+                    flutes=4,
+                    flute_length=round(max(12.0, new_d * 3.0), 1),
+                    overall_length=round(max(50.0, new_d * 8.0), 1),
+                    live_tool=True,
+                    default_vc=120.0,
+                    default_feed=0.05,
+                )
+                sess.project.tools.append(new_tool)
+                return new_tool.id
+            return sess.project.tools[0].id
+
+        insert_idx = len(setup.operations)
+        if after_op_id:
+            found_idx = next((i for i, o in enumerate(setup.operations) if o.id == after_op_id), None)
+            if found_idx is not None:
+                insert_idx = found_idx + 1
+
+        op_num = len(setup.operations) + 1
+        op_id = f"{setup.id}_{op_kind.value}_{uuid.uuid4().hex[:6]}"
+        op_params: dict[str, Any] = {}
+        resolved_tool_id = tool_id
+
+        if op_kind == OperationKind.MILL_REST_MACHINING:
+            # Find reference roughing operation (explicit source_op_id or nearest prior milling op)
+            src_op: Optional[OperationSpec] = None
+            if source_op_id:
+                src_op = next((o for o in setup.operations if o.id == source_op_id), None)
+            if src_op is None:
+                search_slice = setup.operations[:insert_idx]
+                for cand in reversed(search_slice):
+                    if cand.enabled and cand.kind in {
+                        OperationKind.MILL_2D_POCKET,
+                        OperationKind.MILL_HSM_ADAPTIVE,
+                        OperationKind.MILL_2D_CONTOUR,
+                        OperationKind.MILL_PLUNGE_ROUGH,
+                    }:
+                        src_op = cand
+                        break
+            prev_diam = 16.0
+            if src_op is not None:
+                try:
+                    prev_tool = sess.project.get_tool(src_op.tool_id)
+                    prev_diam = float(prev_tool.diameter)
+                except KeyError:
+                    pass
+            if resolved_tool_id is None:
+                resolved_tool_id = _pick_tool(("endmill", "ballmill"), max_diam=prev_diam)
+            cur_tool = sess.project.get_tool(resolved_tool_id)
+            if prev_diam <= cur_tool.diameter + 0.1:
+                prev_diam = round(cur_tool.diameter * 2.0, 2)
+
+            src_p = src_op.params if src_op is not None else {}
+            w2 = max(12.0, (setup.stock.width or 80.0) * 0.35)
+            d2 = max(12.0, (setup.stock.depth or 60.0) * 0.35)
+            default_bound = [[-w2, -d2], [w2, -d2], [w2, d2], [-w2, d2]]
+            boundary = src_p.get("boundary") or src_p.get("contour") or default_bound
+            z_top = float(src_p.get("z_top", setup.stock.height if setup.stock.kind.value == "box" else 0.0))
+            z_bot = float(src_p.get("z_bottom", z_top - 6.0))
+            op_params = {
+                "boundary": boundary,
+                "z_top": round(z_top, 3),
+                "z_bottom": round(z_bot, 3),
+                "z_step": round(min(max(1.0, cur_tool.diameter * 0.6), 2.5), 2),
+                "z_safe": round(float(src_p.get("z_safe", z_top + 12.0)), 3),
+                "prev_tool_diameter": round(prev_diam, 3),
+                "stock_to_leave": 0.05,
+                "overlap_mm": 0.6,
+                "auto_prev_tool": True,
+            }
+            if src_op is not None:
+                op_params["source_op_id"] = src_op.id
+            default_name = f"{op_num:02d} Rest Machining (after D{prev_diam:g})"
+        elif op_kind in {OperationKind.MILL_2D_POCKET, OperationKind.MILL_HSM_ADAPTIVE}:
+            if resolved_tool_id is None:
+                resolved_tool_id = _pick_tool(("endmill", "ballmill"))
+            w2 = max(12.0, (setup.stock.width or 80.0) * 0.32)
+            d2 = max(12.0, (setup.stock.depth or 60.0) * 0.32)
+            z_top = float(setup.wcs.origin_z + setup.stock.height)
+            op_params = {
+                "boundary": [[-w2, -d2], [w2, -d2], [w2, d2], [-w2, d2]],
+                "z_top": round(z_top, 3),
+                "z_bottom": round(z_top - 5.0, 3),
+                "z_step": 2.0,
+                "z_safe": round(z_top + 12.0, 3),
+                "stock_to_leave": 0.2,
+            }
+            default_name = f"{op_num:02d} {'HSM Adaptive' if op_kind == OperationKind.MILL_HSM_ADAPTIVE else '2.5D Pocket'}"
+        elif op_kind == OperationKind.MILL_2D_CONTOUR:
+            if resolved_tool_id is None:
+                resolved_tool_id = _pick_tool(("endmill", "ballmill"))
+            w2 = max(14.0, (setup.stock.width or 80.0) * 0.42)
+            d2 = max(14.0, (setup.stock.depth or 60.0) * 0.42)
+            z_top = float(setup.wcs.origin_z + setup.stock.height)
+            op_params = {
+                "contour": [[-w2, -d2], [w2, -d2], [w2, d2], [-w2, d2]],
+                "side": "outside",
+                "z_top": round(z_top, 3),
+                "z_bottom": round(z_top - 5.0, 3),
+                "z_step": 2.5,
+                "z_safe": round(z_top + 12.0, 3),
+            }
+            default_name = f"{op_num:02d} 2.5D Contour"
+        elif op_kind == OperationKind.MILL_CHAMFER:
+            if resolved_tool_id is None:
+                resolved_tool_id = _pick_tool(("engraver", "endmill", "ballmill"))
+            w2 = max(14.0, (setup.stock.width or 80.0) * 0.4)
+            d2 = max(14.0, (setup.stock.depth or 60.0) * 0.4)
+            z_top = float(setup.wcs.origin_z + setup.stock.height)
+            op_params = {
+                "chamfer_size_mm": 0.8,
+                "edge_points_xyz": [[-w2, -d2, z_top], [w2, -d2, z_top], [w2, d2, z_top], [-w2, d2, z_top], [-w2, -d2, z_top]],
+                "z_top": round(z_top, 3),
+                "z_safe": round(z_top + 12.0, 3),
+                "tool_tip_angle_deg": 90.0,
+            }
+            default_name = f"{op_num:02d} Chamfer C0.8"
+        elif op_kind == OperationKind.LATHE_FACE:
+            if resolved_tool_id is None:
+                resolved_tool_id = _pick_tool(("turning_rough", "turning_finish"))
+            op_params = {
+                "stock_radius": setup.stock.diameter / 2.0,
+                "z_start": round(setup.stock.face_allowance, 3),
+                "z_target": 0.0,
+                "step_z": 1.0,
+            }
+            default_name = f"{op_num:02d} Facing"
+        elif op_kind == OperationKind.LATHE_OD_FINISH:
+            if resolved_tool_id is None:
+                resolved_tool_id = _pick_tool(("turning_finish", "turning_rough"))
+            r_fin = max(4.0, round(setup.stock.diameter / 2.0 - 1.0, 3))
+            op_params = {
+                "profile": [[r_fin, 0.0], [r_fin, -min(25.0, setup.wcs.part_z_length * 0.6)]],
+                "z_min_limit": round(-min(25.0, setup.wcs.part_z_length * 0.6) - 0.5, 3),
+                "no_plunge": True,
+            }
+            default_name = f"{op_num:02d} OD Finish Turning"
+        elif op_kind == OperationKind.LATHE_DRILL:
+            if resolved_tool_id is None:
+                resolved_tool_id = _pick_tool(("drill", "endmill"))
+            t_dr = sess.project.get_tool(resolved_tool_id)
+            z_top = float(setup.wcs.origin_z + setup.stock.height) if setup.stock.kind.value == "box" else 2.0
+            op_params = {
+                "diameter": round(float(t_dr.diameter), 3),
+                "x": 0.0,
+                "y": 0.0,
+                "r_plane": round(z_top + 3.0, 3) if setup.stock.kind.value == "box" else 2.0,
+                "z_bottom": round(z_top - 10.0, 3) if setup.stock.kind.value == "box" else -15.0,
+            }
+            default_name = f"{op_num:02d} Drilling D{t_dr.diameter:g}"
+        else:
+            if resolved_tool_id is None:
+                resolved_tool_id = _pick_tool(("endmill", "ballmill", "turning_finish"))
+            default_name = f"{op_num:02d} {op_kind.value}"
+
+        op_params.update(extra_params)
+        new_op = OperationSpec(
+            id=op_id,
+            name=(name.strip() if name and name.strip() else default_name),
+            kind=op_kind,
+            tool_id=resolved_tool_id,
+            params=op_params,
+            enabled=True,
+        )
+        setup.operations.insert(insert_idx, new_op)
+        sess.toolpaths.clear()
+        sess.simulations.clear()
+        sess.gcodes.clear()
+        tp_resp = self.generate_toolpath(project_id, setup_id=setup_id)
+        return {
+            "project_id": project_id,
+            "setup_id": setup_id,
+            "added_operation": new_op.model_dump(),
+            "index": insert_idx,
+            "project": sess.project.model_dump(),
+            "toolpath": tp_resp.model_dump(),
+        }
+
+    def clone_operation(
+        self,
+        project_id: str,
+        setup_id: str,
+        op_id: str,
+    ) -> dict[str, Any]:
+        """Duplicate an existing operation right after the original and recalculate toolpaths."""
+        if project_id not in self._projects:
+            raise KeyError(f"Unknown project_id '{project_id}'")
+        sess = self._projects[project_id]
+        setup = next((s for s in sess.project.setups if s.id == setup_id), None)
+        if setup is None:
+            raise KeyError(f"Setup '{setup_id}' not found in project '{project_id}'")
+        cur_idx = next((i for i, o in enumerate(setup.operations) if o.id == op_id), None)
+        if cur_idx is None:
+            raise KeyError(f"Operation '{op_id}' not found in setup '{setup_id}'")
+
+        orig = setup.operations[cur_idx]
+        cloned_id = f"{orig.id}_copy_{uuid.uuid4().hex[:4]}"
+        cloned = orig.model_copy(
+            deep=True,
+            update={
+                "id": cloned_id,
+                "name": f"{orig.name} (copy)",
+            },
+        )
+        insert_idx = cur_idx + 1
+        setup.operations.insert(insert_idx, cloned)
+        sess.toolpaths.clear()
+        sess.simulations.clear()
+        sess.gcodes.clear()
+        tp_resp = self.generate_toolpath(project_id, setup_id=setup_id)
+        return {
+            "project_id": project_id,
+            "setup_id": setup_id,
+            "source_operation_id": op_id,
+            "cloned_operation": cloned.model_dump(),
+            "index": insert_idx,
+            "project": sess.project.model_dump(),
+            "toolpath": tp_resp.model_dump(),
+        }
+
+    def set_operation_enabled(
+        self,
+        project_id: str,
+        setup_id: str,
+        op_id: str,
+        enabled: bool,
+    ) -> dict[str, Any]:
+        """Suppress (enabled=False) or activate (enabled=True) an operation and recalculate toolpaths."""
+        if project_id not in self._projects:
+            raise KeyError(f"Unknown project_id '{project_id}'")
+        sess = self._projects[project_id]
+        setup = next((s for s in sess.project.setups if s.id == setup_id), None)
+        if setup is None:
+            raise KeyError(f"Setup '{setup_id}' not found in project '{project_id}'")
+        op = next((o for o in setup.operations if o.id == op_id), None)
+        if op is None:
+            raise KeyError(f"Operation '{op_id}' not found in setup '{setup_id}'")
+        op.enabled = bool(enabled)
+        sess.toolpaths.clear()
+        sess.simulations.clear()
+        sess.gcodes.clear()
+        tp_resp = self.generate_toolpath(project_id, setup_id=setup_id)
+        return {
+            "project_id": project_id,
+            "setup_id": setup_id,
+            "operation_id": op_id,
+            "enabled": op.enabled,
+            "operation": op.model_dump(),
+            "project": sess.project.model_dump(),
+            "toolpath": tp_resp.model_dump(),
+        }
+
+    def delete_operation(
+        self,
+        project_id: str,
+        setup_id: str,
+        op_id: str,
+    ) -> dict[str, Any]:
+        """Remove an operation from a setup (keeping at least 1 operation) and recalculate toolpaths."""
+        if project_id not in self._projects:
+            raise KeyError(f"Unknown project_id '{project_id}'")
+        sess = self._projects[project_id]
+        setup = next((s for s in sess.project.setups if s.id == setup_id), None)
+        if setup is None:
+            raise KeyError(f"Setup '{setup_id}' not found in project '{project_id}'")
+        cur_idx = next((i for i, o in enumerate(setup.operations) if o.id == op_id), None)
+        if cur_idx is None:
+            raise KeyError(f"Operation '{op_id}' not found in setup '{setup_id}'")
+        if len(setup.operations) <= 1:
+            raise ValueError("Cannot delete the last remaining operation in a setup; suppress it instead.")
+        removed = setup.operations.pop(cur_idx)
+        sess.toolpaths.clear()
+        sess.simulations.clear()
+        sess.gcodes.clear()
+        tp_resp = self.generate_toolpath(project_id, setup_id=setup_id)
+        return {
+            "project_id": project_id,
+            "setup_id": setup_id,
+            "deleted_operation_id": removed.id,
+            "project": sess.project.model_dump(),
+            "toolpath": tp_resp.model_dump(),
+        }
+
     def plan_operations(
         self,
         part_id: str,
