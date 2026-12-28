@@ -5,6 +5,17 @@ All notable changes to **OpenCAM Studio** are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 While OpenCAM is in active pre-1.0 engineering development and shop-floor validation, releases follow the `0.x.y` series.
 
+## [0.8.1] - 2026-12-28
+
+### Fixed
+- **5-Axis & 3+2 Safety on Wild B-Rep Parts:** skipped synthetic 30-deg 3+2 pockets on parts with steep/underside planes (`tilt > 75 deg` / `nz < 0.05`) or horizontal-only holes (`az < 0.05`), eliminating false gouges across prismatic STEP assemblies (#112).
+- **3+2 Approach & Bore Clearance Guard:** added OpenCASCADE `IntCurvesFace_ShapeIntersector` + `BRepClass3d_SolidClassifier` checks in `OpenCAMService.plan_operations` to skip side/angled holes blocked by a flange/wall, obstructed by an internal rod/core, or centered in solid material; preserved exact shallow hole depths down to `1.0 mm` (#114).
+
+### Changed
+- **B-Rep AFR Calibration (All 5 Classes `>= 95%` on 988 Open Industrial STEP Parts):** added non-axial conical chamfer detection (`0.1..2.5 mm`, `15..75 deg`), recognized planar pocket floors with `2+` concave edges and adjacent torus fillets, and raised heuristic B-spline fillet area threshold from `0.2` to `2.0 mm^2` (#113).
+  - Feature agreement across `988` common industrial STEP parts: `HOLES 98.08%`, `BOSSES 96.86%`, `CHAMFERS 96.15%`, `POCKETS 95.65%`, `FILLETS 95.45%`.
+- **1 000-STEP × 9-Controller Blind Verification (`9 000` NC scale):** `991/1 000` imported & generated (`9` skipped: `1` empty STEP, `1` upstream corrupt STEP, `7` empty triangulations), `8 919/8 919` NC programs passed all 9 controllers (`0` verifier/shop-floor errors), `990/991` (`99.90%`) collision-free and gouge-free `<= 0.01 mm` (sole remaining outlier: `1.52 m` 500 L water tank exceeding machine envelope).
+
 ## [0.8.0] - 2026-12-28
 
 ### Added
