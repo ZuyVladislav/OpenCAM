@@ -925,12 +925,66 @@ class OpenCAMService:
         op_id = f"{setup.id}_face{face_id}_{op_num:02d}"
         params: dict[str, Any] = {}
 
-        if kind == OperationKind.LATHE_OD_FINISH:
+        def _face_boundary_2d() -> list[list[float]]:
+            if face.boundary_xy and len(face.boundary_xy) >= 3:
+                return [[round(float(p[0]), 3), round(float(p[1]), 3)] for p in face.boundary_xy]
+            if (face.x_max - face.x_min) > 0.5 and (face.y_max - face.y_min) > 0.5:
+                return [
+                    [round(face.x_min, 3), round(face.y_min, 3)],
+                    [round(face.x_max, 3), round(face.y_min, 3)],
+                    [round(face.x_max, 3), round(face.y_max, 3)],
+                    [round(face.x_min, 3), round(face.y_max, 3)],
+                ]
+            cx, cy = float(face.center[0]), float(face.center[1])
+            half = max(6.0, min(28.0, math.sqrt(max(face.area, 64.0)) * 0.4))
+            return [
+                [round(cx - half, 3), round(cy - half, 3)],
+                [round(cx + half, 3), round(cy - half, 3)],
+                [round(cx + half, 3), round(cy + half, 3)],
+                [round(cx - half, 3), round(cy + half, 3)],
+            ]
+
+        def _face_edge_xyz() -> list[list[float]]:
+            b2d = _face_boundary_2d()
+            if face.surface_type in {"cylinder", "cone"} and face.radius is not None and face.radius > 0.5:
+                cx, cy = float(face.center[0]), float(face.center[1])
+                r_c = float(face.radius)
+                pts_c = [
+                    [
+                        round(cx + r_c * math.cos(2.0 * math.pi * k / 24), 3),
+                        round(cy + r_c * math.sin(2.0 * math.pi * k / 24), 3),
+                        z_hi,
+                    ]
+                    for k in range(25)
+                ]
+                return pts_c
+            pts_z = [[p[0], p[1], z_hi] for p in b2d]
+            if len(pts_z) >= 3 and pts_z[0] != pts_z[-1]:
+                pts_z.append(pts_z[0])
+            return pts_z
+
+        if kind == OperationKind.LATHE_FACE and is_mill:
+            # Face milling on a milling/5-axis machine uses real XY face boundary at z_hi
+            kind = OperationKind.MILL_2D_POCKET
+            tool_id = _pick_tool(("endmill", "ballmill"))
+            b2d = _face_boundary_2d()
+            params = {
+                "boundary": b2d,
+                "z_top": round(z_hi + max(0.5, setup.stock.face_allowance), 3),
+                "z_bottom": z_hi,
+                "z_step": max(0.5, round(max(0.5, setup.stock.face_allowance), 3)),
+                "z_safe": round(z_hi + 12.0, 3),
+                "source_face_id": face_id,
+                "bound_geometry_kind": "face",
+            }
+            op_name = f"{op_num:02d} Face#{face_id} Facing Z{z_hi:g}"
+        elif kind == OperationKind.LATHE_OD_FINISH:
             tool_id = _pick_tool(("turning_finish", "turning_rough"))
             params = {
                 "profile": [[rad, z_hi], [rad, z_lo]],
                 "z_min_limit": round(z_lo - 0.5, 3),
                 "no_plunge": True,
+                "source_face_id": face_id,
             }
             op_name = f"{op_num:02d} Face#{face_id} OD Finish D{diam:g}"
         elif kind == OperationKind.LATHE_OD_GROOVE:
@@ -942,6 +996,7 @@ class OpenCAMService:
                 "z_start": z_hi,
                 "z_end": z_lo,
                 "width": max(2.0, round(abs(z_hi - z_lo), 3)),
+                "source_face_id": face_id,
             }
             op_name = f"{op_num:02d} Face#{face_id} OD Groove D{diam:g}"
         elif kind == OperationKind.LATHE_OD_THREAD:
@@ -952,6 +1007,7 @@ class OpenCAMService:
                 "pitch": pitch,
                 "z_start": round(z_hi + 2.0, 3),
                 "z_end": z_lo,
+                "source_face_id": face_id,
             }
             op_name = f"{op_num:02d} Face#{face_id} Thread M{diam:g}x{pitch:g}"
         elif kind == OperationKind.LATHE_ID_BORE:
@@ -961,14 +1017,19 @@ class OpenCAMService:
                 "target_diameter": diam,
                 "z_start": round(min(1.0, z_hi + 1.0), 3),
                 "z_end": z_lo,
+                "source_face_id": face_id,
             }
             op_name = f"{op_num:02d} Face#{face_id} ID Bore D{diam:g}"
         elif kind == OperationKind.LATHE_DRILL:
-            tool_id = _pick_tool(("drill",))
+            tool_id = _pick_tool(("drill", "endmill"))
             params = {
                 "diameter": diam,
-                "z_start": 2.0,
+                "x": round(float(face.center[0]), 3) if is_mill else 0.0,
+                "y": round(float(face.center[1]), 3) if is_mill else 0.0,
+                "r_plane": round(z_hi + 3.0, 3) if is_mill else 2.0,
+                "z_start": round(z_hi + 2.0, 3) if is_mill else 2.0,
                 "z_bottom": z_lo,
+                "source_face_id": face_id,
             }
             op_name = f"{op_num:02d} Face#{face_id} Drill D{diam:g}"
         elif kind == OperationKind.LATHE_TAP:
@@ -976,8 +1037,9 @@ class OpenCAMService:
             params = {
                 "diameter": diam,
                 "pitch": 1.25 if diam <= 12.0 else 1.5,
-                "z_start": 2.0,
+                "z_start": round(z_hi + 2.0, 3) if is_mill else 2.0,
                 "z_bottom": z_lo,
+                "source_face_id": face_id,
             }
             op_name = f"{op_num:02d} Face#{face_id} Tap M{diam:g}"
         elif kind == OperationKind.LATHE_FACE:
@@ -987,6 +1049,7 @@ class OpenCAMService:
                 "z_start": round(z_hi + 1.0, 3),
                 "z_target": z_hi,
                 "step_z": 1.0,
+                "source_face_id": face_id,
             }
             op_name = f"{op_num:02d} Face#{face_id} Facing Z{z_hi:g}"
         elif kind == OperationKind.LATHE_PARTING:
@@ -994,19 +1057,58 @@ class OpenCAMService:
             params = {
                 "stock_radius": setup.stock.diameter / 2.0,
                 "z_cut": z_lo,
+                "source_face_id": face_id,
             }
             op_name = f"{op_num:02d} Face#{face_id} Parting Z{z_lo:g}"
-        elif kind == OperationKind.MILL_3PLUS2_INDEXED:
-            tool_id = _pick_tool(("endmill", "ballmill"))
+        elif kind == OperationKind.MILL_CHAMFER:
+            tool_id = _pick_tool(("engraver", "endmill", "ballmill"))
+            chamfer_sz = round(max(0.3, min(3.0, abs(z_hi - z_lo) if face.surface_type == "cone" else 0.8)), 2)
             params = {
-                "plane_normal": list(face.normal),
-                "plane_origin": list(face.center),
-                "contour": [(-8.0, -8.0), (8.0, -8.0), (8.0, 8.0), (-8.0, 8.0)],
-                "z_top": 0.0,
-                "z_bottom": -2.5,
-                "z_step": 1.25,
+                "chamfer_size_mm": chamfer_sz,
+                "edge_points_xyz": _face_edge_xyz(),
+                "z_top": z_hi,
+                "z_safe": round(z_hi + 12.0, 3),
+                "tool_tip_angle_deg": 90.0,
+                "source_face_id": face_id,
             }
-            op_name = f"{op_num:02d} Face#{face_id} 3+2 Indexed Plane"
+            op_name = f"{op_num:02d} Face#{face_id} Chamfer C{chamfer_sz:g}"
+        elif kind == OperationKind.MILL_3PLUS2_INDEXED:
+            if face.surface_type == "cylinder" and face.is_internal and face.axis_dir is not None:
+                tool_id = _pick_tool(("drill", "endmill"))
+                ax = list(face.axis_dir)
+                if ax[2] < 0:
+                    ax = [-ax[0], -ax[1], -ax[2]]
+                h_depth = max(2.0, round(face.depth_mm or abs(z_hi - z_lo) or 10.0, 3))
+                entry_pt = [
+                    round(float(face.center[0]) + 0.5 * h_depth * ax[0], 3),
+                    round(float(face.center[1]) + 0.5 * h_depth * ax[1], 3),
+                    round(float(face.center[2]) + 0.5 * h_depth * ax[2], 3),
+                ]
+                params = {
+                    "feature_type": "drill",
+                    "plane_normal": [round(ax[0], 4), round(ax[1], 4), round(ax[2], 4)],
+                    "plane_origin": entry_pt,
+                    "hole_diameter": diam,
+                    "hole_depth": h_depth,
+                    "source_face_id": face_id,
+                }
+                op_name = f"{op_num:02d} Face#{face_id} 3+2 Indexed Angled Hole D{diam:g}"
+            else:
+                tool_id = _pick_tool(("endmill", "ballmill"))
+                half_l = round(max(5.0, min(24.0, math.sqrt(max(face.area, 64.0)) * 0.38)), 2)
+                n_vec = list(face.normal)
+                if n_vec[2] < -0.05:
+                    n_vec = [-n_vec[0], -n_vec[1], -n_vec[2]]
+                params = {
+                    "plane_normal": n_vec,
+                    "plane_origin": list(face.center),
+                    "contour": [[-half_l, -half_l], [half_l, -half_l], [half_l, half_l], [-half_l, half_l]],
+                    "z_top": 0.0,
+                    "z_bottom": -2.5,
+                    "z_step": 1.25,
+                    "source_face_id": face_id,
+                }
+                op_name = f"{op_num:02d} Face#{face_id} 3+2 Indexed Face"
         elif kind in {OperationKind.MILL_5AXIS_SURFACE, OperationKind.MILL_5AXIS_SWARF}:
             tool_id = _pick_tool(("ballmill", "endmill"))
             params = {
@@ -1016,6 +1118,7 @@ class OpenCAMService:
                 "dome_radius": max(10.0, rad),
                 "bottom_radius": max(10.0, rad),
                 "top_radius": max(8.0, rad * 0.8),
+                "source_face_id": face_id,
             }
             op_name = f"{op_num:02d} Face#{face_id} 5-Axis {kind.value}"
         elif kind in {
@@ -1025,14 +1128,18 @@ class OpenCAMService:
             OperationKind.MILL_REST_MACHINING,
         }:
             tool_id = _pick_tool(("endmill", "ballmill"))
-            half = max(12.0, min(28.0, math.sqrt(max(face.area, 64.0)) * 0.4))
-            pts = [(-half, -half), (half, -half), (half, half), (-half, half)]
+            pts = _face_boundary_2d()
+            z_depth_span = abs(z_hi - z_lo)
+            z_top_op = round(z_hi + (0.5 if z_depth_span < 0.2 else 0.0), 3)
+            z_bot_op = round(z_lo if z_depth_span >= 0.2 else (z_hi - 3.0 if kind != OperationKind.MILL_2D_CONTOUR else z_hi), 3)
             params = {
                 "contour" if kind == OperationKind.MILL_2D_CONTOUR else "boundary": pts,
-                "z_top": round(z_hi + 2.0, 3),
-                "z_bottom": round(z_hi - 4.0, 3) if kind != OperationKind.MILL_2D_CONTOUR else z_hi,
-                "z_step": 2.0,
-                "z_safe": round(z_hi + 12.0, 3),
+                "z_top": z_top_op,
+                "z_bottom": z_bot_op,
+                "z_step": max(1.0, round(min(2.5, max(1.0, abs(z_top_op - z_bot_op) * 0.5)), 2)),
+                "z_safe": round(z_top_op + 12.0, 3),
+                "source_face_id": face_id,
+                "bound_geometry_kind": "face",
             }
             if kind == OperationKind.MILL_REST_MACHINING:
                 params["prev_tool_diameter"] = 16.0
@@ -1142,10 +1249,13 @@ class OpenCAMService:
                         return t.id
             return sess.project.tools[0].id
 
-        pts_xy = [[round(float(p[0]), 3), round(float(p[1]), 3)] for p in edge.points]
+        pts_xyz = [[round(float(p[0]), 3), round(float(p[1]), 3), round(float(p[2]), 3)] for p in edge.points]
+        pts_xy = [[p[0], p[1]] for p in pts_xyz]
         if len(pts_xy) < 2:
             cx, cy = round(float(edge.center[0]), 3), round(float(edge.center[1]), 3)
+            cz = round(float(edge.center[2]), 3)
             pts_xy = [[cx - 5.0, cy], [cx + 5.0, cy]]
+            pts_xyz = [[cx - 5.0, cy, cz], [cx + 5.0, cy, cz]]
         z_vals = [float(p[2]) for p in edge.points] or [float(edge.center[2])]
         z_top = round(max(z_vals), 3)
         z_bot = round(min(z_vals), 3)
@@ -1154,19 +1264,48 @@ class OpenCAMService:
         kind_str = (action or "mill_2d_contour").lower().strip()
         if kind_str not in {
             OperationKind.MILL_2D_CONTOUR.value,
+            OperationKind.MILL_CHAMFER.value,
             OperationKind.MILL_CURVED_ENGRAVE.value,
+            OperationKind.LATHE_DRILL.value,
         }:
             kind_str = OperationKind.MILL_2D_CONTOUR.value
         kind = OperationKind(kind_str)
 
-        if kind == OperationKind.MILL_CURVED_ENGRAVE:
-            tool_id = _pick_tool(("engraver", "ballmill", "endmill"))
+        if kind == OperationKind.MILL_CHAMFER:
+            tool_id = _pick_tool(("engraver", "endmill", "ballmill"))
             params: dict[str, Any] = {
+                "chamfer_size_mm": 0.6,
+                "edge_points_xyz": pts_xyz,
+                "z_top": z_top,
+                "z_safe": round(z_top + 12.0, 3),
+                "tool_tip_angle_deg": 90.0,
+                "source_edge_id": edge_id,
+                "bound_geometry_kind": "edge",
+            }
+            op_name = f"{op_num:02d} Edge#{edge_id} Chamfer C0.6"
+        elif kind == OperationKind.LATHE_DRILL:
+            tool_id = _pick_tool(("drill", "endmill"))
+            diam = round(float(edge.diameter or 8.0), 3)
+            params = {
+                "diameter": diam,
+                "x": round(float(edge.center[0]), 3),
+                "y": round(float(edge.center[1]), 3),
+                "r_plane": round(z_top + 3.0, 3),
+                "z_start": round(z_top + 2.0, 3),
+                "z_bottom": round(z_bot - max(6.0, diam), 3),
+                "source_edge_id": edge_id,
+                "bound_geometry_kind": "edge",
+            }
+            op_name = f"{op_num:02d} Edge#{edge_id} Drill D{diam:g}"
+        elif kind == OperationKind.MILL_CURVED_ENGRAVE:
+            tool_id = _pick_tool(("engraver", "ballmill", "endmill"))
+            params = {
                 "polylines": [pts_xy],
                 "z_surface": z_top,
                 "depth": 0.25,
                 "z_safe": round(z_top + 10.0, 3),
                 "source_edge_id": edge_id,
+                "bound_geometry_kind": "edge",
             }
             op_name = f"{op_num:02d} Edge#{edge_id} Engrave"
         else:
@@ -1183,6 +1322,7 @@ class OpenCAMService:
                 "lead_out_type": "tangent_arc",
                 "lead_out_radius_mm": 2.5,
                 "source_edge_id": edge_id,
+                "bound_geometry_kind": "edge",
             }
             op_name = f"{op_num:02d} Edge#{edge_id} Contour ({edge.curve_type})"
 
@@ -1203,6 +1343,198 @@ class OpenCAMService:
             "setup_id": setup_id,
             "edge": edge.model_dump(),
             "added_operation": new_op.model_dump(),
+            "project": sess.project.model_dump(),
+            "toolpath": tp_resp.model_dump(),
+        }
+
+    def bind_geometry_to_operation(
+        self,
+        project_id: str,
+        setup_id: str,
+        op_id: str,
+        *,
+        face_id: Optional[int] = None,
+        edge_id: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """Restrict/bind an existing CAM operation to a picked OpenCASCADE B-Rep face or edge and recalculate."""
+        if face_id is None and edge_id is None:
+            raise ValueError("Provide either face_id or edge_id to bind geometry.")
+        if project_id not in self._projects:
+            raise KeyError(f"Unknown project_id '{project_id}'")
+        sess = self._projects[project_id]
+        if not sess.part_id or sess.part_id not in self._parts:
+            raise ValueError("Project has no attached B-Rep CAD part.")
+        ps = self._parts[sess.part_id]
+        setup = next((s for s in sess.project.setups if s.id == setup_id), None)
+        if setup is None:
+            raise KeyError(f"Setup '{setup_id}' not found in project '{project_id}'")
+        op = next((o for o in setup.operations if o.id == op_id), None)
+        if op is None:
+            raise KeyError(f"Operation '{op_id}' not found in setup '{setup_id}'")
+
+        machine = self._resolve_machine(sess.project.machine_key)
+        is_mill = machine.kind in {MachineKind.MILL_3AXIS, MachineKind.MILL_5AXIS}
+        updated_fields: list[str] = []
+
+        if face_id is not None:
+            face = next((f for f in ps.loaded.face_catalog if f.face_id == face_id), None)
+            if face is None:
+                raise KeyError(f"B-Rep face_id {face_id} not found in part '{sess.part_id}'")
+            min_z, max_z = ps.loaded.bbox_min[2], ps.loaded.bbox_max[2]
+            if is_mill:
+                z_hi, z_lo = round(face.z_max, 3), round(face.z_min, 3)
+            else:
+                origin_is_max = abs(setup.wcs.origin_z - max_z) <= abs(setup.wcs.origin_z - min_z)
+                za = round(face.z_max - max_z, 3) if origin_is_max else round(min_z - face.z_max, 3)
+                zb = round(face.z_min - max_z, 3) if origin_is_max else round(min_z - face.z_min, 3)
+                z_hi, z_lo = max(za, zb), min(za, zb)
+
+            b2d = (
+                [[round(float(p[0]), 3), round(float(p[1]), 3)] for p in face.boundary_xy]
+                if face.boundary_xy and len(face.boundary_xy) >= 3
+                else [
+                    [round(face.x_min, 3), round(face.y_min, 3)],
+                    [round(face.x_max, 3), round(face.y_min, 3)],
+                    [round(face.x_max, 3), round(face.y_max, 3)],
+                    [round(face.x_min, 3), round(face.y_max, 3)],
+                ]
+            )
+            op.params["source_face_id"] = face_id
+            op.params["bound_geometry_kind"] = "face"
+
+            if op.kind in {
+                OperationKind.MILL_2D_POCKET,
+                OperationKind.MILL_HSM_ADAPTIVE,
+                OperationKind.MILL_REST_MACHINING,
+                OperationKind.MILL_PLUNGE_ROUGH,
+            }:
+                op.params["boundary"] = b2d
+                op.params["z_top"] = round(z_hi + 0.5, 3) if abs(z_hi - z_lo) < 0.2 else z_hi
+                op.params["z_bottom"] = z_lo if abs(z_hi - z_lo) >= 0.2 else z_hi
+                op.params["z_safe"] = round(max(z_hi, float(op.params.get("z_top", z_hi))) + 12.0, 3)
+                updated_fields.extend(["boundary", "z_top", "z_bottom"])
+            elif op.kind == OperationKind.MILL_2D_CONTOUR:
+                op.params["contour"] = b2d
+                op.params["z_top"] = round(z_hi + 0.5, 3) if abs(z_hi - z_lo) < 0.2 else z_hi
+                op.params["z_bottom"] = z_lo
+                op.params["z_safe"] = round(z_hi + 12.0, 3)
+                updated_fields.extend(["contour", "z_top", "z_bottom"])
+            elif op.kind == OperationKind.MILL_CHAMFER:
+                pts_z = [[p[0], p[1], z_hi] for p in b2d]
+                if len(pts_z) >= 3 and pts_z[0] != pts_z[-1]:
+                    pts_z.append(pts_z[0])
+                op.params["edge_points_xyz"] = pts_z
+                op.params["z_top"] = z_hi
+                op.params["z_safe"] = round(z_hi + 12.0, 3)
+                updated_fields.extend(["edge_points_xyz", "z_top"])
+            elif op.kind == OperationKind.MILL_3PLUS2_INDEXED:
+                n_vec = list(face.axis_dir if (face.surface_type == "cylinder" and face.axis_dir) else face.normal)
+                if n_vec[2] < -0.05:
+                    n_vec = [-n_vec[0], -n_vec[1], -n_vec[2]]
+                op.params["plane_normal"] = [round(v, 4) for v in n_vec]
+                op.params["plane_origin"] = list(face.center)
+                if face.surface_type == "cylinder" and face.is_internal:
+                    op.params["feature_type"] = "drill"
+                    op.params["hole_diameter"] = float(face.diameter or 8.0)
+                    op.params["hole_depth"] = max(2.0, round(face.depth_mm or abs(z_hi - z_lo) or 8.0, 3))
+                updated_fields.extend(["plane_normal", "plane_origin"])
+            elif op.kind in {OperationKind.LATHE_DRILL, OperationKind.LATHE_TAP}:
+                if face.diameter is not None:
+                    op.params["diameter"] = float(face.diameter)
+                if is_mill:
+                    op.params["x"] = round(float(face.center[0]), 3)
+                    op.params["y"] = round(float(face.center[1]), 3)
+                    op.params["r_plane"] = round(z_hi + 3.0, 3)
+                op.params["z_bottom"] = z_lo
+                updated_fields.extend(["diameter", "z_bottom"])
+            elif op.kind == OperationKind.LATHE_FACE:
+                op.params["z_start"] = round(z_hi + 1.0, 3)
+                op.params["z_target"] = z_hi
+                updated_fields.extend(["z_start", "z_target"])
+            elif op.kind in {OperationKind.LATHE_OD_ROUGH, OperationKind.LATHE_OD_FINISH}:
+                rad = float(face.radius if face.radius is not None else setup.stock.diameter / 2.0)
+                op.params["profile"] = [[round(rad, 3), z_hi], [round(rad, 3), z_lo]]
+                op.params["z_min_limit"] = round(z_lo - 0.5, 3)
+                updated_fields.extend(["profile", "z_min_limit"])
+            elif op.kind == OperationKind.LATHE_OD_GROOVE:
+                if face.diameter is not None:
+                    op.params["bottom_diameter"] = float(face.diameter)
+                op.params["z_start"] = z_hi
+                op.params["z_end"] = z_lo
+                op.params["width"] = max(2.0, round(abs(z_hi - z_lo), 3))
+                updated_fields.extend(["z_start", "z_end", "width"])
+            elif op.kind == OperationKind.LATHE_ID_BORE:
+                if face.diameter is not None:
+                    op.params["target_diameter"] = float(face.diameter)
+                op.params["z_end"] = z_lo
+                updated_fields.extend(["target_diameter", "z_end"])
+            else:
+                op.params["x_min"] = face.x_min
+                op.params["x_max"] = face.x_max
+                op.params["y_min"] = face.y_min
+                op.params["y_max"] = face.y_max
+                op.params["z_top"] = z_hi
+                op.params["z_bottom"] = z_lo
+                updated_fields.extend(["x_min", "x_max", "y_min", "y_max", "z_top", "z_bottom"])
+            geom_meta = {"kind": "face", "face": face.model_dump()}
+        else:
+            assert edge_id is not None
+            edge = next((e for e in ps.loaded.edge_catalog if e.edge_id == edge_id), None)
+            if edge is None:
+                raise KeyError(f"B-Rep edge_id {edge_id} not found in part '{sess.part_id}'")
+            pts_xyz = [[round(float(p[0]), 3), round(float(p[1]), 3), round(float(p[2]), 3)] for p in edge.points]
+            pts_xy = [[p[0], p[1]] for p in pts_xyz]
+            z_vals = [p[2] for p in pts_xyz] or [float(edge.center[2])]
+            z_hi, z_lo = round(max(z_vals), 3), round(min(z_vals), 3)
+            op.params["source_edge_id"] = edge_id
+            op.params["bound_geometry_kind"] = "edge"
+
+            if op.kind == OperationKind.MILL_CHAMFER:
+                op.params["edge_points_xyz"] = pts_xyz
+                op.params["z_top"] = z_hi
+                op.params["z_safe"] = round(z_hi + 12.0, 3)
+                updated_fields.extend(["edge_points_xyz", "z_top"])
+            elif op.kind == OperationKind.MILL_2D_CONTOUR:
+                op.params["contour"] = pts_xy
+                op.params["z_top"] = round(z_hi + 1.0, 3)
+                op.params["z_bottom"] = z_lo
+                op.params["z_safe"] = round(z_hi + 12.0, 3)
+                updated_fields.extend(["contour", "z_top", "z_bottom"])
+            elif op.kind in {OperationKind.MILL_2D_POCKET, OperationKind.MILL_HSM_ADAPTIVE, OperationKind.MILL_REST_MACHINING}:
+                if len(pts_xy) >= 3:
+                    op.params["boundary"] = pts_xy
+                op.params["z_top"] = round(z_hi + 0.5, 3)
+                op.params["z_bottom"] = round(z_lo - 2.0, 3) if abs(z_hi - z_lo) < 0.2 else z_lo
+                updated_fields.extend(["boundary", "z_top", "z_bottom"])
+            elif op.kind == OperationKind.MILL_CURVED_ENGRAVE:
+                op.params["polylines"] = [pts_xy]
+                op.params["z_surface"] = z_hi
+                updated_fields.extend(["polylines", "z_surface"])
+            elif op.kind == OperationKind.LATHE_DRILL:
+                if edge.diameter is not None:
+                    op.params["diameter"] = float(edge.diameter)
+                if is_mill:
+                    op.params["x"] = round(float(edge.center[0]), 3)
+                    op.params["y"] = round(float(edge.center[1]), 3)
+                    op.params["r_plane"] = round(z_hi + 3.0, 3)
+                updated_fields.extend(["x", "y", "diameter"])
+            else:
+                op.params["entry_x"] = round(float(edge.center[0]), 3)
+                op.params["entry_y"] = round(float(edge.center[1]), 3)
+                updated_fields.extend(["entry_x", "entry_y"])
+            geom_meta = {"kind": "edge", "edge": edge.model_dump()}
+
+        sess.toolpaths.clear()
+        sess.simulations.clear()
+        sess.gcodes.clear()
+        tp_resp = self.generate_toolpath(project_id, setup_id=setup_id)
+        return {
+            "project_id": project_id,
+            "setup_id": setup_id,
+            "operation_id": op_id,
+            "updated_fields": updated_fields,
+            "geometry": geom_meta,
+            "operation": op.model_dump(),
             "project": sess.project.model_dump(),
             "toolpath": tp_resp.model_dump(),
         }
