@@ -1257,6 +1257,21 @@ def load_step(path: str | Path, linear_deflection: float = 0.08) -> LoadedPart:
         faces=np.asarray(r_idxs, dtype=np.int64).reshape(-1, 3),
         process=True,
     )
+    # Guard against degenerate/infinite OpenCASCADE Bnd_Box (e.g. +/-1e100 from unbounded STEP curves)
+    bbox_vals = (xmin, ymin, zmin, xmax, ymax, zmax)
+    if not all(math.isfinite(v) and abs(v) < 1e6 for v in bbox_vals):
+        mb_min, mb_max = mesh.bounds
+        m_vals = (
+            float(mb_min[0]),
+            float(mb_min[1]),
+            float(mb_min[2]),
+            float(mb_max[0]),
+            float(mb_max[1]),
+            float(mb_max[2]),
+        )
+        if not all(math.isfinite(v) and abs(v) < 1e6 for v in m_vals):
+            raise ValueError(f"STEP file has non-finite or unbounded geometry: {p}")
+        xmin, ymin, zmin, xmax, ymax, zmax = m_vals
     vol = abs(float(mesh.volume)) if mesh.is_volume else 0.0
     if vol < 1e-6:
         try:

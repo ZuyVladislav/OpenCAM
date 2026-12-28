@@ -1935,8 +1935,8 @@ def _build_5axis_mill_project(
     ]
 
     # Fallback single tilted pocket only when no real steep/underside planes or
-    # horizontal/underside holes were filtered out (keeps synthetic tilted blocks working
-    # without gouging vertical-walled / horizontal-hole B-Rep parts).
+    # horizontal/underside holes were filtered out; downstream BVH safety filter in
+    # OpenCAMService verifies it never gouges the real B-Rep part.
     has_indexed_features = bool(ops)
     has_steep_or_underside_planes = bool(analysis.tilted_planes) and all(
         float(tp.tilt_angle_deg) > 75.0 or float(tp.normal[2]) < 0.05

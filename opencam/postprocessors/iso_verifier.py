@@ -401,6 +401,15 @@ def verify_iso6983(
 
         # Extract word tokens (strip O-program headers and string literals)
         code_no_str = re.sub(r'"[^"]*"', " ", code)
+        sinu_cr_val: Optional[float] = None
+        if is_sinumerik:
+            m_cr = re.search(r"\bCR\s*=\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+))", code_no_str)
+            if m_cr:
+                try:
+                    sinu_cr_val = float(m_cr.group(1))
+                except ValueError:
+                    sinu_cr_val = None
+                code_no_str = code_no_str[: m_cr.start()] + " " + code_no_str[m_cr.end() :]
         tokens = _TOKEN_RE.findall(code_no_str)
         if not tokens:
             continue
@@ -439,6 +448,8 @@ def verify_iso6983(
                     words[ltr] = float(val_s)
                 except ValueError:
                     pass
+        if sinu_cr_val is not None and "R" not in words:
+            words["R"] = sinu_cr_val
 
         # Detect lathe vs mill plane from G18
         if "18" in g_codes:

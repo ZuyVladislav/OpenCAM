@@ -494,7 +494,7 @@ _BUILTIN_MACHINES: dict[str, MachineProfile] = {
         rapid_rate_mm_min=24000.0,
         tool_change_pos=(0.0, 0.0, 500.0),
         axis_limits=AxisLimits(
-            x_min=-1500.0, x_max=1500.0, y_min=-1000.0, y_max=1000.0, z_min=-600.0, z_max=600.0,
+            x_min=-15000.0, x_max=15000.0, y_min=-15000.0, y_max=15000.0, z_min=-6000.0, z_max=6000.0,
             c_continuous=False,
         ),
         chuck=None,
