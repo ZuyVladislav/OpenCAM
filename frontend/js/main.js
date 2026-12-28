@@ -396,7 +396,11 @@ async function planAndCalculate(preserveSetupPrefs = false, forceAutoMachine = f
 }
 
 async function loadPresetPart() {
-  const family = document.getElementById("partPreset").value;
+  const presetSel = document.getElementById("partPreset");
+  const family = presetSel.value;
+  if (family === "__uploaded__") return;
+  const upOpt = presetSel.querySelector('option[value="__uploaded__"]');
+  if (upOpt) upOpt.remove();
   if (family === "pocket_plate") {
     document.getElementById("machineSelect").value = "haas_vf2_mill";
     document.getElementById("postSelect").value = "fanuc";
@@ -831,6 +835,19 @@ document.getElementById("fileUpload").addEventListener("change", async (e) => {
     state.analysis = res.analysis;
     state.partMeshPayload = null;
     state.partMeshPayload = await apiJson(`/api/parts/${res.part_id}/mesh`);
+    const presetSel = document.getElementById("partPreset");
+    if (presetSel) {
+      const cleanName = String(file.name || res.part_name || "STEP").replace(/^upload_[0-9a-f]{6,12}_/i, "");
+      let upOpt = presetSel.querySelector('option[value="__uploaded__"]');
+      if (!upOpt) {
+        upOpt = document.createElement("option");
+        upOpt.value = "__uploaded__";
+        presetSel.insertBefore(upOpt, presetSel.firstChild);
+      }
+      upOpt.textContent = cleanName;
+      upOpt.title = cleanName;
+      presetSel.value = "__uploaded__";
+    }
     if (res.format === "dxf") {
       document.getElementById("machineSelect").value = "haas_vf2_mill";
       document.getElementById("postSelect").value = "haas";
