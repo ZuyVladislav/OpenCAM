@@ -536,6 +536,15 @@ async function loadPresetPart() {
   await planAndCalculate();
 }
 
+window.__opencamLoadCadPartIntoCam = async (camRes) => {
+  if (!camRes || !camRes.part_id) return;
+  state.partId = camRes.part_id;
+  state.analysis = camRes.analysis;
+  state.partMeshPayload = await apiJson(`/api/parts/${camRes.part_id}/mesh`);
+  renderAFR();
+  await planAndCalculate(false, true);
+};
+
 // ---- Подключение командной ленты (24px CAD SVG + выпадающее меню операций) ----
 function hideRibbonOpMenu() {
   const menu = document.getElementById("ribbonOpMenu");

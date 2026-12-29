@@ -24,7 +24,13 @@ import {
 import { toolAssembly } from "./tool_assembly.js";
 import { TREE_ICONS_16, getOperationIcon16 } from "./icons.js";
 import { apiJson, state } from "./state.js";
-import { buildMachineTreeVisual, clearRoboticsCell3D, renderRoboticsCell3D } from "./viewport3d.js";
+import {
+  buildMachineTreeVisual,
+  clearCadPreview3D,
+  clearRoboticsCell3D,
+  renderCadPreview3D,
+  renderRoboticsCell3D,
+} from "./viewport3d.js";
 
 let onSelectSetupFn = null;
 let onSaveProjectFn = null;
@@ -2306,6 +2312,7 @@ export function renderSimReport() {
     : "";
 
   const ganttHtml = _renderMultichannelGantt(state.ganttPayload || sim.multichannel_gantt);
+  const cadHtml = _renderCadModelerCard(state);
   const swissHtml = _renderSwissTypeCard(state);
   const specialHtml = _renderSpecialStrategiesCard(state);
   const roboticsHtml = _renderRoboticsCamCard(state);
@@ -2323,6 +2330,7 @@ export function renderSimReport() {
     ${feedOptHtml}
     ${econHtml}
     ${ganttHtml}
+    ${cadHtml}
     ${swissHtml}
     ${specialHtml}
     ${roboticsHtml}
@@ -2380,6 +2388,7 @@ export function renderSimReport() {
     });
   });
 
+  _wireCadModelerCardEvents(box, state);
   _wireSwissTypeCardEvents(box, state);
   _wireSpecialStrategiesCardEvents(box, state);
   _wireRoboticsCamCardEvents(box, state);
@@ -2933,6 +2942,270 @@ function _wireRoboticsCamCardEvents(box, state) {
     btn.addEventListener("click", () => {
       state.roboticsConfig.activeFile = btn.dataset.robotFile || "";
       renderSimReport(state);
+    });
+  });
+}
+
+// =============================================================================
+// Built-in Parametric 2D/3D CAD Modeler Card (OpenCASCADE)
+// =============================================================================
+
+function _buildCadSketchSvg(solvedSketches) {
+  const sk = (solvedSketches || [])[0];
+  if (!sk || !Array.isArray(sk.entities) || !sk.entities.length) return "";
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  for (const e of sk.entities) {
+    for (const pt of (e.preview_polyline || [])) {
+      minX = Math.min(minX, pt[0]);
+      maxX = Math.max(maxX, pt[0]);
+      minY = Math.min(minY, pt[1]);
+      maxY = Math.max(maxY, pt[1]);
+    }
+  }
+  if (!Number.isFinite(minX)) return "";
+  const pad = Math.max(8, Math.max(maxX - minX, maxY - minY) * 0.14);
+  const vx = minX - pad;
+  const vy = minY - pad;
+  const vw = Math.max(10, (maxX - minX) + 2 * pad);
+  const vh = Math.max(10, (maxY - minY) + 2 * pad);
+
+  const paths = sk.entities.map((e) => {
+    const pts = (e.preview_polyline || []).map((p) => `${p[0].toFixed(2)},${(-p[1]).toFixed(2)}`).join(" ");
+    const stroke = e.construction ? "#94a3b8" : "#0f4c81";
+    const dash = e.construction ? ' stroke-dasharray="3,2"' : "";
+    return `<polyline fill="${e.construction ? "none" : "rgba(15,76,129,0.08)"}" stroke="${stroke}" stroke-width="${(vw * 0.012).toFixed(2)}"${dash} points="${pts}" />`;
+  }).join("");
+
+  return `
+    <svg class="cad-sketch-svg" viewBox="${vx.toFixed(1)} ${(-maxY - pad).toFixed(1)} ${vw.toFixed(1)} ${vh.toFixed(1)}" preserveAspectRatio="xMidYMid meet">
+      <line x1="${vx.toFixed(1)}" y1="0" x2="${(vx + vw).toFixed(1)}" y2="0" stroke="#cbd5e1" stroke-width="${(vw * 0.006).toFixed(2)}" />
+      <line x1="0" y1="${(-maxY - pad).toFixed(1)}" x2="0" y2="${(-minY + pad).toFixed(1)}" stroke="#cbd5e1" stroke-width="${(vw * 0.006).toFixed(2)}" />
+      ${paths}
+    </svg>
+  `;
+}
+
+function _renderCadModelerCard(state) {
+  const isRu = getLang() !== "en";
+  const cfg = state.cadConfig || { preset_key: "flange_bracket", document: null };
+  state.cadConfig = cfg;
+  const res = state.cadBuildPayload || null;
+
+  let bodyHtml = `<div class="muted-note">${
+    isRu
+      ? "Постройте 2D/3D-деталь на OpenCASCADE (Extrude, Cut, Revolve, Fillet, Chamfer, Hole, массивы) и передайте в CAM одним кликом."
+      : "Build a parametric 2D/3D OpenCASCADE model and send it to CAM in one click."
+  }</div>`;
+
+  if (res && cfg.document) {
+    const doc = cfg.document;
+    const paramsEntries = Object.entries(doc.parameters || {});
+    const paramsHtml = paramsEntries
+      .map(
+        ([k, v]) => `
+        <label class="cad-param-chip mono">
+          <span>${escAttr(k)}</span>
+          <input type="number" step="1" class="cad-param-input" data-cad-param="${escAttr(k)}" value="${Number(v)}" />
+        </label>`
+      )
+      .join("");
+
+    const treeHtml = (doc.features || [])
+      .map((f, idx) => {
+        const st = (res.feature_statuses || [])[idx] || {};
+        return `
+          <div class="cad-tree-row">
+            <label class="cad-tree-chk">
+              <input type="checkbox" class="cad-feat-toggle" data-cad-fidx="${idx}"${f.enabled !== false ? " checked" : ""} />
+              <span>${escAttr(f.name)}</span>
+            </label>
+            <span class="mono muted-note">${escAttr(st.message || f.kind)}</span>
+          </div>`;
+      })
+      .join("");
+
+    const skSvg = _buildCadSketchSvg(res.solved_sketches);
+    const sz = res.size_mm || [0, 0, 0];
+
+    bodyHtml = `
+      <div class="swiss-metrics mono">
+        <div>${isRu ? "Габариты" : "Size"}: <strong>${sz[0]}×${sz[1]}×${sz[2]} мм</strong> | V=<strong>${(Number(res.volume_mm3 || 0) / 1000).toFixed(1)} см³</strong></div>
+        <div>B-Rep: <strong>${res.face_count}</strong> ${isRu ? "гр." : "faces"} / <strong>${res.edge_count}</strong> ${isRu ? "рёб." : "edges"} | <span class="${res.valid ? "ok-tag" : "err-tag"}">${res.valid ? "OK" : "ERR"}</span></div>
+      </div>
+      <div class="cad-section-lbl">${isRu ? "Параметры модели (мм)" : "Parameters (mm)"}</div>
+      <div class="cad-params-grid">${paramsHtml}</div>
+      ${skSvg ? `<div class="cad-sketch-wrap"><div class="robotics-chart-hdr mono"><span>${isRu ? "2D-эскиз" : "2D Sketch"}: ${escAttr((res.solved_sketches[0] || {}).name || "")}</span><span>${escAttr((res.solved_sketches[0] || {}).plane || "XY")}</span></div>${skSvg}</div>` : ""}
+      <div class="cad-section-lbl">${isRu ? "Дерево построений 3D" : "3D Feature Tree"}</div>
+      <div class="cad-tree-list">${treeHtml}</div>
+      <div class="swiss-row" style="margin-top:5px">
+        <button id="btnCadAddHole" type="button" class="swiss-ch-tab">+ ${isRu ? "Отверстие" : "Hole"}</button>
+        <button id="btnCadRebuild" type="button" class="swiss-ch-tab">${isRu ? "Перестроить" : "Rebuild"}</button>
+        <button id="btnCadExit3D" type="button" class="swiss-ch-tab">${isRu ? "К детали" : "Back"}</button>
+      </div>
+      <div class="swiss-row" style="margin-top:5px">
+        <button id="btnCadSendToCam" type="button" class="swiss-run-btn" style="flex:1">${isRu ? "В CAM (1 клик → AFR + УП)" : "Send to CAM (1-Click)"}</button>
+      </div>
+      <div class="swiss-row" style="margin-top:4px">
+        <button type="button" class="swiss-ch-tab cad-export-btn" data-cad-fmt="step">STEP</button>
+        <button type="button" class="swiss-ch-tab cad-export-btn" data-cad-fmt="iges">IGES</button>
+        <button type="button" class="swiss-ch-tab cad-export-btn" data-cad-fmt="stl">STL</button>
+        <span id="cadStatusNote" class="mono muted-note">${escAttr(state.cadStatusNote || "")}</span>
+      </div>
+    `;
+  }
+
+  return `
+    <div id="cadModelerCard" class="stat-card gantt-card swiss-card">
+      <div class="gantt-hdr">
+        <strong>${isRu ? "Встроенный 2D/3D CAD-моделлер (OpenCASCADE)" : "Built-in 2D/3D CAD Modeler"}</strong>
+        <span class="pill mono">CAD</span>
+      </div>
+      <div class="swiss-controls">
+        <select id="cadPresetSelect" class="swiss-select">
+          <option value="flange_bracket"${cfg.preset_key === "flange_bracket" ? " selected" : ""}>Фланец-кронштейн (Extrude + Cut + Массив 6× + Фаска)</option>
+          <option value="stepped_shaft_revolve"${cfg.preset_key === "stepped_shaft_revolve" ? " selected" : ""}>Ступенчатый вал (Revolve 360° + Сверление + Фаска)</option>
+          <option value="housing_pocket_pattern"${cfg.preset_key === "housing_pocket_pattern" ? " selected" : ""}>Корпус с карманом (Extrude + Cut + Массив 2×2 + Fillet)</option>
+          <option value="clamp_fixture"${cfg.preset_key === "clamp_fixture" ? " selected" : ""}>Прихват-оснастка (Паз Slot + Цековка Counterbore)</option>
+        </select>
+        <button id="btnCadLoadPreset" type="button" class="swiss-run-btn">${isRu ? "Построить 3D-модель в CAD" : "Build 3D CAD Model"}</button>
+      </div>
+      ${bodyHtml}
+    </div>
+  `;
+}
+
+function _wireCadModelerCardEvents(box, state) {
+  const buildAndShow = async (doc, focus = true) => {
+    const resp = await fetch("/api/cad/build", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ document: doc }),
+    });
+    if (resp.ok) {
+      state.cadBuildPayload = await resp.json();
+      state.cadConfig.document = doc;
+      renderCadPreview3D(state.cadBuildPayload, focus);
+      renderSimReport(state);
+    }
+  };
+
+  const loadBtn = box.querySelector("#btnCadLoadPreset");
+  if (loadBtn) {
+    loadBtn.addEventListener("click", async () => {
+      const pKey = String(box.querySelector("#cadPresetSelect")?.value || "flange_bracket");
+      state.cadConfig.preset_key = pKey;
+      state.cadStatusNote = "";
+      loadBtn.disabled = true;
+      try {
+        const preResp = await fetch("/api/cad/presets");
+        if (preResp.ok) {
+          const list = await preResp.json();
+          const hit = list.find((item) => item.key === pKey) || list[0];
+          if (hit?.document) {
+            await buildAndShow(hit.document, true);
+          }
+        }
+      } finally {
+        loadBtn.disabled = false;
+      }
+    });
+  }
+
+  const collectDocFromUi = () => {
+    const doc = structuredClone(state.cadConfig.document);
+    box.querySelectorAll(".cad-param-input").forEach((inp) => {
+      const k = inp.dataset.cadParam;
+      const v = Number(inp.value);
+      if (k && Number.isFinite(v)) doc.parameters[k] = v;
+    });
+    box.querySelectorAll(".cad-feat-toggle").forEach((chk) => {
+      const idx = Number(chk.dataset.cadFidx);
+      if (doc.features && doc.features[idx]) doc.features[idx].enabled = Boolean(chk.checked);
+    });
+    return doc;
+  };
+
+  box.querySelector("#btnCadRebuild")?.addEventListener("click", async () => {
+    if (!state.cadConfig.document) return;
+    await buildAndShow(collectDocFromUi(), false);
+  });
+
+  box.querySelectorAll(".cad-feat-toggle").forEach((chk) => {
+    chk.addEventListener("change", async () => {
+      if (!state.cadConfig.document) return;
+      await buildAndShow(collectDocFromUi(), false);
+    });
+  });
+
+  box.querySelector("#btnCadAddHole")?.addEventListener("click", async () => {
+    if (!state.cadConfig.document) return;
+    const doc = collectDocFromUi();
+    const n = (doc.features || []).length + 1;
+    doc.features.push({
+      id: `f_hole_${n}`,
+      name: `Отверстие Ø8 #${n}`,
+      kind: "hole",
+      enabled: true,
+      x_mm: 24.0,
+      y_mm: 0.0,
+      z_mm: 0.0,
+      diameter_mm: 8.0,
+      depth_mm: 30.0,
+      through_all: true,
+    });
+    await buildAndShow(doc, false);
+  });
+
+  box.querySelector("#btnCadExit3D")?.addEventListener("click", () => {
+    clearCadPreview3D();
+  });
+
+  box.querySelector("#btnCadSendToCam")?.addEventListener("click", async (ev) => {
+    if (!state.cadConfig.document) return;
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    try {
+      const doc = collectDocFromUi();
+      const resp = await fetch("/api/cad/to-cam", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ document: doc, machine_key: "auto", auto_calculate: true }),
+      });
+      if (resp.ok) {
+        const camRes = await resp.json();
+        state.cadStatusNote = `CAM OK: ${camRes.project_id}`;
+        clearCadPreview3D();
+        if (typeof window.__opencamLoadCadPartIntoCam === "function") {
+          await window.__opencamLoadCadPartIntoCam(camRes);
+        }
+      }
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  box.querySelectorAll(".cad-export-btn").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (!state.cadConfig.document) return;
+      const fmt = btn.dataset.cadFmt || "step";
+      const doc = collectDocFromUi();
+      const resp = await fetch("/api/cad/export", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ document: doc, format: fmt }),
+      });
+      if (resp.ok) {
+        const exp = await resp.json();
+        const blob = new Blob([exp.content || ""], { type: "text/plain;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = exp.filename || `opencam_cad.${fmt}`;
+        a.click();
+        URL.revokeObjectURL(url);
+        state.cadStatusNote = `${fmt.toUpperCase()} (${exp.bytes} Б)`;
+        renderSimReport(state);
+      }
     });
   });
 }
