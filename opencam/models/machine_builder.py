@@ -30,14 +30,24 @@ except Exception:  # pragma: no cover
 
 MachineNodeRole = Literal[
     "bed",
+    "enclosure",
     "table",
+    "cradle_a",
+    "cradle_b",
+    "rotary_c",
     "spindle",
+    "spindle_head",
     "chuck",
     "vise",
     "turret",
+    "turret_neighbor_tool",
+    "subspindle",
     "trunnion",
     "tailstock",
+    "steady_rest",
     "fixture",
+    "workpiece",
+    "active_tool",
     "custom",
 ]
 
@@ -50,6 +60,7 @@ KinematicJointType = Literal[
     "rotary_a",
     "rotary_b",
     "rotary_c",
+    "turret_index",
 ]
 
 
@@ -142,6 +153,53 @@ class MachineBuilderDefinition(BaseModel):
             if b not in by_name:
                 raise ValueError(f"Collision pair references unknown node '{b}'")
         return self
+
+    def to_collision_tree_spec(self, base_dir: Optional[str | Path] = None) -> dict[str, Any]:
+        """Convert this builder definition directly into a Rust/WASM `MachineCollisionTree` JSON spec."""
+        role_map = {
+            "spindle": "spindle_head",
+            "chuck": "fixture",
+            "vise": "fixture",
+            "trunnion": "cradle_a",
+            "subspindle": "sub_spindle",
+        }
+        tree_nodes: list[dict[str, Any]] = []
+        for n in self.nodes:
+            boxes: list[dict[str, list[float]]] = []
+            mesh_verts: list[float] = []
+            mesh_idxs: list[int] = []
+            if n.mesh_file:
+                try:
+                    mv, mi = load_node_mesh_world(n, base_dir=base_dir, pose={}, node_map={n.name: n})
+                    mesh_verts, mesh_idxs = mv, mi
+                except Exception:
+                    pass
+            if n.fallback_box is not None:
+                bmin, bmax = n.fallback_box
+                boxes.append({"min": [float(bmin[0]), float(bmin[1]), float(bmin[2])], "max": [float(bmax[0]), float(bmax[1]), float(bmax[2])]})
+            tree_nodes.append(
+                {
+                    "id": n.name,
+                    "parent_id": n.parent,
+                    "role": role_map.get(n.role, n.role),
+                    "joint": n.joint,
+                    "origin_mm": [float(n.origin_mm[0]), float(n.origin_mm[1]), float(n.origin_mm[2])],
+                    "rotation_deg": [float(n.rotation_deg[0]), float(n.rotation_deg[1]), float(n.rotation_deg[2])],
+                    "joint_scale": 1.0,
+                    "turret_stations": int(self.turret_positions),
+                    "boxes": boxes,
+                    "mesh_vertices": mesh_verts,
+                    "mesh_indices": mesh_idxs,
+                    "collidable": bool(n.collidable),
+                    "color_hex": n.color_hex,
+                }
+            )
+        pairs = [{"node_a": a, "node_b": b, "code": "", "min_clearance_mm": 0.0} for a, b in self.collision_pairs]
+        return {
+            "machine_key": self.key,
+            "nodes": tree_nodes,
+            "collision_pairs": pairs,
+        }
 
     def to_machine_profile(self) -> MachineProfile:
         """Convert builder definition into a runtime MachineProfile."""

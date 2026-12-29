@@ -19,6 +19,7 @@ from opencam.postprocessors.base import tilted_plane_basis
 from .kinematics import (
     build_machine_assembly,
     check_kinematic_bvh_collisions,
+    check_machine_collision_tree,
     check_rotary_and_axis_limits,
     check_trunnion_dynamic_collisions,
     forward_tool_axis,
@@ -1062,6 +1063,7 @@ def _simulate_turnmill(
             tool_holders=_resolve_op_holders(setup_tp, project, holders=holders),
         )
     )
+    raw_colls.extend(check_machine_collision_tree(frames, assembly.kinematic_tree, assembly=assembly))
     raw_colls.extend(check_rotary_and_axis_limits(frames, machine))
     channels_used = {b.channel for op_tp in setup_tp.operations for b in op_tp.blocks}
     mc_gantt_payload: Optional[dict[str, Any]] = None
@@ -1398,6 +1400,7 @@ def _simulate_mill_3axis(
                     tool_holders=op_holders,
                 )
             )
+        raw_colls.extend(check_machine_collision_tree(frames, assembly.kinematic_tree, assembly=assembly))
         raw_colls.extend(check_rotary_and_axis_limits(frames, machine))
         collisions = [
             SimulationCollision(**c)
@@ -1772,6 +1775,7 @@ def _simulate_5axis_volumetric(
                 tool_holders=op_holders,
             )
         )
+    raw_colls.extend(check_machine_collision_tree(frames, assembly.kinematic_tree, assembly=assembly))
     raw_colls.extend(check_rotary_and_axis_limits(frames, machine))
     collisions = [
         SimulationCollision(**c)

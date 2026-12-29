@@ -15,9 +15,11 @@ import { OP_LABELS, apiJson, state } from "./state.js";
 
 let scene, camera, renderer, controls, container;
 let workpiecePivot, workpiecePlatter, workpieceLocalOffset;
-let grpPart, grpEdges, grpHighlight, grpStock, grpVise, grpChuck, grpSubSpindle, grpPaths, grpHelpers;
+let grpPart, grpEdges, grpHighlight, grpStock, grpVise, grpChuck, grpSubSpindle, grpMachineTree, grpPaths, grpHelpers;
 let grpPathRapid, grpPathLeadIn, grpPathCut, grpPathRetract, grpActiveSegment;
 let grpTool, grpToolCh2, grpCollisionMarker;
+let _machineTreeNodes = new Map();
+let _machineTreeSpec = null;
 let trunnionCradlePivot = null;
 let trunnionPlatterGroup = null;
 let trunnionKinematics = "NONE";
@@ -472,6 +474,8 @@ export function initViewport({ onFrameChanged, onOperationAdded, onBeforeMutate,
   grpTool.name = "CH1";
   grpToolCh2.name = "CH2";
   grpCollisionMarker = new THREE.Group();
+  grpMachineTree = new THREE.Group();
+  grpMachineTree.name = "MachineDigitalTwinTree";
 
   workpieceLocalOffset.add(
     grpHelpers,
@@ -488,6 +492,7 @@ export function initViewport({ onFrameChanged, onOperationAdded, onBeforeMutate,
     workpiecePivot,
     grpChuck,
     grpSubSpindle,
+    grpMachineTree,
     grpTool,
     grpToolCh2
   );
@@ -665,6 +670,7 @@ export function setLayerVisibility(layer, visible) {
     if (ground) ground.visible = visible;
     if (grpVise) grpVise.visible = visible;
     if (grpSubSpindle) grpSubSpindle.visible = visible;
+    if (grpMachineTree) grpMachineTree.visible = visible;
     return;
   }
   if (layer === "tool") {
@@ -1054,6 +1060,7 @@ function buildMachineFixtures(zFace = -58, outerDiam = 110, asm = null) {
       trunnionCradlePivot.add(trunnionPlatterGroup);
       grpChuck.add(trunnionCradlePivot);
     }
+    buildMachineTreeVisual(asm?.kinematic_tree || null);
     return;
   }
 
@@ -1120,6 +1127,181 @@ function buildMachineFixtures(zFace = -58, outerDiam = 110, asm = null) {
     tailBody.rotation.x = Math.PI / 2;
     tailBody.position.z = (asm.tailstock_z || 125) + 12;
     grpChuck.add(quill, tailBody);
+  }
+  buildMachineTreeVisual(asm?.kinematic_tree || null);
+}
+
+export function buildMachineTreeVisual(treeSpec) {
+  if (!grpMachineTree) return;
+  clearGroup(grpMachineTree);
+  _machineTreeNodes = new Map();
+  _machineTreeSpec = treeSpec || null;
+  if (!treeSpec || !Array.isArray(treeSpec.nodes) || !treeSpec.nodes.length) {
+    window.__opencamMachineTreeState = { active: false, nodeCount: 0, machineKey: "" };
+    return;
+  }
+
+  const deg2rad = Math.PI / 180;
+  // Roles already rendered with rich procedural meshes by buildMachineFixtures / buildToolVisual
+  const skipBoxesRoles = new Set(["workpiece", "fixture", "turret", "subspindle", "tailstock", "cradle_a", "cradle_b", "rotary_c"]);
+
+  for (const spec of treeSpec.nodes) {
+    const staticGrp = new THREE.Group();
+    staticGrp.name = `mt_static_${spec.id}`;
+    const org = spec.origin_mm || [0, 0, 0];
+    const rot = spec.rotation_deg || [0, 0, 0];
+    staticGrp.position.set(Number(org[0] || 0), Number(org[1] || 0), Number(org[2] || 0));
+    staticGrp.rotation.set(
+      Number(rot[0] || 0) * deg2rad,
+      Number(rot[1] || 0) * deg2rad,
+      Number(rot[2] || 0) * deg2rad,
+      "XYZ"
+    );
+
+    const jointGrp = new THREE.Group();
+    jointGrp.name = `mt_joint_${spec.id}`;
+    staticGrp.add(jointGrp);
+
+    const role = String(spec.role || "custom");
+    const hasCustomMesh = Array.isArray(spec.mesh_vertices) && spec.mesh_vertices.length >= 9 && Array.isArray(spec.mesh_indices) && spec.mesh_indices.length >= 3;
+    const baseHex = typeof spec.color_hex === "string" && spec.color_hex.startsWith("#")
+      ? parseInt(spec.color_hex.slice(1), 16)
+      : 0x4b5563;
+
+    if (hasCustomMesh) {
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute("position", new THREE.Float32BufferAttribute(spec.mesh_vertices, 3));
+      geo.setIndex(spec.mesh_indices);
+      geo.computeVertexNormals();
+      const mat = role === "enclosure"
+        ? new THREE.MeshStandardMaterial({ color: baseHex, transparent: true, opacity: 0.12, depthWrite: false, roughness: 0.6, metalness: 0.2 })
+        : satinMetal(baseHex, 0.45);
+      const mesh = new THREE.Mesh(geo, mat);
+      jointGrp.add(mesh);
+      addCrispEdges(mesh, jointGrp, 0x1b2430, role === "enclosure" ? 0.22 : 0.45, 28);
+    } else if (!skipBoxesRoles.has(role) && Array.isArray(spec.boxes) && spec.boxes.length) {
+      const isEnclosure = role === "enclosure";
+      const isBed = role === "bed";
+      const mat = isEnclosure
+        ? new THREE.MeshBasicMaterial({ color: 0x64748b, transparent: true, opacity: 0.04, depthWrite: false })
+        : isBed
+          ? new THREE.MeshStandardMaterial({ color: 0x3b4654, transparent: true, opacity: 0.28, roughness: 0.65, metalness: 0.45 })
+          : satinMetal(baseHex, 0.44);
+
+      for (const bx of spec.boxes) {
+        const bmin = bx.min || [0, 0, 0];
+        const bmax = bx.max || [0, 0, 0];
+        const sx = Math.max(0.5, Math.abs(bmax[0] - bmin[0]));
+        const sy = Math.max(0.5, Math.abs(bmax[1] - bmin[1]));
+        const sz = Math.max(0.5, Math.abs(bmax[2] - bmin[2]));
+        const geo = new THREE.BoxGeometry(sx, sy, sz);
+        const mesh = new THREE.Mesh(geo, mat);
+        mesh.position.set(
+          0.5 * (bmin[0] + bmax[0]),
+          0.5 * (bmin[1] + bmax[1]),
+          0.5 * (bmin[2] + bmax[2])
+        );
+        if (!isEnclosure) {
+          jointGrp.add(mesh);
+        }
+        const edgeOp = isEnclosure ? 0.14 : (isBed ? 0.22 : 0.42);
+        const edgeLines = new THREE.LineSegments(
+          new THREE.EdgesGeometry(geo, 25),
+          new THREE.LineBasicMaterial({ color: isEnclosure ? 0x64748b : 0x1b2430, transparent: true, opacity: edgeOp })
+        );
+        edgeLines.position.copy(mesh.position);
+        jointGrp.add(edgeLines);
+      }
+    }
+
+    _machineTreeNodes.set(spec.id, { spec, staticGrp, jointGrp });
+  }
+
+  for (const spec of treeSpec.nodes) {
+    const entry = _machineTreeNodes.get(spec.id);
+    if (!entry) continue;
+    const parentEntry = spec.parent_id ? _machineTreeNodes.get(spec.parent_id) : null;
+    if (parentEntry) {
+      parentEntry.jointGrp.add(entry.staticGrp);
+    } else {
+      grpMachineTree.add(entry.staticGrp);
+    }
+  }
+
+  window.__opencamMachineTreeState = {
+    active: true,
+    nodeCount: treeSpec.nodes.length,
+    pairCount: Array.isArray(treeSpec.collision_pairs) ? treeSpec.collision_pairs.length : 0,
+    machineKey: treeSpec.machine_key || "",
+    frameIdx: 0,
+  };
+}
+
+function updateMachineTreePose(frame, dualKf = null) {
+  if (!_machineTreeSpec || !_machineTreeNodes.size || !frame) return;
+  const asm = state.simPayload?.kinematic_assembly;
+  const isTurret = Boolean(asm?.has_turret);
+  const isTrunnion = Boolean(asm?.has_trunnion && (trunnionKinematics === "AC_TABLE" || trunnionKinematics === "BC_TABLE"));
+  let fx = Number(frame.x || 0);
+  let fy = Number(frame.y || 0);
+  let fz = Number(frame.z || 0);
+  const fw = Number(dualKf?.subspindle_w ?? frame.w ?? 0);
+  const fa = Number(frame.a || 0);
+  const fb = Number(frame.b || 0);
+  const fc = Number(frame.c || 0);
+  const activeStation = Number(frame.tool_number || 1);
+
+  if (isTurret) {
+    fx = Math.hypot(fx, fy);
+    fy = 0;
+  } else if (isTrunnion && (Math.abs(fa) > 1e-3 || Math.abs(fb) > 1e-3 || Math.abs(fc) > 1e-3)) {
+    const pm = trunnionWorldTransform(fx, fy, fz, fa, fb, fc, trunnionPivotZ, trunnionKinematics);
+    fx = pm.x;
+    fy = pm.y;
+    fz = pm.z;
+  }
+
+  const deg2rad = Math.PI / 180;
+  for (const { spec, jointGrp } of _machineTreeNodes.values()) {
+    const s = Number(spec.joint_scale ?? 1.0);
+    jointGrp.position.set(0, 0, 0);
+    jointGrp.rotation.set(0, 0, 0);
+    switch (spec.joint) {
+      case "linear_x":
+        jointGrp.position.x = fx * s;
+        break;
+      case "linear_y":
+        jointGrp.position.y = fy * s;
+        break;
+      case "linear_z":
+        jointGrp.position.z = fz * s;
+        break;
+      case "linear_w":
+        jointGrp.position.z = fw * s;
+        break;
+      case "rotary_a":
+        jointGrp.rotation.x = fa * s * deg2rad;
+        break;
+      case "rotary_b":
+        jointGrp.rotation.y = fb * s * deg2rad;
+        break;
+      case "rotary_c":
+        jointGrp.rotation.z = fc * s * deg2rad;
+        break;
+      case "turret_index": {
+        const st = Math.max(1, Number(spec.turret_stations || 12));
+        jointGrp.rotation.z = -(activeStation * (360 / st) * s) * deg2rad;
+        break;
+      }
+      default:
+        break;
+    }
+    if (spec.role === "turret_neighbor_tool" && spec.station_index != null) {
+      jointGrp.visible = Number(spec.station_index) !== activeStation;
+    }
+  }
+  if (window.__opencamMachineTreeState) {
+    window.__opencamMachineTreeState.frameIdx = state.frameIdx;
   }
 }
 
@@ -2626,6 +2808,8 @@ export function updatePlaybackFrame(idx) {
       };
     }
   }
+
+  updateMachineTreePose(f, dualKf);
 
   if (state.wasmSim && document.getElementById("chkLiveCut")?.checked) {
     const stepMesh = hasDualTimeline

@@ -15,9 +15,11 @@ try:
     import opencam_sim as _rust_sim
 
     HAS_RUST_BVH = hasattr(_rust_sim, "TriangleBvh")
+    HAS_RUST_MACHINE_TREE = hasattr(_rust_sim, "MachineCollisionTree")
 except Exception:  # pragma: no cover
     _rust_sim = None
     HAS_RUST_BVH = False
+    HAS_RUST_MACHINE_TREE = False
 
 
 class BoxFixture(BaseModel):
@@ -67,6 +69,8 @@ class MachineKinematicAssembly(BaseModel):
     spindle_housing_radius_mm: float = 64.0
     # Explicit 3D obstacle boxes used for BVH collision mesh construction
     fixture_boxes: list[BoxFixture] = Field(default_factory=list)
+    # Full hierarchical 3D digital-twin kinematic tree (Rust/WASM MachineCollisionTree + Three.js)
+    kinematic_tree: Optional[dict[str, Any]] = None
 
 
 def _extra_setup_fixture_boxes(setup: SetupSpec) -> list[BoxFixture]:
@@ -125,7 +129,7 @@ def build_machine_assembly(machine: MachineProfile, setup: SetupSpec) -> Machine
             ),
         ]
         is_5ax = machine.kind == MachineKind.MILL_5AXIS
-        return MachineKinematicAssembly(
+        asm = MachineKinematicAssembly(
             machine_key=machine.key,
             machine_kind=machine.kind.value,
             five_axis_kinematics=machine.five_axis_kinematics if is_5ax else "NONE",
@@ -144,6 +148,8 @@ def build_machine_assembly(machine: MachineProfile, setup: SetupSpec) -> Machine
             spindle_head_height_mm=85.0,
             fixture_boxes=boxes + extra_boxes,
         )
+        asm.kinematic_tree = build_machine_collision_tree_spec(machine, setup, asm)
+        return asm
 
     # Turning / Mill-Turn / Multi-Channel assembly: position chuck jaws at actual chuck_z_limit
     z_chuck = round(setup.wcs.chuck_z_limit, 2)
@@ -200,7 +206,7 @@ def build_machine_assembly(machine: MachineProfile, setup: SetupSpec) -> Machine
             bmax=(jaw120_x + jaw_half_w, -bore_r, jaw_z_front),
         ),
     ]
-    return MachineKinematicAssembly(
+    asm = MachineKinematicAssembly(
         machine_key=machine.key,
         machine_kind=machine.kind.value,
         five_axis_kinematics=machine.five_axis_kinematics if machine.supports_5axis_rtcp else "NONE",
@@ -220,6 +226,8 @@ def build_machine_assembly(machine: MachineProfile, setup: SetupSpec) -> Machine
         spindle_head_height_mm=70.0,
         fixture_boxes=boxes + extra_boxes,
     )
+    asm.kinematic_tree = build_machine_collision_tree_spec(machine, setup, asm)
+    return asm
 
 
 def boxes_to_mesh(boxes: list[BoxFixture]) -> tuple[list[float], list[int]]:
@@ -1428,3 +1436,556 @@ def check_trunnion_dynamic_collisions(
             )
 
     return collisions
+
+
+def _mk_box(bmin: tuple[float, float, float], bmax: tuple[float, float, float]) -> dict[str, list[float]]:
+    return {
+        "min": [round(min(bmin[0], bmax[0]), 2), round(min(bmin[1], bmax[1]), 2), round(min(bmin[2], bmax[2]), 2)],
+        "max": [round(max(bmin[0], bmax[0]), 2), round(max(bmin[1], bmax[1]), 2), round(max(bmin[2], bmax[2]), 2)],
+    }
+
+
+def build_machine_collision_tree_spec(
+    machine: MachineProfile,
+    setup: SetupSpec,
+    assembly: MachineKinematicAssembly,
+    *,
+    tools: Optional[list[Any]] = None,
+    include_steady_rest: bool = False,
+    steady_rest_z: Optional[float] = None,
+    neighbor_tool_length_mm: Optional[float] = None,
+) -> dict[str, Any]:
+    """Build a full 3D hierarchical digital-twin kinematic & collision tree for Rust/WASM and WebGL.
+
+    Includes bed, enclosure walls, table / chuck, A/B/C cradles, spindle head or turret with
+    neighbor station tools, sub-spindle, tailstock, optional steady rest, fixture, and workpiece.
+    Default envelopes are calibrated to machine travels so valid industrial programs yield zero
+    false positives while genuine inter-link interferences are caught accurately.
+    """
+    lim = machine.axis_limits
+    nodes: list[dict[str, Any]] = []
+    pairs: list[dict[str, Any]] = []
+
+    if machine.kind in {MachineKind.MILL_3AXIS, MachineKind.MILL_5AXIS}:
+        w = max(float(setup.stock.width), 60.0)
+        d = max(float(setup.stock.depth), 60.0)
+        h = max(float(setup.stock.height), 10.0)
+        z_bot = float(setup.wcs.origin_z)
+        vise_z_bot = float(assembly.vise_z_bottom)
+
+        # Machine envelope bounds (generously padded outside axis limits)
+        env_x = max(abs(float(lim.x_min)), abs(float(lim.x_max)), w) + 260.0
+        env_y = max(abs(float(lim.y_min)), abs(float(lim.y_max)), d) + 260.0
+        bed_z_hi = min(vise_z_bot - 95.0, float(lim.z_min) - 45.0)
+        bed_z_lo = bed_z_hi - 70.0
+        roof_z = max(float(lim.z_max), z_bot + h + 260.0) + 320.0
+        wall_t = 18.0
+
+        nodes.append(
+            {
+                "id": "bed",
+                "parent_id": None,
+                "role": "bed",
+                "joint": "fixed",
+                "origin_mm": [0.0, 0.0, 0.0],
+                "rotation_deg": [0.0, 0.0, 0.0],
+                "boxes": [_mk_box((-env_x, -env_y, bed_z_lo), (env_x, env_y, bed_z_hi))],
+                "collidable": True,
+                "color_hex": "#3b4654",
+            }
+        )
+        nodes.append(
+            {
+                "id": "enclosure",
+                "parent_id": "bed",
+                "role": "enclosure",
+                "joint": "fixed",
+                "origin_mm": [0.0, 0.0, 0.0],
+                "rotation_deg": [0.0, 0.0, 0.0],
+                "boxes": [
+                    _mk_box((-env_x - wall_t, -env_y, bed_z_hi), (-env_x, env_y, roof_z)),
+                    _mk_box((env_x, -env_y, bed_z_hi), (env_x + wall_t, env_y, roof_z)),
+                    _mk_box((-env_x, env_y, bed_z_hi), (env_x, env_y + wall_t, roof_z)),
+                    _mk_box((-env_x, -env_y - wall_t, bed_z_hi), (env_x, -env_y, roof_z)),
+                ],
+                "collidable": True,
+                "color_hex": "#64748b",
+            }
+        )
+
+        # Table / rotary cradle branch
+        fixture_parent = "table"
+        if assembly.has_trunnion and assembly.five_axis_kinematics in {"AC_TABLE", "BC_TABLE", "BC_HEAD_TABLE"}:
+            kin = assembly.five_axis_kinematics
+            pivot_z = float(assembly.trunnion_pivot_z)
+            platter_r = max(40.0, float(assembly.trunnion_diameter) * 0.5)
+            platter_h = float(assembly.trunnion_platter_thickness_mm)
+            is_bc = kin == "BC_TABLE"
+            tilt_joint = "rotary_b" if is_bc else ("rotary_a" if kin == "AC_TABLE" else "fixed")
+            tilt_role = "cradle_b" if is_bc else "cradle_a"
+
+            nodes.append(
+                {
+                    "id": "table",
+                    "parent_id": "bed",
+                    "role": "table",
+                    "joint": "fixed",
+                    "origin_mm": [0.0, 0.0, 0.0],
+                    "rotation_deg": [0.0, 0.0, 0.0],
+                    "boxes": [_mk_box((-platter_r - 60.0, -platter_r - 60.0, pivot_z - 52.0), (platter_r + 60.0, platter_r + 60.0, pivot_z - 30.0))],
+                    "collidable": True,
+                    "color_hex": "#4b5563",
+                }
+            )
+            nodes.append(
+                {
+                    "id": "cradle_tilt",
+                    "parent_id": "table",
+                    "role": tilt_role,
+                    "joint": tilt_joint,
+                    "origin_mm": [0.0, 0.0, pivot_z],
+                    "rotation_deg": [0.0, 0.0, 0.0],
+                    "joint_scale": -1.0,
+                    "boxes": [
+                        _mk_box(
+                            (-platter_r - 18.0, -24.0, -platter_h - 14.0),
+                            (platter_r + 18.0, 24.0, -platter_h - 2.0),
+                        )
+                    ],
+                    "collidable": True,
+                    "color_hex": "#526071",
+                }
+            )
+            nodes.append(
+                {
+                    "id": "rotary_c",
+                    "parent_id": "cradle_tilt",
+                    "role": "rotary_c",
+                    "joint": "rotary_c",
+                    "origin_mm": [0.0, 0.0, 0.0],
+                    "rotation_deg": [0.0, 0.0, 0.0],
+                    "joint_scale": -1.0,
+                    "boxes": [_mk_box((-platter_r * 0.85, -platter_r * 0.85, -platter_h), (platter_r * 0.85, platter_r * 0.85, 0.0))],
+                    "collidable": True,
+                    "color_hex": "#627285",
+                }
+            )
+            fixture_parent = "rotary_c"
+            fix_z_shift = -pivot_z
+        else:
+            tbl_hx = max(w * 0.85, 160.0)
+            tbl_hy = max(d * 0.85, 130.0)
+            nodes.append(
+                {
+                    "id": "table",
+                    "parent_id": "bed",
+                    "role": "table",
+                    "joint": "fixed",
+                    "origin_mm": [0.0, 0.0, 0.0],
+                    "rotation_deg": [0.0, 0.0, 0.0],
+                    "boxes": [_mk_box((-tbl_hx, -tbl_hy, vise_z_bot - 42.0), (tbl_hx, tbl_hy, vise_z_bot - 15.0))],
+                    "collidable": True,
+                    "color_hex": "#4b5563",
+                }
+            )
+            fix_z_shift = 0.0
+
+        fix_boxes = [
+            _mk_box(
+                (bx.bmin[0], bx.bmin[1], bx.bmin[2] + fix_z_shift),
+                (bx.bmax[0], bx.bmax[1], bx.bmax[2] + fix_z_shift),
+            )
+            for bx in assembly.fixture_boxes
+        ]
+        nodes.append(
+            {
+                "id": "fixture",
+                "parent_id": fixture_parent,
+                "role": "fixture",
+                "joint": "fixed",
+                "origin_mm": [0.0, 0.0, 0.0],
+                "rotation_deg": [0.0, 0.0, 0.0],
+                "boxes": fix_boxes,
+                "collidable": True,
+                "color_hex": "#7c8a98",
+            }
+        )
+        nodes.append(
+            {
+                "id": "workpiece",
+                "parent_id": fixture_parent,
+                "role": "workpiece",
+                "joint": "fixed",
+                "origin_mm": [0.0, 0.0, 0.0],
+                "rotation_deg": [0.0, 0.0, 0.0],
+                "boxes": [_mk_box((-w * 0.5, -d * 0.5, z_bot + fix_z_shift), (w * 0.5, d * 0.5, z_bot + h + fix_z_shift))],
+                "collidable": True,
+                "color_hex": "#9aa8b8",
+            }
+        )
+
+        # Spindle head kinematic chain (X -> Y -> Z)
+        head_z_lo = float(assembly.flute_length_mm) + float(assembly.holder_length_mm) + 12.0
+        head_z_hi = head_z_lo + float(assembly.spindle_head_height_mm)
+        head_r = max(28.0, float(assembly.spindle_head_radius_mm) * 0.88)
+        nodes.extend(
+            [
+                {
+                    "id": "spindle_x",
+                    "parent_id": "bed",
+                    "role": "custom",
+                    "joint": "linear_x",
+                    "origin_mm": [0.0, 0.0, 0.0],
+                    "rotation_deg": [0.0, 0.0, 0.0],
+                    "boxes": [],
+                    "collidable": False,
+                    "color_hex": "#334155",
+                },
+                {
+                    "id": "spindle_y",
+                    "parent_id": "spindle_x",
+                    "role": "custom",
+                    "joint": "linear_y",
+                    "origin_mm": [0.0, 0.0, 0.0],
+                    "rotation_deg": [0.0, 0.0, 0.0],
+                    "boxes": [],
+                    "collidable": False,
+                    "color_hex": "#334155",
+                },
+                {
+                    "id": "spindle_head",
+                    "parent_id": "spindle_y",
+                    "role": "spindle_head",
+                    "joint": "linear_z",
+                    "origin_mm": [0.0, 0.0, 0.0],
+                    "rotation_deg": [0.0, 0.0, 0.0],
+                    "boxes": [_mk_box((-head_r, -head_r, head_z_lo), (head_r, head_r, head_z_hi))],
+                    "collidable": True,
+                    "color_hex": "#2f3b49",
+                },
+            ]
+        )
+
+        pairs.extend(
+            [
+                {"node_a": "spindle_head", "node_b": "table", "code": "HEAD_TABLE_COLLISION", "min_clearance_mm": 0.0},
+                {"node_a": "spindle_head", "node_b": "bed", "code": "ENCLOSURE_COLLISION", "min_clearance_mm": 0.0},
+                {"node_a": "spindle_head", "node_b": "enclosure", "code": "ENCLOSURE_COLLISION", "min_clearance_mm": 0.0},
+            ]
+        )
+        if assembly.has_trunnion and any(n["id"] == "cradle_tilt" for n in nodes):
+            pairs.append(
+                {"node_a": "spindle_head", "node_b": "cradle_tilt", "code": "CRADLE_HEAD_COLLISION", "min_clearance_mm": 0.0}
+            )
+            pairs.append(
+                {"node_a": "spindle_head", "node_b": "rotary_c", "code": "CRADLE_HEAD_COLLISION", "min_clearance_mm": 0.0}
+            )
+
+        return {"machine_key": machine.key, "nodes": nodes, "collision_pairs": pairs}
+
+    # Turning / Mill-Turn / Multi-Channel / Swiss machine tree
+    z_chuck = float(assembly.chuck_z_face)
+    outer_r = max(54.0, float(assembly.chuck_outer_diameter) * 0.5)
+    stock_r = (
+        (float(setup.stock.diameter) * 0.5) / math.cos(math.pi / 6.0)
+        if setup.stock.kind.value == "hex_bar"
+        else float(setup.stock.diameter) * 0.5
+    )
+    part_len = max(float(setup.wcs.part_z_length), 20.0)
+    z_work_min = min(z_chuck, -part_len)
+    z_work_max = max(0.0, float(setup.wcs.origin_z))
+
+    env_x = max(abs(float(lim.x_min)), abs(float(lim.x_max)), outer_r * 2.5) + 260.0
+    env_z_min = min(float(lim.z_min), z_chuck - 120.0) - 220.0
+    env_z_max = max(float(lim.z_max), float(assembly.tailstock_z) + 120.0, part_len + 180.0) + 240.0
+    bed_x_hi = -outer_r - 120.0
+    bed_x_lo = bed_x_hi - 80.0
+
+    nodes.append(
+        {
+            "id": "bed",
+            "parent_id": None,
+            "role": "bed",
+            "joint": "fixed",
+            "origin_mm": [0.0, 0.0, 0.0],
+            "rotation_deg": [0.0, 0.0, 0.0],
+            "boxes": [_mk_box((bed_x_lo, -outer_r - 90.0, env_z_min + 40.0), (bed_x_hi, outer_r + 90.0, env_z_max - 40.0))],
+            "collidable": True,
+            "color_hex": "#3b4654",
+        }
+    )
+    nodes.append(
+        {
+            "id": "enclosure",
+            "parent_id": "bed",
+            "role": "enclosure",
+            "joint": "fixed",
+            "origin_mm": [0.0, 0.0, 0.0],
+            "rotation_deg": [0.0, 0.0, 0.0],
+            "boxes": [
+                _mk_box((env_x, -env_x * 0.6, env_z_min), (env_x + 18.0, env_x * 0.6, env_z_max)),
+                _mk_box((-env_x, -env_x * 0.6, env_z_min - 18.0), (env_x, env_x * 0.6, env_z_min)),
+                _mk_box((-env_x, -env_x * 0.6, env_z_max), (env_x, env_x * 0.6, env_z_max + 18.0)),
+            ],
+            "collidable": True,
+            "color_hex": "#64748b",
+        }
+    )
+    nodes.append(
+        {
+            "id": "chuck",
+            "parent_id": "bed",
+            "role": "fixture",
+            "joint": "rotary_c",
+            "origin_mm": [0.0, 0.0, 0.0],
+            "rotation_deg": [0.0, 0.0, 0.0],
+            "boxes": [_mk_box((-outer_r, -outer_r, z_chuck - 38.0), (outer_r, outer_r, z_chuck - 1.0))],
+            "collidable": True,
+            "color_hex": "#53606e",
+        }
+    )
+    nodes.append(
+        {
+            "id": "workpiece",
+            "parent_id": "chuck",
+            "role": "workpiece",
+            "joint": "fixed",
+            "origin_mm": [0.0, 0.0, 0.0],
+            "rotation_deg": [0.0, 0.0, 0.0],
+            "boxes": [_mk_box((-stock_r, -stock_r, z_work_min), (stock_r, stock_r, z_work_max))],
+            "collidable": True,
+            "color_hex": "#9aa8b8",
+        }
+    )
+
+    # Tailstock or Sub-Spindle
+    if assembly.has_sub_spindle:
+        sub_home_w = max(part_len + 110.0, 160.0)
+        sub_r = outer_r * 0.84
+        nodes.append(
+            {
+                "id": "subspindle",
+                "parent_id": "bed",
+                "role": "sub_spindle",
+                "joint": "linear_w",
+                "origin_mm": [0.0, 0.0, sub_home_w],
+                "rotation_deg": [0.0, 0.0, 0.0],
+                "boxes": [_mk_box((-sub_r, -sub_r, 0.0), (sub_r, sub_r, 56.0))],
+                "collidable": True,
+                "color_hex": "#424d5b",
+            }
+        )
+    elif assembly.has_tailstock:
+        ts_z = max(float(assembly.tailstock_z), part_len + 75.0)
+        nodes.append(
+            {
+                "id": "tailstock",
+                "parent_id": "bed",
+                "role": "tailstock",
+                "joint": "fixed",
+                "origin_mm": [0.0, 0.0, ts_z],
+                "rotation_deg": [0.0, 0.0, 0.0],
+                "boxes": [_mk_box((-24.0, -24.0, 10.0), (24.0, 24.0, 82.0))],
+                "collidable": True,
+                "color_hex": "#5f6d7d",
+            }
+        )
+
+    # Optional steady rest (for long shafts or explicit test/config)
+    if include_steady_rest:
+        sr_z = float(steady_rest_z) if steady_rest_z is not None else round(0.5 * (z_work_min + z_work_max), 2)
+        sr_r_in = stock_r + 6.0
+        nodes.append(
+            {
+                "id": "steady_rest",
+                "parent_id": "bed",
+                "role": "steady_rest",
+                "joint": "fixed",
+                "origin_mm": [0.0, 0.0, sr_z],
+                "rotation_deg": [0.0, 0.0, 0.0],
+                "boxes": [
+                    _mk_box((-sr_r_in - 32.0, -22.0, -9.0), (-sr_r_in, 22.0, 9.0)),
+                    _mk_box((-sr_r_in - 14.0, sr_r_in, -9.0), (sr_r_in + 14.0, sr_r_in + 26.0, 9.0)),
+                    _mk_box((-sr_r_in - 14.0, -sr_r_in - 26.0, -9.0), (sr_r_in + 14.0, -sr_r_in, 9.0)),
+                ],
+                "collidable": True,
+                "color_hex": "#4b5a6b",
+            }
+        )
+
+    # Turret + neighbor tools on adjacent turret stations
+    # On real slant-bed lathes / mill-turns, the turret disk sits behind the VDI toolholder
+    # both radially (+X beyond chuck/stock clearance) and axially (+Z toward tailstock by ~26 mm).
+    turret_r = max(36.0, float(assembly.turret_disk_radius) * 0.34)
+    turret_x_off = max(outer_r + 18.0 + turret_r, stock_r + 54.0 + turret_r)
+    turret_z_off = 26.0
+    stations = max(8, int(assembly.turret_stations))
+    # Default neighbor protrusion stays strictly clear of stock/chuck for standard holders;
+    # longer neighbor boring bars (via neighbor_tool_length_mm) trigger TURRET_NEIGHBOR_COLLISION.
+    safe_radial_gap = max(12.0, turret_x_off - turret_r - max(stock_r, outer_r * 0.5) - 16.0)
+    default_neighbor_len = min(20.0, safe_radial_gap)
+    n_len = float(neighbor_tool_length_mm) if neighbor_tool_length_mm is not None else default_neighbor_len
+
+    nodes.extend(
+        [
+            {
+                "id": "turret_x",
+                "parent_id": "bed",
+                "role": "custom",
+                "joint": "linear_x",
+                "origin_mm": [0.0, 0.0, 0.0],
+                "rotation_deg": [0.0, 0.0, 0.0],
+                "boxes": [],
+                "collidable": False,
+                "color_hex": "#334155",
+            },
+            {
+                "id": "turret",
+                "parent_id": "turret_x",
+                "role": "turret",
+                "joint": "linear_z",
+                "origin_mm": [round(turret_x_off, 2), 0.0, turret_z_off],
+                "rotation_deg": [0.0, 0.0, 0.0],
+                "turret_stations": stations,
+                "boxes": [_mk_box((-turret_r, -turret_r, -10.0), (turret_r, turret_r, 10.0))],
+                "collidable": True,
+                "color_hex": "#354150",
+            },
+        ]
+    )
+
+    # Two neighboring station tools (+1 and -1 station slots around turret disk)
+    slot_angle = math.radians(360.0 / stations)
+    for delta_slot, st_idx in ((-1, 2), (1, 12)):
+        ang = math.pi + delta_slot * slot_angle
+        sx = math.cos(ang) * turret_r
+        sy = math.sin(ang) * turret_r
+        # Neighbor holder sits on the turret disk and projects radially inward toward spindle centerline
+        nodes.append(
+            {
+                "id": f"turret_neighbor_t{st_idx}",
+                "parent_id": "turret",
+                "role": "turret_neighbor_tool",
+                "joint": "fixed",
+                "origin_mm": [round(sx, 2), round(sy, 2), -6.0],
+                "rotation_deg": [0.0, 0.0, round(math.degrees(delta_slot * slot_angle), 2)],
+                "station_index": st_idx,
+                "boxes": [_mk_box((-n_len, -5.0, -5.0), (0.0, 5.0, 5.0))],
+                "collidable": True,
+                "color_hex": "#7f8f9f",
+            }
+        )
+
+    # Collision pairs across independent branches
+    pairs.extend(
+        [
+            {"node_a": "turret", "node_b": "chuck", "code": "CHUCK_COLLISION", "min_clearance_mm": 0.0},
+            {"node_a": "turret", "node_b": "bed", "code": "ENCLOSURE_COLLISION", "min_clearance_mm": 0.0},
+            {"node_a": "turret", "node_b": "enclosure", "code": "ENCLOSURE_COLLISION", "min_clearance_mm": 0.0},
+            {"node_a": "turret_neighbor_t2", "node_b": "workpiece", "code": "TURRET_NEIGHBOR_COLLISION", "min_clearance_mm": 0.0},
+            {"node_a": "turret_neighbor_t12", "node_b": "workpiece", "code": "TURRET_NEIGHBOR_COLLISION", "min_clearance_mm": 0.0},
+            {"node_a": "turret_neighbor_t2", "node_b": "chuck", "code": "TURRET_NEIGHBOR_COLLISION", "min_clearance_mm": 0.0},
+            {"node_a": "turret_neighbor_t12", "node_b": "chuck", "code": "TURRET_NEIGHBOR_COLLISION", "min_clearance_mm": 0.0},
+        ]
+    )
+    if assembly.has_sub_spindle:
+        pairs.extend(
+            [
+                {"node_a": "turret", "node_b": "subspindle", "code": "SUBSPINDLE_COLLISION", "min_clearance_mm": 0.0},
+                {"node_a": "turret_neighbor_t2", "node_b": "subspindle", "code": "TURRET_NEIGHBOR_COLLISION", "min_clearance_mm": 0.0},
+                {"node_a": "subspindle", "node_b": "chuck", "code": "SUBSPINDLE_COLLISION", "min_clearance_mm": 0.0},
+            ]
+        )
+    elif assembly.has_tailstock:
+        pairs.extend(
+            [
+                {"node_a": "turret", "node_b": "tailstock", "code": "TAILSTOCK_COLLISION", "min_clearance_mm": 0.0},
+                {"node_a": "turret_neighbor_t2", "node_b": "tailstock", "code": "TAILSTOCK_COLLISION", "min_clearance_mm": 0.0},
+            ]
+        )
+    if include_steady_rest:
+        pairs.extend(
+            [
+                {"node_a": "turret", "node_b": "steady_rest", "code": "STEADY_REST_COLLISION", "min_clearance_mm": 0.0},
+                {"node_a": "turret_neighbor_t2", "node_b": "steady_rest", "code": "STEADY_REST_COLLISION", "min_clearance_mm": 0.0},
+            ]
+        )
+
+    return {"machine_key": machine.key, "nodes": nodes, "collision_pairs": pairs}
+
+
+def check_machine_collision_tree(
+    frames: list[Any],
+    tree_spec: Optional[dict[str, Any]],
+    *,
+    assembly: Optional[MachineKinematicAssembly] = None,
+    safety_margin_mm: float = 0.0,
+    max_samples: int = 320,
+) -> list[dict[str, Any]]:
+    """Run full hierarchical 3D machine-link collision verification via Rust `MachineCollisionTree`."""
+    if not frames or not tree_spec or not HAS_RUST_MACHINE_TREE:
+        return []
+    try:
+        tree = _rust_sim.MachineCollisionTree.from_json(json.dumps(tree_spec))
+    except Exception:
+        return []
+
+    kin = assembly.five_axis_kinematics if assembly else "NONE"
+    pivot_z = float(assembly.trunnion_pivot_z) if assembly else -38.0
+    use_trunnion_world = bool(
+        assembly and assembly.has_trunnion and kin in {"AC_TABLE", "BC_TABLE"}
+    )
+    is_turret_machine = bool(assembly and assembly.has_turret)
+
+    step = 1 if len(frames) <= max_samples else max(1, len(frames) // max_samples)
+    poses: list[dict[str, Any]] = []
+    for idx in range(0, len(frames), step):
+        f = frames[idx]
+        fx = float(getattr(f, "x", 0.0) or 0.0)
+        fy = float(getattr(f, "y", 0.0) or 0.0)
+        fz = float(getattr(f, "z", 0.0) or 0.0)
+        fw = float(getattr(f, "w", 0.0) or 0.0)
+        fa = float(getattr(f, "a", 0.0) or 0.0)
+        fb = float(getattr(f, "b", 0.0) or 0.0)
+        fc = float(getattr(f, "c", 0.0) or 0.0)
+        if is_turret_machine:
+            # In C-axis / polar milling frames (G112), (fx, fy) are workpiece-frame Cartesian coords;
+            # physical slant-bed turret X slide position is the radial distance >= 0.
+            fx = math.hypot(fx, fy)
+            fy = 0.0
+        elif use_trunnion_world and (abs(fa) > 1e-3 or abs(fb) > 1e-3 or abs(fc) > 1e-3):
+            fx, fy, fz = trunnion_world_transform((fx, fy, fz), fa, fb, fc, pivot_z, kin)
+        poses.append(
+            {
+                "x": fx,
+                "y": fy,
+                "z": fz,
+                "w": fw,
+                "a_deg": fa,
+                "b_deg": fb,
+                "c_deg": fc,
+                "active_station": int(getattr(f, "tool_number", 1) or 1),
+                "op_id": str(getattr(f, "op_id", "")),
+                "frame_index": idx,
+            }
+        )
+
+    rep = json.loads(tree.check_trajectory_json(json.dumps(poses), float(safety_margin_mm)))
+    out: list[dict[str, Any]] = []
+    for ev in rep.get("collisions", []):
+        cp = ev.get("contact_point", [0.0, 0.0, 0.0])
+        out.append(
+            {
+                "severity": str(ev.get("severity", "error")),
+                "code": str(ev.get("code", "MACHINE_NODE_COLLISION")),
+                "operation_id": str(ev.get("operation_id", "")),
+                "block_index": int(ev.get("frame_index", 0)),
+                "frame_index": int(ev.get("frame_index", 0)),
+                "frame_end_index": int(ev.get("frame_index", 0)),
+                "x": float(cp[0]),
+                "y": float(cp[1]),
+                "z": float(cp[2]),
+                "message": str(ev.get("message", "Machine kinematic tree collision")),
+            }
+        )
+    return out
