@@ -1292,11 +1292,13 @@ def compute_constant_scallop_stepover(
     min_stepover_mm: Optional[float] = None,
     max_stepover_mm: Optional[float] = None,
     tool_kind: str = "ballmill",
+    surface_curvature_inv_mm: float = 0.0,
 ) -> float:
-    """Compute XY stepover preserving a uniform 3D scallop height h on a tilted surface.
+    """Compute XY stepover preserving a uniform 3D scallop height h on a tilted/curved surface.
 
-    For ball-nose / bull-nose cutters with effective corner radius R:
-        s_geo = 2 * sqrt(2 * R * h - h^2),  step_xy = s_geo * cos(alpha)
+    For ball-nose / bull-nose cutters with effective corner radius R and surface curvature kappa (1/mm):
+        R_eff = R / max(0.15, 1 + R * kappa)
+        s_geo = 2 * sqrt(2 * R_eff * h - h^2),  step_xy = s_geo * cos(alpha)
     For flat endmills (zero corner radius) on a sloped surface (tan(alpha) = sin/cos):
         step_xy = h / tan(alpha) on sloped zones, bounded by tool flat diameter on horizontal zones.
     """
@@ -1306,7 +1308,8 @@ def compute_constant_scallop_stepover(
     kind = tool_kind.strip().lower()
     if kind == "endmill":
         sin_ang = math.sqrt(max(0.0, 1.0 - c_ang * c_ang))
-        lo = float(min_stepover_mm) if min_stepover_mm is not None else max(0.1, 0.04 * r)
+        default_lo = max(0.03, min(0.1, h * 2.0)) if h <= 0.01 else max(0.1, 0.04 * r)
+        lo = float(min_stepover_mm) if min_stepover_mm is not None else default_lo
         hi = float(max_stepover_mm) if max_stepover_mm is not None else min(r * 1.4, max(r, lo))
         if sin_ang < 0.05:
             step_xy = hi
@@ -1315,11 +1318,57 @@ def compute_constant_scallop_stepover(
             step_xy = h / max(tan_ang, 1e-4)
         return round(max(lo, min(hi, step_xy)), 4)
 
-    s_geo = 2.0 * math.sqrt(max(0.0, 2.0 * r * h - h * h))
+    kappa = float(surface_curvature_inv_mm)
+    r_eff = r / max(0.15, 1.0 + r * kappa)
+    h_clamped = min(h, r_eff * 0.5)
+    s_geo = 2.0 * math.sqrt(max(0.0, 2.0 * r_eff * h_clamped - h_clamped * h_clamped))
     step_xy = s_geo * c_ang
-    lo = float(min_stepover_mm) if min_stepover_mm is not None else max(0.2, 0.08 * r)
+    if h <= 0.01:
+        default_lo = max(0.03, min(0.2, s_geo * 0.25))
+    else:
+        default_lo = max(0.2, 0.08 * r)
+    lo = float(min_stepover_mm) if min_stepover_mm is not None else default_lo
     hi = float(max_stepover_mm) if max_stepover_mm is not None else min(r * 1.5, max(s_geo, lo))
     return round(max(lo, min(hi, step_xy)), 4)
+
+
+def _refine_chain_chord_error(
+    chain: list[tuple[float, float, float]],
+    evaluator: "_SurfaceDropEvaluator",
+    chord_error_mm: float,
+    max_depth: int = 4,
+) -> tuple[list[tuple[float, float, float]], float]:
+    """Adaptively subdivide 3D pass segments wherever midpoint surface deviation exceeds chord_error_mm."""
+    if len(chain) < 2 or chord_error_mm <= 0.0:
+        return chain, 0.0
+    pts = list(chain)
+    max_err = 0.0
+    for _ in range(max_depth):
+        n_seg = len(pts) - 1
+        if n_seg <= 0:
+            break
+        mids_xy = np.empty((n_seg, 2), dtype=np.float64)
+        mids_z_lin = np.empty(n_seg, dtype=np.float64)
+        for i in range(n_seg):
+            mids_xy[i, 0] = 0.5 * (pts[i][0] + pts[i + 1][0])
+            mids_xy[i, 1] = 0.5 * (pts[i][1] + pts[i + 1][1])
+            mids_z_lin[i] = 0.5 * (pts[i][2] + pts[i + 1][2])
+        mids_z_true = evaluator.drop_z(mids_xy)
+        errs = np.abs(mids_z_true - mids_z_lin)
+        max_err = float(np.max(errs)) if len(errs) else 0.0
+        if max_err <= chord_error_mm:
+            break
+        refined: list[tuple[float, float, float]] = [pts[0]]
+        inserted = False
+        for i in range(n_seg):
+            if float(errs[i]) > chord_error_mm and math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]) > 0.04:
+                refined.append((round(float(mids_xy[i, 0]), 4), round(float(mids_xy[i, 1]), 4), round(float(mids_z_true[i]), 4)))
+                inserted = True
+            refined.append(pts[i + 1])
+        pts = refined
+        if not inserted:
+            break
+    return pts, round(max_err, 5)
 
 
 class _SurfaceDropEvaluator:
@@ -1534,10 +1583,16 @@ def generate_3d_constant_scallop_toolpath(
     if pattern not in {"geodesic_offset", "adaptive_raster"}:
         raise ValueError(f"Unsupported constant-scallop pattern '{pattern}'. Expected 'geodesic_offset' or 'adaptive_raster'.")
     sampling = float(params.get("sampling", 0.8))
+    chord_tol_raw = params.get("chord_error_mm")
+    chord_tol = (
+        float(chord_tol_raw)
+        if chord_tol_raw is not None
+        else (min(0.005, scallop_h) if scallop_h <= 0.01 else None)
+    )
     min_step = params.get("min_stepover_mm")
     max_step = params.get("max_stepover_mm")
     angle_deg = float(params.get("angle_deg", 0.0))
-    max_passes = int(params.get("max_passes", 120))
+    max_passes = int(params.get("max_passes", 240 if scallop_h <= 0.01 else 120))
     stock_z_top = float(setup.wcs.origin_z + setup.stock.height)
     mesh_z_max = float(mesh.bounds[1][2])
     z_safe = float(params.get("z_safe", max(mesh_z_max, stock_z_top) + 12.0))
@@ -1686,15 +1741,30 @@ def generate_3d_constant_scallop_toolpath(
                 next_loops.extend(inward)
             current_loops = next_loops
 
+    max_chord_err_observed = 0.0
+    if chord_tol is not None and chord_tol > 0.0 and pass_chains_3d:
+        refined_chains: list[list[tuple[float, float, float]]] = []
+        for ch in pass_chains_3d:
+            rch, cerr = _refine_chain_chord_error(ch, evaluator, chord_tol, max_depth=4)
+            refined_chains.append(rch)
+            if cerr > max_chord_err_observed:
+                max_chord_err_observed = cerr
+        pass_chains_3d = refined_chains
+
     base_geo = compute_constant_scallop_stepover(eff_r, scallop_h, cos_slope=1.0, tool_kind=tool_kind)
-    min_used = round(min(stepovers_used), 3) if stepovers_used else base_geo
-    max_used = round(max(stepovers_used), 3) if stepovers_used else base_geo
+    min_used = round(min(stepovers_used), 4) if stepovers_used else base_geo
+    max_used = round(max(stepovers_used), 4) if stepovers_used else base_geo
+    chord_note = (
+        f" chordTol={chord_tol:.4f}mm maxChordErr={max_chord_err_observed:.5f}mm"
+        if chord_tol is not None
+        else ""
+    )
     blocks.append(
         ToolpathBlock(
             motion=MotionType.COMMENT,
             comment=(
-                f"Constant-Scallop h={scallop_h:.3f}mm R={eff_r:.2f}mm ({tool_kind}) "
-                f"passes={len(pass_chains_3d)} stepXY={min_used:.3f}..{max_used:.3f}mm"
+                f"Constant-Scallop h={scallop_h:.4f}mm R={eff_r:.2f}mm ({tool_kind}) "
+                f"passes={len(pass_chains_3d)} stepXY={min_used:.4f}..{max_used:.4f}mm{chord_note}"
             ),
         )
     )
