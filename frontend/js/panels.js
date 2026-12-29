@@ -21,6 +21,7 @@ import {
   translateToolCategory,
   translateToolName,
 } from "./i18n.js";
+import { toolAssembly } from "./tool_assembly.js";
 import { TREE_ICONS_16, getOperationIcon16 } from "./icons.js";
 import { apiJson, state } from "./state.js";
 
@@ -931,7 +932,7 @@ export function renderSetupConfigPanel() {
         <select id="tplSelect" style="width:100%">${tplOpts || `<option value="">${pt("noTemplates")}</option>`}</select>
       </div>
       <div class="form-row" style="margin-bottom:6px">
-        <label title="${isRu ? "Адаптировать уровни Z, контуры карманов, отверстия и диаметры точения под распознанную геометрию детали" : "Adapt template Z-levels, pocket boundaries, hole patterns, and turning diameters to loaded part AFR"}"><input id="chkTplAdaptGeom" type="checkbox" ${state.tplAdaptGeometry !== false ? "checked" : ""} style="width:auto;margin-right:4px" />${pt("adaptGeom")}</label>
+        <label title="${isRu ? "Адаптировать уровни Z, контуры карманов, отверстия и диаметры точения под распознанную геометрию детали" : "Adapt template Z-levels, pocket boundaries, hole patterns, and turning diameters to loaded part AFR"}"><input id="chkTplAdaptGeom" type="checkbox" ${state.tplAdaptGeometry !== false ? "checked" : ""} style="margin-right:4px" />${pt("adaptGeom")}</label>
       </div>
       <div class="tpl-actions">
         <button id="btnApplyTemplate" type="button" class="btn btn-primary">${pt("applyTemplate")}</button>
@@ -964,7 +965,7 @@ export function renderSetupConfigPanel() {
         </label>
       </div>
       <div class="form-row" style="margin-bottom:6px">
-        <label><input id="nestConsolidate" type="checkbox" ${state.nestCfg?.consolidate_tools !== false ? "checked" : ""} style="width:auto;margin-right:4px" />${pt("nestConsolidate")}</label>
+        <label><input id="nestConsolidate" type="checkbox" ${state.nestCfg?.consolidate_tools !== false ? "checked" : ""} style="margin-right:4px" />${pt("nestConsolidate")}</label>
         <button id="btnRunNesting" type="button" class="btn btn-primary">${pt("runNesting")}</button>
       </div>
       <div id="nestResultBox">${renderNestSummaryHtml(state.nestingResult)}</div>
@@ -1285,7 +1286,7 @@ export async function renderOperationEditor() {
     <div class="stat-card">
       <div class="form-row"><label>${pt("opName")}</label><input id="edOpName" type="text" value="${escAttr(translateOpName(op.name))}" /></div>
       <div class="form-row"><label>${pt("opKind")}</label><span class="mono">${escAttr(translateOpKind(op.kind))}</span></div>
-      <div class="form-row"><label>${pt("opEnabled")}</label><input id="edOpEnabled" type="checkbox" ${op.enabled ? "checked" : ""} /></div>
+      <div class="form-row"><label for="edOpEnabled">${pt("opEnabled")}</label><input id="edOpEnabled" type="checkbox" ${op.enabled ? "checked" : ""} /></div>
       <div class="form-row"><label>${pt("opTool")}</label><select id="edOpTool">${toolOpts}</select></div>
       ${restSourceRow}
       <div class="op-quick-actions">
@@ -1466,61 +1467,21 @@ export async function renderOperationEditor() {
   }
 }
 
-function _resolveToolHolder(tool) {
-  if (!tool) return null;
-  if (tool.holder_id) {
-    const found = (state.holders || []).find((h) => h.id === tool.holder_id);
-    if (found) return found;
-  }
-  const isRu = getLang() !== "en";
-  return {
-    id: "DEFAULT",
-    name: tool.live_tool
-      ? (isRu ? "Цанговый патрон (стандарт)" : "Default Collet Chuck")
-      : (isRu ? "Револьверный блок VDI" : "Default Turret Block"),
-    taper: tool.live_tool ? "BT40" : "VDI30",
-    gauge_length_mm: 55.0,
-    body_diameter_mm: 42.0,
-    collet_diameter_mm: 26.0,
-    max_rpm: 12000,
-  };
-}
-
-function _safePosNum(val, fallback, minVal = 0.01) {
-  const n = Number(val);
-  return Number.isFinite(n) && n > 0 ? Math.max(minVal, n) : fallback;
-}
-
 function _buildToolAssemblyPreviewHtml(tool) {
   if (!tool) return "";
   const isRu = getLang() !== "en";
-  const holder = _resolveToolHolder(tool);
-  const cat = String(tool.category || "endmill");
-  const isTurning = ["turning_rough", "turning_finish", "grooving", "parting", "threading"].includes(cat);
-
-  const d = _safePosNum(tool.diameter, 10, 0.3);
-  const fluteL = _safePosNum(tool.flute_length, 24, 4);
-  const oal = Math.max(fluteL + 10, _safePosNum(tool.overall_length, 65, 14));
-  const gaugeL = _safePosNum(holder.gauge_length_mm, 55, 20);
-  const bodyD = _safePosNum(holder.body_diameter_mm, 42, 16);
-  const colletD = Math.min(bodyD, _safePosNum(holder.collet_diameter_mm, 26, 10));
-
-  const stickout = isTurning
-    ? Math.max(18, Number(tool.holder_size || 25) * 1.4)
-    : Math.max(fluteL + 6, Math.round(oal * 0.68 * 10) / 10);
-  const totalReach = Math.round((gaugeL + stickout) * 10) / 10;
-  const effD = isTurning ? Math.max(8, Number(tool.holder_size || 25)) : d;
+  const { holder, cat, isTurning, d, fluteL, gaugeL, bodyD, colletD, stickout, totalReach, effD } = toolAssembly(tool);
   const ldRatio = stickout / Math.max(effD, 0.3);
   const isSlender = !isTurning && ldRatio > 5.0;
 
-  const svgW = 310;
+  const svgW = 338;
   const svgH = 170;
-  const cx = 132;
+  const cx = 135;
   const taperH = 18;
   const topPad = 10;
   const botPad = 14;
   const availH = svgH - topPad - botPad - taperH;
-  const availW = 148;
+  const availW = 116;
   const scale = Math.min(availH / Math.max(totalReach, 20), availW / Math.max(bodyD, d, 20));
 
   const yTaperTop = topPad;
@@ -1538,47 +1499,34 @@ function _buildToolAssemblyPreviewHtml(tool) {
   const rTaperTop = Math.max(8, rBody * 0.52);
   const rTaperBot = Math.max(11, rBody * 0.88);
 
-  const stickColor = isSlender ? "var(--red)" : "#1b5e9f";
-  const fluteColor = isSlender ? "#dc2626" : "#d97706";
-
-  let toolShapeSvg = "";
-  if (isTurning) {
-    toolShapeSvg = `
-      <rect x="${(cx - rTool).toFixed(1)}" y="${yColletBot.toFixed(1)}" width="${(rTool * 2).toFixed(1)}" height="${Math.max(4, yTip - yColletBot - 8).toFixed(1)}" fill="#cbd5e1" stroke="var(--ink)" stroke-width="1" />
-      <polygon points="${(cx - rTool * 0.8).toFixed(1)},${(yTip - 10).toFixed(1)} ${(cx + rTool * 0.9).toFixed(1)},${(yTip - 6).toFixed(1)} ${cx.toFixed(1)},${yTip.toFixed(1)}" fill="#d97706" stroke="#78350f" stroke-width="1" />
-    `;
-  } else {
-    const shankH = Math.max(0, yFluteTop - yColletBot);
-    const shankSvg = shankH > 0.5
-      ? `<rect x="${(cx - rTool).toFixed(1)}" y="${yColletBot.toFixed(1)}" width="${(rTool * 2).toFixed(1)}" height="${shankH.toFixed(1)}" fill="#cbd5e1" stroke="var(--ink)" stroke-width="0.9" />`
-      : "";
-    if (cat === "drill" || cat === "engraver") {
-      const angRad = (Math.max(30, Math.min(160, Number(tool.tip_angle_deg || 118))) * Math.PI) / 360;
-      const tipH = Math.min(Math.max(4, yTip - yFluteTop), rTool / Math.max(Math.tan(angRad), 0.25));
-      const yConeTop = yTip - tipH;
-      toolShapeSvg = `
-        ${shankSvg}
-        <rect x="${(cx - rTool).toFixed(1)}" y="${yFluteTop.toFixed(1)}" width="${(rTool * 2).toFixed(1)}" height="${Math.max(1, yConeTop - yFluteTop).toFixed(1)}" fill="${fluteColor}" fill-opacity="0.72" stroke="${stickColor}" stroke-width="1" />
-        <polygon points="${(cx - rTool).toFixed(1)},${yConeTop.toFixed(1)} ${(cx + rTool).toFixed(1)},${yConeTop.toFixed(1)} ${cx.toFixed(1)},${yTip.toFixed(1)}" fill="${fluteColor}" stroke="#78350f" stroke-width="1" />
-      `;
-    } else if (cat === "ballmill") {
-      const ballR = Math.min(rTool, Math.max(2, yTip - yFluteTop));
-      const yCylBot = yTip - ballR;
-      toolShapeSvg = `
-        ${shankSvg}
-        <rect x="${(cx - rTool).toFixed(1)}" y="${yFluteTop.toFixed(1)}" width="${(rTool * 2).toFixed(1)}" height="${Math.max(1, yCylBot - yFluteTop).toFixed(1)}" fill="${fluteColor}" fill-opacity="0.72" stroke="${stickColor}" stroke-width="1" />
-        <path d="M ${(cx - rTool).toFixed(1)} ${yCylBot.toFixed(1)} A ${rTool.toFixed(1)} ${ballR.toFixed(1)} 0 0 0 ${(cx + rTool).toFixed(1)} ${yCylBot.toFixed(1)} Z" fill="${fluteColor}" stroke="#78350f" stroke-width="1" />
-      `;
-    } else {
-      toolShapeSvg = `
-        ${shankSvg}
-        <rect x="${(cx - rTool).toFixed(1)}" y="${yFluteTop.toFixed(1)}" width="${(rTool * 2).toFixed(1)}" height="${Math.max(2, yTip - yFluteTop).toFixed(1)}" fill="${fluteColor}" fill-opacity="0.72" stroke="${stickColor}" stroke-width="1" />
-      `;
-    }
-  }
-
-  const dimX1 = cx + Math.max(rBody, rTool) + 18;
-  const dimX2 = dimX1 + 56;
+  const dimX1 = cx + Math.max(rBody, rTool) + 19;
+  const dimX2 = dimX1 + 67;
+  const span = (r, top, bottom, fill) =>
+    `<rect x="${cx-r}" y="${top}" width="${r*2}" height="${bottom-top}" fill="${fill}"/>`;
+  const lengthDim = (x, top, bottom, label) => `
+    <path class="dim-arrows" d="M${x} ${top} V${bottom}"/>
+    <text x="${x+6}" y="${(top+bottom)/2+4}">${label}</text>`;
+  const diameterDim = (r, y, value) => {
+    const left = cx-r, right = cx+r;
+    return `
+      <text x="16" y="${y-4}">Ø${value}</text>
+      <path d="M16 ${y} H${right+14}"/>
+      <path marker-end="url(#toolArrow)" d="M${left-10} ${y} H${left}"/>
+      <path marker-end="url(#toolArrow)" d="M${right+10} ${y} H${right}"/>`;
+  };
+  const cone = cat === "drill" || cat === "engraver";
+  const angle = Math.max(30, Math.min(160, Number(tool.tip_angle_deg || 118))) * Math.PI / 360;
+  const tipH = Math.min(yTip - yFluteTop, cone ? rTool / Math.tan(angle) : rTool);
+  const end = cat === "ballmill" || cone ? yTip-tipH : yTip;
+  const point = cat === "ballmill" ? `a${rTool} ${tipH} 0 0 1 ${-2*rTool} 0`
+    : cone ? `l${-rTool} ${tipH} l${-rTool} ${-tipH}` : `H${cx-rTool}`;
+  const toolShapeSvg = isTurning
+    ? `${span(rTool, yColletBot, yTip-7, "var(--bg-1)")}
+       <path d="M${cx-rTool} ${yTip-9} l${2*rTool} 3 L${cx} ${yTip} Z" fill="var(--tool-gold)"/>`
+    : `${span(rTool, yColletBot, yFluteTop, "var(--bg-1)")}
+       <path d="M${cx-rTool} ${yFluteTop} H${cx+rTool} V${end} ${point} Z" fill="var(--tool-gold)"/>
+       <path stroke-width=".75" d="${Array.from({length: 4}, (_,i) =>
+         `M${cx-rTool} ${yFluteTop+(end-yFluteTop)*(i+1)/4} l${2*rTool} ${-(end-yFluteTop)/4}`).join(" ")}"/>`;
   const warnBanner = isSlender
     ? `<div id="toolLdWarning" class="tool-ld-warning">${pt("slenderWarn")} ${ldRatio.toFixed(1)} ${pt("slenderWarnEnd")}</div>`
     : `<div id="toolLdWarning" class="tool-ld-ok">${pt("rigidOk")} ${ldRatio.toFixed(1)} (&le; 5.0)</div>`;
@@ -1590,23 +1538,33 @@ function _buildToolAssemblyPreviewHtml(tool) {
         <span class="badge">${escAttr(holder.taper)}</span>
       </div>
       <svg class="tool-preview-svg" viewBox="0 0 ${svgW} ${svgH}" role="img" aria-label="Эскиз сборки инструмента и оправки">
-        <line x1="${cx}" y1="4" x2="${cx}" y2="${svgH - 4}" stroke="#94a3b8" stroke-dasharray="4 3" stroke-width="0.9" />
-        <polygon points="${(cx - rTaperTop).toFixed(1)},${yTaperTop.toFixed(1)} ${(cx + rTaperTop).toFixed(1)},${yTaperTop.toFixed(1)} ${(cx + rTaperBot).toFixed(1)},${yGaugeTop.toFixed(1)} ${(cx - rTaperBot).toFixed(1)},${yGaugeTop.toFixed(1)}" fill="#e2e8f0" stroke="var(--ink)" stroke-width="1" />
-        <rect x="${(cx - rBody).toFixed(1)}" y="${yGaugeTop.toFixed(1)}" width="${(rBody * 2).toFixed(1)}" height="${(yBodyBot - yGaugeTop).toFixed(1)}" rx="1" fill="#cbd5e1" stroke="var(--ink)" stroke-width="1.1" />
-        <rect x="${(cx - rCollet).toFixed(1)}" y="${yBodyBot.toFixed(1)}" width="${(rCollet * 2).toFixed(1)}" height="${Math.max(4, yColletBot - yBodyBot).toFixed(1)}" rx="1" fill="#e2ecf6" stroke="#1b5e9f" stroke-width="1" />
-        ${toolShapeSvg}
-        <line x1="${dimX1.toFixed(1)}" y1="${yGaugeTop.toFixed(1)}" x2="${dimX1.toFixed(1)}" y2="${yColletBot.toFixed(1)}" stroke="var(--muted)" stroke-width="1" />
-        <line x1="${(dimX1 - 4).toFixed(1)}" y1="${yGaugeTop.toFixed(1)}" x2="${(dimX1 + 4).toFixed(1)}" y2="${yGaugeTop.toFixed(1)}" stroke="var(--muted)" stroke-width="1" />
-        <line x1="${(dimX1 - 4).toFixed(1)}" y1="${yColletBot.toFixed(1)}" x2="${(dimX1 + 4).toFixed(1)}" y2="${yColletBot.toFixed(1)}" stroke="var(--muted)" stroke-width="1" />
-        <text x="${(dimX1 + 5).toFixed(1)}" y="${((yGaugeTop + yColletBot) * 0.5 + 3).toFixed(1)}" fill="var(--text)" font-size="9.5" font-family="monospace">G=${gaugeL.toFixed(0)}</text>
-        <line x1="${dimX1.toFixed(1)}" y1="${yColletBot.toFixed(1)}" x2="${dimX1.toFixed(1)}" y2="${yTip.toFixed(1)}" stroke="${stickColor}" stroke-width="1.2" />
-        <line x1="${(dimX1 - 4).toFixed(1)}" y1="${yTip.toFixed(1)}" x2="${(dimX1 + 4).toFixed(1)}" y2="${yTip.toFixed(1)}" stroke="${stickColor}" stroke-width="1.2" />
-        <text x="${(dimX1 + 5).toFixed(1)}" y="${((yColletBot + yTip) * 0.5 + 3).toFixed(1)}" fill="${stickColor}" font-size="9.5" font-family="monospace">L=${stickout.toFixed(1)}</text>
-        <line x1="${dimX2.toFixed(1)}" y1="${yGaugeTop.toFixed(1)}" x2="${dimX2.toFixed(1)}" y2="${yTip.toFixed(1)}" stroke="var(--muted)" stroke-width="0.9" stroke-dasharray="2 2" />
-        <text x="${(dimX2 + 4).toFixed(1)}" y="${((yGaugeTop + yTip) * 0.5 + 3).toFixed(1)}" fill="var(--muted)" font-size="9" font-family="monospace">Σ ${totalReach.toFixed(0)}</text>
-        <text x="6" y="${(yGaugeTop - 4).toFixed(1)}" fill="var(--muted)" font-size="9" font-family="monospace">${escAttr(holder.taper)}</text>
-        <text x="6" y="${((yGaugeTop + yBodyBot) * 0.5 + 3).toFixed(1)}" fill="var(--text)" font-size="9" font-family="monospace">Ø${bodyD.toFixed(0)}</text>
-        <text x="6" y="${((yColletBot + yTip) * 0.5 + 3).toFixed(1)}" fill="#92400e" font-size="9.5" font-family="monospace">Ø${effD.toFixed(1)}</text>
+        <defs>
+          <pattern id="toolHatch" width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(35)">
+            <path d="M0 0 V5" stroke="var(--muted)" stroke-width="1" />
+          </pattern>
+          <marker id="toolArrow" markerWidth="7" markerHeight="5" refX="7" refY="2.5" orient="auto-start-reverse" markerUnits="userSpaceOnUse">
+            <path d="M0 0 L7 2.5 L0 5 Z" fill="var(--ink)" />
+          </marker>
+        </defs>
+        <g stroke="var(--ink)" stroke-width="1.2" fill="var(--bg-subtle)">
+          <path d="M${cx-rTaperTop} ${yTaperTop} h${rTaperTop*2} L${cx+rTaperBot} ${yGaugeTop} H${cx-rTaperBot} Z" fill="url(#toolHatch)"/>
+          ${span(rBody, yGaugeTop, yBodyBot, "var(--bg-1)")}
+          ${span(rBody, yGaugeTop+4, yGaugeTop+9, "var(--bg-subtle)")}
+          ${span(rCollet, yBodyBot, yColletBot, "url(#toolHatch)")}
+          ${span(Math.min(rTool, rCollet*.75), yBodyBot-6, yColletBot, "var(--bg-2)")}
+          ${toolShapeSvg}
+        </g>
+        <path d="M${cx} 2 V${yTip+11}" fill="none" stroke="var(--ink)" stroke-dasharray="13 3 2 3" stroke-width=".85"/>
+        <g class="tool-dim">
+          <path d="M${cx+rBody+2} ${yGaugeTop} H${dimX2+5}
+                   M${cx+rCollet+2} ${yColletBot} H${dimX1+5}
+                   M${cx+rTool+2} ${yTip} H${dimX2+5}"/>
+          ${lengthDim(dimX1, yGaugeTop, yColletBot, "G="+gaugeL.toFixed(0))}
+          ${lengthDim(dimX1, yColletBot, yTip, "L="+stickout.toFixed(1))}
+          ${lengthDim(dimX2, yGaugeTop, yTip, "Σ "+totalReach.toFixed(0))}
+          ${diameterDim(rBody, yGaugeTop+(yBodyBot-yGaugeTop)*.65, bodyD.toFixed(0))}
+          ${diameterDim(rTool, (yColletBot+yTip)/2, effD.toFixed(1))}
+        </g>
       </svg>
       <div class="tool-preview-metrics mono">
         <span>${pt("holderLabel")}: <strong>${escAttr(holder.name)}</strong></span>

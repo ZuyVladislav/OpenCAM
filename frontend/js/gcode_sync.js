@@ -112,13 +112,30 @@ function escapeHtml(str) {
   return String(str ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
 
+// Сначала разбираем исходную строку. Экранирование каждого фрагмента ровно
+// один раз сохраняет исходный текст, в том числе при импорте произвольной УП.
+const blockToken = /;.*|"(?:[^"]|"")*"|(?:CYCLE\d+|TRAORI|TRAFOOF|SUPA)\b|\([^)]*(?:\)|$)|T\s*=\s*"[^"]*"|[GMFSTXYZABCIJKRN][+-]?(?:\d+\.?\d*|\.\d+)|[A-Z_]+/gi;
+
 function formatBlock(text) {
-  const safe = escapeHtml(text);
-  if (/^\s*(?:N\d+\s+)?[;(]/.test(text)) return `<span class="gc-comment">${safe}</span>`;
-  return safe.replace(/\b([GMFS])\d+(?:\.\d*)?/g, (word, letter) => {
-    const cls = letter === "F" || letter === "S" ? "gc-feed" : "gc-word";
-    return `<span class="${cls}">${word}</span>`;
-  });
+  let html = "", offset = 0, cycle = false;
+  for (const { 0: raw, index } of text.matchAll(blockToken)) {
+    const token = raw.toUpperCase();
+    let kind;
+    if (token[0] === ";" || (token[0] === "(" && !cycle)) kind = "comment";
+    else if (/^(CYCLE\d+|TRAORI|TRAFOOF)$/.test(token) || /^G(?:7[0-689]|8\d)$/.test(token)) kind = "cycle";
+    else if (/^G0?[0-3]$/.test(token)) kind = "motion";
+    else if (/^G\d|^SUPA$/.test(token)) kind = "word";
+    else if (/^[XYZABCIJKR][+\-.\d]/.test(token)) kind = "axis";
+    else if (/^[FS][+\-.\d]/.test(token)) kind = "feed";
+    else if (/^[TM][\d=\s]/.test(token)) kind = "mode";
+    else if (/^N\d/.test(token)) kind = "number";
+    cycle = /^CYCLE\d+$/.test(token);
+    html += escapeHtml(text.slice(offset, index));
+    const body = kind === "axis" ? `<b>${raw[0]}</b>${escapeHtml(raw.slice(1))}` : escapeHtml(raw);
+    html += kind ? `<span class="gc-${kind}">${body}</span>` : body;
+    offset = index + raw.length;
+  }
+  return html + escapeHtml(text.slice(offset));
 }
 
 function localizeBadgeText(rawBadge, valid) {
