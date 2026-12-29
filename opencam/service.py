@@ -3940,3 +3940,25 @@ class OpenCAMService:
             obstacle_boxes=boxes,
             check_self_collision=check_self_collision,
         ).model_dump()
+
+    def plan_and_post_robotics(self, spec: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Plan 6-8X robotic strategy (milling/welding/WAAM/grinding/painting), check collisions, and post."""
+        from opencam.robotics import RoboticsProcessSpec, plan_and_post_robotics
+
+        obj = RoboticsProcessSpec.model_validate(spec or {})
+        return plan_and_post_robotics(obj).model_dump()
+
+    def verify_robotics_program(
+        self,
+        code: str,
+        dialect: str,
+        *,
+        secondary_files: Optional[dict[str, str]] = None,
+    ) -> dict[str, Any]:
+        """Independently validate generated robot code (KRL, RAPID, Fanuc LS, INFORM, URScript)."""
+        from opencam.robotics import verify_robot_program
+
+        dial = dialect.strip().lower()
+        if dial not in {"krl", "rapid", "fanuc_ls", "inform", "urscript"}:
+            raise ValueError(f"Unsupported robot dialect '{dialect}'. Choose: krl, rapid, fanuc_ls, inform, urscript")
+        return verify_robot_program(code, dial, secondary_files=secondary_files).model_dump()  # type: ignore[arg-type]

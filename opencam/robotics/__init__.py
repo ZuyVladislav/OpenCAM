@@ -37,6 +37,18 @@ from .kinematics import (
     plan_robot_joint_trajectory,
     pose_to_matrix,
 )
+from .postprocessors import (
+    RobotPostOutput,
+    RobotProgramVerificationReport,
+    postprocess_robot_trajectory,
+    verify_robot_program,
+)
+from .strategies import (
+    RoboticsProcessKind,
+    RoboticsProcessSpec,
+    RoboticsProgramResult,
+    plan_and_post_robotics,
+)
 
 __all__ = [
     "ExternalAxesConfig",
@@ -53,8 +65,13 @@ __all__ = [
     "RobotIKSolution",
     "RobotKinematicFamily",
     "RobotPose",
+    "RobotPostOutput",
+    "RobotProgramVerificationReport",
     "RobotSpec",
     "RobotTrajectorySolution",
+    "RoboticsProcessKind",
+    "RoboticsProcessSpec",
+    "RoboticsProgramResult",
     "TrajectoryWaypointState",
     "analyze_singularities",
     "check_robot_trajectory_collisions",
@@ -68,6 +85,9 @@ __all__ = [
     "matrix_to_euler_zyx",
     "matrix_to_quaternion",
     "matrix_to_rotvec",
+    "plan_and_post_robotics",
     "plan_robot_joint_trajectory",
     "pose_to_matrix",
+    "postprocess_robot_trajectory",
+    "verify_robot_program",
 ]
