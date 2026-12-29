@@ -25,6 +25,15 @@ from .five_axis_pro import (
     generate_flowline_5axis_toolpath,
     generate_swarf_pro_toolpath,
 )
+from .gear_skiving import (
+    GearSkivingDialect,
+    GearSkivingPass,
+    GearSkivingResult,
+    GearSkivingSpec,
+    Gost13755GearGeometry,
+    compute_gost13755_gear_geometry,
+    generate_gear_skiving,
+)
 from .hsm import (
     compute_rest_machining_regions,
     detect_concave_pencil_chains,
@@ -42,6 +51,15 @@ from .impeller_5axis import (
     PortMachiningSpec,
     generate_impeller_blade_5axis,
     generate_port_machining_5axis,
+)
+from .laser_plasma_5axis import (
+    LaserAssistGas,
+    LaserDialect,
+    LaserPlasma5AxisResult,
+    LaserPlasma5AxisSpec,
+    LaserProcessKind,
+    LaserSurfaceKind,
+    generate_laser_plasma_5axis,
 )
 from .lead_in_out import (
     LeadInOutConfig,
@@ -103,6 +121,14 @@ from .swiss_turn import (
     list_swiss_presets,
     plan_and_post_swiss,
 )
+from .wire_edm import (
+    WireEdm4AxisResult,
+    WireEdm4AxisSpec,
+    WireEdmDialect,
+    WireEdmSyncedPoint,
+    WireSyncMode,
+    generate_wire_edm_4axis,
+)
 
 __all__ = [
     "Deburr3DConfig",
@@ -110,8 +136,19 @@ __all__ = [
     "FeedOptimizationStats",
     "FeedOptimizerConfig",
     "FiveAxisProConfig",
+    "GearSkivingDialect",
+    "GearSkivingPass",
+    "GearSkivingResult",
+    "GearSkivingSpec",
+    "Gost13755GearGeometry",
     "ImpellerMachiningResult",
     "ImpellerSpec",
+    "LaserAssistGas",
+    "LaserDialect",
+    "LaserPlasma5AxisResult",
+    "LaserPlasma5AxisSpec",
+    "LaserProcessKind",
+    "LaserSurfaceKind",
     "LeadInOutConfig",
     "Mold3DConfig",
     "NestedPlacement",
@@ -133,8 +170,13 @@ __all__ = [
     "ThreadMillConfig",
     "ToolAxisOptimizationConfig",
     "ToolAxisOptimizationReport",
+    "WireEdm4AxisResult",
+    "WireEdm4AxisSpec",
     "WireEdmConfig",
+    "WireEdmDialect",
+    "WireEdmSyncedPoint",
     "WireEdmVerificationReport",
+    "WireSyncMode",
     "aggregate_feed_optimization_stats",
     "apply_g93_inverse_time_feed",
     "apply_lead_in_out",
@@ -148,6 +190,7 @@ __all__ = [
     "check_holder_clearance_deep_cavity",
     "compress_redundant_rapids",
     "compute_constant_scallop_stepover",
+    "compute_gost13755_gear_geometry",
     "compute_nesting_placements",
     "compute_rest_machining_regions",
     "detect_concave_pencil_chains",
@@ -158,8 +201,10 @@ __all__ = [
     "generate_3d_rest_machining_toolpath",
     "generate_curved_engraving_toolpath",
     "generate_flowline_5axis_toolpath",
+    "generate_gear_skiving",
     "generate_hsm_adaptive_pocket_toolpath",
     "generate_impeller_blade_5axis",
+    "generate_laser_plasma_5axis",
     "generate_millturn_baxis_feature_toolpath",
     "generate_plunge_roughing_toolpath",
     "generate_port_machining_5axis",
@@ -169,6 +214,7 @@ __all__ = [
     "generate_swarf_pro_toolpath",
     "generate_thread_milling_toolpath",
     "generate_trochoidal_slot_toolpath",
+    "generate_wire_edm_4axis",
     "generate_wire_edm_program",
     "get_swiss_preset",
     "lead_config_from_params",

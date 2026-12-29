@@ -1193,6 +1193,27 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
         except (ValueError, TypeError, ValidationError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    @app.post("/api/cam/wire-edm-4axis")
+    def api_wire_edm_4axis(req: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+        try:
+            return svc.generate_wire_edm_4axis(req).model_dump()
+        except (ValueError, TypeError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/cam/laser-plasma-5axis")
+    def api_laser_plasma_5axis(req: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+        try:
+            return svc.generate_laser_plasma_5axis(req).model_dump()
+        except (ValueError, TypeError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/cam/gear-skiving")
+    def api_gear_skiving(req: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+        try:
+            return svc.generate_gear_skiving(req).model_dump()
+        except (ValueError, TypeError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     @app.post("/api/batch")
     def api_batch(req: BatchRequest) -> dict[str, Any]:
         try:

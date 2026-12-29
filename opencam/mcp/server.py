@@ -114,6 +114,9 @@ REST_TO_MCP_MAP: dict[tuple[str, str], str] = {
     ("POST", "/api/swiss/plan-and-post"): "cam_swiss_plan_and_post",
     ("POST", "/api/cam/impeller-5axis"): "cam_generate_impeller_5axis",
     ("POST", "/api/cam/port-5axis"): "cam_generate_port_5axis",
+    ("POST", "/api/cam/wire-edm-4axis"): "cam_generate_wire_edm_4axis",
+    ("POST", "/api/cam/laser-plasma-5axis"): "cam_generate_laser_plasma_5axis",
+    ("POST", "/api/cam/gear-skiving"): "cam_generate_gear_skiving",
     ("POST", "/api/batch"): "cam_batch_variants",
 }
 
@@ -960,6 +963,34 @@ def _tool_definitions() -> list[dict[str, Any]]:
                 }
             ),
         },
+        # --- Special Shop Strategies (4X Wire EDM, 5X Laser/Plasma, Gear Skiving) ---
+        {
+            "name": "cam_generate_wire_edm_4axis",
+            "description": "Generate 4-axis XYUV Wire EDM synchronized upper/lower contour path with taper, tabs, skim passes, and Fanuc/AgieCharmilles/Mitsubishi/Sodick postprocessing.",
+            "inputSchema": _schema(
+                {
+                    "spec": {"type": "object", "description": "WireEdm4AxisSpec JSON fields (lower_contour, upper_contour, z_upper_mm, taper_deg, skim_passes, tab_width_mm, sync_mode, dialect)"},
+                }
+            ),
+        },
+        {
+            "name": "cam_generate_laser_plasma_5axis",
+            "description": "Generate 5-axis surface-normal Laser/Plasma cutting toolpath (tube cutout, dome, cone, freeform) with pierce dwell, standoff, and corner power modulation.",
+            "inputSchema": _schema(
+                {
+                    "spec": {"type": "object", "description": "LaserPlasma5AxisSpec JSON fields (process, surface_kind, surface_radius_mm, cutout_radius_mm, standoff_mm, pierce_height_mm, cut_power_w, assist_gas, dialect)"},
+                }
+            ),
+        },
+        {
+            "name": "cam_generate_gear_skiving",
+            "description": "Compute GOST 13755-81 involute gear geometry (external/internal, spur/helical) and generate synchronized multi-pass 5-axis/mill-turn Gear Skiving NC code.",
+            "inputSchema": _schema(
+                {
+                    "spec": {"type": "object", "description": "GearSkivingSpec JSON fields (module_mm, teeth_work, teeth_tool, helix_angle_work_deg, helix_angle_tool_deg, profile_shift_x, internal, face_width_mm, radial_passes, dialect)"},
+                }
+            ),
+        },
         # --- Batch & Legacy Inspection ---
         {
             "name": "cam_batch_variants",
@@ -1792,6 +1823,17 @@ class OpenCAMMCPServer:
         if name == "cam_generate_port_5axis":
             spec_arg = args.get("spec") if isinstance(args.get("spec"), dict) else args
             return s.generate_port_5axis(spec_arg).model_dump()
+
+        # --- Special Shop Strategies ---
+        if name == "cam_generate_wire_edm_4axis":
+            spec_arg = args.get("spec") if isinstance(args.get("spec"), dict) else args
+            return s.generate_wire_edm_4axis(spec_arg).model_dump()
+        if name == "cam_generate_laser_plasma_5axis":
+            spec_arg = args.get("spec") if isinstance(args.get("spec"), dict) else args
+            return s.generate_laser_plasma_5axis(spec_arg).model_dump()
+        if name == "cam_generate_gear_skiving":
+            spec_arg = args.get("spec") if isinstance(args.get("spec"), dict) else args
+            return s.generate_gear_skiving(spec_arg).model_dump()
 
         # --- Batch & Legacy Inspection ---
         if name == "cam_batch_variants":

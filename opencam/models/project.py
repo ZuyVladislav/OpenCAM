@@ -86,6 +86,9 @@ class OperationKind(str, Enum):
     MULTICHANNEL_PINCH_TURN = "multichannel_pinch_turn"
     SWISS_GUIDE_BUSHING_TURN = "swiss_guide_bushing_turn"
     SWISS_PICKOFF_PARTING = "swiss_pickoff_parting"
+    WIRE_EDM_4AXIS_XYUV = "wire_edm_4axis_xyuv"
+    LASER_PLASMA_5AXIS = "laser_plasma_5axis"
+    GEAR_SKIVING_GOST13755 = "gear_skiving_gost13755"
 
 
 class OperationSpec(BaseModel):

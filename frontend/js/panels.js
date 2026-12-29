@@ -2307,6 +2307,7 @@ export function renderSimReport() {
 
   const ganttHtml = _renderMultichannelGantt(state.ganttPayload || sim.multichannel_gantt);
   const swissHtml = _renderSwissTypeCard(state);
+  const specialHtml = _renderSpecialStrategiesCard(state);
   const feedOptHtml = _renderFeedOptCard(state.feedOptStats);
   const econHtml = _renderEconomicsCard(state.economicsPayload);
   const box = document.getElementById("simReportBox");
@@ -2322,6 +2323,7 @@ export function renderSimReport() {
     ${econHtml}
     ${ganttHtml}
     ${swissHtml}
+    ${specialHtml}
     ${rotaryHtml}
     ${devHtml}
     ${collHtml}
@@ -2377,10 +2379,11 @@ export function renderSimReport() {
   });
 
   _wireSwissTypeCardEvents(box, state);
+  _wireSpecialStrategiesCardEvents(box, state);
 }
 
 function _renderSwissTypeCard(state) {
-  const isRu = currentLang() === "ru";
+  const isRu = getLang() !== "en";
   const cfg = state.swissConfig || {
     machine_key: "citizen_l20_xii",
     bar_diameter_mm: 16,
@@ -2531,7 +2534,7 @@ function _wireSwissTypeCardEvents(box, state) {
         });
         if (resp.ok) {
           state.swissPayload = await resp.json();
-          renderSimReportPanel(state);
+          renderSimReport(state);
         }
       } finally {
         runBtn.disabled = false;
@@ -2542,7 +2545,100 @@ function _wireSwissTypeCardEvents(box, state) {
     btn.addEventListener("click", () => {
       if (!state.swissConfig) state.swissConfig = {};
       state.swissConfig.active_channel = btn.dataset.swissCh || "$1";
-      renderSimReportPanel(state);
+      renderSimReport(state);
     });
+  });
+}
+
+function _renderSpecialStrategiesCard(state) {
+  const isRu = getLang() !== "en";
+  const cfg = state.specialStrategyConfig || { mode: "wire_edm_4axis", dialect: "fanuc" };
+  state.specialStrategyConfig = cfg;
+  const res = state.specialStrategyPayload || null;
+
+  let summaryHtml = `<div class="muted-note">${
+    isRu
+      ? "Расчёт 5X импеллеров/портов (Rust BVH), 4X Wire EDM XYUV, 5X лазера/плазмы и зуботочения ГОСТ 13755-81."
+      : "Run 5X Impeller/Port (Rust BVH), 4X Wire EDM XYUV, 5X Laser/Plasma, or GOST 13755 Gear Skiving."
+  }</div>`;
+
+  if (res) {
+    const mode = res._mode || cfg.mode;
+    let metrics = "";
+    if (mode === "wire_edm_4axis") {
+      metrics = `<div>${isRu ? "Конус макс." : "Max taper"}: <strong>${res.max_achieved_taper_deg}°</strong> | ${isRu ? "Проходов" : "Passes"}: <strong>${res.total_passes}</strong> | ${isRu ? "Перемычка" : "Tab"}: <strong>${res.tab_width_mm} мм</strong></div>
+                 <div>${isRu ? "Контроль" : "Audit"}: <span class="${res.verification_valid ? "ok-tag" : "err-tag"}">${res.verification_valid ? "OK" : "ERR"}</span> | ${isRu ? "Цикл" : "Cycle"}: ${res.estimated_cycle_time_sec} с</div>`;
+    } else if (mode === "laser_plasma_5axis") {
+      metrics = `<div>${isRu ? "Пробивка" : "Pierce"}: <strong>${res.pierce_height_mm} мм / ${res.pierce_delay_sec} с</strong> | ${isRu ? "Зазор" : "Standoff"}: <strong>${res.standoff_mm} мм</strong></div>
+                 <div>${isRu ? "Мощность" : "Power"}: <strong>${res.min_corner_power_w}..${res.nominal_power_w} Вт</strong> | ${isRu ? "Газ" : "Gas"}: ${escAttr(res.assist_gas)}</div>`;
+    } else if (mode === "gear_skiving") {
+      const g = res.geometry || {};
+      metrics = `<div><strong>${escAttr(g.standard || "ГОСТ 13755-81")}</strong>: m=${g.module_normal_mm}, z=${g.teeth_work}/${g.teeth_tool}, d=${g.pitch_diameter_mm} мм, Σ=${g.crossed_axis_angle_sigma_deg}°</div>
+                 <div>${isRu ? "Синхронизация" : "Sync"}: <span class="${res.sync_verified ? "ok-tag" : "err-tag"}">${res.sync_verified ? "OK" : "ERR"}</span> | ${isRu ? "Проходов" : "Passes"}: ${(res.passes || []).length} | ${res.work_rpm}/${res.tool_rpm} об/мин</div>`;
+    } else if (mode === "impeller_5axis") {
+      metrics = `<div>Rust BVH: <strong>${res.bvh_triangle_count}</strong> треуг. | ${isRu ? "Коллизии" : "Collisions"}: <span class="${res.bvh_collisions === 0 ? "ok-tag" : "err-tag"}">${res.bvh_collisions}</span></div>
+                 <div>${isRu ? "Точек" : "Pts"}: ${res.total_points} | ${isRu ? "Гребешок" : "Scallop"}: ${res.achieved_scallop_mm} мм | ${res.estimated_cycle_time_sec} с</div>`;
+    } else if (mode === "port_5axis") {
+      metrics = `<div>Rust BVH: <strong>${res.bvh_triangle_count}</strong> треуг. | ${isRu ? "Коллизии шейки" : "Shank hits"}: <span class="${res.shank_collisions === 0 ? "ok-tag" : "err-tag"}">${res.shank_collisions}</span></div>
+                 <div>${isRu ? "Нахлёст" : "Overlap"}: <strong>${res.overlap_mm} мм</strong> (${res.inlet_points}+${res.outlet_points} ${isRu ? "т." : "pts"})</div>`;
+    }
+    const gcodeHead = String(res.gcode || "").split("\n").slice(0, 18).join("\n");
+    summaryHtml = `
+      <div class="swiss-metrics mono">${metrics}</div>
+      <pre class="swiss-gcode-preview mono">${escAttr(gcodeHead)}</pre>
+    `;
+  }
+
+  return `
+    <div id="specialStrategiesCard" class="stat-card gantt-card swiss-card">
+      <div class="gantt-hdr">
+        <strong>${isRu ? "Спец-стратегии цеха (5X / Эрозия / Зубья)" : "Special Shop Strategies (5X / EDM / Gear)"}</strong>
+        <span class="pill mono">v0.8</span>
+      </div>
+      <div class="swiss-controls">
+        <select id="specialStrategySelect" class="swiss-select">
+          <option value="wire_edm_4axis"${cfg.mode === "wire_edm_4axis" ? " selected" : ""}>4X Wire EDM XYUV (Fanuc / Agie / Mitsubishi / Sodick)</option>
+          <option value="laser_plasma_5axis"${cfg.mode === "laser_plasma_5axis" ? " selected" : ""}>5X Лазер / Плазма по нормали (вырез трубы)</option>
+          <option value="gear_skiving"${cfg.mode === "gear_skiving" ? " selected" : ""}>Зубофрезерование Gear Skiving (ГОСТ 13755-81)</option>
+          <option value="impeller_5axis"${cfg.mode === "impeller_5axis" ? " selected" : ""}>5X Импеллер / Блиск / Лопатки (Rust BVH)</option>
+          <option value="port_5axis"${cfg.mode === "port_5axis" ? " selected" : ""}>5X Порты ГБЦ / Внутренние каналы (Rust BVH)</option>
+        </select>
+        <button id="btnRunSpecialStrategy" type="button" class="swiss-run-btn">${isRu ? "Рассчитать спец-стратегию и УП" : "Calculate Special Strategy & NC"}</button>
+      </div>
+      ${summaryHtml}
+    </div>
+  `;
+}
+
+function _wireSpecialStrategiesCardEvents(box, state) {
+  const btn = box.querySelector("#btnRunSpecialStrategy");
+  if (!btn) return;
+  btn.addEventListener("click", async () => {
+    const mode = String(box.querySelector("#specialStrategySelect")?.value || "wire_edm_4axis");
+    state.specialStrategyConfig = { ...(state.specialStrategyConfig || {}), mode };
+    const endpointMap = {
+      wire_edm_4axis: ["/api/cam/wire-edm-4axis", { taper_deg: 4.5, skim_passes: 2, tab_width_mm: 1.2, dialect: "fanuc" }],
+      laser_plasma_5axis: ["/api/cam/laser-plasma-5axis", { process: "fiber_laser", surface_kind: "tube_cutout", dialect: "sinumerik" }],
+      gear_skiving: ["/api/cam/gear-skiving", { module_mm: 2.5, teeth_work: 32, teeth_tool: 20, helix_angle_tool_deg: 20.0, dialect: "sinumerik" }],
+      impeller_5axis: ["/api/cam/impeller-5axis", { blade_count: 7, tool_diameter_mm: 6.0, dialect: "sinumerik" }],
+      port_5axis: ["/api/cam/port-5axis", { port_length_mm: 95.0, bend_angle_deg: 48.0, dialect: "sinumerik" }],
+    };
+    const [url, payload] = endpointMap[mode] || endpointMap.wire_edm_4axis;
+    btn.disabled = true;
+    try {
+      const resp = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (resp.ok) {
+        const data = await resp.json();
+        data._mode = mode;
+        state.specialStrategyPayload = data;
+        renderSimReport(state);
+      }
+    } finally {
+      btn.disabled = false;
+    }
   });
 }
