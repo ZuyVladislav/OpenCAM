@@ -2383,7 +2383,7 @@ export function renderSimReport() {
 }
 
 function _renderSwissTypeCard(state) {
-  const isRu = currentLang() === "ru";
+  const isRu = getLang() !== "en";
   const cfg = state.swissConfig || {
     machine_key: "citizen_l20_xii",
     bar_diameter_mm: 16,
@@ -2534,7 +2534,7 @@ function _wireSwissTypeCardEvents(box, state) {
         });
         if (resp.ok) {
           state.swissPayload = await resp.json();
-          renderSimReportPanel(state);
+          renderSimReport(state);
         }
       } finally {
         runBtn.disabled = false;
@@ -2545,13 +2545,13 @@ function _wireSwissTypeCardEvents(box, state) {
     btn.addEventListener("click", () => {
       if (!state.swissConfig) state.swissConfig = {};
       state.swissConfig.active_channel = btn.dataset.swissCh || "$1";
-      renderSimReportPanel(state);
+      renderSimReport(state);
     });
   });
 }
 
 function _renderSpecialStrategiesCard(state) {
-  const isRu = currentLang() === "ru";
+  const isRu = getLang() !== "en";
   const cfg = state.specialStrategyConfig || { mode: "wire_edm_4axis", dialect: "fanuc" };
   state.specialStrategyConfig = cfg;
   const res = state.specialStrategyPayload || null;
@@ -2635,7 +2635,7 @@ function _wireSpecialStrategiesCardEvents(box, state) {
         const data = await resp.json();
         data._mode = mode;
         state.specialStrategyPayload = data;
-        renderSimReportPanel(state);
+        renderSimReport(state);
       }
     } finally {
       btn.disabled = false;
