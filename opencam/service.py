@@ -183,11 +183,13 @@ class SimulateSetupSummary(BaseModel):
     removed_volume_mm3: float
     final_volume_mm3: float
     removal_percent: float
+    volume_removed_pct: Optional[float] = None
     collision_free: bool
     collision_count: int
     collisions: list[dict[str, Any]] = Field(default_factory=list)
     frame_count: int
     in_tolerance_percent: Optional[float] = None
+    in_tolerance_pct: Optional[float] = None
     max_gouge_mm: Optional[float] = None
     max_rest_mm: Optional[float] = None
     snapshot_path: Optional[str] = None
@@ -277,12 +279,91 @@ def _filter_occluded_3plus2_holes(proj: ProjectSpec, shape: Any) -> None:
         setup.operations = kept
 
 
+def _clipper_safe_inset_contour(
+    contour_2d: list[tuple[float, float]],
+    inset_mm: float,
+) -> Optional[list[tuple[float, float]]]:
+    """Shrink a 2D closed contour inward with Clipper2 to bypass overhanging walls while keeping >= 2 mm^2 area."""
+    if len(contour_2d) < 3 or inset_mm <= 0.0:
+        return None
+    from opencam.cam.milling import _clipper_offset_polygon
+
+    try:
+        loops = _clipper_offset_polygon(contour_2d, -abs(float(inset_mm)))
+    except Exception:
+        return None
+    best_loop: Optional[list[tuple[float, float]]] = None
+    best_area = 0.0
+    for loop in loops:
+        pts = loop[:-1] if len(loop) > 3 and loop[0] == loop[-1] else loop
+        if len(pts) < 3:
+            continue
+        area2 = 0.0
+        for i in range(len(pts)):
+            x1, y1 = pts[i]
+            x2, y2 = pts[(i + 1) % len(pts)]
+            area2 += x1 * y2 - x2 * y1
+        area = abs(area2) * 0.5
+        if area >= 2.0 and area > best_area:
+            best_area = area
+            best_loop = pts
+    return best_loop
+
+
+def _make_or_reuse_replan_tool(
+    proj: ProjectSpec,
+    base_tool: ToolSpec,
+    *,
+    new_diameter: Optional[float] = None,
+    new_flute_len: Optional[float] = None,
+) -> ToolSpec:
+    """Create or reuse a smaller-diameter or extended-reach cutter in the project tool table."""
+    diam = round(float(new_diameter if new_diameter is not None else base_tool.diameter), 2)
+    flute = round(float(new_flute_len if new_flute_len is not None else (base_tool.flute_length or 26.0)), 1)
+    suffix_parts: list[str] = []
+    if new_diameter is not None and abs(diam - float(base_tool.diameter)) >= 0.1:
+        suffix_parts.append(f"D{str(diam).replace('.', 'p')}")
+    if new_flute_len is not None and abs(flute - float(base_tool.flute_length or 26.0)) >= 0.5:
+        suffix_parts.append(f"EXT{int(math.ceil(flute))}")
+    if not suffix_parts:
+        return base_tool
+    cand_id = f"{base_tool.id}_{'_'.join(suffix_parts)}"
+    existing = next((t for t in proj.tools if t.id == cand_id), None)
+    if existing is not None:
+        return existing
+    next_num = max((t.number for t in proj.tools), default=5) + 1
+    next_off = max((t.offset for t in proj.tools), default=5) + 1
+    nose_r = min(float(base_tool.nose_radius or 0.0), round(diam * 0.25, 3))
+    created = base_tool.model_copy(
+        update={
+            "id": cand_id,
+            "number": next_num,
+            "offset": next_off,
+            "name": f"{base_tool.name} D{diam:g} L{int(math.ceil(flute))}",
+            "diameter": diam,
+            "nose_radius": nose_r,
+            "flute_length": flute,
+            "overall_length": round(max(float(base_tool.overall_length or 65.0), flute + 35.0), 1),
+        }
+    )
+    proj.tools.append(created)
+    return created
+
+
 def _filter_unsafe_3plus2_operations(
     proj: ProjectSpec,
     loaded: LoadedPart,
     machine: MachineProfile,
 ) -> None:
-    """Verify 3+2 indexed operations against part/fixture/trunnion BVH; extend reach or drop unreachable faces."""
+    """Smart 3+2 indexed replanner & BVH collision guard.
+
+    Instead of blindly dropping obstructed 3+2 zones, attempts in order:
+    1. Smaller cutter diameter (to fit tight/overhanging corners).
+    2. Clipper2 inward contour inset (to bypass overhanging walls while machining open area).
+    3. Extended flute reach (within L/D <= 10 and <= 80 mm) for holder/trunnion clearance.
+    4. Safe A/B/C normal tilt correction (6..12 deg with non-gouging Z-floor lift) when holder/limits block.
+    Drops only truly unreachable operations and records telemetry in ``proj.metadata['replan_3plus2']``.
+    """
     from opencam.cam.five_axis import solve_5axis_ik_within_limits
     from opencam.models.project import OperationKind
     from opencam.postprocessors.base import tilted_plane_basis
@@ -312,6 +393,16 @@ def _filter_unsafe_3plus2_operations(
     verts = loaded.mesh.vertices.astype(float).reshape(-1).tolist()
     idxs = loaded.mesh.faces.astype(int).reshape(-1).tolist()
     part_bvh = _rust_sim.TriangleBvh(verts, idxs)
+
+    replan_stats: dict[str, int] = {
+        "total_3plus2": 0,
+        "kept_as_is": 0,
+        "replanned_smaller_tool": 0,
+        "replanned_clipper_inset": 0,
+        "replanned_extended_reach": 0,
+        "replanned_tilted_angle": 0,
+        "dropped_unreachable": 0,
+    }
 
     for setup in proj.setups:
         if not any(op.kind == OperationKind.MILL_3PLUS2_INDEXED for op in setup.operations):
@@ -345,58 +436,188 @@ def _filter_unsafe_3plus2_operations(
                         for bz in (fb.bmin[2], fb.bmax[2]):
                             trun_corners.append((bx, by, bz))
 
+        h_len = float(assembly.holder_length_mm)
+        h_rad = float(assembly.holder_radius_mm)
+        collet_r = max(12.0, h_rad * 0.85)
+        head_r = float(assembly.spindle_head_radius_mm)
+        head_h = float(assembly.spindle_head_height_mm)
+
+        def _check_trunnion_oob(a_d: float, b_d: float, c_d: float) -> bool:
+            if not (assembly.has_trunnion and (abs(a_d) > 1e-2 or abs(b_d) > 1e-2)):
+                return False
+            pivot_z = float(assembly.trunnion_pivot_z)
+            bed_z_lim = float(machine.axis_limits.z_min) - 2.0
+            col_x_lim = max(abs(float(machine.axis_limits.x_min)), abs(float(machine.axis_limits.x_max))) + 35.0
+            col_y_lim = max(abs(float(machine.axis_limits.y_min)), abs(float(machine.axis_limits.y_max))) + 35.0
+            for pt in trun_corners:
+                wx, wy, wz = trunnion_world_transform(
+                    pt, a_d, b_d, c_d, pivot_z, assembly.five_axis_kinematics
+                )
+                if wz < bed_z_lim or abs(wx) > col_x_lim or abs(wy) > col_y_lim:
+                    return True
+            return False
+
+        def _eval_contour_body_and_poses(
+            pts_2d: list[tuple[float, float]],
+            ox_: float,
+            oy_: float,
+            oz_: float,
+            u_v: tuple[float, float, float],
+            v_v: tuple[float, float, float],
+            n_v: tuple[float, float, float],
+            z_top_l: float,
+            z_bot_l: float,
+            t_r: float,
+            *,
+            strict_replan: bool = False,
+            z_safe_l: float = 15.0,
+        ) -> tuple[bool, list[tuple[tuple[float, float, float], tuple[float, float, float]]]]:
+            sample_2d: list[tuple[float, float]] = list(pts_2d)
+            cx2 = sum(p[0] for p in pts_2d) / len(pts_2d)
+            cy2 = sum(p[1] for p in pts_2d) / len(pts_2d)
+            sample_2d.append((cx2, cy2))
+            max_edge_step = max(1.5, t_r * 0.75) if strict_replan else 1e9
+            for i_pt in range(len(pts_2d)):
+                p_a = pts_2d[i_pt]
+                p_b = pts_2d[(i_pt + 1) % len(pts_2d)]
+                elen = math.hypot(p_b[0] - p_a[0], p_b[1] - p_a[1])
+                n_sub = max(2, min(24, int(math.ceil(elen / max_edge_step)))) if strict_replan else 2
+                for k_sub in range(1, n_sub):
+                    frac = k_sub / n_sub
+                    sample_2d.append((p_a[0] + (p_b[0] - p_a[0]) * frac, p_a[1] + (p_b[1] - p_a[1]) * frac))
+
+            body_caps: list[tuple[tuple[float, float, float], tuple[float, float, float], float]] = []
+            out_poses: list[tuple[tuple[float, float, float], tuple[float, float, float]]] = []
+            cap_r = max(0.15, t_r + (0.12 if strict_replan else -0.05))
+            flat_z_off = 0.12 if strict_replan else 0.18
+            z_clear_lo = z_bot_l + cap_r + (0.04 if strict_replan else 0.18)
+            z_clear_hi = max(z_clear_lo + 0.2, (max(z_top_l + 2.0, z_safe_l) if strict_replan else z_top_l + 2.0))
+            flat_r = max(0.0, t_r + (0.12 if strict_replan else -0.18))
+            flat_cap_r = 0.10 if strict_replan else 0.14
+            z_flat = z_bot_l + flat_z_off
+            for lu, lv in sample_2d:
+                pw_x = ox_ + lu * u_v[0] + lv * v_v[0]
+                pw_y = oy_ + lu * u_v[1] + lv * v_v[1]
+                pw_z = oz_ + lu * u_v[2] + lv * v_v[2]
+                c0 = (pw_x + z_clear_lo * n_v[0], pw_y + z_clear_lo * n_v[1], pw_z + z_clear_lo * n_v[2])
+                c1 = (pw_x + z_clear_hi * n_v[0], pw_y + z_clear_hi * n_v[1], pw_z + z_clear_hi * n_v[2])
+                body_caps.append((c0, c1, cap_r))
+                if flat_r > 0.3:
+                    fx = pw_x + z_flat * n_v[0]
+                    fy = pw_y + z_flat * n_v[1]
+                    fz = pw_z + z_flat * n_v[2]
+                    d45 = flat_r * 0.70710678
+                    for du_x, du_y, du_z in (
+                        (flat_r * u_v[0], flat_r * u_v[1], flat_r * u_v[2]),
+                        (flat_r * v_v[0], flat_r * v_v[1], flat_r * v_v[2]),
+                        (d45 * (u_v[0] + v_v[0]), d45 * (u_v[1] + v_v[1]), d45 * (u_v[2] + v_v[2])),
+                        (d45 * (u_v[0] - v_v[0]), d45 * (u_v[1] - v_v[1]), d45 * (u_v[2] - v_v[2])),
+                    ):
+                        body_caps.append(
+                            ((fx - du_x, fy - du_y, fz - du_z), (fx + du_x, fy + du_y, fz + du_z), flat_cap_r)
+                        )
+                p_bot = (pw_x + z_bot_l * n_v[0], pw_y + z_bot_l * n_v[1], pw_z + z_bot_l * n_v[2])
+                out_poses.append((p_bot, n_v))
+                if z_top_l > z_bot_l + 2.0:
+                    zm = 0.5 * (z_bot_l + z_top_l)
+                    out_poses.append(
+                        ((pw_x + zm * n_v[0], pw_y + zm * n_v[1], pw_z + zm * n_v[2]), n_v)
+                    )
+            for i_pt in range(len(pts_2d)):
+                pa_u, pa_v = pts_2d[i_pt]
+                pb_u, pb_v = pts_2d[(i_pt + 1) % len(pts_2d)]
+                e0 = (
+                    ox_ + pa_u * u_v[0] + pa_v * v_v[0] + z_flat * n_v[0],
+                    oy_ + pa_u * u_v[1] + pa_v * v_v[1] + z_flat * n_v[1],
+                    oz_ + pa_u * u_v[2] + pa_v * v_v[2] + z_flat * n_v[2],
+                )
+                e1 = (
+                    ox_ + pb_u * u_v[0] + pb_v * v_v[0] + z_flat * n_v[0],
+                    oy_ + pb_u * u_v[1] + pb_v * v_v[1] + z_flat * n_v[1],
+                    oz_ + pb_u * u_v[2] + pb_v * v_v[2] + z_flat * n_v[2],
+                )
+                body_caps.append((e0, e1, flat_cap_r))
+            body_res = _bvh_check_capsules_batch(part_bvh, body_caps)
+            pen_lim = 0.008 if strict_replan else 0.04
+            is_clear = not any(hit and pen > pen_lim for hit, pen, _ in body_res)
+            return is_clear, out_poses
+
+        def _poses_hit_holder_or_trunnion(
+            test_poses: list[tuple[tuple[float, float, float], tuple[float, float, float]]],
+            test_flute: float,
+            test_r: float,
+            a_d: float,
+            b_d: float,
+            c_d: float,
+        ) -> bool:
+            res_h = evaluate_tool_assembly_clearances_batch(
+                test_poses,
+                fix_bvh=fix_bvh,
+                part_bvh=part_bvh,
+                flute_length_mm=test_flute,
+                holder_length_mm=h_len,
+                holder_radius_mm=h_rad,
+                collet_radius_mm=collet_r,
+                spindle_head_radius_mm=head_r,
+                spindle_head_height_mm=head_h,
+                safety_margin_mm=0.35,
+            )
+            if any(hit for hit, _, _ in res_h):
+                return True
+            if assembly.has_trunnion:
+                t_poses = [(tip, a_d, b_d, c_d) for tip, _ in test_poses]
+                res_t = evaluate_trunnion_clearances_batch(
+                    t_poses,
+                    assembly,
+                    trunnion_bvh=trunnion_bvh,
+                    cutter_radius_mm=test_r,
+                    flute_length_mm=test_flute,
+                    holder_length_mm=h_len,
+                    holder_radius_mm=h_rad,
+                    safety_margin_mm=0.35,
+                )
+                if any(hit for hit, _, _ in res_t):
+                    return True
+            return False
+
         kept_ops = []
         for op in setup.operations:
             if op.kind != OperationKind.MILL_3PLUS2_INDEXED:
                 kept_ops.append(op)
                 continue
 
+            replan_stats["total_3plus2"] += 1
             orig_raw = op.params.get("plane_origin")
             norm_raw = op.params.get("plane_normal")
             if not orig_raw or not norm_raw or len(orig_raw) != 3 or len(norm_raw) != 3:
                 kept_ops.append(op)
+                replan_stats["kept_as_is"] += 1
                 continue
 
             ox, oy, oz = float(orig_raw[0]), float(orig_raw[1]), float(orig_raw[2])
             nx, ny, nz = float(norm_raw[0]), float(norm_raw[1]), float(norm_raw[2])
             u_vec, v_vec, n_vec = tilted_plane_basis((nx, ny, nz))
             a_raw, b_raw, c_raw, ok_lim = solve_5axis_ik_within_limits(n_vec, machine)
-            if not ok_lim:
-                continue
             a_deg = float(a_raw or 0.0)
             b_deg = float(b_raw or 0.0)
             c_deg = float(c_raw or 0.0)
-
-            # Check trunnion bed/column world clearance at this tilted angle
-            if assembly.has_trunnion and (abs(a_deg) > 1e-2 or abs(b_deg) > 1e-2):
-                pivot_z = float(assembly.trunnion_pivot_z)
-                bed_z_lim = float(machine.axis_limits.z_min) - 2.0
-                col_x_lim = max(abs(float(machine.axis_limits.x_min)), abs(float(machine.axis_limits.x_max))) + 35.0
-                col_y_lim = max(abs(float(machine.axis_limits.y_min)), abs(float(machine.axis_limits.y_max))) + 35.0
-                trun_oob = False
-                for pt in trun_corners:
-                    wx, wy, wz = trunnion_world_transform(
-                        pt, a_deg, b_deg, c_deg, pivot_z, assembly.five_axis_kinematics
-                    )
-                    if wz < bed_z_lim or abs(wx) > col_x_lim or abs(wy) > col_y_lim:
-                        trun_oob = True
-                        break
-                if trun_oob:
-                    continue
+            angle_blocked = (not ok_lim) or _check_trunnion_oob(a_deg, b_deg, c_deg)
 
             tool = proj.get_tool(op.tool_id)
-            tool_r = float(tool.diameter) * 0.5
+            tool_d = float(tool.diameter)
+            tool_r = tool_d * 0.5
             flute_len = float(tool.flute_length or 26.0)
             ftype = str(op.params.get("feature_type", "contour")).lower()
 
-            poses: list[tuple[tuple[float, float, float], tuple[float, float, float]]] = []
             if ftype == "drill":
+                if angle_blocked:
+                    replan_stats["dropped_unreachable"] += 1
+                    continue
                 depth = float(op.params.get("hole_depth", 8.0) or 8.0)
                 r_pl = float(op.params.get("r_plane", 3.0) or 3.0)
                 z_safe_loc = float(op.params.get("z_safe", max(r_pl + 10.0, 20.0)) or 20.0)
                 p_bot = (ox - depth * n_vec[0], oy - depth * n_vec[1], oz - depth * n_vec[2])
                 p_top = (ox + r_pl * n_vec[0], oy + r_pl * n_vec[1], oz + r_pl * n_vec[2])
-                # Check drill body clearance against overhanging/adjacent solid walls along approach & bore
                 drill_caps: list[tuple[tuple[float, float, float], tuple[float, float, float], float]] = []
                 d_r = max(0.15, tool_r - 0.12)
                 app_lo = d_r + 0.35
@@ -419,168 +640,247 @@ def _filter_unsafe_3plus2_operations(
                         )
                     )
                 if any(hit and pen > 0.08 for hit, pen, _ in _bvh_check_capsules_batch(part_bvh, drill_caps)):
+                    replan_stats["dropped_unreachable"] += 1
                     continue
-                poses.extend([(p_bot, n_vec), ((ox, oy, oz), n_vec), (p_top, n_vec)])
-            else:
-                contour = op.params.get("contour") or []
-                z_top_loc = float(op.params.get("z_top", 4.0) or 4.0)
-                z_bot_loc = float(op.params.get("z_bottom", 0.0) or 0.0)
-                if not contour:
-                    continue
-                pts_2d: list[tuple[float, float]] = [(float(pt[0]), float(pt[1])) for pt in contour]
-                # Sample vertices, edge midpoints and centroid
-                sample_2d: list[tuple[float, float]] = list(pts_2d)
-                cx2 = sum(p[0] for p in pts_2d) / len(pts_2d)
-                cy2 = sum(p[1] for p in pts_2d) / len(pts_2d)
-                sample_2d.append((cx2, cy2))
-                for i_pt in range(len(pts_2d)):
-                    p_a = pts_2d[i_pt]
-                    p_b = pts_2d[(i_pt + 1) % len(pts_2d)]
-                    sample_2d.append(((p_a[0] + p_b[0]) * 0.5, (p_a[1] + p_b[1]) * 0.5))
-
-                # 1. Cutter body + flat-bottom face clearance check against overhanging/adjacent solid walls
-                body_caps: list[tuple[tuple[float, float, float], tuple[float, float, float], float]] = []
-                cap_r = max(0.15, tool_r - 0.05)
-                z_clear_lo = z_bot_loc + cap_r + 0.18
-                z_clear_hi = max(z_clear_lo + 0.2, z_top_loc + 2.0)
-                flat_r = max(0.0, tool_r - 0.18)
-                z_flat = z_bot_loc + 0.18
-                for lu, lv in sample_2d:
-                    pw_x = ox + lu * u_vec[0] + lv * v_vec[0]
-                    pw_y = oy + lu * u_vec[1] + lv * v_vec[1]
-                    pw_z = oz + lu * u_vec[2] + lv * v_vec[2]
-                    c0 = (
-                        pw_x + z_clear_lo * n_vec[0],
-                        pw_y + z_clear_lo * n_vec[1],
-                        pw_z + z_clear_lo * n_vec[2],
-                    )
-                    c1 = (
-                        pw_x + z_clear_hi * n_vec[0],
-                        pw_y + z_clear_hi * n_vec[1],
-                        pw_z + z_clear_hi * n_vec[2],
-                    )
-                    body_caps.append((c0, c1, cap_r))
-                    # Flat cutter bottom 4-axis star capsules at z_bot + 0.18 mm (catches corners under hemisphere)
-                    if flat_r > 0.3:
-                        fx = pw_x + z_flat * n_vec[0]
-                        fy = pw_y + z_flat * n_vec[1]
-                        fz = pw_z + z_flat * n_vec[2]
-                        d45 = flat_r * 0.70710678
-                        for du_x, du_y, du_z in (
-                            (flat_r * u_vec[0], flat_r * u_vec[1], flat_r * u_vec[2]),
-                            (flat_r * v_vec[0], flat_r * v_vec[1], flat_r * v_vec[2]),
-                            (d45 * (u_vec[0] + v_vec[0]), d45 * (u_vec[1] + v_vec[1]), d45 * (u_vec[2] + v_vec[2])),
-                            (d45 * (u_vec[0] - v_vec[0]), d45 * (u_vec[1] - v_vec[1]), d45 * (u_vec[2] - v_vec[2])),
+                poses = [(p_bot, n_vec), ((ox, oy, oz), n_vec), (p_top, n_vec)]
+                if _poses_hit_holder_or_trunnion(poses, flute_len, tool_r, a_deg, b_deg, c_deg):
+                    resolved_tool = None
+                    max_ext = min(80.0, max(flute_len + 28.0, tool_d * 10.0))
+                    for cand_fl in (round(flute_len + 14.0, 1), round(flute_len + 28.0, 1)):
+                        if cand_fl <= max_ext + 0.5 and not _poses_hit_holder_or_trunnion(
+                            poses, cand_fl, tool_r, a_deg, b_deg, c_deg
                         ):
-                            body_caps.append(
-                                (
-                                    (fx - du_x, fy - du_y, fz - du_z),
-                                    (fx + du_x, fy + du_y, fz + du_z),
-                                    0.14,
-                                )
-                            )
-                    # Bottom-level pose + mid-height pose for holder/fixture checks
-                    p_bot = (
-                        pw_x + z_bot_loc * n_vec[0],
-                        pw_y + z_bot_loc * n_vec[1],
-                        pw_z + z_bot_loc * n_vec[2],
-                    )
-                    poses.append((p_bot, n_vec))
-                    if z_top_loc > z_bot_loc + 2.0:
-                        zm = 0.5 * (z_bot_loc + z_top_loc)
-                        poses.append(
-                            (
-                                (pw_x + zm * n_vec[0], pw_y + zm * n_vec[1], pw_z + zm * n_vec[2]),
-                                n_vec,
-                            )
-                        )
-                # Also sweep each contour edge at flat-bottom height so corners between vertices are caught
-                for i_pt in range(len(pts_2d)):
-                    pa_u, pa_v = pts_2d[i_pt]
-                    pb_u, pb_v = pts_2d[(i_pt + 1) % len(pts_2d)]
-                    e0 = (
-                        ox + pa_u * u_vec[0] + pa_v * v_vec[0] + z_flat * n_vec[0],
-                        oy + pa_u * u_vec[1] + pa_v * v_vec[1] + z_flat * n_vec[1],
-                        oz + pa_u * u_vec[2] + pa_v * v_vec[2] + z_flat * n_vec[2],
-                    )
-                    e1 = (
-                        ox + pb_u * u_vec[0] + pb_v * v_vec[0] + z_flat * n_vec[0],
-                        oy + pb_u * u_vec[1] + pb_v * v_vec[1] + z_flat * n_vec[1],
-                        oz + pb_u * u_vec[2] + pb_v * v_vec[2] + z_flat * n_vec[2],
-                    )
-                    body_caps.append((e0, e1, 0.14))
-                body_res = _bvh_check_capsules_batch(part_bvh, body_caps)
-                if any(hit and pen > 0.04 for hit, pen, _ in body_res):
-                    continue
-
-            # 2. Holder / spindle head / trunnion collision check (with safe reach extension retry)
-            h_len = float(assembly.holder_length_mm)
-            h_rad = float(assembly.holder_radius_mm)
-            collet_r = max(12.0, h_rad * 0.85)
-            head_r = float(assembly.spindle_head_radius_mm)
-            head_h = float(assembly.spindle_head_height_mm)
-
-            def _pose_hits(test_flute: float) -> bool:
-                res_h = evaluate_tool_assembly_clearances_batch(
-                    poses,
-                    fix_bvh=fix_bvh,
-                    part_bvh=part_bvh,
-                    flute_length_mm=test_flute,
-                    holder_length_mm=h_len,
-                    holder_radius_mm=h_rad,
-                    collet_radius_mm=collet_r,
-                    spindle_head_radius_mm=head_r,
-                    spindle_head_height_mm=head_h,
-                    safety_margin_mm=0.35,
-                )
-                if any(hit for hit, _, _ in res_h):
-                    return True
-                if assembly.has_trunnion:
-                    t_poses = [(tip, a_deg, b_deg, c_deg) for tip, _ in poses]
-                    res_t = evaluate_trunnion_clearances_batch(
-                        t_poses,
-                        assembly,
-                        trunnion_bvh=trunnion_bvh,
-                        cutter_radius_mm=tool_r,
-                        flute_length_mm=test_flute,
-                        holder_length_mm=h_len,
-                        holder_radius_mm=h_rad,
-                        safety_margin_mm=0.35,
-                    )
-                    if any(hit for hit, _, _ in res_t):
-                        return True
-                return False
-
-            if _pose_hits(flute_len):
-                # Try extending flute reach (within practical L/D <= 10 and <= 80 mm) before dropping
-                resolved_tool = None
-                max_ext = min(80.0, max(flute_len + 28.0, float(tool.diameter) * 10.0))
-                for cand_fl in (round(flute_len + 14.0, 1), round(flute_len + 28.0, 1)):
-                    if cand_fl > max_ext + 0.5:
+                            resolved_tool = _make_or_reuse_replan_tool(proj, tool, new_flute_len=cand_fl)
+                            break
+                    if resolved_tool is None:
+                        replan_stats["dropped_unreachable"] += 1
                         continue
-                    if not _pose_hits(cand_fl):
-                        ext_id = f"{tool.id}_EXT{int(math.ceil(cand_fl))}"
-                        existing_ext = next((t for t in proj.tools if t.id == ext_id), None)
-                        if existing_ext is None:
-                            existing_ext = tool.model_copy(
-                                update={
-                                    "id": ext_id,
-                                    "number": max((t.number for t in proj.tools), default=5) + 1,
-                                    "offset": max((t.offset for t in proj.tools), default=5) + 1,
-                                    "name": f"{tool.name} L{int(math.ceil(cand_fl))}",
-                                    "flute_length": cand_fl,
-                                    "overall_length": round(cand_fl + 35.0, 1),
-                                }
-                            )
-                            proj.tools.append(existing_ext)
-                        resolved_tool = existing_ext
+                    op = op.model_copy(update={"tool_id": resolved_tool.id})
+                    replan_stats["replanned_extended_reach"] += 1
+                else:
+                    replan_stats["kept_as_is"] += 1
+                kept_ops.append(op)
+                continue
+
+            # Contour / planar 3+2 face operation with multi-strategy smart replanning
+            contour = op.params.get("contour") or []
+            z_top_loc = float(op.params.get("z_top", 4.0) or 4.0)
+            z_bot_loc = float(op.params.get("z_bottom", 0.0) or 0.0)
+            z_safe_loc = float(op.params.get("z_safe", max(z_top_loc + 12.0, 20.0)) or 20.0)
+            if not contour:
+                replan_stats["dropped_unreachable"] += 1
+                continue
+            pts_2d: list[tuple[float, float]] = [(float(pt[0]), float(pt[1])) for pt in contour]
+
+            active_pts = pts_2d
+            active_d = tool_d
+            active_fl = flute_len
+            active_n = n_vec
+            active_u, active_v = u_vec, v_vec
+            active_z_bot = z_bot_loc
+            active_z_top = z_top_loc
+            active_a, active_b, active_c = a_deg, b_deg, c_deg
+            replan_reason: Optional[str] = None
+            poses: list[tuple[tuple[float, float, float], tuple[float, float, float]]] = []
+
+            body_ok = False
+            if not angle_blocked:
+                body_ok, poses = _eval_contour_body_and_poses(
+                    active_pts, ox, oy, oz, active_u, active_v, active_n, active_z_top, active_z_bot, active_d * 0.5
+                )
+
+            # Strategy 1: Smaller cutter diameter to clear narrow overhanging corners
+            if not angle_blocked and not body_ok:
+                smaller_cands = [
+                    round(tool_d * 0.7, 1),
+                    round(tool_d * 0.5, 1),
+                    max(2.0, round(tool_d * 0.35, 1)),
+                ]
+                seen_d: set[float] = set()
+                for cand_d in smaller_cands:
+                    if cand_d < 1.5 or cand_d >= tool_d - 0.35 or cand_d in seen_d:
+                        continue
+                    seen_d.add(cand_d)
+                    ok_c, poses_c = _eval_contour_body_and_poses(
+                        active_pts, ox, oy, oz, active_u, active_v, active_n, active_z_top, active_z_bot, cand_d * 0.5,
+                        strict_replan=True, z_safe_l=z_safe_loc,
+                    )
+                    if ok_c:
+                        active_d = cand_d
+                        active_fl = min(active_fl, round(max(12.0, cand_d * 4.5), 1))
+                        poses = poses_c
+                        body_ok = True
+                        replan_reason = "smaller_tool"
                         break
-                if resolved_tool is None:
-                    continue
-                op = op.model_copy(update={"tool_id": resolved_tool.id})
+
+            # Strategy 2: Clipper2 inward contour inset to bypass overhanging side walls
+            if not angle_blocked and not body_ok:
+                diam_trials = [tool_d]
+                for scale in (0.6, 0.4):
+                    sd = max(2.0, round(tool_d * scale, 1))
+                    if sd < tool_d - 0.4 and sd not in diam_trials:
+                        diam_trials.append(sd)
+                for cand_d in diam_trials:
+                    for inset_mm in (0.5, 1.0, 2.0, 3.5, 5.0):
+                        shrunk = _clipper_safe_inset_contour(pts_2d, inset_mm)
+                        if not shrunk:
+                            continue
+                        ok_i, poses_i = _eval_contour_body_and_poses(
+                            shrunk, ox, oy, oz, active_u, active_v, active_n, active_z_top, active_z_bot, cand_d * 0.5,
+                            strict_replan=True, z_safe_l=z_safe_loc,
+                        )
+                        if ok_i:
+                            active_pts = shrunk
+                            active_d = cand_d
+                            if cand_d < tool_d - 0.1:
+                                active_fl = min(active_fl, round(max(12.0, cand_d * 5.0), 1))
+                            poses = poses_i
+                            body_ok = True
+                            replan_reason = "clipper_inset"
+                            break
+                    if body_ok:
+                        break
+
+            # Strategy 3: Holder / trunnion clearance via extended flute reach or Clipper2 inset
+            holder_ok = False
+            if not angle_blocked and body_ok:
+                if not _poses_hit_holder_or_trunnion(
+                    poses, active_fl, active_d * 0.5, active_a, active_b, active_c
+                ):
+                    holder_ok = True
+                else:
+                    max_ext = min(80.0, max(flute_len + 28.0, active_d * 10.0))
+                    ext_cands = []
+                    for cf in (round(active_fl + 14.0, 1), round(active_fl + 28.0, 1), round(max_ext, 1)):
+                        if cf > active_fl + 0.5 and cf <= max_ext + 0.5 and cf not in ext_cands:
+                            ext_cands.append(cf)
+                    for cand_fl in ext_cands:
+                        if not _poses_hit_holder_or_trunnion(
+                            poses, cand_fl, active_d * 0.5, active_a, active_b, active_c
+                        ):
+                            active_fl = cand_fl
+                            holder_ok = True
+                            replan_reason = replan_reason or "extended_reach"
+                            break
+                    # If holder still collides near perimeter walls, try Clipper2 inset with extended reach
+                    if not holder_ok:
+                        for inset_mm in (1.5, 3.0, 5.0):
+                            shrunk = _clipper_safe_inset_contour(active_pts, inset_mm)
+                            if not shrunk:
+                                continue
+                            ok_i, poses_i = _eval_contour_body_and_poses(
+                                shrunk, ox, oy, oz, active_u, active_v, active_n, active_z_top, active_z_bot, active_d * 0.5,
+                                strict_replan=True, z_safe_l=z_safe_loc,
+                            )
+                            if not ok_i:
+                                continue
+                            for cand_fl in [active_fl, *ext_cands]:
+                                if not _poses_hit_holder_or_trunnion(
+                                    poses_i, cand_fl, active_d * 0.5, active_a, active_b, active_c
+                                ):
+                                    active_pts = shrunk
+                                    active_fl = cand_fl
+                                    poses = poses_i
+                                    holder_ok = True
+                                    replan_reason = "clipper_inset"
+                                    break
+                            if holder_ok:
+                                break
+
+            # Strategy 4: Safe A/B/C normal tilt correction (6..12 deg) with non-gouging Z-floor lift
+            if not (not angle_blocked and body_ok and holder_ok):
+                tilt_resolved = False
+                # Convert original 2D contour points at z_bot_loc to 3D world points
+                world_pts = [
+                    (
+                        ox + lu * u_vec[0] + lv * v_vec[0] + z_bot_loc * n_vec[0],
+                        oy + lu * u_vec[1] + lv * v_vec[1] + z_bot_loc * n_vec[1],
+                        oz + lu * u_vec[2] + lv * v_vec[2] + z_bot_loc * n_vec[2],
+                    )
+                    for lu, lv in active_pts
+                ]
+                for tilt_deg in (6.0, 12.0):
+                    rad = math.radians(tilt_deg)
+                    ct, st = math.cos(rad), math.sin(rad)
+                    for dir_vec in (u_vec, (-u_vec[0], -u_vec[1], -u_vec[2]), v_vec, (-v_vec[0], -v_vec[1], -v_vec[2])):
+                        cand_n_raw = (
+                            ct * n_vec[0] + st * dir_vec[0],
+                            ct * n_vec[1] + st * dir_vec[1],
+                            ct * n_vec[2] + st * dir_vec[2],
+                        )
+                        u2, v2, n2 = tilted_plane_basis(cand_n_raw)
+                        a2, b2, c2, ok2 = solve_5axis_ik_within_limits(n2, machine)
+                        if not ok2:
+                            continue
+                        a2_f, b2_f, c2_f = float(a2 or 0.0), float(b2 or 0.0), float(c2 or 0.0)
+                        if _check_trunnion_oob(a2_f, b2_f, c2_f):
+                            continue
+                        proj_2d: list[tuple[float, float]] = []
+                        z_shifts: list[float] = []
+                        for wx, wy, wz in world_pts:
+                            dx, dy, dz = wx - ox, wy - oy, wz - oz
+                            proj_2d.append((round(dx * u2[0] + dy * u2[1] + dz * u2[2], 3), round(dx * v2[0] + dy * v2[1] + dz * v2[2], 3)))
+                            z_shifts.append(dx * n2[0] + dy * n2[1] + dz * n2[2])
+                        # Lift floor above the highest tilted vertex + cutter edge sine projection + stock allowance to guarantee 0 gouges
+                        z_bot_safe = round(max(z_shifts) + (active_d * 0.5) * st + 0.35, 3)
+                        z_top_safe = round(max(z_top_loc, z_bot_safe + 0.8), 3)
+                        if z_top_safe <= z_bot_safe + 0.2:
+                            continue
+                        ok_t, poses_t = _eval_contour_body_and_poses(
+                            proj_2d, ox, oy, oz, u2, v2, n2, z_top_safe, z_bot_safe, active_d * 0.5,
+                            strict_replan=True, z_safe_l=z_safe_loc,
+                        )
+                        if not ok_t:
+                            continue
+                        max_ext_t = min(80.0, max(active_fl + 28.0, active_d * 10.0))
+                        for cand_fl in (active_fl, round(min(max_ext_t, active_fl + 20.0), 1)):
+                            if not _poses_hit_holder_or_trunnion(
+                                poses_t, cand_fl, active_d * 0.5, a2_f, b2_f, c2_f
+                            ):
+                                active_pts = proj_2d
+                                active_fl = cand_fl
+                                active_n = n2
+                                active_z_bot = z_bot_safe
+                                active_z_top = z_top_safe
+                                body_ok = True
+                                holder_ok = True
+                                angle_blocked = False
+                                replan_reason = "tilted_angle"
+                                tilt_resolved = True
+                                break
+                        if tilt_resolved:
+                            break
+                    if tilt_resolved:
+                        break
+
+            if angle_blocked or not body_ok or not holder_ok:
+                replan_stats["dropped_unreachable"] += 1
+                continue
+
+            # Apply replanned tool / contour / plane updates
+            new_tool = _make_or_reuse_replan_tool(
+                proj,
+                tool,
+                new_diameter=active_d if abs(active_d - tool_d) >= 0.1 else None,
+                new_flute_len=active_fl if abs(active_fl - flute_len) >= 0.5 else None,
+            )
+            if replan_reason is not None:
+                new_params = dict(op.params)
+                new_params["contour"] = [[round(p[0], 3), round(p[1], 3)] for p in active_pts]
+                new_params["plane_normal"] = [round(active_n[0], 6), round(active_n[1], 6), round(active_n[2], 6)]
+                new_params["z_bottom"] = round(active_z_bot, 3)
+                new_params["z_top"] = round(active_z_top, 3)
+                new_params["replan_strategy"] = replan_reason
+                op = op.model_copy(update={"tool_id": new_tool.id, "params": new_params})
+                stat_key = f"replanned_{replan_reason}"
+                replan_stats[stat_key] = replan_stats.get(stat_key, 0) + 1
+            else:
+                replan_stats["kept_as_is"] += 1
 
             kept_ops.append(op)
         setup.operations = kept_ops
+
+    proj.metadata["replan_3plus2"] = replan_stats
 
 
 class OpenCAMService:
@@ -2580,13 +2880,15 @@ class OpenCAMService:
                     removed_volume_mm3=sim.removed_volume_mm3,
                     final_volume_mm3=sim.final_volume_mm3,
                     removal_percent=sim.removal_percent,
+                    volume_removed_pct=sim.volume_removed_pct,
                     collision_free=sim.collision_free,
                     collision_count=len(sim.collisions),
                     collisions=[c.model_dump() for c in sim.collisions],
                     frame_count=len(sim.frames),
                     in_tolerance_percent=sim.deviation_map.in_tolerance_percent if sim.deviation_map else None,
+                    in_tolerance_pct=sim.in_tolerance_pct,
                     max_gouge_mm=sim.deviation_map.max_gouge_mm if sim.deviation_map else None,
-                    max_rest_mm=sim.deviation_map.max_rest_mm if sim.deviation_map else None,
+                    max_rest_mm=sim.max_rest_mm,
                     snapshot_path=snap_str,
                 )
             )
