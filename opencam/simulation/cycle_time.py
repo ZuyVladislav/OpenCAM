@@ -57,6 +57,16 @@ class AxisKinematicsConfig(BaseModel):
         ge=0.0,
         description="Equivalent allowable instantaneous velocity step at corners (mm/s)",
     )
+    jerk_mm_s3: float = Field(
+        default=0.0,
+        ge=0.0,
+        description="S-curve finite jerk limit (mm/s^3); 0.0 uses exact trapezoidal velocity profile",
+    )
+    centripetal_accel_mm_s2: float = Field(
+        default=0.0,
+        ge=0.0,
+        description="Lateral centripetal acceleration limit on arcs v <= sqrt(a_lat * R) (mm/s^2); 0.0 disables",
+    )
 
     tool_change_time_sec: float = Field(default=4.5, ge=0.0)
     turret_index_per_station_sec: float = Field(default=0.0, ge=0.0)
@@ -99,6 +109,8 @@ class CycleTimeBreakdown(BaseModel):
     block_overhead_sec: float = 0.0
     ideal_constant_feed_time_sec: float = 0.0
     accel_overhead_sec: float = 0.0
+    scurve_jerk_overhead_sec: float = 0.0
+    centripetal_clamped_arcs: int = 0
     cutting_length_mm: float = 0.0
     rapid_length_mm: float = 0.0
     tool_change_count: int = 0
@@ -228,6 +240,66 @@ def trapezoidal_move_time_s(
     t_dec = (vm - ve) / a
     t_cruise = (d - d_acc - d_dec) / vm
     return t_acc + t_cruise + t_dec
+
+
+def scurve_move_time_s(
+    distance: float,
+    v_max: float,
+    accel: float,
+    jerk: float,
+    v_start: float = 0.0,
+    v_end: float = 0.0,
+) -> float:
+    """7-segment S-curve (finite jerk) 1D motion time in seconds.
+
+    Smoothly degenerates to `trapezoidal_move_time_s` when `jerk <= 0`.
+    Accounts for acceleration ramp-up/ramp-down jerk intervals `t_j = min(a/J, sqrt(|dv|/J))`
+    on both acceleration and deceleration legs, plus peak-velocity clamping on short segments.
+    """
+    t_trap = trapezoidal_move_time_s(distance, v_max, accel, v_start=v_start, v_end=v_end)
+    j = float(jerk)
+    d = abs(float(distance))
+    if j <= 0.0 or d <= 1e-12:
+        return t_trap
+
+    vm = max(float(v_max), 1e-9)
+    a = max(float(accel), 1e-9)
+    vs = max(0.0, min(float(v_start), vm))
+    ve = max(0.0, min(float(v_end), vm))
+
+    def _ramp_time_and_dist(v0: float, v1: float) -> tuple[float, float]:
+        dv = abs(v1 - v0)
+        if dv <= 1e-12:
+            return 0.0, 0.0
+        if dv >= (a * a) / j:
+            # Full acceleration saturation reached: t = dv/a + a/J
+            t_r = dv / a + a / j
+        else:
+            # Jerk-limited triangular acceleration pulse: t = 2 * sqrt(dv / J)
+            t_r = 2.0 * math.sqrt(dv / j)
+        return t_r, 0.5 * (v0 + v1) * t_r
+
+    t_acc, d_acc = _ramp_time_and_dist(vs, vm)
+    t_dec, d_dec = _ramp_time_and_dist(vm, ve)
+    if d_acc + d_dec <= d + 1e-12:
+        return t_acc + t_dec + max(0.0, d - d_acc - d_dec) / vm
+
+    # Short segment: binary search for peak velocity v_peak in [max(vs, ve), vm] (or min if braking)
+    lo = min(vs, ve)
+    hi = vm
+    for _ in range(28):
+        mid = 0.5 * (lo + hi)
+        _, da_m = _ramp_time_and_dist(vs, mid)
+        _, dd_m = _ramp_time_and_dist(mid, ve)
+        if da_m + dd_m > d:
+            hi = mid
+        else:
+            lo = mid
+    v_peak = lo
+    t_a, d_a = _ramp_time_and_dist(vs, v_peak)
+    t_d, d_d = _ramp_time_and_dist(v_peak, ve)
+    t_rem = max(0.0, d - d_a - d_d) / max(v_peak, 1e-9)
+    return max(t_trap, t_a + t_d + t_rem)
 
 
 def _axis_rapid_time_s(
@@ -441,14 +513,29 @@ def _resolve_cutting_segments_with_lookahead(
     if not segments:
         return 0.0
     n = len(segments)
+    # Apply lateral centripetal speed limit v <= sqrt(a_lat * R) on circular arcs when configured
+    a_lat = float(dyn.centripetal_accel_mm_s2)
+    eff_v: list[float] = []
+    for seg in segments:
+        v_seg = float(seg["v"])
+        r_arc = seg.get("arc_radius")
+        clamped = False
+        if a_lat > 0.0 and r_arc is not None and float(r_arc) > 1e-4:
+            v_lat = math.sqrt(a_lat * float(r_arc))
+            if v_lat < v_seg:
+                v_seg = v_lat
+                clamped = True
+        seg["centripetal_clamped"] = clamped
+        eff_v.append(v_seg)
+
     # Junction speeds j[0..n]
     j_v = [0.0] * (n + 1)
     for i in range(1, n):
         s_prev = segments[i - 1]
         s_cur = segments[i]
         j_v[i] = _compute_corner_velocity(
-            s_prev["v"],
-            s_cur["v"],
+            eff_v[i - 1],
+            eff_v[i],
             s_prev["t_end"],
             s_cur["t_start"],
             dyn,
@@ -471,14 +558,28 @@ def _resolve_cutting_segments_with_lookahead(
             j_v[i] = v_max_reach
 
     total = 0.0
+    jerk = float(dyn.jerk_mm_s3)
     for i, seg in enumerate(segments):
-        dt = trapezoidal_move_time_s(
+        dt_trap = trapezoidal_move_time_s(
             seg["dist"],
-            seg["v"],
+            eff_v[i],
             seg["accel"],
             v_start=j_v[i],
             v_end=j_v[i + 1],
         )
+        if jerk > 0.0:
+            dt = scurve_move_time_s(
+                seg["dist"],
+                eff_v[i],
+                seg["accel"],
+                jerk,
+                v_start=j_v[i],
+                v_end=j_v[i + 1],
+            )
+            seg["jerk_ovh"] = max(0.0, dt - dt_trap)
+        else:
+            dt = dt_trap
+            seg["jerk_ovh"] = 0.0
         seg["time"] = dt
         total += dt
     return total
@@ -700,19 +801,24 @@ def estimate_gcode_cycle_time(
     # Pending cutting segment chain for look-ahead velocity profiling
     cut_chain: list[dict[str, Any]] = []
     cut_time_total = 0.0
+    jerk_ovh_total = 0.0
+    centripetal_clamped = 0
 
     # Per-operation tracking
     cur_op = OperationCycleTimeBreakdown(index=1, label="Main")
     per_op: list[OperationCycleTimeBreakdown] = [cur_op]
 
     def _flush_cut_chain() -> None:
-        nonlocal cut_time_total
+        nonlocal cut_time_total, jerk_ovh_total, centripetal_clamped
         if not cut_chain:
             return
         dt = _resolve_cutting_segments_with_lookahead(cut_chain, dyn)
         cut_time_total += dt
         for seg in cut_chain:
             seg["op"].cutting_time_sec += seg["time"]
+            jerk_ovh_total += float(seg.get("jerk_ovh", 0.0))
+            if seg.get("centripetal_clamped"):
+                centripetal_clamped += 1
         cut_chain.clear()
 
     def _feed_mm_s(rad_mm: float) -> float:
@@ -1072,6 +1178,7 @@ def estimate_gcode_cycle_time(
         mid_r = 0.5 * (abs(pos["X"]) + abs(next_pos["X"]))
         v_cut = _feed_mm_s(mid_r)
 
+        arc_r_eff: Optional[float] = None
         if active_g in {2, 3}:
             r_val = word_map.get("CR", word_map.get("R"))
             ijk_rel = (
@@ -1082,6 +1189,15 @@ def estimate_gcode_cycle_time(
             seg_len, t_start, t_end = _arc_length_and_tangents(
                 start_xyz, end_xyz, plane=plane, cw=(active_g == 2), r_val=r_val, ijk_rel=ijk_rel
             )
+            if r_val is not None and abs(r_val) > 1e-4:
+                arc_r_eff = abs(float(r_val))
+            elif ijk_rel is not None:
+                i_v = float(ijk_rel[0] or 0.0)
+                j_v_c = float(ijk_rel[1] or 0.0)
+                k_v = float(ijk_rel[2] or 0.0)
+                r_ijk = math.sqrt(i_v * i_v + j_v_c * j_v_c + k_v * k_v)
+                if r_ijk > 1e-4:
+                    arc_r_eff = r_ijk
         else:
             dx, dy, dz = end_xyz[0] - start_xyz[0], end_xyz[1] - start_xyz[1], end_xyz[2] - start_xyz[2]
             seg_len = math.sqrt(dx * dx + dy * dy + dz * dz)
@@ -1101,6 +1217,7 @@ def estimate_gcode_cycle_time(
                     "accel": _effective_path_accel(t_start, dyn),
                     "t_start": t_start,
                     "t_end": t_end,
+                    "arc_radius": arc_r_eff,
                     "time": 0.0,
                     "op": cur_op,
                 }
@@ -1144,6 +1261,8 @@ def estimate_gcode_cycle_time(
         block_overhead_sec=round(blk_ovh, 3),
         ideal_constant_feed_time_sec=round(ideal_cut_time, 3),
         accel_overhead_sec=round(accel_ovh, 3),
+        scurve_jerk_overhead_sec=round(jerk_ovh_total, 4),
+        centripetal_clamped_arcs=centripetal_clamped,
         cutting_length_mm=round(cut_len, 3),
         rapid_length_mm=round(rap_len, 3),
         tool_change_count=tc_count,
@@ -1192,15 +1311,20 @@ def estimate_cldata_cycle_time(
 
     cut_chain: list[dict[str, Any]] = []
     per_op: list[OperationCycleTimeBreakdown] = []
+    jerk_ovh_total = 0.0
+    centripetal_clamped = 0
 
     def _flush(op_bd: OperationCycleTimeBreakdown) -> None:
-        nonlocal cut_time_total
+        nonlocal cut_time_total, jerk_ovh_total, centripetal_clamped
         if not cut_chain:
             return
         dt = _resolve_cutting_segments_with_lookahead(cut_chain, dyn)
         cut_time_total += dt
         for seg in cut_chain:
             seg["op"].cutting_time_sec += seg["time"]
+            jerk_ovh_total += float(seg.get("jerk_ovh", 0.0))
+            if seg.get("centripetal_clamped"):
+                centripetal_clamped += 1
         cut_chain.clear()
 
     def _feed_mm_s(rad_mm: float, is_live_or_polar: bool) -> float:
@@ -1339,11 +1463,18 @@ def estimate_cldata_cycle_time(
             if b.motion in {MotionType.LINEAR, MotionType.ARC_CW, MotionType.ARC_CCW, MotionType.THREAD_PASS}:
                 s_xyz = (pos["X"], pos["Y"], pos["Z"])
                 e_xyz = (next_pos["X"], next_pos["Y"], next_pos["Z"])
+                arc_r_eff: Optional[float] = None
                 if b.motion in {MotionType.ARC_CW, MotionType.ARC_CCW}:
                     ijk = (b.i, b.j, b.k) if (b.i is not None or b.j is not None or b.k is not None) else None
                     seg_len, ts, te = _arc_length_and_tangents(
                         s_xyz, e_xyz, plane=plane, cw=(b.motion == MotionType.ARC_CW), r_val=b.r, ijk_rel=ijk
                     )
+                    if b.r is not None and abs(b.r) > 1e-4:
+                        arc_r_eff = abs(float(b.r))
+                    elif ijk is not None:
+                        r_ijk = math.sqrt(float(ijk[0] or 0.0) ** 2 + float(ijk[1] or 0.0) ** 2 + float(ijk[2] or 0.0) ** 2)
+                        if r_ijk > 1e-4:
+                            arc_r_eff = r_ijk
                 else:
                     dx, dy, dz = e_xyz[0] - s_xyz[0], e_xyz[1] - s_xyz[1], e_xyz[2] - s_xyz[2]
                     seg_len = math.sqrt(dx * dx + dy * dy + dz * dz)
@@ -1363,6 +1494,7 @@ def estimate_cldata_cycle_time(
                             "accel": _effective_path_accel(ts, dyn),
                             "t_start": ts,
                             "t_end": te,
+                            "arc_radius": arc_r_eff,
                             "time": 0.0,
                             "op": op_bd,
                         }
@@ -1396,6 +1528,8 @@ def estimate_cldata_cycle_time(
         block_overhead_sec=round(blk_ovh, 3),
         ideal_constant_feed_time_sec=round(ideal_cut_time, 3),
         accel_overhead_sec=round(accel_ovh, 3),
+        scurve_jerk_overhead_sec=round(jerk_ovh_total, 4),
+        centripetal_clamped_arcs=centripetal_clamped,
         cutting_length_mm=round(cut_len, 3),
         rapid_length_mm=round(rap_len, 3),
         tool_change_count=tc_count,
@@ -1416,5 +1550,6 @@ __all__ = [
     "default_dynamics_for_machine",
     "estimate_cldata_cycle_time",
     "estimate_gcode_cycle_time",
+    "scurve_move_time_s",
     "trapezoidal_move_time_s",
 ]

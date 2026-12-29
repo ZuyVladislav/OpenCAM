@@ -471,6 +471,7 @@ def _filter_unsafe_3plus2_operations(
             *,
             strict_replan: bool = False,
             z_safe_l: float = 15.0,
+            check_floor_zero: bool = False,
         ) -> tuple[bool, list[tuple[tuple[float, float, float], tuple[float, float, float]]]]:
             sample_2d: list[tuple[float, float]] = list(pts_2d)
             cx2 = sum(p[0] for p in pts_2d) / len(pts_2d)
@@ -489,8 +490,8 @@ def _filter_unsafe_3plus2_operations(
             body_caps: list[tuple[tuple[float, float, float], tuple[float, float, float], float]] = []
             out_poses: list[tuple[tuple[float, float, float], tuple[float, float, float]]] = []
             cap_r = max(0.15, t_r + (0.12 if strict_replan else -0.05))
-            flat_z_off = 0.12 if strict_replan else 0.18
-            z_clear_lo = z_bot_l + cap_r + (0.04 if strict_replan else 0.18)
+            flat_z_off = 0.0 if check_floor_zero else (0.12 if strict_replan else 0.18)
+            z_clear_lo = z_bot_l + cap_r + (0.02 if check_floor_zero else (0.04 if strict_replan else 0.18))
             z_clear_hi = max(z_clear_lo + 0.2, (max(z_top_l + 2.0, z_safe_l) if strict_replan else z_top_l + 2.0))
             flat_r = max(0.0, t_r + (0.12 if strict_replan else -0.18))
             flat_cap_r = 0.10 if strict_replan else 0.14
@@ -828,7 +829,7 @@ def _filter_unsafe_3plus2_operations(
                             continue
                         ok_t, poses_t = _eval_contour_body_and_poses(
                             proj_2d, ox, oy, oz, u2, v2, n2, z_top_safe, z_bot_safe, active_d * 0.5,
-                            strict_replan=True, z_safe_l=z_safe_loc,
+                            strict_replan=True, z_safe_l=z_safe_loc, check_floor_zero=True,
                         )
                         if not ok_t:
                             continue
