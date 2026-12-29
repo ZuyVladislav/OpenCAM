@@ -78,7 +78,7 @@ where = ["."]
 include = ["opencam*"]
 
 [tool.setuptools.package-data]
-opencam = ["data/machines/*.yaml"]
+opencam = ["data/machines/*.yaml", "data/robots/*.yaml"]
 
 [tool.ruff]
 line-length = 100

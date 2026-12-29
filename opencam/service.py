@@ -3845,3 +3845,98 @@ class OpenCAMService:
         """Generate GOST 13755-81 involute gear geometry and synchronized multi-pass Gear Skiving NC."""
         obj = spec if isinstance(spec, GearSkivingSpec) else GearSkivingSpec.model_validate(spec or {})
         return generate_gear_skiving(obj)
+
+    # ------------------------------------------------------------------
+    # Industrial Robotics CAM (6-8 Axis DH Kinematics, Reachability & Collision)
+    # ------------------------------------------------------------------
+    def list_robotics_catalog(
+        self,
+        *,
+        brand: Optional[str] = None,
+        controller: Optional[str] = None,
+    ) -> list[dict[str, Any]]:
+        """List industrial 6-axis robots from the parametric YAML catalog."""
+        from opencam.robotics import list_robots
+
+        return list_robots(brand=brand, controller=controller)
+
+    def solve_robotics_kinematics(
+        self,
+        robot_key: str,
+        poses: list[dict[str, Any]],
+        *,
+        external_axes: Optional[dict[str, Any]] = None,
+        tool_length_mm: float = 140.0,
+        optimize_redundancy: bool = True,
+        avoid_singularities: bool = True,
+    ) -> dict[str, Any]:
+        """Solve 6-8X robot FK/IK trajectory with singularity & windup avoidance."""
+        from opencam.robotics import ExternalAxesConfig, RobotPose, plan_robot_joint_trajectory
+
+        ext = ExternalAxesConfig.model_validate(external_axes) if external_axes else None
+        pose_objs = [RobotPose.model_validate(p) for p in poses]
+        return plan_robot_joint_trajectory(
+            robot_key,
+            pose_objs,
+            external_axes=ext,
+            tool_length_mm=tool_length_mm,
+            optimize_redundancy=optimize_redundancy,
+            avoid_singularities=avoid_singularities,
+        ).model_dump()
+
+    def compute_robotics_reachability(
+        self,
+        robot_key: str,
+        *,
+        center_mm: tuple[float, float, float] = (1100.0, 0.0, 650.0),
+        span_mm: tuple[float, float, float] = (900.0, 900.0, 600.0),
+        grid_counts: tuple[int, int, int] = (5, 5, 4),
+        tool_orientation_deg: tuple[float, float, float] = (0.0, 180.0, 0.0),
+        tool_length_mm: float = 140.0,
+        external_axes: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        """Compute 3D workspace reachability and Yoshikawa manipulability map for a robot."""
+        from opencam.robotics import ExternalAxesConfig, compute_reachability_map
+
+        ext = ExternalAxesConfig.model_validate(external_axes) if external_axes else None
+        return compute_reachability_map(
+            robot_key,
+            center_mm=center_mm,
+            span_mm=span_mm,
+            grid_counts=grid_counts,
+            tool_orientation_deg=tool_orientation_deg,
+            tool_length_mm=tool_length_mm,
+            external_axes=ext,
+        ).model_dump()
+
+    def check_robotics_collisions(
+        self,
+        robot_key: str,
+        joint_trajectory: list[list[float]],
+        *,
+        e1_trajectory_mm: Optional[list[float]] = None,
+        external_axes: Optional[dict[str, Any]] = None,
+        tool_length_mm: float = 140.0,
+        tool_radius_mm: float = 24.0,
+        obstacle_boxes: Optional[list[dict[str, Any]]] = None,
+        check_self_collision: bool = True,
+    ) -> dict[str, Any]:
+        """Audit robot link capsules against cell fixtures and self via native Rust TriangleBvh."""
+        from opencam.robotics import (
+            ExternalAxesConfig,
+            ObstacleBoxSpec,
+            check_robot_trajectory_collisions,
+        )
+
+        ext = ExternalAxesConfig.model_validate(external_axes) if external_axes else None
+        boxes = [ObstacleBoxSpec.model_validate(b) for b in (obstacle_boxes or [])]
+        return check_robot_trajectory_collisions(
+            robot_key,
+            joint_trajectory,
+            e1_trajectory_mm=e1_trajectory_mm,
+            external_axes=ext,
+            tool_length_mm=tool_length_mm,
+            tool_radius_mm=tool_radius_mm,
+            obstacle_boxes=boxes,
+            check_self_collision=check_self_collision,
+        ).model_dump()
