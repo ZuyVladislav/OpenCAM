@@ -185,6 +185,13 @@ class ApplyTemplateRequest(BaseModel):
     adapt_geometry: bool = True
 
 
+class SwissPlanRequest(BaseModel):
+    machine_key: str = "citizen_l20_xii"
+    dialect_override: Optional[str] = None
+    channels_override: Optional[int] = Field(default=None, ge=2, le=3)
+    part_spec: dict[str, Any] = Field(default_factory=dict)
+
+
 def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
     svc = OpenCAMService(workspace_dir=workspace_dir)
     mcp_srv = OpenCAMMCPServer(svc)
@@ -1152,6 +1159,24 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except (ValueError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.get("/api/swiss/presets")
+    def api_swiss_presets() -> list[dict[str, Any]]:
+        return svc.list_swiss_presets()
+
+    @app.post("/api/swiss/plan-and-post")
+    def api_swiss_plan_and_post(req: SwissPlanRequest) -> dict[str, Any]:
+        try:
+            return svc.plan_and_post_swiss(
+                req.part_spec,
+                machine_key=req.machine_key,
+                dialect_override=req.dialect_override,
+                channels_override=req.channels_override,
+            ).model_dump()
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, TypeError, ValidationError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @app.post("/api/batch")

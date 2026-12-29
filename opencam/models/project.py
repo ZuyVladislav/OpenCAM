@@ -82,6 +82,8 @@ class OperationKind(str, Enum):
     MILL_5AXIS_SWARF = "mill_5axis_swarf"
     LATHE_SUBSPINDLE_TRANSFER = "lathe_subspindle_transfer"
     MULTICHANNEL_PINCH_TURN = "multichannel_pinch_turn"
+    SWISS_GUIDE_BUSHING_TURN = "swiss_guide_bushing_turn"
+    SWISS_PICKOFF_PARTING = "swiss_pickoff_parting"
 
 
 class OperationSpec(BaseModel):
@@ -90,7 +92,7 @@ class OperationSpec(BaseModel):
     kind: OperationKind
     enabled: bool = True
     tool_id: str
-    channel: int = Field(default=1, ge=1, le=2)
+    channel: int = Field(default=1, ge=1, le=3)
     cutting: Optional[CuttingConditions] = None
     params: dict[str, Any] = Field(default_factory=dict)
 

@@ -110,6 +110,8 @@ REST_TO_MCP_MAP: dict[tuple[str, str], str] = {
     ("POST", "/api/projects/{project_id}/gcode/preview"): "cam_preview_postprocess",
     ("GET", "/api/projects/{project_id}/gcode/{setup_id}/download"): "cam_download_gcode",
     ("GET", "/api/projects/{project_id}/tools/export"): "cam_export_project_tools",
+    ("GET", "/api/swiss/presets"): "cam_swiss_presets",
+    ("POST", "/api/swiss/plan-and-post"): "cam_swiss_plan_and_post",
     ("POST", "/api/batch"): "cam_batch_variants",
 }
 
@@ -917,6 +919,24 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "format": {"type": "string", "enum": ["csv", "json"], "default": "csv"},
                 },
                 required=["project_id"],
+            ),
+        },
+        # --- Swiss-Type Multi-Channel Automatic Lathes ---
+        {
+            "name": "cam_swiss_presets",
+            "description": "List Swiss-Type multi-channel sliding-headstock lathe presets (Citizen Cincom, Star SR, Tsugami, Sinumerik 3-channel).",
+            "inputSchema": _schema(),
+        },
+        {
+            "name": "cam_swiss_plan_and_post",
+            "description": "Plan 2- or 3-channel Swiss-Type turning with guide bushing, gang tool post, sub-spindle pickoff/parting, synchronization Gantt, and verified multi-channel NC programs ($1/$2/$3).",
+            "inputSchema": _schema(
+                {
+                    "machine_key": {"type": "string", "default": "citizen_l20_xii"},
+                    "dialect_override": {"type": "string", "enum": ["citizen", "star", "tsugami", "sinumerik"]},
+                    "channels_override": {"type": "integer", "enum": [2, 3]},
+                    "part_spec": {"type": "object", "description": "SwissPartSpec JSON fields (bar_diameter_mm, part_length_mm, guide_bushing_enabled, turned_steps, cross_holes, back_drill_diameter_mm, etc.)"},
+                }
             ),
         },
         # --- Batch & Legacy Inspection ---
@@ -1731,6 +1751,18 @@ class OpenCAMMCPServer:
             fmt = self._opt_str(args, "format", "csv").strip().lower()
             payload, media, fname = s.export_project_tools(self._req_str(args, "project_id"), fmt=fmt)
             return {"format": fmt, "media_type": media, "filename": fname, "content": payload}
+
+        # --- Swiss-Type Multi-Channel ---
+        if name == "cam_swiss_presets":
+            return s.list_swiss_presets()
+        if name == "cam_swiss_plan_and_post":
+            ch_ov = args.get("channels_override")
+            return s.plan_and_post_swiss(
+                args.get("part_spec") or {},
+                machine_key=self._opt_str(args, "machine_key", "citizen_l20_xii"),
+                dialect_override=args.get("dialect_override"),
+                channels_override=int(ch_ov) if ch_ov is not None else None,
+            ).model_dump()
 
         # --- Batch & Legacy Inspection ---
         if name == "cam_batch_variants":
