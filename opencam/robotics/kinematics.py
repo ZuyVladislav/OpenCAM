@@ -668,20 +668,9 @@ def _auto_optimize_external_axes(
     prev_e1: float,
     prev_e2: float,
 ) -> tuple[float, float]:
-    """Optimize 7th linear rail (E1) and 8th rotary positioner (E2) to keep target in sweet spot."""
+    """Optimize 8th rotary positioner (E2) first, then 7th linear rail (E1) for sweet-spot reach."""
     e1 = float(pose.e1_mm) if pose.e1_mm is not None else prev_e1
     e2 = float(pose.e2_deg) if pose.e2_deg is not None else prev_e2
-
-    sweet_r = robot.reach_mm * 0.58
-    if ext.track_enabled and pose.e1_mm is None:
-        lo, hi = ext.track_limits_mm
-        target_e1 = (pose.y if ext.track_axis == "y" else pose.x) - (sweet_r if ext.track_axis == "x" else 0.0)
-        # Keep robot base smoothly following long workpieces along rail
-        if ext.track_axis == "y":
-            target_e1 = pose.y
-        else:
-            target_e1 = pose.x - sweet_r * 0.85
-        e1 = max(lo, min(hi, target_e1))
 
     if ext.turntable_enabled and pose.e2_deg is None:
         lo, hi = ext.turntable_limits_deg
@@ -691,13 +680,25 @@ def _auto_optimize_external_axes(
             # Rotate workpiece on turntable so feature faces toward robot base (-X direction from turntable)
             ang_now = math.degrees(math.atan2(dy, dx))
             desired_e2 = _wrap_deg(180.0 - ang_now)
-            # Smooth unwrap relative to prev_e2
             cand = desired_e2
             for k in (-1, 0, 1):
                 c_k = desired_e2 + 360.0 * k
                 if lo <= c_k <= hi and abs(c_k - prev_e2) < abs(cand - prev_e2):
                     cand = c_k
             e2 = max(lo, min(hi, cand))
+
+    # Compute actual world target after E2 turntable rotation before placing E1 linear rail
+    T_w = _workpiece_to_world_transform(ext, e2) @ pose_to_matrix(pose)
+    wx, wy = float(T_w[0, 3]), float(T_w[1, 3])
+
+    sweet_r = robot.reach_mm * 0.62
+    if ext.track_enabled and pose.e1_mm is None:
+        lo, hi = ext.track_limits_mm
+        if ext.track_axis == "y":
+            target_e1 = wy
+        else:
+            target_e1 = wx - sweet_r
+        e1 = max(lo, min(hi, target_e1))
 
     return round(e1, 3), round(e2, 3)
 

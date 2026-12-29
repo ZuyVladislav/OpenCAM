@@ -121,6 +121,8 @@ REST_TO_MCP_MAP: dict[tuple[str, str], str] = {
     ("POST", "/api/robotics/kinematics/solve"): "cam_robotics_solve_kinematics",
     ("POST", "/api/robotics/reachability"): "cam_robotics_reachability",
     ("POST", "/api/robotics/check-collisions"): "cam_robotics_check_collisions",
+    ("POST", "/api/robotics/plan-and-post"): "cam_robotics_plan_and_post",
+    ("POST", "/api/robotics/verify-program"): "cam_robotics_verify_program",
     ("POST", "/api/batch"): "cam_batch_variants",
 }
 
@@ -1053,6 +1055,27 @@ def _tool_definitions() -> list[dict[str, Any]]:
                 required=["joint_trajectory"],
             ),
         },
+        {
+            "name": "cam_robotics_plan_and_post",
+            "description": "Generate 6-8X robotic manufacturing toolpath (milling, welding with weave, WAAM/DED, grinding, painting), solve DH IK with singularity avoidance, audit Rust BVH collisions, and post to KUKA KRL / ABB RAPID / Fanuc LS / Yaskawa INFORM / URScript.",
+            "inputSchema": _schema(
+                {
+                    "spec": {"type": "object", "description": "RoboticsProcessSpec JSON fields (robot_key, process, dialect, external_axes, workpiece_center_mm, waam_layers, weave_amplitude_mm, include_reachability_map, etc.)"},
+                }
+            ),
+        },
+        {
+            "name": "cam_robotics_verify_program",
+            "description": "Independently verify generated robot controller code (KUKA KRL, ABB RAPID, Fanuc LS, Yaskawa INFORM, URScript) for structure, motion commands, quaternion norm, and balanced I/O.",
+            "inputSchema": _schema(
+                {
+                    "code": {"type": "string"},
+                    "dialect": {"type": "string", "enum": ["krl", "rapid", "fanuc_ls", "inform", "urscript"]},
+                    "secondary_files": {"type": "object"},
+                },
+                required=["code", "dialect"],
+            ),
+        },
         # --- Batch & Legacy Inspection ---
         {
             "name": "cam_batch_variants",
@@ -1933,6 +1956,16 @@ class OpenCAMMCPServer:
                 tool_radius_mm=float(args.get("tool_radius_mm", 24.0)),
                 obstacle_boxes=args.get("obstacle_boxes"),
                 check_self_collision=self._opt_bool(args, "check_self_collision", True),
+            )
+
+        if name == "cam_robotics_plan_and_post":
+            spec_arg = args.get("spec") if isinstance(args.get("spec"), dict) else args
+            return s.plan_and_post_robotics(spec_arg)
+        if name == "cam_robotics_verify_program":
+            return s.verify_robotics_program(
+                self._req_str(args, "code"),
+                self._opt_str(args, "dialect", "krl"),
+                secondary_files=args.get("secondary_files"),
             )
 
         # --- Batch & Legacy Inspection ---

@@ -1281,6 +1281,28 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
         except (ValueError, TypeError, ValidationError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    @app.post("/api/robotics/plan-and-post")
+    def api_robotics_plan_and_post(req: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+        try:
+            return svc.plan_and_post_robotics(req)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, TypeError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/robotics/verify-program")
+    def api_robotics_verify_program(req: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+        try:
+            code = str(req.get("code") or "")
+            dialect = str(req.get("dialect") or "krl")
+            return svc.verify_robotics_program(
+                code,
+                dialect,
+                secondary_files=req.get("secondary_files"),
+            )
+        except (ValueError, TypeError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     @app.post("/api/batch")
     def api_batch(req: BatchRequest) -> dict[str, Any]:
         try:
