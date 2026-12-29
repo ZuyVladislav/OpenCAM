@@ -15,7 +15,7 @@ import { OP_LABELS, apiJson, state } from "./state.js";
 
 let scene, camera, renderer, controls, container;
 let workpiecePivot, workpiecePlatter, workpieceLocalOffset;
-let grpPart, grpEdges, grpHighlight, grpStock, grpVise, grpChuck, grpSubSpindle, grpMachineTree, grpPaths, grpHelpers;
+let grpPart, grpEdges, grpHighlight, grpStock, grpVise, grpChuck, grpSubSpindle, grpMachineTree, grpRobotics, grpPaths, grpHelpers;
 let grpPathRapid, grpPathLeadIn, grpPathCut, grpPathRetract, grpActiveSegment;
 let grpTool, grpToolCh2, grpCollisionMarker;
 let _machineTreeNodes = new Map();
@@ -476,6 +476,8 @@ export function initViewport({ onFrameChanged, onOperationAdded, onBeforeMutate,
   grpCollisionMarker = new THREE.Group();
   grpMachineTree = new THREE.Group();
   grpMachineTree.name = "MachineDigitalTwinTree";
+  grpRobotics = new THREE.Group();
+  grpRobotics.name = "RoboticsCell3D";
 
   workpieceLocalOffset.add(
     grpHelpers,
@@ -493,6 +495,7 @@ export function initViewport({ onFrameChanged, onOperationAdded, onBeforeMutate,
     grpChuck,
     grpSubSpindle,
     grpMachineTree,
+    grpRobotics,
     grpTool,
     grpToolCh2
   );
@@ -2909,4 +2912,176 @@ export function updatePlaybackFrame(idx) {
   });
 
   if (onFrameChangedCallback) onFrameChangedCallback(f, clamped);
+}
+
+// =============================================================================
+// Industrial Robotics CAM 3D Cell (6-8X Robot Arm + E1/E2 + Reachability Map)
+// =============================================================================
+
+function _setCncSceneVisible(visible) {
+  if (workpiecePivot) workpiecePivot.visible = visible;
+  if (grpChuck) grpChuck.visible = visible;
+  if (grpSubSpindle) grpSubSpindle.visible = visible;
+  if (grpMachineTree) grpMachineTree.visible = visible;
+  if (grpTool) grpTool.visible = visible;
+  if (grpToolCh2) grpToolCh2.visible = visible;
+}
+
+function _addRobotCylinderBetween(group, p0, p1, r0, r1, mat) {
+  const v0 = new THREE.Vector3(p0[0], p0[1], p0[2]);
+  const v1 = new THREE.Vector3(p1[0], p1[1], p1[2]);
+  const dir = new THREE.Vector3().subVectors(v1, v0);
+  const len = dir.length();
+  if (len < 1e-3) return;
+  const geo = new THREE.CylinderGeometry(r1, r0, len, 18);
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.position.copy(v0).add(v1).multiplyScalar(0.5);
+  mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.normalize());
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  group.add(mesh);
+}
+
+export function clearRoboticsCell3D() {
+  if (grpRobotics) clearGroup(grpRobotics);
+  _setCncSceneVisible(true);
+  window.__opencamRobotics3DState = { active: false, robotKey: "", frameIdx: 0, waypointCount: 0, reachCells: 0 };
+  fitCameraToScene("iso");
+}
+
+export function renderRoboticsCell3D(payload, frameIdx = 0, options = {}) {
+  if (!grpRobotics || !payload || !payload.trajectory || !payload.trajectory.waypoints?.length) return;
+  const { showReachability = true, focusCamera = false } = options;
+  clearGroup(grpRobotics);
+  _setCncSceneVisible(false);
+
+  const wps = payload.trajectory.waypoints;
+  const clamped = Math.max(0, Math.min(wps.length - 1, Math.floor(frameIdx)));
+  const wp = wps[clamped];
+  const pts = wp.joint_positions_mm || [];
+  const ext = payload.trajectory.external_axes || {};
+  const scale = 0.085; // Scale mm robot cell (~2000 mm) cleanly into Studio CAD viewport coordinates
+
+  const cellRoot = new THREE.Group();
+  cellRoot.scale.set(scale, scale, scale);
+  grpRobotics.add(cellRoot);
+
+  const brandHex = typeof payload.brand_color_hex === "string" && payload.brand_color_hex.startsWith("#")
+    ? parseInt(payload.brand_color_hex.slice(1), 16)
+    : 0xf97316;
+  const matBrand = satinMetal(brandHex, 0.36);
+  const matDark = satinMetal(0x334155, 0.45);
+  const matSteel = satinMetal(0x94a3b8, 0.32);
+  const matRail = satinMetal(0x475569, 0.5);
+
+  // 1. 7th axis linear rail (E1) if enabled
+  if (ext.track_enabled) {
+    const lo = Number((ext.track_limits_mm || [-1500, 1500])[0]);
+    const hi = Number((ext.track_limits_mm || [-1500, 1500])[1]);
+    const span = Math.max(800, hi - lo);
+    const mid = 0.5 * (lo + hi);
+    const railGeo = new THREE.BoxGeometry(ext.track_axis === "y" ? 360 : span, ext.track_axis === "y" ? span : 360, 95);
+    const railMesh = new THREE.Mesh(railGeo, matRail);
+    railMesh.position.set(ext.track_axis === "y" ? 0 : mid, ext.track_axis === "y" ? mid : 0, -48);
+    cellRoot.add(railMesh);
+  }
+
+  // 2. Pedestal base at robot E1 position
+  const basePt = pts[0] || [0, 0, 0];
+  const ped = new THREE.Mesh(new THREE.CylinderGeometry(235, 275, 160, 28), matDark);
+  ped.rotation.x = Math.PI / 2;
+  ped.position.set(basePt[0], basePt[1], basePt[2] + 80);
+  cellRoot.add(ped);
+
+  // 3. Articulated 6-axis robot links & joint housings
+  const linkRadii = [145, 118, 98, 78, 62, 48, 28];
+  for (let i = 0; i < pts.length - 1; i++) {
+    const isTool = i === pts.length - 2 && pts.length >= 8;
+    const mat = isTool ? matSteel : (i === 0 ? matDark : matBrand);
+    const r0 = linkRadii[Math.min(i, linkRadii.length - 1)];
+    const r1 = linkRadii[Math.min(i + 1, linkRadii.length - 1)];
+    _addRobotCylinderBetween(cellRoot, pts[i], pts[i + 1], r0, isTool ? r1 * 0.45 : r1, mat);
+
+    const jSphere = new THREE.Mesh(new THREE.SphereGeometry(r0 * 1.06, 18, 14), i % 2 === 0 ? matDark : matBrand);
+    jSphere.position.set(pts[i][0], pts[i][1], pts[i][2]);
+    cellRoot.add(jSphere);
+  }
+
+  // 4. 8th axis rotary positioner table (E2) or workpiece fixture stand
+  const ttCenter = ext.turntable_center_mm || [1050, 0, 480];
+  const tablePos = ext.turntable_enabled
+    ? ttCenter
+    : [wp.pose_world[0], wp.pose_world[1], Math.max(80, wp.pose_world[2] - 110)];
+  const tableCyl = new THREE.Mesh(new THREE.CylinderGeometry(240, 260, 60, 32), matDark);
+  tableCyl.rotation.x = Math.PI / 2;
+  tableCyl.position.set(tablePos[0], tablePos[1], tablePos[2] - 30);
+  cellRoot.add(tableCyl);
+
+  const plate = new THREE.Mesh(new THREE.CylinderGeometry(210, 210, 18, 32), matSteel);
+  plate.rotation.x = Math.PI / 2;
+  plate.position.set(tablePos[0], tablePos[1], tablePos[2] + 9);
+  plate.rotation.z = ((wp.e2_deg || 0) * Math.PI) / 180;
+  cellRoot.add(plate);
+
+  // 5. Full 3D TCP trajectory polyline
+  const pathCoords = [];
+  for (const w of wps) {
+    const wpPts = w.joint_positions_mm || [];
+    const tip = wpPts.length ? wpPts[wpPts.length - 1] : w.pose_world;
+    if (tip) pathCoords.push(new THREE.Vector3(tip[0], tip[1], tip[2]));
+  }
+  if (pathCoords.length >= 2) {
+    const pGeo = new THREE.BufferGeometry().setFromPoints(pathCoords);
+    const pMat = new THREE.LineBasicMaterial({ color: 0x0284c7, linewidth: 2 });
+    cellRoot.add(new THREE.Line(pGeo, pMat));
+  }
+
+  // Highlight active TCP marker
+  if (pts.length) {
+    const tip = pts[pts.length - 1];
+    const tipMarker = new THREE.Mesh(
+      new THREE.SphereGeometry(28, 16, 12),
+      new THREE.MeshBasicMaterial({ color: wp.singularity_risk > 0.35 ? 0xdc2626 : 0x16a34a })
+    );
+    tipMarker.position.set(tip[0], tip[1], tip[2]);
+    cellRoot.add(tipMarker);
+  }
+
+  // 6. Optional 3D Reachability Map voxel cloud (green = sweet spot, amber = near singularity, red = unreachable)
+  const reachCells = payload.reachability?.cells || [];
+  if (showReachability && reachCells.length) {
+    const sphereGeo = new THREE.SphereGeometry(32, 10, 8);
+    const matGood = new THREE.MeshBasicMaterial({ color: 0x16a34a, transparent: true, opacity: 0.42 });
+    const matWarn = new THREE.MeshBasicMaterial({ color: 0xd97706, transparent: true, opacity: 0.48 });
+    const matBad = new THREE.MeshBasicMaterial({ color: 0xdc2626, transparent: true, opacity: 0.52 });
+    for (const c of reachCells) {
+      const mat = !c.reachable ? matBad : (c.score >= 0.65 ? matGood : matWarn);
+      const m = new THREE.Mesh(sphereGeo, mat);
+      m.position.set(c.x, c.y, c.z);
+      cellRoot.add(m);
+    }
+  }
+
+  window.__opencamRobotics3DState = {
+    active: true,
+    robotKey: payload.robot_key,
+    process: payload.process,
+    dialect: payload.dialect,
+    frameIdx: clamped,
+    waypointCount: wps.length,
+    reachCells: showReachability ? reachCells.length : 0,
+    e1: Number(wp.e1_mm || 0),
+    e2: Number(wp.e2_deg || 0),
+  };
+
+  if (focusCamera && camera && controls) {
+    camera.up.set(0, 0, 1);
+    const cx = (basePt[0] + tablePos[0]) * 0.5 * scale;
+    const cy = (basePt[1] + tablePos[1]) * 0.5 * scale;
+    const cz = 740 * scale;
+    controls.target.set(cx, cy, cz);
+    camera.position.set(cx + 185, cy - 315, cz + 135);
+    camera.updateProjectionMatrix();
+    controls.update();
+  }
 }

@@ -24,7 +24,7 @@ import {
 import { toolAssembly } from "./tool_assembly.js";
 import { TREE_ICONS_16, getOperationIcon16 } from "./icons.js";
 import { apiJson, state } from "./state.js";
-import { buildMachineTreeVisual } from "./viewport3d.js";
+import { buildMachineTreeVisual, clearRoboticsCell3D, renderRoboticsCell3D } from "./viewport3d.js";
 
 let onSelectSetupFn = null;
 let onSaveProjectFn = null;
@@ -2308,6 +2308,7 @@ export function renderSimReport() {
   const ganttHtml = _renderMultichannelGantt(state.ganttPayload || sim.multichannel_gantt);
   const swissHtml = _renderSwissTypeCard(state);
   const specialHtml = _renderSpecialStrategiesCard(state);
+  const roboticsHtml = _renderRoboticsCamCard(state);
   const feedOptHtml = _renderFeedOptCard(state.feedOptStats);
   const econHtml = _renderEconomicsCard(state.economicsPayload);
   const box = document.getElementById("simReportBox");
@@ -2324,6 +2325,7 @@ export function renderSimReport() {
     ${ganttHtml}
     ${swissHtml}
     ${specialHtml}
+    ${roboticsHtml}
     ${rotaryHtml}
     ${devHtml}
     ${collHtml}
@@ -2380,6 +2382,7 @@ export function renderSimReport() {
 
   _wireSwissTypeCardEvents(box, state);
   _wireSpecialStrategiesCardEvents(box, state);
+  _wireRoboticsCamCardEvents(box, state);
 }
 
 function _renderSwissTypeCard(state) {
@@ -2640,5 +2643,296 @@ function _wireSpecialStrategiesCardEvents(box, state) {
     } finally {
       btn.disabled = false;
     }
+  });
+}
+
+function _buildRoboticsJointsSvg(traj, frameIdx) {
+  const wps = traj?.waypoints || [];
+  if (wps.length < 2) return "";
+  const W = 286;
+  const H = 96;
+  const padL = 22;
+  const padR = 6;
+  const padT = 8;
+  const padB = 14;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+
+  const colors = ["#2563eb", "#059669", "#d97706", "#7c3aed", "#dc2626", "#0891b2"];
+  let polylines = "";
+  for (let j = 0; j < 6; j++) {
+    const pts = wps.map((w, i) => {
+      const x = padL + (i / (wps.length - 1)) * plotW;
+      const deg = Math.max(-180, Math.min(180, Number((w.joints_deg || [])[j] || 0)));
+      const y = padT + (1 - (deg + 180) / 360) * plotH;
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    }).join(" ");
+    polylines += `<polyline fill="none" stroke="${colors[j]}" stroke-width="1.25" points="${pts}" />`;
+  }
+
+  // Singularity risk curve (0..1 -> bottom..top, dashed crimson)
+  const riskPts = wps.map((w, i) => {
+    const x = padL + (i / (wps.length - 1)) * plotW;
+    const r = Math.max(0, Math.min(1, Number(w.singularity_risk || 0)));
+    const y = padT + (1 - r) * plotH;
+    return `${x.toFixed(1)},${y.toFixed(1)}`;
+  }).join(" ");
+
+  const curX = padL + (Math.max(0, Math.min(wps.length - 1, frameIdx)) / (wps.length - 1)) * plotW;
+  const midY = padT + plotH * 0.5;
+  return `
+    <svg class="robotics-chart-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
+      <line x1="${padL}" y1="${padT}" x2="${W - padR}" y2="${padT}" stroke="#cbd5e1" stroke-width="0.6" />
+      <line x1="${padL}" y1="${midY}" x2="${W - padR}" y2="${midY}" stroke="#94a3b8" stroke-dasharray="2,2" stroke-width="0.7" />
+      <line x1="${padL}" y1="${padT + plotH}" x2="${W - padR}" y2="${padT + plotH}" stroke="#cbd5e1" stroke-width="0.6" />
+      <text x="2" y="${padT + 4}" font-size="7" fill="#64748b">+180°</text>
+      <text x="6" y="${midY + 2}" font-size="7" fill="#64748b">0°</text>
+      <text x="2" y="${padT + plotH}" font-size="7" fill="#64748b">-180°</text>
+      ${polylines}
+      <polyline fill="none" stroke="#b91c1c" stroke-width="1.4" stroke-dasharray="3,2" points="${riskPts}" />
+      <line x1="${curX.toFixed(1)}" y1="${padT}" x2="${curX.toFixed(1)}" y2="${padT + plotH}" stroke="#0f172a" stroke-width="1.2" />
+    </svg>
+  `;
+}
+
+function _renderRoboticsCamCard(state) {
+  const isRu = getLang() !== "en";
+  const cfg = state.roboticsConfig || {
+    robot_key: "kuka_kr60_3",
+    process: "milling_6_8x",
+    dialect: "",
+    track_enabled: true,
+    turntable_enabled: true,
+    include_reachability_map: true,
+    frameIdx: 0,
+    activeFile: "",
+  };
+  state.roboticsConfig = cfg;
+  const res = state.roboticsPayload || null;
+
+  let bodyHtml = `<div class="muted-note">${
+    isRu
+      ? "6-осевая DH-кинематика + E1/E2, обход сингулярностей, карта достижимости 3D, Rust BVH и посты KRL / RAPID / Fanuc LS / INFORM / URScript."
+      : "6-axis DH kinematics + E1/E2, singularity avoidance, 3D reachability map, Rust BVH, and KRL/RAPID/Fanuc LS/INFORM/URScript posts."
+  }</div>`;
+
+  if (res) {
+    const tr = res.trajectory || {};
+    const col = res.collisions || {};
+    const post = res.post || {};
+    const ver = post.verification || {};
+    const wps = tr.waypoints || [];
+    const fIdx = Math.max(0, Math.min(Math.max(0, wps.length - 1), Number(cfg.frameIdx || 0)));
+    const wp = wps[fIdx] || {};
+    const q = wp.joints_deg || [0, 0, 0, 0, 0, 0];
+    const fileKeys = Object.keys(post.files || {});
+    const activeFn = (post.files && post.files[cfg.activeFile]) ? cfg.activeFile : (post.primary_filename || fileKeys[0] || "");
+    const codeText = String((post.files || {})[activeFn] || post.primary_code || "");
+    const fileTabs = fileKeys
+      .map((fn) => `<button type="button" class="swiss-ch-tab${fn === activeFn ? " active" : ""}" data-robot-file="${escAttr(fn)}">${escAttr(fn)}</button>`)
+      .join("");
+    const chartSvg = _buildRoboticsJointsSvg(tr, fIdx);
+    const reachTxt = res.reachability
+      ? `${res.reachability.reachable_percent}% (${res.reachability.sweet_spot_cells}/${res.reachability.total_cells})`
+      : "—";
+
+    bodyHtml = `
+      <div class="swiss-metrics mono">
+        <div>${isRu ? "Достижимость" : "Reach"}: <span class="${tr.all_reachable ? "ok-tag" : "err-tag"}">${tr.reachable_count}/${tr.waypoint_count}</span> | ${isRu ? "Карта 3D" : "3D Map"}: <strong>${reachTxt}</strong></div>
+        <div>${isRu ? "Коллизии BVH" : "BVH Collisions"}: <span class="${col.collision_free ? "ok-tag" : "err-tag"}">${col.collision_count ?? 0}</span> | ${isRu ? "Сингулярн." : "Sing."}: <strong>${tr.singularity_warnings_initial}→${tr.singularity_warnings_final}</strong></div>
+        <div>${isRu ? "Код" : "Post"} (${escAttr(res.dialect).toUpperCase()}): <span class="${ver.valid ? "ok-tag" : "err-tag"}">${ver.valid ? "OK" : "ERR"}</span> | ${isRu ? "Цикл" : "Cycle"}: <strong>${tr.estimated_cycle_time_sec} с</strong></div>
+      </div>
+      <div class="robotics-anim-row">
+        <button id="btnRobotPlayToggle" type="button" class="swiss-ch-tab">${state._robotPlaying ? (isRu ? "Пауза" : "Pause") : (isRu ? "Пуск 3D" : "Play 3D")}</button>
+        <input id="robotFrameSlider" type="range" min="0" max="${Math.max(0, wps.length - 1)}" value="${fIdx}" class="robotics-slider" />
+        <span class="mono" style="font-size:10px">${fIdx + 1}/${wps.length}</span>
+      </div>
+      <div class="robotics-joints-readout mono">
+        J1:${Number(q[0]).toFixed(1)}° J2:${Number(q[1]).toFixed(1)}° J3:${Number(q[2]).toFixed(1)}° J4:${Number(q[3]).toFixed(1)}° J5:${Number(q[4]).toFixed(1)}° J6:${Number(q[5]).toFixed(1)}° | E1:${Number(wp.e1_mm || 0).toFixed(0)}мм E2:${Number(wp.e2_deg || 0).toFixed(1)}°
+      </div>
+      <div class="robotics-chart-wrap">
+        <div class="robotics-chart-hdr mono">
+          <span>${isRu ? "График осей J1..J6 и риск сингулярности" : "Joints J1..J6 & Singularity Risk"}</span>
+          <span style="color:#b91c1c">- - ${isRu ? "сингулярн." : "singularity"}</span>
+        </div>
+        ${chartSvg}
+        <div class="gantt-legend mono">
+          <span><i class="gantt-dot" style="background:#2563eb"></i>J1</span>
+          <span><i class="gantt-dot" style="background:#059669"></i>J2</span>
+          <span><i class="gantt-dot" style="background:#d97706"></i>J3</span>
+          <span><i class="gantt-dot" style="background:#7c3aed"></i>J4</span>
+          <span><i class="gantt-dot" style="background:#dc2626"></i>J5</span>
+          <span><i class="gantt-dot" style="background:#0891b2"></i>J6</span>
+        </div>
+      </div>
+      <div class="swiss-code-bar">
+        <div class="swiss-ch-tabs">${fileTabs}</div>
+        <button id="btnRobotExit3D" type="button" class="swiss-ch-tab">${isRu ? "К детали" : "Back to CNC"}</button>
+      </div>
+      <pre class="swiss-gcode-preview mono">${escAttr(codeText.split("\n").slice(0, 22).join("\n"))}</pre>
+    `;
+  }
+
+  return `
+    <div id="roboticsCamCard" class="stat-card gantt-card swiss-card">
+      <div class="gantt-hdr">
+        <strong>${isRu ? "Промышленная робототехника (Robotics 6–8X)" : "Industrial Robotics CAM (6–8X)"}</strong>
+        <span class="pill mono">6–8X</span>
+      </div>
+      <div class="swiss-controls">
+        <select id="robotModelSelect" class="swiss-select" title="${isRu ? "Промышленный робот" : "Industrial Robot"}">
+          <option value="kuka_kr60_3"${cfg.robot_key === "kuka_kr60_3" ? " selected" : ""}>KUKA KR 60-3 (60 кг, 2033 мм, KRL)</option>
+          <option value="kuka_kr210_r2700"${cfg.robot_key === "kuka_kr210_r2700" ? " selected" : ""}>KUKA KR 210 R2700-2 (210 кг, 2701 мм, KRL)</option>
+          <option value="abb_irb6700_200"${cfg.robot_key === "abb_irb6700_200" ? " selected" : ""}>ABB IRB 6700-200/2.60 (200 кг, RAPID)</option>
+          <option value="abb_irb2600_20"${cfg.robot_key === "abb_irb2600_20" ? " selected" : ""}>ABB IRB 2600-20/1.65 (20 кг, RAPID)</option>
+          <option value="fanuc_m20id_25"${cfg.robot_key === "fanuc_m20id_25" ? " selected" : ""}>Fanuc M-20iD/25 (25 кг, Fanuc LS)</option>
+          <option value="fanuc_r2000ic_210f"${cfg.robot_key === "fanuc_r2000ic_210f" ? " selected" : ""}>Fanuc R-2000iC/210F (210 кг, Fanuc LS)</option>
+          <option value="yaskawa_gp50"${cfg.robot_key === "yaskawa_gp50" ? " selected" : ""}>Yaskawa Motoman GP50 (50 кг, INFORM)</option>
+          <option value="ur10e"${cfg.robot_key === "ur10e" ? " selected" : ""}>Universal Robots UR10e (12.5 кг, URScript)</option>
+        </select>
+        <div class="swiss-row">
+          <select id="robotProcessSelect" class="swiss-select" style="flex:1">
+            <option value="milling_6_8x"${cfg.process === "milling_6_8x" ? " selected" : ""}>${isRu ? "6–8X Фрезеровка" : "6-8X Milling"}</option>
+            <option value="welding"${cfg.process === "welding" ? " selected" : ""}>${isRu ? "Сварка (weave + углы)" : "Welding (weave)"}</option>
+            <option value="waam_ded"${cfg.process === "waam_ded" ? " selected" : ""}>${isRu ? "WAAM / DED наплавка" : "WAAM / DED Additive"}</option>
+            <option value="grinding_polishing"${cfg.process === "grinding_polishing" ? " selected" : ""}>${isRu ? "Шлифовка / полировка" : "Grinding / Polishing"}</option>
+            <option value="painting"${cfg.process === "painting" ? " selected" : ""}>${isRu ? "Покраска / напыление" : "Spray Painting"}</option>
+          </select>
+          <select id="robotDialectSelect" class="swiss-select" style="width:105px">
+            <option value=""${!cfg.dialect ? " selected" : ""}>${isRu ? "Авто-пост" : "Auto post"}</option>
+            <option value="krl"${cfg.dialect === "krl" ? " selected" : ""}>KUKA KRL</option>
+            <option value="rapid"${cfg.dialect === "rapid" ? " selected" : ""}>ABB RAPID</option>
+            <option value="fanuc_ls"${cfg.dialect === "fanuc_ls" ? " selected" : ""}>Fanuc LS</option>
+            <option value="inform"${cfg.dialect === "inform" ? " selected" : ""}>INFORM</option>
+            <option value="urscript"${cfg.dialect === "urscript" ? " selected" : ""}>URScript</option>
+          </select>
+        </div>
+        <div class="swiss-row">
+          <label class="swiss-chk"><input id="robotTrackCheck" type="checkbox"${cfg.track_enabled ? " checked" : ""} /> ${isRu ? "Трек E1" : "Track E1"}</label>
+          <label class="swiss-chk"><input id="robotTurntableCheck" type="checkbox"${cfg.turntable_enabled ? " checked" : ""} /> ${isRu ? "Стол E2" : "Table E2"}</label>
+          <label class="swiss-chk"><input id="robotReachCheck" type="checkbox"${cfg.include_reachability_map !== false ? " checked" : ""} /> ${isRu ? "Карта достиж." : "Reach Map"}</label>
+        </div>
+        <button id="btnRunRoboticsPlan" type="button" class="swiss-run-btn">${isRu ? "Рассчитать 6–8X, карту и 3D-робота" : "Calculate 6-8X, Reach Map & 3D Robot"}</button>
+      </div>
+      ${bodyHtml}
+    </div>
+  `;
+}
+
+function _wireRoboticsCamCardEvents(box, state) {
+  const runBtn = box.querySelector("#btnRunRoboticsPlan");
+  if (runBtn) {
+    runBtn.addEventListener("click", async () => {
+      const robot_key = String(box.querySelector("#robotModelSelect")?.value || "kuka_kr60_3");
+      const process = String(box.querySelector("#robotProcessSelect")?.value || "milling_6_8x");
+      const dialect = String(box.querySelector("#robotDialectSelect")?.value || "");
+      const track_enabled = Boolean(box.querySelector("#robotTrackCheck")?.checked);
+      const turntable_enabled = Boolean(box.querySelector("#robotTurntableCheck")?.checked);
+      const include_reachability_map = Boolean(box.querySelector("#robotReachCheck")?.checked);
+      state.roboticsConfig = {
+        robot_key,
+        process,
+        dialect,
+        track_enabled,
+        turntable_enabled,
+        include_reachability_map,
+        frameIdx: 0,
+        activeFile: "",
+      };
+      if (state._robotTimer) {
+        clearInterval(state._robotTimer);
+        state._robotTimer = null;
+        state._robotPlaying = false;
+      }
+      runBtn.disabled = true;
+      try {
+        const body = {
+          robot_key,
+          process,
+          include_reachability_map,
+          external_axes: {
+            track_enabled,
+            turntable_enabled,
+            turntable_center_mm: [1050.0, 0.0, 500.0],
+          },
+        };
+        if (dialect) body.dialect = dialect;
+        const resp = await fetch("/api/robotics/plan-and-post", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        if (resp.ok) {
+          state.roboticsPayload = await resp.json();
+          const midIdx = Math.min(Math.floor((state.roboticsPayload.trajectory?.waypoints?.length || 1) * 0.35), Math.max(0, (state.roboticsPayload.trajectory?.waypoints?.length || 1) - 1));
+          state.roboticsConfig.frameIdx = midIdx;
+          renderRoboticsCell3D(state.roboticsPayload, midIdx, {
+            showReachability: include_reachability_map,
+            focusCamera: true,
+          });
+          renderSimReport(state);
+        }
+      } finally {
+        runBtn.disabled = false;
+      }
+    });
+  }
+
+  const slider = box.querySelector("#robotFrameSlider");
+  if (slider && state.roboticsPayload) {
+    slider.addEventListener("input", () => {
+      const idx = Number(slider.value || 0);
+      state.roboticsConfig.frameIdx = idx;
+      renderRoboticsCell3D(state.roboticsPayload, idx, {
+        showReachability: state.roboticsConfig.include_reachability_map !== false,
+        focusCamera: false,
+      });
+      renderSimReport(state);
+    });
+  }
+
+  const playBtn = box.querySelector("#btnRobotPlayToggle");
+  if (playBtn && state.roboticsPayload) {
+    playBtn.addEventListener("click", () => {
+      if (state._robotTimer) {
+        clearInterval(state._robotTimer);
+        state._robotTimer = null;
+        state._robotPlaying = false;
+        renderSimReport(state);
+        return;
+      }
+      state._robotPlaying = true;
+      const wps = state.roboticsPayload.trajectory?.waypoints || [];
+      state._robotTimer = setInterval(() => {
+        if (!state.roboticsPayload || !wps.length) return;
+        state.roboticsConfig.frameIdx = ((state.roboticsConfig.frameIdx || 0) + 1) % wps.length;
+        renderRoboticsCell3D(state.roboticsPayload, state.roboticsConfig.frameIdx, {
+          showReachability: state.roboticsConfig.include_reachability_map !== false,
+          focusCamera: false,
+        });
+        const sl = document.getElementById("robotFrameSlider");
+        if (sl) sl.value = String(state.roboticsConfig.frameIdx);
+      }, 140);
+      renderSimReport(state);
+    });
+  }
+
+  const exitBtn = box.querySelector("#btnRobotExit3D");
+  if (exitBtn) {
+    exitBtn.addEventListener("click", () => {
+      if (state._robotTimer) {
+        clearInterval(state._robotTimer);
+        state._robotTimer = null;
+        state._robotPlaying = false;
+      }
+      clearRoboticsCell3D();
+    });
+  }
+
+  box.querySelectorAll("[data-robot-file]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.roboticsConfig.activeFile = btn.dataset.robotFile || "";
+      renderSimReport(state);
+    });
   });
 }

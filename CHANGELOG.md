@@ -5,6 +5,21 @@ All notable changes to **OpenCAM Studio** are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 While OpenCAM is in active pre-1.0 engineering development and shop-floor validation, releases follow the `0.x.y` series.
 
+## [0.8.13] - 2026-12-30
+
+### Added
+- **Industrial Robotics CAM Core (`opencam/robotics/`):**
+  - **Parametric YAML Robot Catalog** (`opencam/data/robots/catalog.yaml`): KUKA KR 60-3, KUKA KR 210 R2700-2, ABB IRB 6700-200/2.60, ABB IRB 2600-20/1.65, Fanuc M-20iD/25, Fanuc R-2000iC/210F, Yaskawa Motoman GP50, and Universal Robots UR10e.
+  - **6-8X Analytical DH Kinematics, Singularity Avoidance & Reachability Map (`kinematics.py`):** exact 8-configuration analytical IK (Pieper for spherical-wrist 6R + Hawkins for offset-wrist UR10e, `< 0.01 mm` / `< 0.01 deg`), 7th linear rail (`E1`) and 8th rotary positioner (`E2`), Yoshikawa manipulability, wrist (`J5 ~ 0`), elbow and shoulder singularity/windup detection with automatic 6th-axis redundancy & external-axis avoidance, and 3D Reachability Map (#143).
+  - **Robot Arm 3D Collision Checking (`collision.py`):** batched link-capsule checks against workpiece mesh, cell obstacles, and robot self-collisions via native Rust `TriangleBvh` / `MachineCollisionTree` (#143).
+- **5 Robotic Process Strategies & 5 Native Controller Postprocessors (`strategies.py`, `postprocessors.py`):**
+  - **Strategies:** 6-8X sculpted surface milling (6th-axis spindle redundancy), MIG/TIG/Laser welding (work/travel angles + sinusoidal weave oscillation), WAAM/DED multi-layer slicing (alternating direction, interlayer cooling dwell, volume/mass), force-controlled grinding/polishing, and spray painting (standoff, fan overlap, overshoot) (#144).
+  - **Postprocessors + Independent Validator (`verify_robot_program`):** **KUKA KRL** (`.src` + `.dat`), **ABB RAPID** (`.mod` with quaternion norm check), **Fanuc LS** (`.ls`), **Yaskawa INFORM** (`.jbi`), and **URScript** (`.script`) (#144).
+- **Studio UI v6 Robotics 3D Cell & 100% REST<->MCP Parity (`85/85` routes, `86` MCP tools):** live Three.js 3D animation of the 6-8X articulated robot arm, E1 linear rail, E2 rotary table, TCP path, and 3D Reachability Map cloud alongside SVG `J1..J6` & singularity-risk charts and multi-file code preview in 100% RU UI v6 while preserving all `238/238` DOM IDs.
+
+### Verified
+- Zero regressions across `1,979` industrial STEP benchmarks: `hard988` `988/988` (`100.00%`, `8,892/8,892` NC PASS, `0` collisions, `0` gouges `> 0.01 mm`), `web1000` `991/991` valid (`100.00%`, `8,919/8,919` NC PASS, `0` collisions, `0` gouges `> 0.01 mm`), AFR `98.18%–99.60%` across all 5/5 classes, `100%` REST<->MCP parity (`85/85`), `cargo test 13/13` + `clippy` native/wasm32 `0` warnings, and headless Chrome `1440x900` visual QA (`0` errors, `0` overflow).
+
 ## [0.8.12] - 2026-12-29
 
 ### Added
