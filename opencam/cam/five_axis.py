@@ -1288,6 +1288,24 @@ def generate_5axis_surface_toolpath(
     height = float(params.get("dome_height", 12.0))
     z_base = float(params.get("z_base", 10.0))
     z_safe = float(params.get("z_safe", z_base + height + 25.0))
+    scallop_h_raw = params.get("scallop_height_mm")
+    chord_err_raw = params.get("chord_error_mm")
+    span_xy = 1.6 * radius
+    if scallop_h_raw is not None and float(scallop_h_raw) > 0.0:
+        h_target = float(scallop_h_raw)
+        ball_r = max(float(tool.diameter) * 0.5, 0.5)
+        ae_sc = 2.0 * math.sqrt(max(1e-6, 2.0 * ball_r * h_target - h_target * h_target))
+        # Account for peak dome slope (~atan(height * pi / (2.2 * radius)))
+        max_slope_cos = max(0.35, math.cos(math.atan((height * (math.pi / 2.2)) / max(radius, 1.0))))
+        step_v = max(0.05, ae_sc * max_slope_cos)
+        v_steps = max(v_steps, min(260, int(math.ceil(span_xy / step_v)) + 1))
+    if chord_err_raw is not None and float(chord_err_raw) > 0.0:
+        e_tol = float(chord_err_raw)
+        # Dome apex curvature kappa_max = height * (pi / (2.2 * radius))^2 -> R_curv = 1 / kappa_max
+        kappa_dome = max(height * ((math.pi / (2.2 * max(radius, 1.0))) ** 2), 1e-4)
+        r_curv = 1.0 / kappa_dome
+        chord_step = 2.0 * math.sqrt(max(1e-6, 2.0 * r_curv * e_tol - e_tol * e_tol))
+        u_steps = max(u_steps, min(260, int(math.ceil(span_xy / max(0.05, chord_step))) + 1))
 
     cond = op.cutting or compute_cutting_conditions(tool, setup.stock.material, tool.diameter, max_rpm=machine.spindle_max_rpm)
     blocks: list[ToolpathBlock] = [ToolpathBlock(motion=MotionType.COMMENT, comment=op.name)]
@@ -1493,6 +1511,14 @@ def generate_5axis_swarf_toolpath(
     z_top = float(params.get("z_top", 20.0))
     z_safe = float(params.get("z_safe", z_top + 25.0))
     tool_r = tool.diameter / 2.0
+    chord_err_raw = params.get("chord_error_mm")
+    if chord_err_raw is not None and float(chord_err_raw) > 0.0:
+        e_tol = float(chord_err_raw)
+        r_max = max(r_bottom, r_top, 1.0)
+        cos_half = max(-1.0, min(1.0, 1.0 - e_tol / r_max))
+        max_dtheta = 2.0 * math.acos(cos_half)
+        if max_dtheta > 1e-4:
+            n_pts = max(n_pts, min(720, int(math.ceil(2.0 * math.pi / max_dtheta))))
 
     cond = op.cutting or compute_cutting_conditions(tool, setup.stock.material, tool.diameter, max_rpm=machine.spindle_max_rpm)
     blocks: list[ToolpathBlock] = [ToolpathBlock(motion=MotionType.COMMENT, comment=op.name)]

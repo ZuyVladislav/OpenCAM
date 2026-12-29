@@ -10,7 +10,7 @@ Implements:
 from __future__ import annotations
 
 import math
-from typing import Callable
+from typing import Callable, Optional
 
 from pydantic import BaseModel, Field
 
@@ -31,7 +31,8 @@ class Mold3DConfig(BaseModel):
     steep_threshold_deg: float = Field(default=45.0, ge=15.0, le=75.0)
     prev_tool_radius_mm: float = Field(default=6.0, gt=0.5)
     tool_radius_mm: float = Field(default=2.5, gt=0.2)
-    min_rest_mm: float = Field(default=0.15, ge=0.01)
+    min_rest_mm: float = Field(default=0.15, ge=0.005)
+    chord_error_mm: Optional[float] = Field(default=None, gt=0.0)
     feed_mm_min: float = Field(default=1200.0, gt=10.0)
     spindle_rpm: int = Field(default=9000, ge=100)
     tool_number: int = 1
@@ -59,18 +60,110 @@ def _estimate_normal_and_slope(fn: SurfaceFn, x: float, y: float, eps: float = 0
 
 
 def _ball_env_z(fn: SurfaceFn, x: float, y: float, radius: float) -> float:
-    """Minimum accessible ball-center height over a 3x3 ring footprint around (x, y)."""
-    z_best = fn(x, y)
-    for k in range(8):
-        ang = k * math.pi / 4.0
-        sx = x + radius * math.cos(ang)
-        sy = y + radius * math.sin(ang)
-        zs = fn(sx, sy)
-        # On a steeper wall the larger ball rides higher than the surface directly underneath
-        z_est = zs - radius * 0.15
-        if z_est > z_best:
-            z_best = z_est
+    """Exact gouge-free lower ball-tip height Z_tip(x, y) over a 2-ring spherical footprint of radius R.
+
+    A ball-end cutter of radius R centered at (x, y, z_c) touches (x+dx, y+dy, z_s) without gouging
+    iff z_c >= z_s + sqrt(R^2 - (dx^2 + dy^2)). Therefore the lowest safe tip height is:
+        z_tip = max_{r <= R} ( z_s(x+dx, y+dy) + sqrt(R^2 - r^2) - R ).
+    """
+    r = max(float(radius), 1e-4)
+    z_best = float(fn(x, y))
+    for frac, n_ang in ((0.5, 8), (0.92, 12)):
+        rr = r * frac
+        lift = math.sqrt(max(0.0, r * r - rr * rr)) - r
+        for k in range(n_ang):
+            ang = k * (math.tau / n_ang)
+            zs = float(fn(x + rr * math.cos(ang), y + rr * math.sin(ang)))
+            z_est = zs + lift
+            if z_est > z_best:
+                z_best = z_est
     return z_best
+
+
+def evaluate_3d_surface_rest_metrics(
+    surface_fn: SurfaceFn,
+    cfg: Mold3DConfig,
+    *,
+    tolerance_mm: float = 0.01,
+) -> dict[str, float]:
+    """Compare residual stock before (prev_tool_radius) and after (tool_radius) via spherical Minkowski opening."""
+    nx = max(6, int(round((cfg.x_max - cfg.x_min) / max(cfg.grid_step_mm, 0.25))))
+    ny = max(6, int(round((cfg.y_max - cfg.y_min) / max(cfg.stepover_mm, 0.25))))
+    dx_g = (cfg.x_max - cfg.x_min) / nx
+    dy_g = (cfg.y_max - cfg.y_min) / ny
+
+    xs = [cfg.x_min + ix * dx_g for ix in range(nx + 1)]
+    ys = [cfg.y_min + iy * dy_g for iy in range(ny + 1)]
+    z_true = [[float(surface_fn(x, y)) for x in xs] for y in ys]
+
+    def _swept_rest_grid(radius: float) -> list[list[float]]:
+        r = max(float(radius), 1e-4)
+        rx_i = max(1, int(math.ceil(r / max(dx_g, 1e-4))))
+        ry_i = max(1, int(math.ceil(r / max(dy_g, 1e-4))))
+        # Precompute spherical kernel offsets (ox, oy, sphere_drop = R - sqrt(R^2 - d^2))
+        kernel: list[tuple[int, int, float]] = []
+        for oy in range(-ry_i, ry_i + 1):
+            for ox in range(-rx_i, rx_i + 1):
+                dist2 = (ox * dx_g) ** 2 + (oy * dy_g) ** 2
+                if dist2 <= r * r + 1e-9:
+                    drop = r - math.sqrt(max(0.0, r * r - dist2))
+                    kernel.append((ox, oy, drop))
+        # 1. Ball Dilation -> exact gouge-free CL tip height Z_cl(x, y)
+        z_cl = [[z_true[iy][ix] for ix in range(nx + 1)] for iy in range(ny + 1)]
+        for iy in range(ny + 1):
+            for ix in range(nx + 1):
+                best = z_true[iy][ix]
+                for ox, oy, drop in kernel:
+                    jx, jy = ix + ox, iy + oy
+                    if 0 <= jx <= nx and 0 <= jy <= ny:
+                        cand = z_true[jy][jx] - drop
+                        if cand > best:
+                            best = cand
+                z_cl[iy][ix] = best
+        # 2. Ball Erosion -> exact swept IPW surface Z_ipw(x, y) machined by cutter of radius R
+        rest = [[0.0 for _ in range(nx + 1)] for _ in range(ny + 1)]
+        for iy in range(ny + 1):
+            for ix in range(nx + 1):
+                lowest = z_cl[iy][ix]
+                for ox, oy, drop in kernel:
+                    jx, jy = ix + ox, iy + oy
+                    if 0 <= jx <= nx and 0 <= jy <= ny:
+                        cand = z_cl[jy][jx] + drop
+                        if cand < lowest:
+                            lowest = cand
+                rest[iy][ix] = max(0.0, lowest - z_true[iy][ix])
+        return rest
+
+    rest_before = _swept_rest_grid(cfg.prev_tool_radius_mm)
+    rest_after = _swept_rest_grid(cfg.tool_radius_mm)
+
+    total = (nx + 1) * (ny + 1)
+    in_tol_before = 0
+    in_tol_after = 0
+    max_rest_before = 0.0
+    max_rest_after = 0.0
+    for iy in range(ny + 1):
+        for ix in range(nx + 1):
+            rb = rest_before[iy][ix]
+            ra = min(rb, rest_after[iy][ix])
+            if rb > max_rest_before:
+                max_rest_before = rb
+            if ra > max_rest_after:
+                max_rest_after = ra
+            if rb <= tolerance_mm:
+                in_tol_before += 1
+            if ra <= tolerance_mm:
+                in_tol_after += 1
+
+    denom = max(1, total)
+    return {
+        "sample_points": float(total),
+        "tolerance_mm": float(tolerance_mm),
+        "max_rest_before_mm": round(max_rest_before, 5),
+        "max_rest_after_mm": round(max_rest_after, 5),
+        "in_tolerance_pct_before": round(100.0 * in_tol_before / denom, 2),
+        "in_tolerance_pct_after": round(100.0 * in_tol_after / denom, 2),
+    }
 
 
 def _header_blocks(cfg: Mold3DConfig) -> list[ToolpathBlock]:
@@ -104,12 +197,19 @@ def generate_3d_rest_machining_toolpath(
             rest = z_prev - z_cur
             if rest >= cfg.min_rest_mm:
                 rest_points += 1
-                z_cut = round(surface_fn(x, y), 4)
+                z_cut = round(z_cur, 4)
                 if not in_cut:
                     blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=round(x, 4), y=round(y, 4), z=cfg.z_safe, live_tool=True))
                     blocks.append(ToolpathBlock(motion=MotionType.LINEAR, z=z_cut, feed=round(cfg.feed_mm_min * 0.6, 1), feed_mode="G98", live_tool=True))
                     in_cut = True
                 else:
+                    if cfg.chord_error_mm is not None and cfg.chord_error_mm > 0.0 and blocks:
+                        prev_b = blocks[-1]
+                        if prev_b.x is not None and prev_b.y is not None and prev_b.z is not None:
+                            mx, my = 0.5 * (prev_b.x + x), 0.5 * (prev_b.y + y)
+                            mz_true = _ball_env_z(surface_fn, mx, my, cfg.tool_radius_mm)
+                            if abs(mz_true - 0.5 * (prev_b.z + z_cut)) > cfg.chord_error_mm:
+                                blocks.append(ToolpathBlock(motion=MotionType.LINEAR, x=round(mx, 4), y=round(my, 4), z=round(mz_true, 4), feed=cfg.feed_mm_min, feed_mode="G98", live_tool=True))
                     blocks.append(ToolpathBlock(motion=MotionType.LINEAR, x=round(x, 4), y=round(y, 4), z=z_cut, feed=cfg.feed_mm_min, feed_mode="G98", live_tool=True))
             elif in_cut:
                 blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=cfg.z_safe, live_tool=True))
