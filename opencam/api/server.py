@@ -1179,6 +1179,20 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
         except (ValueError, TypeError, ValidationError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    @app.post("/api/cam/impeller-5axis")
+    def api_impeller_5axis(req: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+        try:
+            return svc.generate_impeller_5axis(req).model_dump()
+        except (ValueError, TypeError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/cam/port-5axis")
+    def api_port_5axis(req: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+        try:
+            return svc.generate_port_5axis(req).model_dump()
+        except (ValueError, TypeError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     @app.post("/api/batch")
     def api_batch(req: BatchRequest) -> dict[str, Any]:
         try:

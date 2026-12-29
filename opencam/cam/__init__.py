@@ -35,6 +35,14 @@ from .hsm import (
     generate_rest_machining_toolpath,
     generate_trochoidal_slot_toolpath,
 )
+from .impeller_5axis import (
+    ImpellerMachiningResult,
+    ImpellerSpec,
+    PortMachiningResult,
+    PortMachiningSpec,
+    generate_impeller_blade_5axis,
+    generate_port_machining_5axis,
+)
 from .lead_in_out import (
     LeadInOutConfig,
     apply_lead_in_out,
@@ -102,6 +110,8 @@ __all__ = [
     "FeedOptimizationStats",
     "FeedOptimizerConfig",
     "FiveAxisProConfig",
+    "ImpellerMachiningResult",
+    "ImpellerSpec",
     "LeadInOutConfig",
     "Mold3DConfig",
     "NestedPlacement",
@@ -110,6 +120,8 @@ __all__ = [
     "OperationFeedOptSummary",
     "PathOptimizationStats",
     "PathOptimizerConfig",
+    "PortMachiningResult",
+    "PortMachiningSpec",
     "SingularityAvoidanceStats",
     "SwissDialect",
     "SwissGanttSegment",
@@ -147,8 +159,10 @@ __all__ = [
     "generate_curved_engraving_toolpath",
     "generate_flowline_5axis_toolpath",
     "generate_hsm_adaptive_pocket_toolpath",
+    "generate_impeller_blade_5axis",
     "generate_millturn_baxis_feature_toolpath",
     "generate_plunge_roughing_toolpath",
+    "generate_port_machining_5axis",
     "generate_rest_machining_toolpath",
     "generate_spiral_morph_finish_toolpath",
     "generate_steep_and_shallow_toolpath",
