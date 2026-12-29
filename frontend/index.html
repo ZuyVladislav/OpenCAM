@@ -5,6 +5,11 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>OpenCAM Studio — САПР ЧПУ для токарной, фрезерной и 5-осевой обработки</title>
   <link rel="icon" href="data:," />
+  <script>
+    try {
+      if (localStorage.getItem("opencam.theme") === "dark") document.documentElement.dataset.theme = "dark";
+    } catch { /* Локальное хранилище может быть отключено. */ }
+  </script>
   <link rel="stylesheet" href="/static/styles.css" />
   <script type="importmap">
     {
@@ -27,7 +32,7 @@
         </svg>
         <div class="brand-text">
           <span class="brand-title">OpenCAM Studio</span>
-          <span class="brand-sub mono" id="engineStatus">v0.8.7</span>
+          <span class="brand-sub mono" id="engineStatus">v0.8.8</span>
         </div>
         <nav class="mode-tabs" id="modeTabs" aria-label="Режимы работы">
           <button type="button" class="mode-tab" data-mode="model" data-i18n="mode_model">Модель</button>
@@ -57,6 +62,16 @@
           <input id="projUpload" type="file" accept=".json,.ocam.json" hidden />
         </label>
         <span class="sep"></span>
+        <div class="theme-control" role="group" aria-label="Тема интерфейса">
+          <button type="button" data-palette="light" aria-pressed="true">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><circle cx="8" cy="8" r="3"/><path d="M8 0v3m0 10v3M0 8h3m10 0h3M2.4 2.4l2 2m7.2 7.2 2 2m0-11.2-2 2m-7.2 7.2-2 2"/></svg>
+            Светлая
+          </button>
+          <button type="button" data-palette="dark" aria-pressed="false">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M13.8 10.2A6.2 6.2 0 0 1 5.8 2.2a6.1 6.1 0 1 0 8 8Z"/></svg>
+            Темная
+          </button>
+        </div>
         <select id="sheetLangSelect" title="Язык интерфейса и карты наладки">
           <option value="ru" selected>RU</option>
           <option value="en">EN</option>
@@ -186,6 +201,14 @@
           <div class="tech-props-head">
             <span class="tech-props-title" data-i18n="hdr_props">Инспектор свойств</span>
             <span id="maturityBadge" class="machine-state">Серийный</span>
+          </div>
+          <div id="faceInspector" class="face-inspector">
+            <div class="face-header">
+              <span id="faceTitle" data-i18n="face_picker_title">Выбор граней и кромок B-Rep</span>
+              <button id="btnClearFace" class="mini-btn" type="button" title="Сбросить выбор">×</button>
+            </div>
+            <div id="faceDetails" class="face-hint" data-i18n="face_picker_hint">Выберите грань левой кнопкой мыши или кромку с зажатой Shift</div>
+            <div id="faceActions" class="face-actions"></div>
           </div>
           <table class="prop-grid">
             <thead>
@@ -399,17 +422,9 @@
 
       <div id="toastBar" class="toast-bar" style="display:none"></div>
 
-      <div id="faceInspector" class="face-inspector">
-        <div class="face-header">
-          <span id="faceTitle" data-i18n="face_picker_title">Выбор граней и кромок B-Rep</span>
-          <button id="btnClearFace" class="mini-btn" type="button" title="Сбросить выбор">×</button>
-        </div>
-        <div id="faceDetails" class="face-hint" data-i18n="face_picker_hint">ЛКМ — грань, Shift+ЛКМ — кромка для создания операции</div>
-        <div id="faceActions" class="face-actions"></div>
-      </div>
-
       <div class="sim-bar">
         <div class="sim-controls">
+          <span id="ipwState" class="ipw-state" hidden title="Покадровый съем материала">Live IPW</span>
           <button id="btnPlay" class="btn sim-btn-play" title="Пуск / Пауза моделирования" data-i18n="btn_play">Пуск</button>
           <button id="btnStepSim" class="btn sim-btn-step" type="button" title="Следующий кадр моделирования (+1)" data-i18n="btn_step">Шаг</button>
           <button id="btnResetSim" class="btn sim-btn-reset" title="Сбросить в начало программы" data-i18n="btn_reset">Сброс</button>
@@ -467,7 +482,7 @@
           <div class="post-cfg-bar">
             <select id="cfgArcFmt" title="Формат круговой интерполяции G02/G03">
               <option value="R">Дуги: R</option>
-              <option value="IJ">Дуги: I/J</option>
+              <option value="IJ">Дуги: IJK</option>
             </select>
             <select id="cfgRetract" title="Команда безопасного отвода">
               <option value="G28">Отвод: G28</option>
@@ -477,10 +492,10 @@
             <label class="chk" title="Нумерация кадров N10, N20..."><input type="checkbox" id="cfgLineNums" /> N10</label>
             <label class="chk" title="Сглаживание HSM (G05.1 / CYCLE832 / G187)"><input type="checkbox" id="cfgHsmSmooth" checked /> HSM</label>
             <label class="mini-btn file-btn" title="Загрузить постпроцессор из файла YAML или JSON">
-              + Пост
+              Импорт
               <input id="postDefUpload" type="file" accept=".yaml,.yml,.json" hidden />
             </label>
-            <button id="btnTogglePostBuilder" type="button" class="mini-btn" title="Открыть конструктор постпроцессора">Конструктор</button>
+            <button id="btnTogglePostBuilder" aria-controls="postBuilderBox" aria-expanded="false" type="button" class="mini-btn" title="Открыть конструктор постпроцессора">Конструктор</button>
             <button id="btnCopyGCode" type="button" class="mini-btn" title="Копировать УП в буфер обмена" aria-label="Копировать УП">
               <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true">
                 <rect x="5" y="5" width="8.5" height="8.5" rx="1" />
@@ -491,7 +506,7 @@
           <div id="postBuilderBox" class="post-builder-box" style="display:none">
             <div class="pb-head">
               <span class="pb-title">Конструктор постпроцессора</span>
-              <span id="pbLiveTag" class="pb-live-tag">Живой предпросмотр</span>
+              <span id="pbLiveTag" class="pb-live-tag">Предпросмотр</span>
             </div>
             <div class="pb-grid">
               <label class="pb-field">
@@ -545,12 +560,12 @@
                   <input type="checkbox" id="pbEmitM01" checked /> M01
                 </label>
               </div>
-              <label class="pb-field pb-span2">
-                <span>Шапка безопасности (строки в начале УП)</span>
+              <label class="pb-field pb-code">
+                <span>Шапка УП</span>
                 <textarea id="pbHeader" rows="2" class="mono" placeholder="G17 G40 G49 G80 G90" spellcheck="false"></textarea>
               </label>
-              <label class="pb-field pb-span2">
-                <span>Подвал программы (строки перед M30)</span>
+              <label class="pb-field pb-code">
+                <span>Подвал до M30</span>
                 <textarea id="pbFooter" rows="2" class="mono" placeholder="M05&#10;G53 G00 Z0." spellcheck="false"></textarea>
               </label>
             </div>

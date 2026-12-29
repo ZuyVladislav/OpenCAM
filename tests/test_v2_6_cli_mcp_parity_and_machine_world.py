@@ -551,6 +551,7 @@ def test_machine_world_js_transform_matches_python_kinematics_exact() -> None:
     )
     proc = subprocess.run(
         ["node", "-e", node_script],
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         capture_output=True,
         text=True,
         timeout=15,
@@ -714,6 +715,7 @@ def test_mcp_null_optional_params_and_missing_required_params_and_stdio(tmp_path
     proc = subprocess.run(
         [sys.executable, "-m", "opencam.mcp.server", "--transport", "stdio", "--workspace", str(tmp_path / "stdio_ws")],
         input=req_line + "\n",
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         capture_output=True,
         text=True,
         timeout=45,

@@ -33,6 +33,7 @@ import {
   initViewport,
   jumpToGanttTime,
   renderSceneGeometry,
+  refreshViewportTheme,
   setCameraPreset,
   setLayerVisibility,
   setMachineWorldMode,
@@ -40,6 +41,25 @@ import {
   updateDualTurretAtTime,
   updatePlaybackFrame,
 } from "./viewport3d.js";
+
+const themeButtons = document.querySelectorAll("[data-palette]");
+function applyTheme(theme) {
+  document.documentElement.dataset.theme = theme;
+  themeButtons.forEach((button) => button.setAttribute("aria-pressed", String(button.dataset.palette === theme)));
+  refreshViewportTheme();
+}
+applyTheme(document.documentElement.dataset.theme || "light");
+themeButtons.forEach((button) => button.addEventListener("click", () => {
+  const theme = button.dataset.palette;
+  applyTheme(theme);
+  try { localStorage.setItem("opencam.theme", theme); } catch { /* Только на текущий сеанс. */ }
+}));
+
+window.addEventListener("opencam:inspect-geometry", () => {
+  if (viewport.classList.contains("maximized")) setMaximized(false);
+  setLeftCollapsed(false);
+  document.getElementById("faceInspector").scrollIntoView({ block: "nearest" });
+});
 
 // Монтирование единого набора векторных CAD SVG-иконок 24px в командную ленту
 function mountRibbonIcons() {
@@ -828,6 +848,7 @@ document.getElementById("btnTogglePostBuilder")?.addEventListener("click", () =>
   const willOpen = box.style.display === "none";
   box.style.display = willOpen ? "flex" : "none";
   btn?.classList.toggle("active", willOpen);
+  btn?.setAttribute("aria-expanded", String(willOpen));
   if (willOpen) {
     const curKey = document.getElementById("postSelect")?.value;
     const entry = (state.postprocessors || []).find((p) => p.key === curKey);

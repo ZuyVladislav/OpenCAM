@@ -5,6 +5,21 @@ All notable changes to **OpenCAM Studio** are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 While OpenCAM is in active pre-1.0 engineering development and shop-floor validation, releases follow the `0.x.y` series.
 
+## [0.8.8] - 2026-12-29
+
+### Changed
+- Studio UI v5 adds persistent light and dark themes, procedural HDR studio reflections, fixture contact shadows and a scale-independent work offset marker.
+- The 27 px operation tree exposes actions on hover and keyboard focus. B-Rep selection now opens in the property inspector.
+- The setup, tool and postprocessor panels share compact parameter grids. The main program and the profile preview both display the independent ISO-6983 result.
+
+### Fixed
+- Frame synchronization recognizes modal axis-only blocks and a repeated rapid position omitted at an operation boundary.
+- The milling ViewCube follows the Z-up camera convention. The ground grid stays fixed when the trunnion rotates.
+- The frontend package version now follows the application version.
+
+### Tests
+- Added a named compatibility list for 238 Studio IDs and an opt-in headless Chrome test covering both themes, panel sizing, live stock, G-code and the setup sheet.
+
 ## [0.8.7] - 2026-12-28
 
 ### Fixed
