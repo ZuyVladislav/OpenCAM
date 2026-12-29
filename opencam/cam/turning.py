@@ -972,6 +972,41 @@ def generate_od_groove_toolpath(
     return tp
 
 
+def gost_24705_metric_thread_geometry(
+    major_diameter_mm: float,
+    pitch_mm: float,
+    *,
+    is_internal: bool = False,
+) -> dict[str, float]:
+    """Exact GOST 24705-2004 / ISO 68-1 60-deg metric thread basic profile dimensions.
+
+    - Fundamental triangle height: H = (sqrt(3)/2) * P = 0.8660254038 * P
+    - Pitch diameter: d2 = d - 3/4 * H = d - 0.6495190528 * P
+    - Basic minor diameter (nut D1): D1 = d - 5/4 * H = d - 1.0825317547 * P (H1 = 0.5412658774 * P)
+    - External thread root diameter (bolt d3): d3 = d - 17/12 * H = d - 1.2268693220 * P (h3 = 0.6134346610 * P)
+    """
+    d = float(major_diameter_mm)
+    p = max(float(pitch_mm), 0.1)
+    h_tri = 0.5 * math.sqrt(3.0) * p
+    d2 = d - 0.75 * h_tri
+    d1 = d - 1.25 * h_tri
+    h1 = 0.625 * h_tri
+    d3 = d - (17.0 / 12.0) * h_tri
+    h3 = (17.0 / 24.0) * h_tri
+    return {
+        "major_diameter_mm": round(d, 4),
+        "pitch_mm": round(p, 4),
+        "H_mm": round(h_tri, 5),
+        "d2_pitch_diameter_mm": round(d2, 4),
+        "d1_minor_diameter_mm": round(d1, 4),
+        "d3_external_root_diameter_mm": round(d3, 4),
+        "H1_internal_depth_mm": round(h1, 4),
+        "h3_external_depth_mm": round(h3, 4),
+        "radial_depth_mm": round(h1 if is_internal else h3, 4),
+        "target_diameter_mm": round(d if is_internal else d3, 4),
+    }
+
+
 def generate_od_thread_toolpath(
     op: OperationSpec,
     setup: SetupSpec,
@@ -984,8 +1019,9 @@ def generate_od_thread_toolpath(
     pitch = float(params.get("pitch", 1.5))
     z_start = float(params.get("z_start", 1.5))
     z_end = float(params.get("z_end", -15.8))
-    # ISO 68-1 external thread radial depth h3 = 0.6134 * P
-    thread_depth = float(params.get("thread_depth", round(0.6134 * pitch, 3)))
+    # GOST 24705 / ISO 68-1 external thread radial depth h3 = (17/24)*H = 0.61343466 * P
+    gost_geom = gost_24705_metric_thread_geometry(major_d, pitch, is_internal=False)
+    thread_depth = float(params.get("thread_depth", round(gost_geom["h3_external_depth_mm"], 3)))
     first_cut = float(params.get("first_cut", round(min(0.32, thread_depth * 0.34), 3)))
     min_cut = float(params.get("min_cut", 0.05))
     spring_passes = int(params.get("spring_passes", 2))

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import math
 import re
-from typing import Optional
+from typing import Any, Optional
 
 from pydantic import BaseModel, Field
 
@@ -523,10 +523,28 @@ def verify_iso6983(
             seen_groups_in_block[grp] = gc
             modal[grp] = gc
 
-        # Track cutter compensation G41/G42/G40
+        # Track cutter compensation G41/G42/G40 (ISO-6983 requires linear G00/G01 lead-in/lead-out, never G02/G03)
         if "41" in g_codes or "42" in g_codes:
+            if modal[1] in {"2", "3"}:
+                issues.append(
+                    IsoDiagnostic(
+                        severity="error",
+                        line=idx,
+                        code="COMP_ON_ARC",
+                        message="Cutter radius compensation G41/G42 cannot be activated on a circular arc (G02/G03)",
+                    )
+                )
             comp_active = True
         elif "40" in g_codes:
+            if comp_active and modal[1] in {"2", "3"}:
+                issues.append(
+                    IsoDiagnostic(
+                        severity="error",
+                        line=idx,
+                        code="COMP_OFF_ARC",
+                        message="Cutter radius compensation G40 cannot be cancelled on a circular arc (G02/G03)",
+                    )
+                )
             comp_active = False
 
         # Track canned drilling/tapping cycles G81..G89 <-> G80 (skip Okuma LAP G85)
@@ -722,3 +740,118 @@ def verify_iso6983(
         axis_ranges=ranges,
         issues=issues,
     )
+
+
+def audit_thread_gost24705_gcode(
+    gcode: str,
+    dialect: str,
+    major_diameter_mm: float,
+    pitch_mm: float,
+    *,
+    is_internal: bool = False,
+) -> dict[str, Any]:
+    """Audit emitted NC thread code (G76/G32/G33/CYCLE97/Okuma G71) against GOST 24705 / ISO 68-1 geometry."""
+    from opencam.cam.turning import gost_24705_metric_thread_geometry
+
+    geom = gost_24705_metric_thread_geometry(major_diameter_mm, pitch_mm, is_internal=is_internal)
+    expected_depth = geom["radial_depth_mm"]
+    expected_root_d = geom["d3_external_root_diameter_mm"]
+    d = dialect.strip().lower()
+    errors: list[str] = []
+    detected_cycle: Optional[str] = None
+    observed_pitch: Optional[float] = None
+    observed_root_d: Optional[float] = None
+    observed_depth: Optional[float] = None
+
+    # 1. Sinumerik CYCLE97(PIT, MPIT, SPL, FPL, DM1, DM2, APP, ROP, TDEP, ...)
+    m_c97 = re.search(r"CYCLE97\s*\(([^)]+)\)", gcode)
+    if m_c97:
+        detected_cycle = "CYCLE97"
+        parts = [p.strip() for p in m_c97.group(1).split(",")]
+        try:
+            if len(parts) >= 9:
+                observed_pitch = float(parts[0])
+                observed_depth = float(parts[8])
+                observed_root_d = float(parts[4]) - 2.0 * observed_depth
+        except ValueError:
+            errors.append("CYCLE97_PARSE_ERROR")
+    else:
+        # 2. Fanuc/Haas/Mazak/Syntec/Brother G76 (1-line or 2-line) & Okuma G71 thread cycle
+        for raw in gcode.splitlines():
+            code = _strip_comments(raw, d)
+            if not code:
+                continue
+            if re.search(r"\bG76\b", code) and "X" in code and "Z" in code:
+                detected_cycle = "G76"
+                m_f = re.search(r"\bF([+-]?\d+(?:\.\d*)?)", code)
+                m_x = re.search(r"\bX([+-]?\d+(?:\.\d*)?)", code)
+                m_p = re.search(r"\bP(\d+(?:\.\d*)?)", code)
+                m_k = re.search(r"\bK([+-]?\d+(?:\.\d*)?)", code)
+                if m_f:
+                    observed_pitch = float(m_f.group(1))
+                if m_x:
+                    observed_root_d = float(m_x.group(1))
+                if m_k:
+                    observed_depth = float(m_k.group(1))
+                elif m_p:
+                    pv = float(m_p.group(1))
+                    observed_depth = pv / 1000.0 if pv > 20.0 else pv
+                break
+            if d == "okuma" and re.search(r"\bG71\b", code) and "H" in code and "F" in code:
+                detected_cycle = "OKUMA_G71"
+                m_f = re.search(r"\bF([+-]?\d+(?:\.\d*)?)", code)
+                m_x = re.search(r"\bX([+-]?\d+(?:\.\d*)?)", code)
+                m_h = re.search(r"\bH([+-]?\d+(?:\.\d*)?)", code)
+                if m_f:
+                    observed_pitch = float(m_f.group(1))
+                if m_x:
+                    observed_root_d = float(m_x.group(1))
+                if m_h:
+                    observed_depth = float(m_h.group(1)) * 0.5
+                break
+
+        # 3. Explicit multi-pass G32 / G33 (including Balt-System NC-210, Fanuc/Haas/Sinumerik G32/G33)
+        if detected_cycle is None:
+            g3x_pitches: list[float] = []
+            x_before_g3x: list[float] = []
+            last_x: Optional[float] = None
+            for raw in gcode.splitlines():
+                code = _strip_comments(raw, d)
+                if not code:
+                    continue
+                m_x = re.search(r"\bX([+-]?\d+(?:\.\d*)?)", code)
+                if m_x:
+                    last_x = float(m_x.group(1))
+                if re.search(r"\bG0?3[23]\b", code):
+                    detected_cycle = "G33" if re.search(r"\bG0?33\b", code) else "G32"
+                    m_fk = re.search(r"\b(?:F|K)([+-]?\d+(?:\.\d*)?)", code)
+                    if m_fk:
+                        g3x_pitches.append(float(m_fk.group(1)))
+                    if last_x is not None and not re.search(r"\bX[+-]?\d", code):
+                        x_before_g3x.append(last_x)
+            if g3x_pitches:
+                observed_pitch = g3x_pitches[-1]
+            if x_before_g3x:
+                observed_root_d = min(x_before_g3x) if not is_internal else max(x_before_g3x)
+                observed_depth = abs(major_diameter_mm - observed_root_d) * 0.5
+
+    if detected_cycle is None:
+        errors.append("NO_THREAD_CYCLE_FOUND")
+    if observed_pitch is None or abs(observed_pitch - pitch_mm) > 0.005:
+        errors.append(f"PITCH_MISMATCH: expected={pitch_mm}, got={observed_pitch}")
+    if not is_internal:
+        if observed_root_d is not None and abs(observed_root_d - expected_root_d) > 0.025:
+            errors.append(f"ROOT_DIAM_MISMATCH: expected={expected_root_d:.3f}, got={observed_root_d:.3f}")
+        if observed_depth is not None and abs(observed_depth - expected_depth) > 0.02:
+            errors.append(f"DEPTH_H3_MISMATCH: expected={expected_depth:.3f}, got={observed_depth:.3f}")
+
+    return {
+        "valid": len(errors) == 0,
+        "dialect": d,
+        "cycle": detected_cycle,
+        "gost_24705": geom,
+        "observed_pitch_mm": observed_pitch,
+        "observed_root_diameter_mm": observed_root_d,
+        "observed_depth_mm": observed_depth,
+        "errors": errors,
+    }

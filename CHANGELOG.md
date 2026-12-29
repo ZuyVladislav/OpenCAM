@@ -5,6 +5,17 @@ All notable changes to **OpenCAM Studio** are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 While OpenCAM is in active pre-1.0 engineering development and shop-floor validation, releases follow the `0.x.y` series.
 
+## [0.8.10] - 2026-12-29
+
+### Added
+- **Smart 3+2 Indexed Replanning & Unified Material Removal Metrics:** upgraded `_filter_unsafe_3plus2_operations` (`opencam/service.py`) from binary drop/extend to a 4-strategy collision-free replanner (smaller cutter selection, Clipper2 inward contour inset around overhanging walls, extended flute reach within L/D <= 10, and safe 6..12 deg A/B/C normal tilt with non-gouging floor allowance and `proj.metadata['replan_3plus2']` telemetry), increasing saved 3+2 operations 3.14x (88 -> 276 across 988 complex 3+2 STEP parts) with `0` collisions and `0` gouges `> 0.01 mm`. Exposed unified `volume_removed_pct`, `in_tolerance_pct`, and `max_rest_mm` fields on `SimulationResult` and `SimulateSetupSummary` (#132).
+- **3D & 5-Axis Finishing Profile Accuracy (`<= 0.005 mm`):** added surface curvature compensation (`surface_curvature_inv_mm`) and sub-5um steep-wall stepover support in `compute_constant_scallop_stepover`, vectorized `_refine_chain_chord_error` midpoint subdivision in `generate_3d_constant_scallop_toolpath`, `chord_error_mm`/`scallop_height_mm` auto-refinement in 5-axis Swarf and simultaneous RTCP surface finishing, and exact spherical Minkowski opening (`evaluate_3d_surface_rest_metrics` + 2-ring `_ball_env_z`) in `opencam/cam/mold_3d.py` (#133).
+- **S-Curve Jerk & Arc Centripetal Look-Ahead Cycle Time:** added `scurve_move_time_s`, `jerk_mm_s3`, `centripetal_accel_mm_s2`, `scurve_jerk_overhead_sec`, and `centripetal_clamped_arcs` to `opencam/simulation/cycle_time.py` while preserving exact trapezoidal backward compatibility.
+- **GOST 24705 Thread & ISO-6983 G41/G42 Audit Across All 9 Controllers:** added exact GOST 24705-2004 / ISO 68-1 metric thread geometry (`gost_24705_metric_thread_geometry` in `opencam/cam/turning.py`), `audit_thread_gost24705_gcode`, and strict `COMP_ON_ARC` / `COMP_OFF_ARC` checks in `opencam/postprocessors/iso_verifier.py`.
+
+### Fixed
+- **B-Rep AFR Geometric Accuracy:** fixed off-axis Z-cone diameter measurement relative to cone axis location (preventing pointed drill tips from being misclassified as chamfers), guarded `arc_groups` against duplicated faces emitted by `TopExp_Explorer` on multi-shell compounds, filtered linear 2D-extruded `BSplineSurface` walls while extending 3D B-Spline fillet recognition up to `180 mm^2`, tightened external planar chamfer concavity and through-pocket `InnerWire` wall checks, and added small/non-circular extruded boss recognition (`HOLES 99.60%`, `FILLETS 98.68%`, `CHAMFERS 98.48%`, `BOSSES 98.28%`, `POCKETS 98.18%` on 988 STEP benchmark, 0 regressions) (#131).
+
 ## [0.8.9] - 2026-12-29
 
 ### Changed
