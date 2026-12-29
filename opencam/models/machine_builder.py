@@ -658,6 +658,297 @@ def machine_builder_templates() -> dict[str, str]:
     }
 
 
+def _extract_step_solids_with_meshes(
+    step_path: Path,
+    *,
+    linear_deflection: float = 1.2,
+    max_solids: int = 32,
+) -> list[dict[str, Any]]:
+    """Extract individual B-Rep solids from a STEP assembly with world-space bounding boxes & triangle meshes."""
+    from OCP.Bnd import Bnd_Box
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepBndLib import BRepBndLib
+    from OCP.BRepMesh import BRepMesh_IncrementalMesh
+    from OCP.IFSelect import IFSelect_RetDone
+    from OCP.STEPControl import STEPControl_Reader
+    from OCP.TopAbs import TopAbs_FACE, TopAbs_REVERSED, TopAbs_SOLID
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopLoc import TopLoc_Location
+    from OCP.TopoDS import TopoDS
+
+    reader = STEPControl_Reader()
+    status = reader.ReadFile(str(step_path))
+    if status != IFSelect_RetDone:
+        raise ValueError(f"Failed to read STEP machine assembly: {step_path.name}")
+    reader.TransferRoots()
+    shape = reader.OneShape()
+    if shape.IsNull():
+        raise ValueError(f"STEP machine assembly contains no geometry: {step_path.name}")
+
+    _as_solid = getattr(TopoDS, "Solid_s", None) or TopoDS.Solid
+    _as_face = getattr(TopoDS, "Face_s", None) or TopoDS.Face
+
+    solids_shapes: list[Any] = []
+    exp = TopExp_Explorer(shape, TopAbs_SOLID)
+    while exp.More() and len(solids_shapes) < max_solids:
+        solids_shapes.append(_as_solid(exp.Current()))
+        exp.Next()
+    if not solids_shapes:
+        solids_shapes.append(shape)
+
+    out: list[dict[str, Any]] = []
+    for idx, solid in enumerate(solids_shapes):
+        bbox = Bnd_Box()
+        BRepBndLib.Add_s(solid, bbox)
+        if bbox.IsVoid():
+            continue
+        cmin = bbox.CornerMin()
+        cmax = bbox.CornerMax()
+        x0, y0, z0 = float(cmin.X()), float(cmin.Y()), float(cmin.Z())
+        x1, y1, z1 = float(cmax.X()), float(cmax.Y()), float(cmax.Z())
+        BRepMesh_IncrementalMesh(solid, float(linear_deflection), False, 0.45, True)
+
+        verts: list[float] = []
+        idxs: list[int] = []
+        v_offset = 0
+        f_exp = TopExp_Explorer(solid, TopAbs_FACE)
+        while f_exp.More():
+            face = _as_face(f_exp.Current())
+            loc = TopLoc_Location()
+            tri = BRep_Tool.Triangulation_s(face, loc)
+            if tri is not None and tri.NbNodes() > 0 and tri.NbTriangles() > 0:
+                trsf = loc.Transformation()
+                rev = face.Orientation() == TopAbs_REVERSED
+                for i_n in range(1, tri.NbNodes() + 1):
+                    pt = tri.Node(i_n)
+                    if not loc.IsIdentity():
+                        pt = pt.Transformed(trsf)
+                    verts.extend([round(float(pt.X()), 3), round(float(pt.Y()), 3), round(float(pt.Z()), 3)])
+                for i_t in range(1, tri.NbTriangles() + 1):
+                    t = tri.Triangle(i_t)
+                    n1, n2, n3 = t.Get()
+                    if rev:
+                        idxs.extend([v_offset + n1 - 1, v_offset + n3 - 1, v_offset + n2 - 1])
+                    else:
+                        idxs.extend([v_offset + n1 - 1, v_offset + n2 - 1, v_offset + n3 - 1])
+                v_offset += tri.NbNodes()
+            f_exp.Next()
+
+        if not verts or not idxs:
+            continue
+        dx, dy, dz = max(0.1, x1 - x0), max(0.1, y1 - y0), max(0.1, z1 - z0)
+        out.append(
+            {
+                "index": idx,
+                "bmin": [round(float(x0), 2), round(float(y0), 2), round(float(z0), 2)],
+                "bmax": [round(float(x1), 2), round(float(y1), 2), round(float(z1), 2)],
+                "center": [round(0.5 * (x0 + x1), 2), round(0.5 * (y0 + y1), 2), round(0.5 * (z0 + z1), 2)],
+                "volume_est": dx * dy * dz,
+                "vertices": verts,
+                "indices": idxs,
+            }
+        )
+    if not out:
+        raise ValueError(f"No triangulable solids found in STEP machine assembly: {step_path.name}")
+    return out
+
+
+def import_step_machine_assembly(
+    step_path: str | Path,
+    *,
+    machine_key: str,
+    machine_name: Optional[str] = None,
+    manufacturer: str = "Custom STEP",
+    kind: MachineKind = MachineKind.MILL_3AXIS,
+    default_postprocessor: str = "fanuc",
+    role_overrides: Optional[dict[str, str]] = None,
+    max_solids: int = 32,
+) -> dict[str, Any]:
+    """Import a user STEP machine assembly into a full MachineBuilderDefinition + 3D collision tree.
+
+    Each solid body in the STEP assembly is extracted, triangulated, assigned a kinematic role
+    (`bed`, `table`/`chuck`, `spindle_head`/`turret`, `enclosure`, `fixture`) either from
+    `role_overrides` or geometric elevation/volume heuristics, and returned with both editable
+    YAML definition and ready-to-render 3D WebGL / Rust `MachineCollisionTree` meshes.
+    """
+    import re
+
+    p = Path(step_path)
+    if not p.is_file():
+        raise FileNotFoundError(f"STEP machine assembly file not found: {p}")
+
+    safe_key = re.sub(r"[^a-z0-9_-]+", "_", machine_key.strip().lower()).strip("_")
+    if len(safe_key) < 2 or not safe_key[0].isalpha():
+        safe_key = f"step_{safe_key or 'machine'}"
+    safe_key = safe_key[:64]
+
+    solids = _extract_step_solids_with_meshes(p, max_solids=max_solids)
+    z_all_min = min(s["bmin"][2] for s in solids)
+    z_all_max = max(s["bmax"][2] for s in solids)
+    z_span = max(1.0, z_all_max - z_all_min)
+    x_all_min = min(s["bmin"][0] for s in solids)
+    x_all_max = max(s["bmax"][0] for s in solids)
+    y_all_min = min(s["bmin"][1] for s in solids)
+    y_all_max = max(s["bmax"][1] for s in solids)
+
+    is_mill = kind in {MachineKind.MILL_3AXIS, MachineKind.MILL_5AXIS}
+    overrides = {str(k): str(v) for k, v in (role_overrides or {}).items()}
+
+    role_colors = {
+        "bed": "#3b4654",
+        "enclosure": "#64748b",
+        "table": "#4b5563",
+        "chuck": "#53606e",
+        "spindle_head": "#2f3b49",
+        "turret": "#354150",
+        "cradle_a": "#526071",
+        "fixture": "#7c8a98",
+        "custom": "#6b7280",
+    }
+
+    # Sort solids by elevation so the lowest large solid becomes `bed`
+    sorted_solids = sorted(solids, key=lambda s: (s["bmin"][2], -s["volume_est"]))
+    nodes_spec: list[MachineNodeSpec] = []
+    tree_nodes: list[dict[str, Any]] = []
+    nodes_summary: list[dict[str, Any]] = []
+    bed_name: Optional[str] = None
+    assigned_roles: set[str] = set()
+
+    for i, s in enumerate(sorted_solids):
+        rel_z = (s["center"][2] - z_all_min) / z_span
+        default_name = f"solid_{i}"
+        role: str
+        if str(i) in overrides:
+            role = overrides[str(i)]
+        elif default_name in overrides:
+            role = overrides[default_name]
+        elif i == 0:
+            role = "bed"
+        elif rel_z >= 0.62 and ("spindle_head" not in assigned_roles and "turret" not in assigned_roles):
+            role = "spindle_head" if is_mill else "turret"
+        elif rel_z <= 0.42 and ("table" not in assigned_roles and "chuck" not in assigned_roles):
+            role = "table" if is_mill else "chuck"
+        else:
+            role = "fixture" if i < 4 else "custom"
+
+        if role not in role_colors:
+            role = "custom"
+        assigned_roles.add(role)
+        node_name = role if role not in {n.name for n in nodes_spec} else f"{role}_{i}"
+        if bed_name is None:
+            bed_name = node_name
+            parent_name = None
+            joint: KinematicJointType = "fixed"
+        else:
+            parent_name = bed_name
+            if role == "spindle_head":
+                joint = "linear_z"
+            elif role == "turret":
+                joint = "linear_x"
+            elif role == "table":
+                joint = "linear_x"
+            elif role == "chuck":
+                joint = "rotary_c"
+            else:
+                joint = "fixed"
+
+        color_hex = role_colors.get(role, "#6b7280")
+        bmin_t = (float(s["bmin"][0]), float(s["bmin"][1]), float(s["bmin"][2]))
+        bmax_t = (float(s["bmax"][0]), float(s["bmax"][1]), float(s["bmax"][2]))
+
+        nodes_spec.append(
+            MachineNodeSpec(
+                name=node_name,
+                role=role,  # type: ignore[arg-type]
+                parent=parent_name,
+                joint=joint,
+                mesh_file=str(p.name),
+                collidable=True,
+                color_hex=color_hex,
+                fallback_box=(bmin_t, bmax_t),
+            )
+        )
+        rust_role = {"chuck": "fixture", "vise": "fixture", "spindle": "spindle_head"}.get(role, role)
+        tree_nodes.append(
+            {
+                "id": node_name,
+                "parent_id": parent_name,
+                "role": rust_role,
+                "joint": joint,
+                "origin_mm": [0.0, 0.0, 0.0],
+                "rotation_deg": [0.0, 0.0, 0.0],
+                "joint_scale": 1.0,
+                "turret_stations": 12,
+                "boxes": [{"min": list(bmin_t), "max": list(bmax_t)}],
+                "mesh_vertices": s["vertices"],
+                "mesh_indices": s["indices"],
+                "collidable": True,
+                "color_hex": color_hex,
+            }
+        )
+        nodes_summary.append(
+            {
+                "name": node_name,
+                "role": role,
+                "joint": joint,
+                "vertex_count": len(s["vertices"]) // 3,
+                "triangle_count": len(s["indices"]) // 3,
+                "bmin": list(bmin_t),
+                "bmax": list(bmax_t),
+            }
+        )
+
+    pairs: list[tuple[str, str]] = []
+    head_nodes = [n.name for n in nodes_spec if n.role in {"spindle_head", "turret"}]
+    base_nodes = [n.name for n in nodes_spec if n.role in {"table", "chuck", "fixture", "bed"}]
+    for hn in head_nodes:
+        for bn in base_nodes:
+            if hn != bn and (hn, bn) not in pairs:
+                pairs.append((hn, bn))
+
+    x_span = max(300.0, round(x_all_max - x_all_min, 1))
+    y_span = max(250.0, round(y_all_max - y_all_min, 1))
+    z_trav = max(250.0, round(z_span, 1))
+    lim = AxisLimits(
+        x_min=-round(x_span * 0.5, 1) if is_mill else -30.0,
+        x_max=round(x_span * 0.5, 1) if is_mill else round(x_span * 0.6, 1),
+        y_min=-round(y_span * 0.5, 1),
+        y_max=round(y_span * 0.5, 1),
+        z_min=-round(z_trav * 0.5, 1),
+        z_max=round(z_trav * 0.5, 1),
+        a_min=-110.0 if kind == MachineKind.MILL_5AXIS else 0.0,
+        a_max=110.0 if kind == MachineKind.MILL_5AXIS else 0.0,
+        c_continuous=(kind != MachineKind.MILL_3AXIS),
+    )
+
+    defn = MachineBuilderDefinition(
+        key=safe_key,
+        name=machine_name or f"Custom STEP Machine ({p.stem})",
+        manufacturer=manufacturer,
+        kind=kind,
+        default_postprocessor=default_postprocessor,
+        supports_c_axis=(not is_mill or kind == MachineKind.MILL_5AXIS),
+        supports_5axis_rtcp=(kind == MachineKind.MILL_5AXIS),
+        five_axis_kinematics="AC_TABLE" if kind == MachineKind.MILL_5AXIS else "NONE",
+        axis_limits=lim,
+        nodes=nodes_spec,
+        collision_pairs=pairs,
+    )
+    tree_spec = {
+        "machine_key": defn.key,
+        "nodes": tree_nodes,
+        "collision_pairs": [{"node_a": a, "node_b": b, "code": "", "min_clearance_mm": 0.0} for a, b in pairs],
+    }
+    return {
+        "definition": defn,
+        "profile": defn.to_machine_profile(),
+        "yaml": dump_machine_definition_yaml(defn),
+        "kinematic_tree": tree_spec,
+        "solid_count": len(nodes_summary),
+        "nodes_summary": nodes_summary,
+    }
+
+
 __all__ = [
     "HAS_RUST_BVH",
     "KinematicJointType",
@@ -668,6 +959,7 @@ __all__ = [
     "check_capsules_against_machine_nodes",
     "compute_node_world_transform",
     "dump_machine_definition_yaml",
+    "import_step_machine_assembly",
     "load_machine_definition_file",
     "load_node_mesh_world",
     "machine_builder_templates",

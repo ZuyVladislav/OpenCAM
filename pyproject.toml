@@ -49,6 +49,7 @@ dependencies = [
     "python-multipart>=0.0.9",
     "matplotlib>=3.8",
     "pillow>=10.0",
+    "pyyaml>=6.0",
 ]
 
 [project.optional-dependencies]
@@ -75,6 +76,9 @@ opencam-mcp = "opencam.mcp.server:main"
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["opencam*"]
+
+[tool.setuptools.package-data]
+opencam = ["data/machines/*.yaml"]
 
 [tool.ruff]
 line-length = 100

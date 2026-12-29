@@ -1,0 +1,83 @@
+brand: Citizen / Star
+default_postprocessor: fanuc
+series:
+  - name: Citizen Cincom Swiss-Type Sliding Headstock Lathes
+    defaults:
+      brand: Citizen
+      kind: multichannel_mill_turn
+      default_postprocessor: fanuc
+      rpm: 10000
+      power_kw: 7.5
+      live_tool_max_rpm: 8000
+      has_sub_spindle: true
+      channels: 2
+      turret_positions: 24
+    models:
+      - {key: citizen_l12_vii, name: "Citizen Cincom L12-VII Swiss", x: 120, y: 180, z: 160, rpm: 15000, power_kw: 3.7, chuck_od: 32}
+      - {key: citizen_l12_x, name: "Citizen Cincom L12-X Swiss", x: 120, y: 180, z: 160, rpm: 15000, power_kw: 3.7, chuck_od: 32}
+      - {key: citizen_l20_viii, name: "Citizen Cincom L20-VIII Swiss", x: 150, y: 260, z: 220, rpm: 10000, power_kw: 5.5, chuck_od: 42}
+      - {key: citizen_l20_x, name: "Citizen Cincom L20-X Swiss", x: 150, y: 260, z: 220, rpm: 10000, power_kw: 5.5, chuck_od: 42}
+      - {key: citizen_l20_xii, name: "Citizen Cincom L20-XII B-Axis Swiss", x: 150, y: 260, z: 220, rpm: 10000, power_kw: 5.5, chuck_od: 42}
+      - {key: citizen_l32_viii, name: "Citizen Cincom L32-VIII Swiss", x: 180, y: 320, z: 320, rpm: 8000, power_kw: 7.5, chuck_od: 60}
+      - {key: citizen_l32_x, name: "Citizen Cincom L32-X Swiss", x: 180, y: 320, z: 320, rpm: 8000, power_kw: 7.5, chuck_od: 60}
+      - {key: citizen_l32_xii, name: "Citizen Cincom L32-XII B-Axis Swiss", x: 180, y: 320, z: 320, rpm: 8000, power_kw: 7.5, chuck_od: 60}
+      - {key: citizen_a20_vii, name: "Citizen Cincom A20-VII Swiss", x: 140, y: 220, z: 210, rpm: 10000, power_kw: 3.7, chuck_od: 42}
+      - {key: citizen_a32_vii, name: "Citizen Cincom A32-VII Swiss", x: 170, y: 280, z: 260, rpm: 8000, power_kw: 5.5, chuck_od: 60}
+      - {key: citizen_m16_viii, name: "Citizen Cincom M16-VIII Turret Swiss", x: 150, y: 260, z: 220, rpm: 10000, power_kw: 5.5, chuck_od: 42}
+      - {key: citizen_m32_viii, name: "Citizen Cincom M32-VIII Turret Swiss", x: 180, y: 320, z: 320, rpm: 8000, power_kw: 7.5, chuck_od: 60}
+      - {key: citizen_b12e_vi, name: "Citizen Cincom B12E-VI Swiss", x: 110, y: 160, z: 140, rpm: 12000, power_kw: 2.2, chuck_od: 32}
+      - {key: citizen_b16e_vi, name: "Citizen Cincom B16E-VI Swiss", x: 120, y: 180, z: 160, rpm: 12000, power_kw: 3.7, chuck_od: 36}
+      - {key: citizen_d25_viii, name: "Citizen Cincom D25-VIII Dual-Gang", x: 160, y: 260, z: 250, rpm: 10000, power_kw: 7.5, chuck_od: 50}
+      - {key: citizen_k16e_vii, name: "Citizen Cincom K16E-VII High-Speed", x: 120, y: 180, z: 160, rpm: 15000, power_kw: 3.7, chuck_od: 36}
+      - {key: citizen_r04_vi, name: "Citizen Cincom R04-VI Micro Swiss", x: 80, y: 120, z: 90, rpm: 20000, power_kw: 1.5, chuck_od: 20}
+      - {key: citizen_r07_vi, name: "Citizen Cincom R07-VI Micro Swiss", x: 90, y: 130, z: 100, rpm: 20000, power_kw: 1.5, chuck_od: 24}
+      - {key: citizen_miyano_bna42dhy, name: "Citizen Miyano BNA-42DHY", x: 180, y: 80, z: 320, rpm: 6000, power_kw: 11.0, chuck_od: 110}
+      - {key: citizen_miyano_bna42gty, name: "Citizen Miyano BNA-42GTY", x: 180, y: 80, z: 320, rpm: 6000, power_kw: 11.0, chuck_od: 110}
+      - {key: citizen_miyano_bnj42sy, name: "Citizen Miyano BNJ-42SY6", x: 180, y: 80, z: 360, rpm: 5000, power_kw: 11.0, chuck_od: 110}
+      - {key: citizen_miyano_bnj51sy, name: "Citizen Miyano BNJ-51SY6", x: 200, y: 90, z: 400, rpm: 5000, power_kw: 15.0, chuck_od: 135}
+      - {key: citizen_miyano_bne51msy, name: "Citizen Miyano BNE-51MSY", x: 200, y: 90, z: 420, rpm: 5000, power_kw: 15.0, chuck_od: 135}
+      - {key: citizen_miyano_bne65mxy, name: "Citizen Miyano BNE-65MXY", x: 220, y: 100, z: 460, rpm: 4000, power_kw: 18.5, chuck_od: 165}
+      - {key: citizen_miyano_abx51th, name: "Citizen Miyano ABX-51TH3", x: 200, y: 90, z: 420, rpm: 5000, power_kw: 15.0, chuck_od: 135}
+      - {key: citizen_miyano_abx64th, name: "Citizen Miyano ABX-64TH3", x: 220, y: 100, z: 460, rpm: 4000, power_kw: 18.5, chuck_od: 165}
+      - {key: citizen_miyano_anx42syy, name: "Citizen Miyano ANX-42SYY", x: 180, y: 85, z: 360, rpm: 6000, power_kw: 11.0, chuck_od: 110}
+      - {key: citizen_miyano_lz01r2, name: "Citizen Miyano LZ-01R2 Chucker", kind: lathe_2axis, x: 150, z: 220, rpm: 6000, power_kw: 7.5, chuck_od: 135, has_sub_spindle: false, channels: 1}
+  - name: Star Micronics Swiss-Type Automatic Lathes
+    defaults:
+      brand: Star
+      kind: multichannel_mill_turn
+      default_postprocessor: fanuc
+      rpm: 10000
+      power_kw: 5.5
+      live_tool_max_rpm: 8000
+      has_sub_spindle: true
+      channels: 2
+      turret_positions: 24
+    models:
+      - {key: star_sr10j, name: "Star SR-10J Swiss", x: 100, y: 160, z: 140, rpm: 15000, power_kw: 2.2, chuck_od: 30}
+      - {key: star_sr20r_iv, name: "Star SR-20R IV Type A", x: 150, y: 240, z: 210, rpm: 10000, power_kw: 3.7, chuck_od: 42}
+      - {key: star_sr20r_ivb, name: "Star SR-20R IV Type B (B-Axis)", x: 150, y: 240, z: 210, rpm: 10000, power_kw: 3.7, chuck_od: 42}
+      - {key: star_sr20j_ii, name: "Star SR-20J II Swiss", x: 150, y: 240, z: 210, rpm: 10000, power_kw: 3.7, chuck_od: 42}
+      - {key: star_sr32j_ii, name: "Star SR-32J II Swiss", x: 180, y: 310, z: 310, rpm: 8000, power_kw: 7.5, chuck_od: 60}
+      - {key: star_sr32j_iii, name: "Star SR-32J III Type B", x: 180, y: 310, z: 310, rpm: 8000, power_kw: 7.5, chuck_od: 60}
+      - {key: star_sr38_type_a, name: "Star SR-38 Type A Swiss", x: 190, y: 330, z: 350, rpm: 7000, power_kw: 11.0, chuck_od: 68}
+      - {key: star_sr38_type_b, name: "Star SR-38 Type B (B-Axis)", x: 190, y: 330, z: 350, rpm: 7000, power_kw: 11.0, chuck_od: 68}
+      - {key: star_sb12r_g, name: "Star SB-12R Type G", x: 115, y: 170, z: 160, rpm: 15000, power_kw: 2.2, chuck_od: 32}
+      - {key: star_sb16r_g, name: "Star SB-16R Type G", x: 130, y: 200, z: 190, rpm: 12000, power_kw: 3.7, chuck_od: 36}
+      - {key: star_sb20r_g, name: "Star SB-20R Type G", x: 145, y: 230, z: 210, rpm: 10000, power_kw: 3.7, chuck_od: 42}
+      - {key: star_sw12r_ii, name: "Star SW-12R II High-Speed", x: 120, y: 180, z: 160, rpm: 15000, power_kw: 3.7, chuck_od: 32}
+      - {key: star_sw20, name: "Star SW-20 Dual-Path Swiss", x: 150, y: 250, z: 220, rpm: 10000, power_kw: 5.5, chuck_od: 42}
+      - {key: star_sv20r, name: "Star SV-20R Turret Swiss", x: 160, y: 260, z: 220, rpm: 10000, power_kw: 5.5, chuck_od: 42}
+      - {key: star_sv32j_ii, name: "Star SV-32J II Turret Swiss", x: 185, y: 320, z: 320, rpm: 8000, power_kw: 7.5, chuck_od: 60}
+      - {key: star_sv38r, name: "Star SV-38R Turret Swiss", x: 195, y: 340, z: 350, rpm: 7000, power_kw: 11.0, chuck_od: 68}
+      - {key: star_sl10, name: "Star SL-10 Micro Swiss", x: 95, y: 140, z: 120, rpm: 15000, power_kw: 2.2, chuck_od: 28}
+      - {key: star_ecas20, name: "Star ECAS-20T Multi-Axis", x: 155, y: 260, z: 230, rpm: 10000, power_kw: 5.5, chuck_od: 42}
+      - {key: star_ecas32t, name: "Star ECAS-32T Multi-Axis", x: 185, y: 320, z: 320, rpm: 8000, power_kw: 7.5, chuck_od: 60}
+      - {key: star_sx38_type_b, name: "Star SX-38 Type B", x: 195, y: 340, z: 360, rpm: 7000, power_kw: 11.0, chuck_od: 68}
+      - {key: star_st38, name: "Star ST-38 Twin-Turret Swiss", x: 195, y: 340, z: 360, rpm: 7000, power_kw: 11.0, chuck_od: 68}
+      - {key: star_sd26_type_e, name: "Star SD-26 Type E", x: 165, y: 280, z: 260, rpm: 9000, power_kw: 7.5, chuck_od: 52}
+      - {key: star_sp20, name: "Star SP-20 Compact Swiss", x: 145, y: 230, z: 210, rpm: 10000, power_kw: 3.7, chuck_od: 42}
+      - {key: star_sa16r, name: "Star SA-16R Swiss", x: 125, y: 190, z: 180, rpm: 12000, power_kw: 3.7, chuck_od: 36}
+      - {key: star_sh7, name: "Star SH-7 Micro Swiss", x: 85, y: 125, z: 105, rpm: 18000, power_kw: 1.5, chuck_od: 22}
+      - {key: star_sh12, name: "Star SH-12 Micro Swiss", x: 110, y: 165, z: 145, rpm: 15000, power_kw: 2.2, chuck_od: 30}
+      - {key: star_sh16, name: "Star SH-16 Swiss", x: 125, y: 190, z: 180, rpm: 12000, power_kw: 3.7, chuck_od: 36}
+      - {key: star_sk51, name: "Star SK-51 Heavy Bar Swiss", x: 220, y: 360, z: 400, rpm: 5000, power_kw: 15.0, chuck_od: 110}

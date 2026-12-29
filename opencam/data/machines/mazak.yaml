@@ -1,0 +1,86 @@
+brand: Mazak
+default_postprocessor: mazak
+series:
+  - name: INTEGREX Multi-Tasking Turn-Mill Centers
+    defaults:
+      kind: multichannel_mill_turn
+      rpm: 4000
+      power_kw: 26.0
+      live_tool_max_rpm: 12000
+      has_sub_spindle: true
+      channels: 2
+      turret_positions: 36
+    models:
+      - {key: mazak_integrex_i100, name: "Mazak INTEGREX i-100", x: 450, y: 210, z: 904, rpm: 6000, power_kw: 15.0, chuck_od: 165, has_sub_spindle: false, channels: 1, kind: mill_turn}
+      - {key: mazak_integrex_i100s, name: "Mazak INTEGREX i-100S", x: 450, y: 210, z: 904, rpm: 6000, power_kw: 15.0, chuck_od: 165}
+      - {key: mazak_integrex_i150, name: "Mazak INTEGREX i-150", x: 450, y: 210, z: 904, rpm: 5000, power_kw: 18.5, chuck_od: 210, has_sub_spindle: false, channels: 1, kind: mill_turn}
+      - {key: mazak_integrex_i200h, name: "Mazak INTEGREX i-200H", x: 615, y: 260, z: 1585, rpm: 5000, power_kw: 22.0, chuck_od: 210, has_sub_spindle: false, channels: 1, kind: mill_turn}
+      - {key: mazak_integrex_i200hs, name: "Mazak INTEGREX i-200HS", x: 615, y: 260, z: 1585, rpm: 5000, power_kw: 22.0, chuck_od: 210}
+      - {key: mazak_integrex_i250h, name: "Mazak INTEGREX i-250H", x: 615, y: 260, z: 1585, rpm: 4000, power_kw: 26.0, chuck_od: 254, has_sub_spindle: false, channels: 1, kind: mill_turn}
+      - {key: mazak_integrex_i250hs, name: "Mazak INTEGREX i-250HS", x: 615, y: 260, z: 1585, rpm: 4000, power_kw: 26.0, chuck_od: 254}
+      - {key: mazak_integrex_i300, name: "Mazak INTEGREX i-300", x: 615, y: 250, z: 1585, rpm: 4000, power_kw: 30.0, chuck_od: 254, has_sub_spindle: false, channels: 1, kind: mill_turn}
+      - {key: mazak_integrex_i300s, name: "Mazak INTEGREX i-300S", x: 615, y: 250, z: 1585, rpm: 4000, power_kw: 30.0, chuck_od: 254}
+      - {key: mazak_integrex_i350h, name: "Mazak INTEGREX i-350H", x: 675, y: 300, z: 1585, rpm: 3300, power_kw: 30.0, chuck_od: 305, has_sub_spindle: false, channels: 1, kind: mill_turn}
+      - {key: mazak_integrex_i350hs, name: "Mazak INTEGREX i-350HS", x: 675, y: 300, z: 1585, rpm: 3300, power_kw: 30.0, chuck_od: 305}
+      - {key: mazak_integrex_i400, name: "Mazak INTEGREX i-400", x: 615, y: 260, z: 1585, rpm: 3300, power_kw: 30.0, chuck_od: 305, has_sub_spindle: false, channels: 1, kind: mill_turn}
+      - {key: mazak_integrex_i400s, name: "Mazak INTEGREX i-400S", x: 615, y: 260, z: 1585, rpm: 3300, power_kw: 30.0, chuck_od: 305}
+      - {key: mazak_integrex_i450h, name: "Mazak INTEGREX i-450H", x: 675, y: 300, z: 2585, rpm: 3000, power_kw: 37.0, chuck_od: 381}
+      - {key: mazak_integrex_i500, name: "Mazak INTEGREX i-500", x: 675, y: 300, z: 2585, rpm: 2500, power_kw: 37.0, chuck_od: 457}
+      - {key: mazak_integrex_j200, name: "Mazak INTEGREX j-200", kind: mill_turn, x: 450, y: 200, z: 550, rpm: 5000, power_kw: 15.0, chuck_od: 210, has_sub_spindle: false, channels: 1}
+      - {key: mazak_integrex_j200s, name: "Mazak INTEGREX j-200S", x: 450, y: 200, z: 1000, rpm: 5000, power_kw: 15.0, chuck_od: 210}
+      - {key: mazak_integrex_j300, name: "Mazak INTEGREX j-300", kind: mill_turn, x: 450, y: 200, z: 1000, rpm: 4000, power_kw: 18.5, chuck_od: 254, has_sub_spindle: false, channels: 1}
+      - {key: mazak_integrex_j400, name: "Mazak INTEGREX j-400", kind: mill_turn, x: 450, y: 200, z: 1500, rpm: 3300, power_kw: 22.0, chuck_od: 305, has_sub_spindle: false, channels: 1}
+      - {key: mazak_integrex_e420h, name: "Mazak INTEGREX e-420H-II", x: 745, y: 420, z: 3045, rpm: 3000, power_kw: 37.0, chuck_od: 457}
+      - {key: mazak_integrex_e500h, name: "Mazak INTEGREX e-500H-II", x: 845, y: 500, z: 3045, rpm: 2200, power_kw: 45.0, chuck_od: 533}
+      - {key: mazak_integrex_e670h, name: "Mazak INTEGREX e-670H-II", x: 1025, y: 670, z: 4045, rpm: 1500, power_kw: 45.0, chuck_od: 630}
+      - {key: mazak_integrex_e1250v, name: "Mazak INTEGREX e-1250V/8", kind: mill_turn, x: 1425, y: 1250, z: 1345, rpm: 500, power_kw: 45.0, chuck_od: 1250, has_sub_spindle: false, channels: 1}
+      - {key: mazak_integrex_e1850v, name: "Mazak INTEGREX e-1850V/12", kind: mill_turn, x: 2145, y: 1850, z: 1545, rpm: 350, power_kw: 55.0, chuck_od: 1850, has_sub_spindle: false, channels: 1}
+  - name: VARIAXIS 5-Axis Machining Centers
+    defaults:
+      kind: mill_5axis
+      five_axis_kinematics: AC_TABLE
+      rpm: 12000
+      power_kw: 26.0
+      rapid: 42000
+      turret_positions: 40
+    models:
+      - {key: mazak_variaxis_c600, name: "Mazak VARIAXIS C-600", x: 650, y: 550, z: 530, rpm: 12000}
+      - {key: mazak_variaxis_i300, name: "Mazak VARIAXIS i-300 AWC", x: 350, y: 550, z: 510, rpm: 18000}
+      - {key: mazak_variaxis_i500, name: "Mazak VARIAXIS i-500", x: 510, y: 910, z: 510, rpm: 12000}
+      - {key: mazak_variaxis_i600, name: "Mazak VARIAXIS i-600", x: 510, y: 910, z: 510, rpm: 12000}
+      - {key: mazak_variaxis_i700, name: "Mazak VARIAXIS i-700", x: 630, y: 1100, z: 600, rpm: 12000, power_kw: 30.0}
+      - {key: mazak_variaxis_i800, name: "Mazak VARIAXIS i-800", x: 730, y: 1200, z: 600, rpm: 12000, power_kw: 35.0}
+      - {key: mazak_variaxis_i1050, name: "Mazak VARIAXIS i-1050", x: 1050, y: 1450, z: 800, rpm: 10000, power_kw: 37.0}
+      - {key: mazak_variaxis_j500, name: "Mazak VARIAXIS j-500/5X", x: 350, y: 550, z: 510, rpm: 12000, power_kw: 18.5, turret_positions: 30}
+      - {key: mazak_variaxis_j600, name: "Mazak VARIAXIS j-600/5X", x: 850, y: 700, z: 500, rpm: 12000, power_kw: 18.5, turret_positions: 30}
+  - name: QUICK TURN / HQR / VCN / HCN
+    defaults:
+      kind: mill_turn
+      rpm: 4000
+      power_kw: 22.0
+      turret_positions: 12
+    models:
+      - {key: mazak_qt100_msy, name: "Mazak QUICK TURN 100MSY", kind: multichannel_mill_turn, x: 185, y: 100, z: 500, rpm: 6000, power_kw: 11.0, chuck_od: 165, has_sub_spindle: true, channels: 2}
+      - {key: mazak_qt200_my, name: "Mazak QUICK TURN 200MY", x: 215, y: 100, z: 575, rpm: 5000, power_kw: 26.0, chuck_od: 210}
+      - {key: mazak_qt200_msy, name: "Mazak QUICK TURN 200MSY", kind: multichannel_mill_turn, x: 215, y: 100, z: 575, rpm: 5000, power_kw: 26.0, chuck_od: 210, has_sub_spindle: true, channels: 2}
+      - {key: mazak_qt250_my, name: "Mazak QUICK TURN 250MY", x: 230, y: 100, z: 575, rpm: 4000, power_kw: 26.0, chuck_od: 254}
+      - {key: mazak_qt250_msy, name: "Mazak QUICK TURN 250MSY", kind: multichannel_mill_turn, x: 230, y: 100, z: 575, rpm: 4000, power_kw: 26.0, chuck_od: 254, has_sub_spindle: true, channels: 2}
+      - {key: mazak_qt300_my, name: "Mazak QUICK TURN 300MY", x: 260, y: 120, z: 1280, rpm: 4000, power_kw: 26.0, chuck_od: 254}
+      - {key: mazak_qt350_my, name: "Mazak QUICK TURN 350MY", x: 260, y: 120, z: 1280, rpm: 3300, power_kw: 30.0, chuck_od: 305}
+      - {key: mazak_qt450_my, name: "Mazak QUICK TURN 450MY", x: 350, y: 120, z: 1625, rpm: 2000, power_kw: 37.0, chuck_od: 457}
+      - {key: mazak_hqr150_msy, name: "Mazak HQR-150MSY Dual-Turret", kind: multichannel_mill_turn, x: 185, y: 100, z: 550, rpm: 6000, power_kw: 18.5, chuck_od: 165, has_sub_spindle: true, channels: 2}
+      - {key: mazak_hqr200_msy, name: "Mazak HQR-200MSY Dual-Turret", kind: multichannel_mill_turn, x: 215, y: 100, z: 600, rpm: 5000, power_kw: 22.0, chuck_od: 210, has_sub_spindle: true, channels: 2}
+      - {key: mazak_hqr250_msy, name: "Mazak HQR-250MSY Dual-Turret", kind: multichannel_mill_turn, x: 240, y: 110, z: 650, rpm: 4000, power_kw: 26.0, chuck_od: 254, has_sub_spindle: true, channels: 2}
+      - {key: mazak_multiplex_w200y, name: "Mazak MULTIPLEX W-200Y", kind: multichannel_mill_turn, x: 220, y: 100, z: 560, rpm: 5000, power_kw: 22.0, chuck_od: 210, has_sub_spindle: true, channels: 2}
+      - {key: mazak_multiplex_w300y, name: "Mazak MULTIPLEX W-300Y", kind: multichannel_mill_turn, x: 260, y: 120, z: 680, rpm: 4000, power_kw: 26.0, chuck_od: 254, has_sub_spindle: true, channels: 2}
+      - {key: mazak_vcn430a, name: "Mazak VCN-430A VMC", kind: mill_3axis, x: 560, y: 430, z: 510, rpm: 12000, power_kw: 18.5, turret_positions: 30}
+      - {key: mazak_vcn530c, name: "Mazak VCN-530C VMC", kind: mill_3axis, x: 1050, y: 530, z: 510, rpm: 12000, power_kw: 18.5, turret_positions: 30}
+      - {key: mazak_vcn700d, name: "Mazak VCN-700D VMC", kind: mill_3axis, x: 1500, y: 700, z: 650, rpm: 12000, power_kw: 30.0, turret_positions: 30}
+      - {key: mazak_vcs530c, name: "Mazak VCS-530C VMC", kind: mill_3axis, x: 1050, y: 530, z: 510, rpm: 12000, power_kw: 18.5, turret_positions: 30}
+      - {key: mazak_hcn4000, name: "Mazak HCN-4000 HMC", kind: mill_3axis, x: 560, y: 640, z: 640, rpm: 18000, power_kw: 30.0, turret_positions: 60}
+      - {key: mazak_hcn5000, name: "Mazak HCN-5000 HMC", kind: mill_3axis, x: 730, y: 730, z: 740, rpm: 18000, power_kw: 37.0, turret_positions: 60}
+      - {key: mazak_hcn6000, name: "Mazak HCN-6000 HMC", kind: mill_3axis, x: 800, y: 800, z: 800, rpm: 14000, power_kw: 37.0, turret_positions: 60}
+      - {key: mazak_hcn6800, name: "Mazak HCN-6800 HMC", kind: mill_3axis, x: 1050, y: 900, z: 980, rpm: 10000, power_kw: 45.0, turret_positions: 60}
+      - {key: mazak_hcn8800, name: "Mazak HCN-8800 HMC", kind: mill_3axis, x: 1400, y: 1200, z: 1325, rpm: 10000, power_kw: 45.0, turret_positions: 60}
+      - {key: mazak_hcn12800, name: "Mazak HCN-12800 HMC", kind: mill_3axis, x: 1850, y: 1400, z: 1500, rpm: 6000, power_kw: 55.0, turret_positions: 60}
+      - {key: mazak_hcn16000, name: "Mazak HCN-16000 HMC", kind: mill_3axis, x: 2250, y: 1600, z: 1650, rpm: 6000, power_kw: 55.0, turret_positions: 60}

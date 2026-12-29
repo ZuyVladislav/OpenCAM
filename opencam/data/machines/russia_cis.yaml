@@ -1,0 +1,89 @@
+brand: СТАН / СНГ / Балт-Систем
+default_postprocessor: baltsystem
+series:
+  - name: СТАН (Стерлитамак, Ивановский, Савёловский, Рязанский, Коломна)
+    defaults:
+      brand: СТАН
+      kind: mill_3axis
+      default_postprocessor: baltsystem
+      rpm: 10000
+      power_kw: 22.0
+      rapid: 30000
+      turret_positions: 30
+    models:
+      - {key: stan_vmc600, name: "СТАН ВМЦ-600 (NC-310)", x: 600, y: 500, z: 500}
+      - {key: stan_vmc800, name: "СТАН ВМЦ-800 (NC-310)", x: 800, y: 550, z: 550}
+      - {key: stan_vmc1000, name: "СТАН ВМЦ-1000 (NC-310)", x: 1000, y: 600, z: 600}
+      - {key: stan_vmc1200, name: "СТАН ВМЦ-1200 (Sinumerik)", default_postprocessor: sinumerik, x: 1200, y: 650, z: 650}
+      - {key: stan_vmc1600, name: "СТАН ВМЦ-1600 (Sinumerik)", default_postprocessor: sinumerik, x: 1600, y: 800, z: 700, power_kw: 30.0}
+      - {key: stan_500v_3x, name: "СТАН 500V (3 оси)", x: 600, y: 500, z: 500, rpm: 12000}
+      - {key: stan_500v_5x, name: "СТАН 500V/5X (5 осей)", kind: mill_5axis, five_axis_kinematics: AC_TABLE, default_postprocessor: sinumerik, x: 600, y: 500, z: 500, rpm: 15000, power_kw: 28.0, turret_positions: 40}
+      - {key: stan_600v_5x, name: "СТАН 600V/5X (5 осей)", kind: mill_5axis, five_axis_kinematics: AC_TABLE, default_postprocessor: sinumerik, x: 750, y: 600, z: 550, rpm: 15000, power_kw: 30.0, turret_positions: 40}
+      - {key: stan_800v_5x, name: "СТАН 800V/5X (5 осей)", kind: mill_5axis, five_axis_kinematics: AC_TABLE, default_postprocessor: sinumerik, x: 950, y: 800, z: 650, rpm: 14000, power_kw: 35.0, turret_positions: 60}
+      - {key: stan_1000v_5x, name: "СТАН 1000V/5X (5 осей)", kind: mill_5axis, five_axis_kinematics: BC_TABLE, default_postprocessor: sinumerik, x: 1150, y: 1000, z: 750, rpm: 12000, power_kw: 37.0, turret_positions: 60}
+      - {key: stan_2000v_5x, name: "СТАН 2000V (5 осей портал)", kind: mill_5axis, five_axis_kinematics: BC_HEAD_TABLE, default_postprocessor: sinumerik, x: 2200, y: 1600, z: 1000, rpm: 12000, power_kw: 45.0, turret_positions: 60}
+      - {key: stan_500vs, name: "СТАН 500VS (Стерлитамак)", x: 600, y: 500, z: 500, rpm: 10000}
+      - {key: stan_630vh, name: "СТАН 630VH Горизонтальный", x: 1000, y: 800, z: 850, rpm: 8000, power_kw: 30.0, turret_positions: 60}
+      - {key: stan_2000vh, name: "СТАН 2000VH Тяжелый ГФЦ", x: 2500, y: 1600, z: 1400, rpm: 6000, power_kw: 45.0, turret_positions: 60}
+      - {key: stan_stc400, name: "СТАН СТЦ-400 Токарный", kind: mill_turn, x: 240, y: 100, z: 650, rpm: 4000, power_kw: 22.0, chuck_od: 250, turret_positions: 12}
+      - {key: stan_stc630, name: "СТАН СТЦ-630 Токарно-фрезерный", kind: mill_turn, x: 350, y: 120, z: 1500, rpm: 2500, power_kw: 30.0, chuck_od: 400, turret_positions: 12}
+      - {key: stan_stc800, name: "СТАН СТЦ-800 Тяжелый", kind: mill_turn, x: 450, y: 140, z: 2500, rpm: 1800, power_kw: 45.0, chuck_od: 630, turret_positions: 12}
+      - {key: stan_175f3, name: "СТАН 175Ф3 (NC-210)", kind: lathe_2axis, x: 220, z: 750, rpm: 3500, power_kw: 18.5, chuck_od: 250, turret_positions: 12}
+      - {key: stan_175f4, name: "СТАН 175Ф4 (Токарно-фрезерный)", kind: mill_turn, x: 220, y: 80, z: 750, rpm: 4000, power_kw: 22.0, chuck_od: 250, turret_positions: 12}
+      - {key: stan_sf68vf4, name: "СФ68ВФ4 Инструментальный", x: 500, y: 400, z: 420, rpm: 4000, power_kw: 7.5, turret_positions: 12}
+      - {key: stan_gf2171s5, name: "ГФ2171С5 Вертикально-фрезерный (NC-310)", x: 630, y: 400, z: 400, rpm: 3150, power_kw: 11.0, turret_positions: 12}
+      - {key: stan_gf2171s6, name: "ГФ2171С6 Модернизированный (NC-310)", x: 630, y: 400, z: 450, rpm: 6000, power_kw: 15.0, turret_positions: 20}
+      - {key: stan_fp17mn, name: "ФП-17МН Портально-фрезерный", x: 1600, y: 800, z: 600, rpm: 6000, power_kw: 22.0, turret_positions: 24}
+      - {key: stan_fp27m, name: "ФП-27М 5-осевой Портальный", kind: mill_5axis, five_axis_kinematics: BC_HEAD_TABLE, x: 2500, y: 1250, z: 800, rpm: 8000, power_kw: 30.0, turret_positions: 32}
+      - {key: ir320pmf4, name: "ИР320ПМФ4 Многоцелевой (Иваново)", x: 400, y: 320, z: 400, rpm: 6000, power_kw: 11.0, turret_positions: 30}
+      - {key: ir500pmf4, name: "ИР500ПМФ4 Многоцелевой (Иваново)", x: 800, y: 500, z: 500, rpm: 6000, power_kw: 15.0, turret_positions: 30}
+      - {key: ir800pmf4, name: "ИР800ПМФ4 Многоцелевой (Иваново)", x: 1000, y: 800, z: 800, rpm: 4500, power_kw: 22.0, turret_positions: 40}
+      - {key: is500pmf4, name: "ИС500ПМФ4 Горизонтальный", x: 800, y: 630, z: 630, rpm: 8000, power_kw: 22.0, turret_positions: 40}
+      - {key: is800pmf4, name: "ИС800ПМФ4 Горизонтальный", x: 1250, y: 800, z: 800, rpm: 6000, power_kw: 30.0, turret_positions: 60}
+  - name: 16А20 / 16К20 / 16К30 / Рязанский СЗ / Саста / Коломна / СНГ
+    defaults:
+      brand: СТАН-Токарные
+      kind: lathe_2axis
+      default_postprocessor: baltsystem
+      rpm: 2500
+      power_kw: 15.0
+      turret_positions: 8
+    models:
+      - {key: ru_16a20f3_nc210, name: "16А20Ф3 (Балт-Систем NC-210)", brand: "Красный Пролетарий", x: 200, z: 950, rpm: 2500, power_kw: 11.0, chuck_od: 250}
+      - {key: ru_16a20f3_fanuc, name: "16А20Ф3 Модернизация Fanuc 0i-TF", brand: "Красный Пролетарий", default_postprocessor: fanuc, x: 200, z: 950, rpm: 3000, power_kw: 15.0, chuck_od: 250}
+      - {key: ru_16k20f3_nc210, name: "16К20Ф3 (Балт-Систем NC-210)", brand: "Красный Пролетарий", x: 200, z: 950, rpm: 2000, power_kw: 11.0, chuck_od: 250}
+      - {key: ru_16k20t1, name: "16К20Т1 Оперативный ЧПУ", brand: "Красный Пролетарий", x: 200, z: 950, rpm: 2000, power_kw: 11.0, chuck_od: 250, turret_positions: 6}
+      - {key: ru_16b16t1, name: "16Б16Т1 Компактный ЧПУ", brand: "Красный Пролетарий", x: 160, z: 710, rpm: 2500, power_kw: 7.5, chuck_od: 200, turret_positions: 6}
+      - {key: ru_16k30f3, name: "16К30Ф3 (NC-210)", brand: "Красный Пролетарий", x: 315, z: 1400, rpm: 1600, power_kw: 22.0, chuck_od: 400}
+      - {key: ru_16m30f3, name: "16М30Ф3 Тяжелый (NC-210)", brand: "Красный Пролетарий", x: 315, z: 1400, rpm: 1800, power_kw: 22.0, chuck_od: 400, turret_positions: 12}
+      - {key: ru_1740rf3, name: "1740РФ3 Патронно-центровой", brand: "Красный Пролетарий", x: 220, z: 1000, rpm: 2500, power_kw: 22.0, chuck_od: 315, turret_positions: 12}
+      - {key: ru_mk6056, name: "МК6056 Токарно-винторезный ЧПУ", brand: "Красный Пролетарий", x: 250, z: 1000, rpm: 2500, power_kw: 15.0, chuck_od: 250}
+      - {key: ru_16r25f3, name: "16Р25Ф3 (Рязанский СЗ)", brand: "Рязанский СЗ", x: 250, z: 1400, rpm: 2000, power_kw: 15.0, chuck_od: 315}
+      - {key: ru_16r35f3, name: "16Р35Ф3 (Рязанский СЗ)", brand: "Рязанский СЗ", x: 350, z: 2000, rpm: 1600, power_kw: 22.0, chuck_od: 400}
+      - {key: ru_1m63f3, name: "1М63Ф3 (Рязанский СЗ)", brand: "Рязанский СЗ", x: 320, z: 2800, rpm: 1250, power_kw: 22.0, chuck_od: 400}
+      - {key: ru_16k40f3, name: "16К40Ф3 (Рязанский СЗ)", brand: "Рязанский СЗ", x: 420, z: 2800, rpm: 1250, power_kw: 30.0, chuck_od: 500}
+      - {key: ru_rt755f3, name: "РТ755Ф3 Трубонарезной (Рязань)", brand: "Рязанский СЗ", x: 450, z: 3000, rpm: 800, power_kw: 37.0, chuck_od: 630}
+      - {key: ru_rt817f3, name: "РТ817Ф3 Тяжелый (Рязань)", brand: "Рязанский СЗ", x: 520, z: 4000, rpm: 630, power_kw: 45.0, chuck_od: 800}
+      - {key: sasta_sa500f3, name: "СА500Ф3 (Саста)", brand: "Саста", x: 260, z: 1000, rpm: 2500, power_kw: 15.0, chuck_od: 250, turret_positions: 12}
+      - {key: sasta_sa500f4, name: "СА500Ф4 Токарно-фрезерный (Саста)", brand: "Саста", kind: mill_turn, x: 260, y: 100, z: 1000, rpm: 3000, power_kw: 18.5, chuck_od: 250, turret_positions: 12}
+      - {key: sasta_sa700f3, name: "СА700Ф3 (Саста)", brand: "Саста", x: 350, z: 1500, rpm: 1800, power_kw: 22.0, chuck_od: 400, turret_positions: 12}
+      - {key: sasta_sa700f4, name: "СА700Ф4 Токарно-фрезерный (Саста)", brand: "Саста", kind: mill_turn, x: 350, y: 120, z: 1500, rpm: 2000, power_kw: 26.0, chuck_od: 400, turret_positions: 12}
+      - {key: sasta_sa900f3, name: "СА900Ф3 Тяжелый (Саста)", brand: "Саста", x: 450, z: 3000, rpm: 1000, power_kw: 37.0, chuck_od: 630, turret_positions: 12}
+      - {key: sasta_sa1100f3, name: "СА1100Ф3 Сверхтяжелый (Саста)", brand: "Саста", x: 550, z: 4000, rpm: 800, power_kw: 45.0, chuck_od: 800, turret_positions: 12}
+      - {key: sasta_nt250mc, name: "Саста НТ-250МЦ (NC-210)", brand: "Саста", kind: mill_turn, x: 230, y: 80, z: 600, rpm: 4000, power_kw: 18.5, chuck_od: 250, turret_positions: 12}
+      - {key: sasta_nt500mc, name: "Саста НТ-500МЦ (Sinumerik)", brand: "Саста", kind: mill_turn, default_postprocessor: sinumerik, x: 320, y: 120, z: 1200, rpm: 3000, power_kw: 26.0, chuck_od: 315, turret_positions: 12}
+      - {key: kolomna_1512f3, name: "Коломна 1512Ф3 Токарно-карусельный", brand: "Коломна / ТЗТС", x: 750, z: 1000, rpm: 315, power_kw: 45.0, chuck_od: 1120, turret_positions: 12}
+      - {key: kolomna_1516f3, name: "Коломна 1516Ф3 Токарно-карусельный", brand: "Коломна / ТЗТС", x: 900, z: 1000, rpm: 250, power_kw: 55.0, chuck_od: 1400, turret_positions: 12}
+      - {key: kolomna_1525f3, name: "Коломна 1525Ф3 Карусельный Ø2500", brand: "Коломна / ТЗТС", kind: mill_turn, x: 1350, z: 1400, rpm: 160, power_kw: 65.0, chuck_od: 2250, turret_positions: 12}
+      - {key: tzts_1l532f3, name: "ТЗТС 1Л532Ф3 Карусельный Ø3200", brand: "Коломна / ТЗТС", kind: mill_turn, x: 1700, z: 1600, rpm: 120, power_kw: 75.0, chuck_od: 2800, turret_positions: 12}
+      - {key: baltsystem_nc210_16a20, name: "Балт-Систем NC-210M (Токарный 16А20)", brand: "Балт-Систем", x: 200, z: 950, rpm: 2500, power_kw: 15.0, chuck_od: 250}
+      - {key: baltsystem_nc310_vmc, name: "Балт-Систем NC-310 (ВМЦ 1000x600)", brand: "Балт-Систем", kind: mill_3axis, x: 1000, y: 600, z: 550, rpm: 10000, power_kw: 18.5, turret_positions: 24}
+      - {key: baltsystem_nc400_5ax, name: "Балт-Систем NC-400 (5-осевой RTCP)", brand: "Балт-Систем", kind: mill_5axis, five_axis_kinematics: AC_TABLE, x: 800, y: 650, z: 550, rpm: 15000, power_kw: 26.0, turret_positions: 40}
+      - {key: mzor_ms500, name: "МЗОР МС500 Обрабатывающий центр", brand: "МЗОР / СНГ", kind: mill_3axis, x: 1000, y: 630, z: 630, rpm: 8000, power_kw: 22.0, turret_positions: 32}
+      - {key: mzor_ms600_5x, name: "МЗОР МС600-5X Портальный 5-осевой", brand: "МЗОР / СНГ", kind: mill_5axis, five_axis_kinematics: BC_HEAD_TABLE, x: 2000, y: 1200, z: 800, rpm: 12000, power_kw: 30.0, turret_positions: 40}
+      - {key: vistan_vs600, name: "Вистан ВС-600 Вертикальный ЧПУ", brand: "МЗОР / СНГ", kind: mill_3axis, x: 650, y: 500, z: 500, rpm: 10000, power_kw: 15.0, turret_positions: 24}
+      - {key: vistan_gdv400, name: "Вистан ГДВ-400 Горизонтальный", brand: "МЗОР / СНГ", kind: mill_3axis, x: 600, y: 560, z: 600, rpm: 8000, power_kw: 18.5, turret_positions: 40}
+      - {key: udm_16k20_nc, name: "Ульяновский СЗ УФ-1200 Портал", brand: "СТАН", kind: mill_3axis, x: 2500, y: 1200, z: 800, rpm: 6000, power_kw: 37.0, turret_positions: 40}
+      - {key: kovrov_kto250, name: "Ковров КТО-250 Токарно-фрезерный", brand: "СТАН", kind: mill_turn, x: 220, y: 90, z: 600, rpm: 4000, power_kw: 18.5, chuck_od: 250, turret_positions: 12}
+      - {key: kovrov_kmc800, name: "Ковров КМЦ-800 Фрезерный центр", brand: "СТАН", kind: mill_3axis, x: 800, y: 550, z: 550, rpm: 12000, power_kw: 22.0, turret_positions: 24}
+      - {key: penza_pt200f3, name: "Пенза ПТ-200Ф3 Токарный ЧПУ", brand: "СТАН", x: 210, z: 750, rpm: 3500, power_kw: 15.0, chuck_od: 210, turret_positions: 12}

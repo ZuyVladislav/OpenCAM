@@ -1,0 +1,102 @@
+brand: Fanuc / Brother / Makino / Kitamura / Nakamura-Tome
+default_postprocessor: fanuc
+series:
+  - name: Fanuc ROBODRILL High-Speed Drilling & 5-Axis Centers
+    defaults:
+      brand: Fanuc
+      kind: mill_3axis
+      default_postprocessor: fanuc
+      rpm: 24000
+      power_kw: 11.0
+      rapid: 54000
+      turret_positions: 21
+    models:
+      - {key: fanuc_robodrill_d14sib5, name: "Fanuc ROBODRILL a-D14SiB5", x: 300, y: 300, z: 330}
+      - {key: fanuc_robodrill_d21sib5, name: "Fanuc ROBODRILL a-D21SiB5", x: 300, y: 300, z: 330}
+      - {key: fanuc_robodrill_d14mib5, name: "Fanuc ROBODRILL a-D14MiB5", x: 500, y: 400, z: 330}
+      - {key: fanuc_robodrill_d21mib5, name: "Fanuc ROBODRILL a-D21MiB5", x: 500, y: 400, z: 330}
+      - {key: fanuc_robodrill_d14lib5, name: "Fanuc ROBODRILL a-D14LiB5", x: 700, y: 400, z: 330}
+      - {key: fanuc_robodrill_d21lib5, name: "Fanuc ROBODRILL a-D21LiB5", x: 700, y: 400, z: 330}
+      - {key: fanuc_robodrill_d21mib5_adv, name: "Fanuc ROBODRILL a-D21MiB5 ADV Plus", x: 500, y: 400, z: 400, rpm: 24000, power_kw: 14.2}
+      - {key: fanuc_robodrill_d21lib5_adv, name: "Fanuc ROBODRILL a-D21LiB5 ADV Plus", x: 700, y: 400, z: 400, rpm: 24000, power_kw: 14.2}
+      - {key: fanuc_robodrill_d21mib5_5ax, name: "Fanuc ROBODRILL a-D21MiB5 + DDR-TiB 5-Axis", kind: mill_5axis, five_axis_kinematics: AC_TABLE, x: 500, y: 400, z: 400}
+      - {key: fanuc_robodrill_d21lib5_5ax, name: "Fanuc ROBODRILL a-D21LiB5 + DDR-TiB 5-Axis", kind: mill_5axis, five_axis_kinematics: AC_TABLE, x: 700, y: 400, z: 400}
+  - name: Brother SPEEDIO Compact Machining & Mill-Turn Centers
+    defaults:
+      brand: Brother
+      kind: mill_3axis
+      default_postprocessor: brother
+      rpm: 16000
+      power_kw: 11.2
+      rapid: 50000
+      turret_positions: 21
+    models:
+      - {key: brother_s300x2, name: "Brother SPEEDIO S300X2", x: 300, y: 300, z: 300}
+      - {key: brother_s500x2, name: "Brother SPEEDIO S500X2", x: 500, y: 400, z: 300}
+      - {key: brother_s700x2, name: "Brother SPEEDIO S700X2", x: 700, y: 400, z: 300}
+      - {key: brother_s1000x2, name: "Brother SPEEDIO S1000X2", x: 1000, y: 500, z: 300}
+      - {key: brother_r450x2, name: "Brother SPEEDIO R450X2 Pallet", x: 450, y: 320, z: 305}
+      - {key: brother_r650x2, name: "Brother SPEEDIO R650X2 Pallet", x: 650, y: 400, z: 305}
+      - {key: brother_w1000xd1, name: "Brother SPEEDIO W1000Xd1", x: 1000, y: 500, z: 380, turret_positions: 28}
+      - {key: brother_u500xd1, name: "Brother SPEEDIO U500Xd1 5-Axis", kind: mill_5axis, five_axis_kinematics: AC_TABLE, x: 500, y: 400, z: 380, turret_positions: 28}
+      - {key: brother_m200x3, name: "Brother SPEEDIO M200X3 5-Axis Mill-Turn", kind: mill_5axis, five_axis_kinematics: AC_TABLE, x: 200, y: 440, z: 305, turret_positions: 22}
+      - {key: brother_m300x3, name: "Brother SPEEDIO M300X3 5-Axis Mill-Turn", kind: mill_5axis, five_axis_kinematics: AC_TABLE, x: 300, y: 440, z: 305, turret_positions: 22}
+      - {key: brother_h550xd1, name: "Brother SPEEDIO H550Xd1 HMC", x: 550, y: 450, z: 500, turret_positions: 30}
+  - name: Makino High-Precision VMC / HMC / 5-Axis Centers
+    defaults:
+      brand: Makino
+      kind: mill_3axis
+      default_postprocessor: fanuc
+      rpm: 20000
+      power_kw: 26.0
+      rapid: 48000
+      turret_positions: 60
+    models:
+      - {key: makino_f3, name: "Makino F3 VMC", x: 650, y: 500, z: 450}
+      - {key: makino_f5, name: "Makino F5 VMC", x: 900, y: 500, z: 450}
+      - {key: makino_f8, name: "Makino F8 VMC", x: 1300, y: 800, z: 650}
+      - {key: makino_f9, name: "Makino F9 VMC", x: 1600, y: 800, z: 650}
+      - {key: makino_v33i, name: "Makino V33i Die/Mold", x: 650, y: 450, z: 350, rpm: 30000}
+      - {key: makino_v56i, name: "Makino V56i Die/Mold", x: 900, y: 550, z: 450, rpm: 20000}
+      - {key: makino_v77, name: "Makino V77 Die/Mold", x: 1200, y: 700, z: 650, rpm: 18000}
+      - {key: makino_v99, name: "Makino V99 Die/Mold", x: 1600, y: 1000, z: 750, rpm: 14000}
+      - {key: makino_d200z, name: "Makino D200Z 5-Axis", kind: mill_5axis, five_axis_kinematics: AC_TABLE, x: 350, y: 300, z: 250, rpm: 30000}
+      - {key: makino_d300, name: "Makino D300 5-Axis", kind: mill_5axis, five_axis_kinematics: AC_TABLE, x: 450, y: 620, z: 500, rpm: 20000}
+      - {key: makino_d500, name: "Makino D500 5-Axis", kind: mill_5axis, five_axis_kinematics: AC_TABLE, x: 550, y: 1000, z: 500, rpm: 20000}
+      - {key: makino_d800z, name: "Makino D800Z 5-Axis", kind: mill_5axis, five_axis_kinematics: AC_TABLE, x: 900, y: 1300, z: 700, rpm: 14000}
+      - {key: makino_a51nx, name: "Makino a51nx HMC", x: 560, y: 640, z: 640, rpm: 14000, power_kw: 37.0}
+      - {key: makino_a61nx, name: "Makino a61nx HMC", x: 730, y: 730, z: 800, rpm: 14000, power_kw: 37.0}
+      - {key: makino_a81nx, name: "Makino a81nx HMC", x: 900, y: 900, z: 1020, rpm: 14000, power_kw: 45.0}
+      - {key: makino_a100nx, name: "Makino a100nx HMC", x: 1400, y: 1200, z: 1350, rpm: 10000, power_kw: 55.0}
+      - {key: makino_t1, name: "Makino T1 Titanium 5-Axis", kind: mill_5axis, five_axis_kinematics: BC_HEAD_TABLE, x: 1500, y: 1300, z: 2000, rpm: 4000, power_kw: 55.0}
+  - name: Kitamura & Nakamura-Tome Precision Centers
+    defaults:
+      brand: Kitamura
+      kind: mill_3axis
+      default_postprocessor: fanuc
+      rpm: 15000
+      power_kw: 22.0
+      rapid: 40000
+      turret_positions: 40
+    models:
+      - {key: kitamura_mycenter_2xd, name: "Kitamura Mycenter-2XD Sparkchanger", x: 510, y: 410, z: 460}
+      - {key: kitamura_mycenter_3xg, name: "Kitamura Mycenter-3XG", x: 760, y: 455, z: 460}
+      - {key: kitamura_mycenter_4xi, name: "Kitamura Mycenter-4XiF", x: 1020, y: 510, z: 510}
+      - {key: kitamura_mycenter_hx400g, name: "Kitamura Mycenter-HX400G HMC", x: 610, y: 610, z: 610, turret_positions: 60}
+      - {key: kitamura_mycenter_hx630g, name: "Kitamura Mycenter-HX630G HMC", x: 1015, y: 815, z: 815, power_kw: 37.0, turret_positions: 60}
+      - {key: kitamura_mycenter_hx1250i, name: "Kitamura Mycenter-HX1250i HMC", x: 2300, y: 1650, z: 1600, rpm: 6000, power_kw: 55.0, turret_positions: 60}
+      - {key: kitamura_mytrunnion_4g, name: "Kitamura Mytrunnion-4G 5-Axis", kind: mill_5axis, five_axis_kinematics: AC_TABLE, x: 610, y: 610, z: 500}
+      - {key: kitamura_mytrunnion_5g, name: "Kitamura Mytrunnion-5G 5-Axis", kind: mill_5axis, five_axis_kinematics: AC_TABLE, x: 820, y: 740, z: 550}
+      - {key: kitamura_mytrunnion_7g, name: "Kitamura Mytrunnion-7G 5-Axis", kind: mill_5axis, five_axis_kinematics: AC_TABLE, x: 1120, y: 1020, z: 660}
+      - {key: nakamura_wt100, name: "Nakamura-Tome WT-100 Twin-Turret", brand: Nakamura-Tome, kind: multichannel_mill_turn, x: 165, y: 70, z: 500, rpm: 6000, power_kw: 15.0, chuck_od: 165, has_sub_spindle: true, channels: 2, turret_positions: 24}
+      - {key: nakamura_wt150ii, name: "Nakamura-Tome WT-150II Twin-Turret", brand: Nakamura-Tome, kind: multichannel_mill_turn, x: 195, y: 80, z: 560, rpm: 5000, power_kw: 18.5, chuck_od: 210, has_sub_spindle: true, channels: 2, turret_positions: 24}
+      - {key: nakamura_wt250ii, name: "Nakamura-Tome WT-250II Twin-Turret", brand: Nakamura-Tome, kind: multichannel_mill_turn, x: 215, y: 80, z: 660, rpm: 4500, power_kw: 22.0, chuck_od: 254, has_sub_spindle: true, channels: 2, turret_positions: 24}
+      - {key: nakamura_wt300, name: "Nakamura-Tome WT-300 Twin-Turret", brand: Nakamura-Tome, kind: multichannel_mill_turn, x: 240, y: 100, z: 750, rpm: 3500, power_kw: 26.0, chuck_od: 254, has_sub_spindle: true, channels: 2, turret_positions: 24}
+      - {key: nakamura_wy100ii, name: "Nakamura-Tome WY-100II Dual-Y", brand: Nakamura-Tome, kind: multichannel_mill_turn, x: 165, y: 80, z: 500, rpm: 6000, power_kw: 15.0, chuck_od: 165, has_sub_spindle: true, channels: 2, turret_positions: 24}
+      - {key: nakamura_wy150, name: "Nakamura-Tome WY-150 Dual-Y", brand: Nakamura-Tome, kind: multichannel_mill_turn, x: 195, y: 90, z: 560, rpm: 5000, power_kw: 18.5, chuck_od: 210, has_sub_spindle: true, channels: 2, turret_positions: 24}
+      - {key: nakamura_wy250, name: "Nakamura-Tome WY-250 Dual-Y", brand: Nakamura-Tome, kind: multichannel_mill_turn, x: 230, y: 100, z: 680, rpm: 4000, power_kw: 22.0, chuck_od: 254, has_sub_spindle: true, channels: 2, turret_positions: 24}
+      - {key: nakamura_nty3_150, name: "Nakamura-Tome NTY3-150 Triple-Turret", brand: Nakamura-Tome, kind: multichannel_mill_turn, x: 195, y: 80, z: 560, rpm: 5000, power_kw: 18.5, chuck_od: 210, has_sub_spindle: true, channels: 2, turret_positions: 36}
+      - {key: nakamura_super_ntmx, name: "Nakamura-Tome Super NTMX", brand: Nakamura-Tome, kind: multichannel_mill_turn, x: 450, y: 200, z: 950, rpm: 4500, power_kw: 26.0, chuck_od: 254, has_sub_spindle: true, channels: 2, turret_positions: 40}
+      - {key: nakamura_jx200, name: "Nakamura-Tome JX-200 Multi-Tasking", brand: Nakamura-Tome, kind: multichannel_mill_turn, x: 500, y: 220, z: 1050, rpm: 5000, power_kw: 22.0, chuck_od: 210, has_sub_spindle: true, channels: 2, turret_positions: 40}
+      - {key: nakamura_sc200ii, name: "Nakamura-Tome SC-200II", brand: Nakamura-Tome, kind: mill_turn, x: 220, y: 80, z: 550, rpm: 5000, power_kw: 18.5, chuck_od: 210, turret_positions: 12}
+      - {key: nakamura_sc300ii, name: "Nakamura-Tome SC-300II", brand: Nakamura-Tome, kind: mill_turn, x: 260, y: 100, z: 680, rpm: 3500, power_kw: 22.0, chuck_od: 254, turret_positions: 12}

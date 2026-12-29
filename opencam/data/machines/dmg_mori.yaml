@@ -1,0 +1,93 @@
+brand: DMG MORI
+default_postprocessor: sinumerik
+series:
+  - name: DMU / DMC 5-Axis Universal Machining Centers
+    defaults:
+      kind: mill_5axis
+      five_axis_kinematics: BC_TABLE
+      rpm: 15000
+      power_kw: 35.0
+      rapid: 40000
+      turret_positions: 60
+    models:
+      - {key: dmg_dmu40_evo, name: "DMG MORI DMU 40 eVo", x: 400, y: 400, z: 375, rpm: 18000}
+      - {key: dmg_dmu50_3gen, name: "DMG MORI DMU 50 3rd Gen", x: 650, y: 520, z: 475, rpm: 15000}
+      - {key: dmg_dmu60_evo, name: "DMG MORI DMU 60 eVo", x: 600, y: 500, z: 500, rpm: 18000}
+      - {key: dmg_dmu65_mb, name: "DMG MORI DMU 65 monoBLOCK", x: 735, y: 650, z: 560, rpm: 15000}
+      - {key: dmg_dmu65_h_mb, name: "DMG MORI DMU 65 H monoBLOCK", x: 650, y: 900, z: 650, rpm: 15000}
+      - {key: dmg_dmu75_mb, name: "DMG MORI DMU 75 monoBLOCK", x: 750, y: 650, z: 560, rpm: 20000}
+      - {key: dmg_dmu80_evo, name: "DMG MORI DMU 80 eVo", x: 800, y: 650, z: 550, rpm: 18000}
+      - {key: dmg_dmu85_mb, name: "DMG MORI DMU 85 monoBLOCK", x: 935, y: 850, z: 650, rpm: 15000}
+      - {key: dmg_dmu85_fd, name: "DMG MORI DMU 85 FD monoBLOCK", x: 935, y: 850, z: 650, rpm: 15000, power_kw: 46.0}
+      - {key: dmg_dmu95_mb, name: "DMG MORI DMU 95 monoBLOCK", x: 950, y: 850, z: 650, rpm: 15000}
+      - {key: dmg_dmu100_mb, name: "DMG MORI DMU 100 monoBLOCK", x: 1150, y: 710, z: 710, rpm: 15000}
+      - {key: dmg_dmu105_mb, name: "DMG MORI DMU 105 monoBLOCK", x: 1135, y: 1050, z: 750, rpm: 15000}
+      - {key: dmg_dmu125_mb, name: "DMG MORI DMU 125 monoBLOCK", x: 1250, y: 1050, z: 750, rpm: 15000}
+      - {key: dmg_dmu125_p_db, name: "DMG MORI DMU 125 P duoBLOCK", x: 1250, y: 1250, z: 1000, rpm: 12000, power_kw: 44.0}
+      - {key: dmg_dmu160_p_db, name: "DMG MORI DMU 160 P duoBLOCK", x: 1600, y: 1600, z: 1100, rpm: 12000, power_kw: 44.0}
+      - {key: dmg_dmu200_gantry, name: "DMG MORI DMU 200 Gantry", x: 2000, y: 2000, z: 1200, five_axis_kinematics: BC_HEAD_TABLE, rpm: 18000, power_kw: 46.0}
+      - {key: dmg_dmu210_p, name: "DMG MORI DMU 210 P 2nd Gen", x: 2100, y: 2100, z: 1250, five_axis_kinematics: BC_HEAD_TABLE, rpm: 12000, power_kw: 52.0}
+      - {key: dmg_dmu270_p, name: "DMG MORI DMU 270 P", x: 2700, y: 2700, z: 1600, five_axis_kinematics: BC_HEAD_TABLE, rpm: 12000, power_kw: 52.0}
+      - {key: dmg_dmu340_gantry, name: "DMG MORI DMU 340 Gantry", x: 3400, y: 2800, z: 1250, five_axis_kinematics: BC_HEAD_TABLE, rpm: 14000, power_kw: 52.0}
+      - {key: dmg_dmc65_mb, name: "DMG MORI DMC 65 monoBLOCK", x: 735, y: 650, z: 560, rpm: 15000}
+      - {key: dmg_dmc85_mb, name: "DMG MORI DMC 85 monoBLOCK", x: 935, y: 850, z: 650, rpm: 15000}
+      - {key: dmg_dmc125_fd, name: "DMG MORI DMC 125 FD duoBLOCK", x: 1250, y: 1250, z: 1000, rpm: 12000, power_kw: 46.0}
+      - {key: dmg_dmc160_fd, name: "DMG MORI DMC 160 FD duoBLOCK", x: 1600, y: 1600, z: 1100, rpm: 12000, power_kw: 46.0}
+      - {key: dmg_cmx50_u, name: "DMG MORI CMX 50 U 5-Axis", x: 500, y: 450, z: 400, rpm: 12000, power_kw: 13.0, turret_positions: 30}
+      - {key: dmg_cmx70_u, name: "DMG MORI CMX 70 U 5-Axis", x: 750, y: 600, z: 520, rpm: 12000, power_kw: 13.0, turret_positions: 30}
+  - name: CMX V / NVX / NHX 3-Axis & Horizontal Centers
+    defaults:
+      kind: mill_3axis
+      rpm: 12000
+      power_kw: 18.5
+      rapid: 36000
+      turret_positions: 30
+    models:
+      - {key: dmg_cmx600_v, name: "DMG MORI CMX 600 V", x: 600, y: 560, z: 510}
+      - {key: dmg_cmx800_v, name: "DMG MORI CMX 800 V", x: 800, y: 560, z: 510}
+      - {key: dmg_cmx1100_v, name: "DMG MORI CMX 1100 V", x: 1100, y: 560, z: 510}
+      - {key: dmg_m1, name: "DMG MORI M1 Vertical", x: 550, y: 550, z: 510, rpm: 12000, turret_positions: 24}
+      - {key: dmg_m2, name: "DMG MORI M2 Vertical", x: 1100, y: 550, z: 510, rpm: 12000, turret_positions: 24}
+      - {key: dmg_dmp35, name: "DMG MORI DMP 35 Compact", x: 350, y: 420, z: 380, rpm: 15000, turret_positions: 15}
+      - {key: dmg_dmp70, name: "DMG MORI DMP 70 Compact", x: 700, y: 420, z: 380, rpm: 15000, turret_positions: 25}
+      - {key: dmg_nvx5060, name: "DMG MORI NVX 5060 2nd Gen", x: 600, y: 530, z: 510, rpm: 15000, power_kw: 22.0}
+      - {key: dmg_nvx5080, name: "DMG MORI NVX 5080 2nd Gen", x: 800, y: 530, z: 510, rpm: 15000, power_kw: 22.0}
+      - {key: dmg_nvx5100, name: "DMG MORI NVX 5100 2nd Gen", x: 1050, y: 530, z: 510, rpm: 15000, power_kw: 22.0}
+      - {key: dmg_nvx7000, name: "DMG MORI NVX 7000", x: 1540, y: 760, z: 660, rpm: 12000, power_kw: 30.0}
+      - {key: dmg_nhx4000, name: "DMG MORI NHX 4000 3rd Gen HMC", x: 560, y: 560, z: 660, rpm: 15000, power_kw: 25.0, turret_positions: 60}
+      - {key: dmg_nhx5000, name: "DMG MORI NHX 5000 3rd Gen HMC", x: 730, y: 730, z: 880, rpm: 15000, power_kw: 30.0, turret_positions: 60}
+      - {key: dmg_nhx5500, name: "DMG MORI NHX 5500 HMC", x: 800, y: 800, z: 880, rpm: 12000, power_kw: 37.0, turret_positions: 60}
+      - {key: dmg_nhx6300, name: "DMG MORI NHX 6300 HMC", x: 1050, y: 900, z: 1030, rpm: 12000, power_kw: 45.0, turret_positions: 60}
+      - {key: dmg_nhx8000, name: "DMG MORI NHX 8000 HMC", x: 1400, y: 1200, z: 1350, rpm: 10000, power_kw: 55.0, turret_positions: 60}
+      - {key: dmg_nhx10000, name: "DMG MORI NHX 10000 HMC", x: 1650, y: 1450, z: 1500, rpm: 8000, power_kw: 55.0, turret_positions: 60}
+  - name: CTX / NTX / NLX Turning & Turn-Mill Centers
+    defaults:
+      kind: mill_turn
+      rpm: 4000
+      power_kw: 25.0
+      live_tool_max_rpm: 12000
+      turret_positions: 12
+    models:
+      - {key: dmg_ctx_alpha500, name: "DMG MORI CTX alpha 500", x: 200, y: 80, z: 550, rpm: 5000, chuck_od: 210}
+      - {key: dmg_ctx_beta800, name: "DMG MORI CTX beta 800", x: 300, y: 120, z: 800, rpm: 5000, chuck_od: 254}
+      - {key: dmg_ctx_beta1250, name: "DMG MORI CTX beta 1250", x: 300, y: 120, z: 1250, rpm: 4000, chuck_od: 315}
+      - {key: dmg_ctx_beta1250_tc, name: "DMG MORI CTX beta 1250 TC 5-Axis", x: 450, y: 200, z: 1300, rpm: 4000, power_kw: 34.0, chuck_od: 315, has_sub_spindle: true, channels: 2, kind: multichannel_mill_turn}
+      - {key: dmg_ctx_beta2000, name: "DMG MORI CTX beta 2000", x: 350, y: 120, z: 2000, rpm: 3250, chuck_od: 315}
+      - {key: dmg_ctx_gamma1250_tc, name: "DMG MORI CTX gamma 1250 TC", x: 650, y: 250, z: 1300, rpm: 4000, power_kw: 45.0, chuck_od: 400, has_sub_spindle: true, channels: 2, kind: multichannel_mill_turn}
+      - {key: dmg_ctx_gamma2000_tc, name: "DMG MORI CTX gamma 2000 TC", x: 800, y: 420, z: 2050, rpm: 3200, power_kw: 45.0, chuck_od: 500, has_sub_spindle: true, channels: 2, kind: multichannel_mill_turn}
+      - {key: dmg_ctx_gamma3000_tc, name: "DMG MORI CTX gamma 3000 TC", x: 800, y: 420, z: 3050, rpm: 2500, power_kw: 52.0, chuck_od: 630, has_sub_spindle: true, channels: 2, kind: multichannel_mill_turn}
+      - {key: dmg_ctx_450_4a, name: "DMG MORI CTX 450 4A Dual-Turret", kind: multichannel_mill_turn, x: 260, y: 100, z: 650, rpm: 5000, chuck_od: 210, has_sub_spindle: true, channels: 2}
+      - {key: dmg_ntx500, name: "DMG MORI NTX 500 Turn-Mill", kind: multichannel_mill_turn, x: 350, y: 180, z: 600, rpm: 6000, chuck_od: 165, has_sub_spindle: true, channels: 2}
+      - {key: dmg_ntx1000, name: "DMG MORI NTX 1000 2nd Gen", kind: multichannel_mill_turn, x: 455, y: 210, z: 800, rpm: 6000, chuck_od: 210, has_sub_spindle: true, channels: 2}
+      - {key: dmg_ntx2000, name: "DMG MORI NTX 2000 2nd Gen", kind: multichannel_mill_turn, x: 675, y: 300, z: 1562, rpm: 5000, power_kw: 30.0, chuck_od: 254, has_sub_spindle: true, channels: 2}
+      - {key: dmg_ntx2500, name: "DMG MORI NTX 2500 2nd Gen", kind: multichannel_mill_turn, x: 675, y: 300, z: 1562, rpm: 4000, power_kw: 35.0, chuck_od: 305, has_sub_spindle: true, channels: 2}
+      - {key: dmg_ntx3000, name: "DMG MORI NTX 3000 2nd Gen", kind: multichannel_mill_turn, x: 675, y: 300, z: 1562, rpm: 3000, power_kw: 45.0, chuck_od: 381, has_sub_spindle: true, channels: 2}
+      - {key: dmg_nlx1500_500, name: "DMG MORI NLX 1500/500", x: 260, y: 100, z: 590, rpm: 6000, power_kw: 15.0, chuck_od: 165}
+      - {key: dmg_nlx2000_500, name: "DMG MORI NLX 2000/500", x: 260, y: 100, z: 590, rpm: 5000, power_kw: 18.5, chuck_od: 210}
+      - {key: dmg_nlx2500_700, name: "DMG MORI NLX 2500/700", x: 260, y: 100, z: 795, rpm: 4000, power_kw: 18.5, chuck_od: 254}
+      - {key: dmg_nlx2500_1250, name: "DMG MORI NLX 2500/1250", x: 260, y: 100, z: 1345, rpm: 4000, power_kw: 18.5, chuck_od: 254}
+      - {key: dmg_nlx3000_700, name: "DMG MORI NLX 3000/700", x: 280, y: 120, z: 800, rpm: 3000, power_kw: 26.0, chuck_od: 305}
+      - {key: dmg_nlx3000_1250, name: "DMG MORI NLX 3000/1250", x: 280, y: 120, z: 1350, rpm: 3000, power_kw: 26.0, chuck_od: 305}
+      - {key: dmg_nlx4000_1500, name: "DMG MORI NLX 4000/1500", x: 350, y: 120, z: 1600, rpm: 2000, power_kw: 37.0, chuck_od: 381}
+      - {key: dmg_nlx6000_2000, name: "DMG MORI NLX 6000/2000", x: 520, y: 160, z: 2150, rpm: 1500, power_kw: 45.0, chuck_od: 610}
+      - {key: dmg_nzx_s2500, name: "DMG MORI NZX-S 2500 Dual-Spindle", kind: multichannel_mill_turn, x: 260, y: 110, z: 850, rpm: 4000, chuck_od: 254, has_sub_spindle: true, channels: 2}

@@ -1,0 +1,100 @@
+brand: Haas
+default_postprocessor: haas
+series:
+  - name: VF Vertical Machining Centers (3-Axis)
+    defaults:
+      kind: mill_3axis
+      rpm: 8100
+      power_kw: 22.4
+      rapid: 25400
+      turret_positions: 20
+    models:
+      - {key: haas_vf1, name: "Haas VF-1", x: 508, y: 406, z: 508}
+      - {key: haas_vf1_ss, name: "Haas VF-1SS", x: 508, y: 406, z: 508, rpm: 12000, rapid: 35600, turret_positions: 30}
+      - {key: haas_vf2_yt, name: "Haas VF-2YT", x: 762, y: 508, z: 508, turret_positions: 30}
+      - {key: haas_vf2_ss, name: "Haas VF-2SS", x: 762, y: 406, z: 508, rpm: 12000, rapid: 35600, turret_positions: 30}
+      - {key: haas_vf2_ssyt, name: "Haas VF-2SSYT", x: 762, y: 508, z: 508, rpm: 12000, rapid: 35600, turret_positions: 30}
+      - {key: haas_vf3, name: "Haas VF-3", x: 1016, y: 508, z: 635, turret_positions: 20}
+      - {key: haas_vf3_ss, name: "Haas VF-3SS", x: 1016, y: 508, z: 635, rpm: 12000, rapid: 35600, turret_positions: 30}
+      - {key: haas_vf3_yt, name: "Haas VF-3YT", x: 1016, y: 660, z: 635, turret_positions: 30}
+      - {key: haas_vf3_ssyt, name: "Haas VF-3SSYT", x: 1016, y: 660, z: 635, rpm: 12000, rapid: 35600, turret_positions: 30}
+      - {key: haas_vf4, name: "Haas VF-4", x: 1270, y: 508, z: 635, turret_positions: 20}
+      - {key: haas_vf4_ss, name: "Haas VF-4SS", x: 1270, y: 508, z: 635, rpm: 12000, rapid: 35600, turret_positions: 30}
+      - {key: haas_vf5_40, name: "Haas VF-5/40", x: 1270, y: 660, z: 635, turret_positions: 30}
+      - {key: haas_vf5_50, name: "Haas VF-5/50", x: 1270, y: 660, z: 635, rpm: 7500, power_kw: 22.4, turret_positions: 30}
+      - {key: haas_vf5_ss, name: "Haas VF-5SS", x: 1270, y: 660, z: 635, rpm: 12000, rapid: 30500, turret_positions: 30}
+      - {key: haas_vf6_40, name: "Haas VF-6/40", x: 1626, y: 813, z: 762, turret_positions: 30}
+      - {key: haas_vf6_50, name: "Haas VF-6/50", x: 1626, y: 813, z: 762, rpm: 7500, power_kw: 22.4, turret_positions: 30}
+      - {key: haas_vf6_ss, name: "Haas VF-6SS", x: 1626, y: 813, z: 762, rpm: 12000, turret_positions: 30}
+      - {key: haas_vf7_40, name: "Haas VF-7/40", x: 2134, y: 813, z: 762, turret_positions: 30}
+      - {key: haas_vf7_50, name: "Haas VF-7/50", x: 2134, y: 813, z: 762, rpm: 7500, turret_positions: 30}
+      - {key: haas_vf8_40, name: "Haas VF-8/40", x: 1626, y: 1016, z: 762, turret_positions: 30}
+      - {key: haas_vf8_50, name: "Haas VF-8/50", x: 1626, y: 1016, z: 762, rpm: 7500, turret_positions: 30}
+      - {key: haas_vf9_40, name: "Haas VF-9/40", x: 2134, y: 1016, z: 762, turret_positions: 30}
+      - {key: haas_vf9_50, name: "Haas VF-9/50", x: 2134, y: 1016, z: 762, rpm: 7500, turret_positions: 30}
+      - {key: haas_vf10_50, name: "Haas VF-10/50", x: 3048, y: 813, z: 762, rpm: 7500, turret_positions: 30}
+      - {key: haas_vf11_50, name: "Haas VF-11/50", x: 3048, y: 1016, z: 762, rpm: 7500, turret_positions: 30}
+      - {key: haas_vf12_50, name: "Haas VF-12/50", x: 3810, y: 813, z: 762, rpm: 7500, turret_positions: 30}
+      - {key: haas_mini_mill, name: "Haas Mini Mill", x: 406, y: 305, z: 254, rpm: 6000, power_kw: 5.6, turret_positions: 10}
+      - {key: haas_super_mini_mill, name: "Haas Super Mini Mill", x: 406, y: 305, z: 254, rpm: 10000, power_kw: 11.2, turret_positions: 10}
+      - {key: haas_super_mini_mill_2, name: "Haas Super Mini Mill 2", x: 508, y: 406, z: 356, rpm: 10000, power_kw: 11.2, turret_positions: 20}
+      - {key: haas_tm1p, name: "Haas TM-1P Toolroom Mill", x: 762, y: 305, z: 406, rpm: 6000, power_kw: 5.6, turret_positions: 10}
+      - {key: haas_tm2p, name: "Haas TM-2P Toolroom Mill", x: 1016, y: 406, z: 406, rpm: 6000, power_kw: 5.6, turret_positions: 10}
+      - {key: haas_tm3p, name: "Haas TM-3P Toolroom Mill", x: 1016, y: 508, z: 406, rpm: 6000, power_kw: 5.6, turret_positions: 10}
+      - {key: haas_vm2, name: "Haas VM-2 Mold Maker", x: 762, y: 508, z: 508, rpm: 12000, power_kw: 22.4, turret_positions: 30}
+      - {key: haas_vm3, name: "Haas VM-3 Mold Maker", x: 1016, y: 660, z: 635, rpm: 12000, power_kw: 22.4, turret_positions: 30}
+      - {key: haas_vm6, name: "Haas VM-6 Mold Maker", x: 1626, y: 813, z: 762, rpm: 12000, power_kw: 22.4, turret_positions: 30}
+      - {key: haas_ec400, name: "Haas EC-400 HMC", x: 559, y: 635, z: 559, rpm: 12000, power_kw: 22.4, turret_positions: 50}
+      - {key: haas_ec500, name: "Haas EC-500 HMC", x: 813, y: 635, z: 711, rpm: 12000, power_kw: 22.4, turret_positions: 50}
+      - {key: haas_ec1600zt, name: "Haas EC-1600ZT HMC", x: 1626, y: 1270, z: 1016, rpm: 7500, power_kw: 22.4, turret_positions: 50}
+      - {key: haas_dt1, name: "Haas DT-1 Drill/Tap Center", x: 508, y: 406, z: 394, rpm: 15000, power_kw: 11.2, rapid: 61000, turret_positions: 20}
+      - {key: haas_dm2, name: "Haas DM-2 Drill/Mill Center", x: 711, y: 406, z: 394, rpm: 15000, power_kw: 11.2, rapid: 61000, turret_positions: 18}
+      - {key: haas_cm1, name: "Haas CM-1 Compact Mill", x: 305, y: 254, z: 305, rpm: 30000, power_kw: 3.7, turret_positions: 20}
+  - name: UMC & Trunnion 5-Axis Machining Centers
+    defaults:
+      kind: mill_5axis
+      five_axis_kinematics: BC_TABLE
+      rpm: 12000
+      power_kw: 22.4
+      rapid: 30500
+      turret_positions: 40
+    models:
+      - {key: haas_umc350hd, name: "Haas UMC-350HD 5-Axis", x: 610, y: 406, z: 406, rpm: 12000, turret_positions: 30}
+      - {key: haas_umc500, name: "Haas UMC-500 5-Axis", x: 610, y: 406, z: 406, rpm: 8100, turret_positions: 30}
+      - {key: haas_umc500_ss, name: "Haas UMC-500SS 5-Axis", x: 610, y: 406, z: 406, rpm: 12000, turret_positions: 30}
+      - {key: haas_umc750_ss, name: "Haas UMC-750SS 5-Axis", x: 762, y: 508, z: 508, rpm: 12000, turret_positions: 40}
+      - {key: haas_umc1000, name: "Haas UMC-1000 5-Axis", x: 1016, y: 635, z: 635, rpm: 8100, turret_positions: 40}
+      - {key: haas_umc1000_ss, name: "Haas UMC-1000SS 5-Axis", x: 1016, y: 635, z: 635, rpm: 12000, turret_positions: 40}
+      - {key: haas_umc1250, name: "Haas UMC-1250 5-Axis", x: 1270, y: 762, z: 762, rpm: 10000, turret_positions: 50}
+      - {key: haas_umc1500_duo, name: "Haas UMC-1500-DUO 5-Axis", x: 1524, y: 635, z: 635, rpm: 12000, turret_positions: 50}
+      - {key: haas_vf2tr, name: "Haas VF-2TR 5-Axis Trunnion", x: 762, y: 406, z: 508, five_axis_kinematics: AC_TABLE, rpm: 12000, turret_positions: 30}
+      - {key: haas_vf4tr, name: "Haas VF-4TR 5-Axis Trunnion", x: 1270, y: 508, z: 635, five_axis_kinematics: AC_TABLE, rpm: 12000, turret_positions: 30}
+      - {key: haas_gm2_5ax, name: "Haas GM-2-5AX Gantry 5-Axis", x: 3683, y: 2223, z: 1219, five_axis_kinematics: BC_HEAD_TABLE, rpm: 20000, power_kw: 15.0, turret_positions: 20}
+  - name: ST / DS / TL Turning & Mill-Turn Centers
+    defaults:
+      kind: mill_turn
+      rpm: 4000
+      power_kw: 22.4
+      live_tool_max_rpm: 4000
+      turret_positions: 12
+    models:
+      - {key: haas_st10, name: "Haas ST-10 Lathe", kind: lathe_2axis, x: 200, z: 406, rpm: 6000, power_kw: 11.2, chuck_od: 165}
+      - {key: haas_st10y, name: "Haas ST-10Y Mill-Turn", x: 200, y: 102, z: 406, rpm: 6000, power_kw: 11.2, chuck_od: 165}
+      - {key: haas_st15, name: "Haas ST-15 Lathe", kind: lathe_2axis, x: 200, z: 406, rpm: 4000, power_kw: 14.9, chuck_od: 210}
+      - {key: haas_st15y, name: "Haas ST-15Y Mill-Turn", x: 200, y: 102, z: 406, rpm: 4000, power_kw: 14.9, chuck_od: 210}
+      - {key: haas_st20, name: "Haas ST-20 Lathe", kind: lathe_2axis, x: 213, z: 572, rpm: 4000, power_kw: 14.9, chuck_od: 210}
+      - {key: haas_st20y, name: "Haas ST-20Y Mill-Turn", x: 213, y: 102, z: 572, rpm: 4000, power_kw: 14.9, chuck_od: 210}
+      - {key: haas_st25, name: "Haas ST-25 Lathe", kind: lathe_2axis, x: 213, z: 572, rpm: 3400, power_kw: 22.4, chuck_od: 254}
+      - {key: haas_st25y, name: "Haas ST-25Y Mill-Turn", x: 213, y: 102, z: 572, rpm: 3400, power_kw: 22.4, chuck_od: 254}
+      - {key: haas_st30, name: "Haas ST-30 Lathe", kind: lathe_2axis, x: 318, z: 660, rpm: 3400, power_kw: 22.4, chuck_od: 254}
+      - {key: haas_st30y, name: "Haas ST-30Y Mill-Turn", x: 318, y: 102, z: 660, rpm: 3400, power_kw: 22.4, chuck_od: 254}
+      - {key: haas_st35, name: "Haas ST-35 Lathe", kind: lathe_2axis, x: 318, z: 660, rpm: 2400, power_kw: 29.8, chuck_od: 305}
+      - {key: haas_st35y, name: "Haas ST-35Y Mill-Turn", x: 318, y: 102, z: 660, rpm: 2400, power_kw: 29.8, chuck_od: 305}
+      - {key: haas_st40, name: "Haas ST-40 Heavy Lathe", kind: lathe_2axis, x: 432, z: 1118, rpm: 2400, power_kw: 29.8, chuck_od: 381}
+      - {key: haas_st45, name: "Haas ST-45 Big Bore Lathe", kind: lathe_2axis, x: 432, z: 1118, rpm: 1400, power_kw: 41.0, chuck_od: 457}
+      - {key: haas_st55, name: "Haas ST-55 Oil Country Lathe", kind: lathe_2axis, x: 432, z: 2032, rpm: 1000, power_kw: 41.0, chuck_od: 533}
+      - {key: haas_ds30y, name: "Haas DS-30Y Dual-Spindle", kind: multichannel_mill_turn, x: 318, y: 102, z: 584, rpm: 4800, power_kw: 22.4, chuck_od: 210, has_sub_spindle: true, channels: 2}
+      - {key: haas_ds30ssy, name: "Haas DS-30SSY Super-Speed Dual-Spindle", kind: multichannel_mill_turn, x: 318, y: 102, z: 584, rpm: 4800, power_kw: 22.4, chuck_od: 210, has_sub_spindle: true, channels: 2}
+      - {key: haas_tl1, name: "Haas TL-1 Toolroom Lathe", kind: lathe_2axis, x: 203, z: 762, rpm: 1800, power_kw: 5.6, chuck_od: 203}
+      - {key: haas_tl2, name: "Haas TL-2 Toolroom Lathe", kind: lathe_2axis, x: 203, z: 1219, rpm: 1800, power_kw: 8.9, chuck_od: 203}
+      - {key: haas_tl3w, name: "Haas TL-3W Toolroom Lathe", kind: lathe_2axis, x: 279, z: 1524, rpm: 1800, power_kw: 22.4, chuck_od: 254}

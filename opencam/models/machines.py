@@ -544,10 +544,15 @@ def unregister_custom_machine(key: str) -> bool:
 def get_machine_profile(key: str) -> MachineProfile:
     if key in _CUSTOM_MACHINES:
         return _CUSTOM_MACHINES[key].model_copy(deep=True)
-    if key not in _BUILTIN_MACHINES:
-        all_keys = sorted({*_BUILTIN_MACHINES.keys(), *_CUSTOM_MACHINES.keys()})
-        raise KeyError(f"Unknown machine profile '{key}'. Available: {all_keys}")
-    return _BUILTIN_MACHINES[key].model_copy(deep=True)
+    if key in _BUILTIN_MACHINES:
+        return _BUILTIN_MACHINES[key].model_copy(deep=True)
+    from opencam.models.machine_catalog import get_catalog_machine_profile
+
+    cat_prof = get_catalog_machine_profile(key)
+    if cat_prof is not None:
+        return cat_prof.model_copy(deep=True)
+    all_keys = sorted({*_BUILTIN_MACHINES.keys(), *_CUSTOM_MACHINES.keys()})
+    raise KeyError(f"Unknown machine profile '{key}'. Available built-ins: {all_keys} (+500 catalog models)")
 
 
 def list_machine_profiles() -> list[MachineProfile]:

@@ -41,9 +41,12 @@ MCP_PROTOCOL_VERSION = "2025-03-26"
 REST_TO_MCP_MAP: dict[tuple[str, str], str] = {
     ("GET", "/api/health"): "cam_health",
     ("GET", "/api/machines"): "cam_list_machines",
+    ("GET", "/api/machines/catalog"): "cam_machine_catalog_search",
+    ("POST", "/api/machines/catalog/{key}/activate"): "cam_machine_catalog_activate",
     ("GET", "/api/machines/builder/templates"): "cam_machine_builder_templates",
     ("POST", "/api/machines/builder/validate"): "cam_machine_builder_validate",
     ("POST", "/api/machines/builder/register"): "cam_machine_builder_register",
+    ("POST", "/api/machines/builder/import-step"): "cam_machine_builder_import_step",
     ("GET", "/api/materials"): "cam_list_materials",
     ("POST", "/api/materials"): "cam_upsert_material",
     ("DELETE", "/api/materials/{material_key}"): "cam_delete_material",
@@ -148,7 +151,31 @@ def _tool_definitions() -> list[dict[str, Any]]:
             "description": "List available clean-room CNC postprocessors (HAAS, Fanuc, Sinumerik, Heidenhain, Mazak, Okuma, Brother, Syntec, Balt-System, and custom YAML definitions).",
             "inputSchema": _schema(),
         },
-        # --- Machine Builder ---
+        # --- Machine Catalog (500+ Digital Twins) & Machine Builder ---
+        {
+            "name": "cam_machine_catalog_search",
+            "description": "Search and filter the modular catalog of 500+ CNC machine digital twins by brand, kind, controller, travels, or keyword.",
+            "inputSchema": _schema(
+                {
+                    "brand": {"type": "string"},
+                    "kind": {"type": "string"},
+                    "controller": {"type": "string"},
+                    "query": {"type": "string"},
+                    "min_x": {"type": "number"},
+                    "min_od": {"type": "number"},
+                    "limit": {"type": "integer", "default": 50, "minimum": 1, "maximum": 500},
+                    "offset": {"type": "integer", "default": 0, "minimum": 0},
+                }
+            ),
+        },
+        {
+            "name": "cam_machine_catalog_activate",
+            "description": "Activate any digital twin from the 500+ CNC machine catalog, generating its MachineProfile, YAML definition, and 3D kinematic tree.",
+            "inputSchema": _schema(
+                {"key": {"type": "string", "description": "Catalog machine key (e.g. 'stan_500v_5x', 'haas_umc750_ss')"}},
+                required=["key"],
+            ),
+        },
         {
             "name": "cam_machine_builder_templates",
             "description": "Return starter YAML templates for the OpenCAM Machine Builder (3-axis, 5-axis trunnion, mill-turn).",
@@ -174,6 +201,23 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "format": {"type": "string", "enum": ["auto", "yaml", "json"], "default": "auto"},
                 },
                 required=["content"],
+            ),
+        },
+        {
+            "name": "cam_machine_builder_import_step",
+            "description": "Import a custom STEP machine assembly (.step/.stp), extract solid bodies into a 3D kinematic collision tree, and register the digital twin.",
+            "inputSchema": _schema(
+                {
+                    "file_path": {"type": "string", "description": "Path to .step/.stp machine assembly file"},
+                    "machine_key": {"type": "string"},
+                    "machine_name": {"type": "string"},
+                    "manufacturer": {"type": "string", "default": "Custom STEP"},
+                    "kind": {"type": "string", "default": "mill_3axis"},
+                    "default_postprocessor": {"type": "string", "default": "fanuc"},
+                    "role_overrides": {"type": "object"},
+                    "include_meshes": {"type": "boolean", "default": False},
+                },
+                required=["file_path"],
             ),
         },
         # --- Materials & Cutting Calculator ---
@@ -1066,7 +1110,20 @@ class OpenCAMMCPServer:
         if name == "cam_list_postprocessors":
             return {"postprocessors": s.list_postprocessors()}
 
-        # --- Machine Builder ---
+        # --- Machine Catalog (500+ Digital Twins) & Machine Builder ---
+        if name == "cam_machine_catalog_search":
+            return s.search_machine_catalog(
+                brand=args.get("brand"),
+                kind=args.get("kind"),
+                controller=args.get("controller"),
+                query=args.get("query"),
+                min_x=args.get("min_x"),
+                min_od=args.get("min_od"),
+                limit=self._opt_int(args, "limit", 50),
+                offset=self._opt_int(args, "offset", 0),
+            )
+        if name == "cam_machine_catalog_activate":
+            return s.activate_catalog_machine(self._req_str(args, "key"))
         if name == "cam_machine_builder_templates":
             from opencam.models.machine_builder import machine_builder_templates
 
@@ -1094,6 +1151,17 @@ class OpenCAMMCPServer:
             )
             profile = register_custom_machine(defn.to_machine_profile())
             return {"registered": True, "profile": profile.model_dump(mode="json")}
+        if name == "cam_machine_builder_import_step":
+            return s.import_step_machine(
+                self._req_str(args, "file_path"),
+                machine_key=args.get("machine_key"),
+                machine_name=args.get("machine_name"),
+                manufacturer=self._opt_str(args, "manufacturer", "Custom STEP"),
+                kind=self._opt_str(args, "kind", "mill_3axis"),
+                default_postprocessor=self._opt_str(args, "default_postprocessor", "fanuc"),
+                role_overrides=args.get("role_overrides"),
+                include_meshes=self._opt_bool(args, "include_meshes", False),
+            )
 
         # --- Materials & Cutting Calculator ---
         if name == "cam_list_materials":

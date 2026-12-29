@@ -2011,3 +2011,101 @@ input[type="range"]::-moz-range-thumb { width: 7px; height: 14px; border: 0; bor
   .layers summary span { display: none; }
   .viewport-overlay-top { gap: 0; }
 }
+
+/* Каталог 500+ цифровых двойников станков и импорт STEP-сборки (UI v6) */
+.mach-twin-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 5px;
+  margin-top: 4px;
+}
+.mach-twin-actions .mini-btn {
+  width: 100%;
+  justify-content: center;
+  font-weight: 500;
+}
+.mach-subpanel {
+  margin-top: 7px;
+  padding-top: 7px;
+  border-top: 1px solid var(--border);
+}
+.mach-cat-filters {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.mach-cat-filters input[type="text"],
+.mach-step-grid input[type="text"],
+.mach-step-grid input[type="file"] {
+  width: 100%;
+  box-sizing: border-box;
+  font-size: 11px;
+  padding: 4px 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm, 5px);
+  background: var(--bg-input, var(--surface));
+  color: var(--text);
+}
+.mach-cat-selects {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 5px;
+}
+.mach-cat-selects select {
+  width: 100%;
+  font-size: 11px;
+}
+.mach-cat-meta {
+  font-size: 10px;
+  color: var(--muted);
+  margin: 5px 0 4px;
+}
+.mach-cat-list {
+  max-height: 205px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm, 5px);
+  background: var(--bg-subtle, rgba(0, 0, 0, 0.02));
+}
+.mach-cat-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 6px;
+  border-bottom: 1px solid var(--border);
+}
+.mach-cat-item:last-child {
+  border-bottom: none;
+}
+.mach-cat-item-info {
+  min-width: 0;
+  flex: 1;
+}
+.mach-cat-item-name {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mach-cat-item-sub {
+  font-size: 9.5px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mach-step-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.mach-step-lbl {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 10.5px;
+  color: var(--muted);
+}

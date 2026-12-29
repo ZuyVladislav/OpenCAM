@@ -1,0 +1,105 @@
+brand: Hermle / GF Mikron / Hurco / Index / Spinner / Chiron
+default_postprocessor: heidenhain
+series:
+  - name: Hermle C-Series 5-Axis Machining Centers
+    defaults:
+      brand: Hermle
+      kind: mill_5axis
+      default_postprocessor: heidenhain
+      five_axis_kinematics: AC_TABLE
+      rpm: 18000
+      power_kw: 32.0
+      rapid: 45000
+      turret_positions: 55
+    models:
+      - {key: hermle_c12, name: "Hermle C 12 5-Axis", x: 350, y: 440, z: 330, rpm: 18000}
+      - {key: hermle_c22, name: "Hermle C 22 5-Axis", x: 450, y: 600, z: 330, rpm: 18000}
+      - {key: hermle_c250, name: "Hermle C 250 5-Axis", x: 600, y: 550, z: 450, rpm: 18000}
+      - {key: hermle_c32, name: "Hermle C 32 5-Axis", x: 650, y: 650, z: 500, rpm: 18000}
+      - {key: hermle_c400, name: "Hermle C 400 5-Axis", x: 850, y: 700, z: 500, rpm: 18000}
+      - {key: hermle_c42, name: "Hermle C 42 5-Axis", x: 800, y: 800, z: 550, rpm: 18000}
+      - {key: hermle_c42_mt, name: "Hermle C 42 MT Mill-Turn 5-Axis", x: 800, y: 800, z: 550, rpm: 18000, power_kw: 35.0}
+      - {key: hermle_c52, name: "Hermle C 52 5-Axis", x: 1000, y: 1100, z: 750, rpm: 15000, power_kw: 37.0}
+      - {key: hermle_c52_mt, name: "Hermle C 52 MT Mill-Turn 5-Axis", x: 1000, y: 1100, z: 750, rpm: 15000, power_kw: 42.0}
+      - {key: hermle_c62, name: "Hermle C 62 5-Axis", x: 1200, y: 1300, z: 900, rpm: 14000, power_kw: 45.0}
+      - {key: hermle_c62_mt, name: "Hermle C 62 MT Mill-Turn 5-Axis", x: 1200, y: 1300, z: 900, rpm: 14000, power_kw: 45.0}
+      - {key: hermle_c650, name: "Hermle C 650 5-Axis", x: 1050, y: 900, z: 600, rpm: 18000, power_kw: 35.0}
+  - name: GF Machining Solutions Mikron Precision Centers
+    defaults:
+      brand: GF Mikron
+      kind: mill_5axis
+      default_postprocessor: heidenhain
+      five_axis_kinematics: AC_TABLE
+      rpm: 20000
+      power_kw: 26.0
+      rapid: 42000
+      turret_positions: 60
+    models:
+      - {key: mikron_mill_p500u, name: "GF Mikron MILL P 500 U", x: 500, y: 650, z: 500}
+      - {key: mikron_mill_p800u, name: "GF Mikron MILL P 800 U", x: 800, y: 800, z: 550}
+      - {key: mikron_mill_p900, name: "GF Mikron MILL P 900", kind: mill_3axis, x: 900, y: 600, z: 500}
+      - {key: mikron_mill_e500u, name: "GF Mikron MILL E 500 U", x: 500, y: 450, z: 400, rpm: 20000}
+      - {key: mikron_mill_e700u, name: "GF Mikron MILL E 700 U", x: 700, y: 600, z: 500, rpm: 20000}
+      - {key: mikron_mill_s400u, name: "GF Mikron MILL S 400 U HSM", x: 500, y: 450, z: 350, rpm: 42000, power_kw: 15.0}
+      - {key: mikron_mill_s600u, name: "GF Mikron MILL S 600 U HSM", x: 600, y: 550, z: 450, rpm: 36000, power_kw: 18.0}
+      - {key: mikron_mill_x400u, name: "GF Mikron MILL X 400 U", x: 400, y: 400, z: 350, rpm: 42000, power_kw: 18.0}
+      - {key: mikron_hem500u, name: "GF Mikron HEM 500U", x: 500, y: 450, z: 400, rpm: 12000, power_kw: 18.5}
+      - {key: mikron_hem700u, name: "GF Mikron HEM 700U", x: 700, y: 600, z: 500, rpm: 12000, power_kw: 18.5}
+  - name: Hurco VM / VMX / TM / TMX Centers
+    defaults:
+      brand: Hurco
+      kind: mill_3axis
+      default_postprocessor: fanuc
+      rpm: 12000
+      power_kw: 18.0
+      rapid: 35000
+      turret_positions: 30
+    models:
+      - {key: hurco_vm10i, name: "Hurco VM10i VMC", x: 660, y: 406, z: 508, rpm: 10000, power_kw: 11.0, turret_positions: 20}
+      - {key: hurco_vm20i, name: "Hurco VM20i VMC", x: 1016, y: 508, z: 508, rpm: 10000, power_kw: 15.0, turret_positions: 20}
+      - {key: hurco_vm30i, name: "Hurco VM30i VMC", x: 1270, y: 508, z: 508, rpm: 10000, power_kw: 15.0, turret_positions: 20}
+      - {key: hurco_vmx30i, name: "Hurco VMX30i VMC", x: 762, y: 508, z: 610}
+      - {key: hurco_vmx42i, name: "Hurco VMX42i VMC", x: 1067, y: 610, z: 610}
+      - {key: hurco_vmx60i, name: "Hurco VMX60i VMC", x: 1524, y: 660, z: 610}
+      - {key: hurco_vmx30srti, name: "Hurco VMX30SRTi 5-Axis", kind: mill_5axis, five_axis_kinematics: BC_HEAD_TABLE, x: 762, y: 508, z: 610}
+      - {key: hurco_vmx42srti, name: "Hurco VMX42SRTi 5-Axis", kind: mill_5axis, five_axis_kinematics: BC_HEAD_TABLE, x: 1067, y: 610, z: 610}
+      - {key: hurco_vmx60srti, name: "Hurco VMX60SRTi 5-Axis", kind: mill_5axis, five_axis_kinematics: BC_HEAD_TABLE, x: 1524, y: 660, z: 610}
+      - {key: hurco_vc500i, name: "Hurco VC500i 5-Axis Trunnion", kind: mill_5axis, five_axis_kinematics: AC_TABLE, x: 520, y: 450, z: 400}
+      - {key: hurco_tm8i, name: "Hurco TM8i CNC Lathe", kind: lathe_2axis, x: 193, z: 540, rpm: 4800, power_kw: 15.0, chuck_od: 210, turret_positions: 12}
+      - {key: hurco_tmx8mysi, name: "Hurco TMX8MYSi Mill-Turn", kind: multichannel_mill_turn, x: 225, y: 100, z: 575, rpm: 5000, power_kw: 18.5, chuck_od: 210, has_sub_spindle: true, channels: 2, turret_positions: 12}
+      - {key: hurco_tmx10mysi, name: "Hurco TMX10MYSi Mill-Turn", kind: multichannel_mill_turn, x: 250, y: 120, z: 720, rpm: 4000, power_kw: 22.0, chuck_od: 254, has_sub_spindle: true, channels: 2, turret_positions: 12}
+  - name: Index / Traub / Spinner / Chiron European Production Machines
+    defaults:
+      brand: Index
+      kind: multichannel_mill_turn
+      default_postprocessor: sinumerik
+      rpm: 5000
+      power_kw: 25.0
+      live_tool_max_rpm: 12000
+      has_sub_spindle: true
+      channels: 2
+      turret_positions: 24
+    models:
+      - {key: index_g200, name: "Index G200 Turn-Mill", x: 350, y: 160, z: 700, rpm: 6000, chuck_od: 200}
+      - {key: index_g220, name: "Index G220 Turn-Mill", x: 420, y: 200, z: 900, rpm: 5000, chuck_od: 254}
+      - {key: index_g420, name: "Index G420 Heavy Turn-Mill", x: 640, y: 310, z: 1600, rpm: 3600, power_kw: 37.0, chuck_od: 315}
+      - {key: index_g520, name: "Index G520 Heavy Turn-Mill", x: 750, y: 360, z: 2300, rpm: 2800, power_kw: 45.0, chuck_od: 400}
+      - {key: index_c100, name: "Index C100 Production Lathe", x: 160, y: 80, z: 400, rpm: 7000, power_kw: 18.0, chuck_od: 140}
+      - {key: index_c200, name: "Index C200 Production Lathe", x: 190, y: 90, z: 480, rpm: 5000, power_kw: 22.0, chuck_od: 175}
+      - {key: index_r200, name: "Index R200 Turn-Mill", x: 400, y: 190, z: 850, rpm: 6000, chuck_od: 200}
+      - {key: index_r300, name: "Index R300 Turn-Mill", x: 480, y: 240, z: 1050, rpm: 4500, power_kw: 32.0, chuck_od: 254}
+      - {key: traub_tnl12, name: "Traub TNL12 Sliding/Fixed Swiss", brand: Traub, x: 120, y: 180, z: 180, rpm: 12000, power_kw: 5.5, chuck_od: 36}
+      - {key: traub_tnl20, name: "Traub TNL20 Sliding/Fixed Swiss", brand: Traub, x: 150, y: 240, z: 240, rpm: 10000, power_kw: 7.5, chuck_od: 48}
+      - {key: traub_tnl32, name: "Traub TNL32 Sliding/Fixed Swiss", brand: Traub, x: 185, y: 300, z: 320, rpm: 8000, power_kw: 11.0, chuck_od: 65}
+      - {key: traub_tnx65, name: "Traub TNX65 Dual-Turret", brand: Traub, x: 220, y: 100, z: 600, rpm: 5000, power_kw: 22.0, chuck_od: 175}
+      - {key: spinner_u5_630, name: "Spinner U5-630 5-Axis", brand: Spinner, kind: mill_5axis, five_axis_kinematics: BC_TABLE, x: 630, y: 530, z: 465, rpm: 12000, power_kw: 19.0, has_sub_spindle: false, channels: 1, turret_positions: 32}
+      - {key: spinner_u5_1530, name: "Spinner U5-1530 5-Axis", brand: Spinner, kind: mill_5axis, five_axis_kinematics: BC_TABLE, x: 1530, y: 530, z: 465, rpm: 12000, power_kw: 22.0, has_sub_spindle: false, channels: 1, turret_positions: 32}
+      - {key: spinner_tc400_52, name: "Spinner TC400-52MCY", brand: Spinner, kind: mill_turn, x: 210, y: 80, z: 500, rpm: 5000, power_kw: 18.0, chuck_od: 175, has_sub_spindle: false, channels: 1, turret_positions: 12}
+      - {key: spinner_tc600_65, name: "Spinner TC600-65MCY", brand: Spinner, kind: mill_turn, x: 240, y: 100, z: 650, rpm: 4000, power_kw: 22.0, chuck_od: 254, has_sub_spindle: false, channels: 1, turret_positions: 12}
+      - {key: spinner_tc800_110, name: "Spinner TC800-110MC", brand: Spinner, kind: mill_turn, x: 280, y: 120, z: 1250, rpm: 3000, power_kw: 30.0, chuck_od: 315, has_sub_spindle: false, channels: 1, turret_positions: 12}
+      - {key: chiron_fz08_s, name: "Chiron FZ 08 S Five Axis", brand: Chiron, kind: mill_5axis, five_axis_kinematics: AC_TABLE, x: 450, y: 270, z: 310, rpm: 20000, power_kw: 18.0, has_sub_spindle: false, channels: 1, turret_positions: 48}
+      - {key: chiron_fz16_s, name: "Chiron FZ 16 S Five Axis", brand: Chiron, kind: mill_5axis, five_axis_kinematics: AC_TABLE, x: 660, y: 400, z: 425, rpm: 15000, power_kw: 28.0, has_sub_spindle: false, channels: 1, turret_positions: 60}
+      - {key: chiron_fz22_l, name: "Chiron FZ 22 L High-Speed", brand: Chiron, kind: mill_3axis, x: 1600, y: 520, z: 550, rpm: 12000, power_kw: 30.0, has_sub_spindle: false, channels: 1, turret_positions: 40}
+      - {key: chiron_dz12_w, name: "Chiron DZ 12 W Twin-Spindle", brand: Chiron, kind: mill_5axis, five_axis_kinematics: AC_TABLE, x: 550, y: 400, z: 360, rpm: 15000, power_kw: 22.0, has_sub_spindle: false, channels: 1, turret_positions: 60}
+      - {key: chiron_dz22_w, name: "Chiron DZ 22 W Twin-Spindle", brand: Chiron, kind: mill_5axis, five_axis_kinematics: AC_TABLE, x: 800, y: 630, z: 550, rpm: 12000, power_kw: 32.0, has_sub_spindle: false, channels: 1, turret_positions: 60}
+      - {key: chiron_mill800, name: "Chiron MILL 800 Five Axis", brand: Chiron, kind: mill_5axis, five_axis_kinematics: BC_HEAD_TABLE, x: 800, y: 630, z: 550, rpm: 15000, power_kw: 30.0, has_sub_spindle: false, channels: 1, turret_positions: 60}

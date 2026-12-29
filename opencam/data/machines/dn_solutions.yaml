@@ -1,0 +1,84 @@
+brand: DN Solutions
+default_postprocessor: fanuc
+series:
+  - name: DNM / VCF / BM / NHP Vertical & Horizontal Machining Centers
+    defaults:
+      kind: mill_3axis
+      rpm: 12000
+      power_kw: 18.5
+      rapid: 36000
+      turret_positions: 30
+    models:
+      - {key: dns_dnm4500, name: "DN Solutions DNM 4500", x: 800, y: 450, z: 510}
+      - {key: dns_dnm5700, name: "DN Solutions DNM 5700", x: 1050, y: 570, z: 510}
+      - {key: dns_dnm5700s, name: "DN Solutions DNM 5700S", x: 1050, y: 570, z: 510, rpm: 15000}
+      - {key: dns_dnm6700, name: "DN Solutions DNM 6700", x: 1300, y: 670, z: 625}
+      - {key: dns_dnm6700xl, name: "DN Solutions DNM 6700XL", x: 2100, y: 670, z: 625}
+      - {key: dns_dnm750ii, name: "DN Solutions DNM 750 II", x: 1630, y: 762, z: 650, power_kw: 22.0}
+      - {key: dns_dnm750lii, name: "DN Solutions DNM 750L II", x: 2160, y: 762, z: 650, power_kw: 22.0}
+      - {key: dns_svm4100, name: "DN Solutions SVM 4100", x: 770, y: 410, z: 510, rpm: 12000}
+      - {key: dns_svm5100, name: "DN Solutions SVM 5100", x: 1050, y: 510, z: 510, rpm: 12000}
+      - {key: dns_dem4000, name: "DN Solutions DEM 4000", x: 762, y: 410, z: 510, rpm: 8000, power_kw: 11.0, turret_positions: 24}
+      - {key: dns_vcf850ii, name: "DN Solutions VCF 850 II", x: 3000, y: 850, z: 800, power_kw: 26.0}
+      - {key: dns_bm1600, name: "DN Solutions BM 1600", x: 1600, y: 760, z: 660, rpm: 8000, power_kw: 26.0}
+      - {key: dns_bm2740, name: "DN Solutions BM 2740", x: 2740, y: 1060, z: 800, rpm: 6000, power_kw: 37.0}
+      - {key: dns_nhp4000, name: "DN Solutions NHP 4000 HMC", x: 560, y: 640, z: 660, rpm: 15000, power_kw: 35.0, turret_positions: 60}
+      - {key: dns_nhp5000, name: "DN Solutions NHP 5000 HMC", x: 730, y: 730, z: 880, rpm: 15000, power_kw: 35.0, turret_positions: 60}
+      - {key: dns_nhp5500, name: "DN Solutions NHP 5500 HMC", x: 800, y: 800, z: 880, rpm: 15000, power_kw: 37.0, turret_positions: 60}
+      - {key: dns_nhp6300, name: "DN Solutions NHP 6300 HMC", x: 1050, y: 900, z: 1000, rpm: 12000, power_kw: 45.0, turret_positions: 60}
+      - {key: dns_nhp8000, name: "DN Solutions NHP 8000 HMC", x: 1400, y: 1200, z: 1350, rpm: 10000, power_kw: 45.0, turret_positions: 60}
+  - name: DVF 5-Axis Simultaneous Machining Centers
+    defaults:
+      kind: mill_5axis
+      five_axis_kinematics: BC_TABLE
+      rpm: 18000
+      power_kw: 30.0
+      rapid: 40000
+      turret_positions: 60
+    models:
+      - {key: dns_dvf4000, name: "DN Solutions DVF 4000 5-Axis", x: 550, y: 400, z: 400}
+      - {key: dns_dvf5000, name: "DN Solutions DVF 5000 2nd Gen", x: 625, y: 450, z: 400}
+      - {key: dns_dvf6500, name: "DN Solutions DVF 6500 5-Axis", x: 750, y: 730, z: 600}
+      - {key: dns_dvf6500t, name: "DN Solutions DVF 6500T Turn-Mill 5-Axis", x: 750, y: 730, z: 600, power_kw: 37.0}
+      - {key: dns_dvf8000, name: "DN Solutions DVF 8000 5-Axis", x: 1000, y: 900, z: 750, rpm: 12000, power_kw: 37.0}
+      - {key: dns_dvf8000t, name: "DN Solutions DVF 8000T Turn-Mill 5-Axis", x: 1000, y: 900, z: 750, rpm: 12000, power_kw: 45.0}
+      - {key: dns_vcf850lsr, name: "DN Solutions VCF 850LSR II 5-Axis", x: 3000, y: 850, z: 800, five_axis_kinematics: BC_HEAD_TABLE, rpm: 12000}
+      - {key: dns_fm200_5ax, name: "DN Solutions FM 200/5AX Linear", x: 400, y: 400, z: 300, rpm: 24000, power_kw: 22.0}
+  - name: PUMA / LYNX / SMX / TT / VTR Turning & Turn-Mill
+    defaults:
+      kind: mill_turn
+      rpm: 4000
+      power_kw: 22.0
+      live_tool_max_rpm: 6000
+      turret_positions: 12
+    models:
+      - {key: dns_lynx2100a, name: "DN Solutions LYNX 2100A", kind: lathe_2axis, x: 175, z: 330, rpm: 6000, power_kw: 15.0, chuck_od: 165}
+      - {key: dns_lynx2100ly, name: "DN Solutions LYNX 2100LY", x: 205, y: 105, z: 550, rpm: 4500, power_kw: 15.0, chuck_od: 210}
+      - {key: dns_lynx2100lsya, name: "DN Solutions LYNX 2100LSYA", kind: multichannel_mill_turn, x: 205, y: 105, z: 550, rpm: 4500, power_kw: 15.0, chuck_od: 210, has_sub_spindle: true, channels: 2}
+      - {key: dns_lynx2600y, name: "DN Solutions LYNX 2600Y", x: 230, y: 105, z: 610, rpm: 3500, power_kw: 18.5, chuck_od: 254}
+      - {key: dns_lynx2600sy, name: "DN Solutions LYNX 2600SY", kind: multichannel_mill_turn, x: 230, y: 105, z: 610, rpm: 3500, power_kw: 18.5, chuck_od: 254, has_sub_spindle: true, channels: 2}
+      - {key: dns_puma_gt2100m, name: "DN Solutions PUMA GT2100M", x: 230, z: 580, rpm: 4500, power_kw: 18.5, chuck_od: 210}
+      - {key: dns_puma_gt2600m, name: "DN Solutions PUMA GT2600M", x: 255, z: 680, rpm: 3500, power_kw: 22.0, chuck_od: 254}
+      - {key: dns_puma_gt3100m, name: "DN Solutions PUMA GT3100M", x: 280, z: 1280, rpm: 2800, power_kw: 26.0, chuck_od: 305}
+      - {key: dns_puma2100y, name: "DN Solutions PUMA 2100Y II", x: 250, y: 105, z: 580, rpm: 4500, power_kw: 18.5, chuck_od: 210}
+      - {key: dns_puma2100sy, name: "DN Solutions PUMA 2100SY II", kind: multichannel_mill_turn, x: 250, y: 105, z: 580, rpm: 4500, power_kw: 18.5, chuck_od: 210, has_sub_spindle: true, channels: 2}
+      - {key: dns_puma2600y, name: "DN Solutions PUMA 2600Y II", x: 260, y: 105, z: 830, rpm: 3500, power_kw: 22.0, chuck_od: 254}
+      - {key: dns_puma2600sy, name: "DN Solutions PUMA 2600SY II", kind: multichannel_mill_turn, x: 260, y: 105, z: 830, rpm: 3500, power_kw: 22.0, chuck_od: 254, has_sub_spindle: true, channels: 2}
+      - {key: dns_puma3100y, name: "DN Solutions PUMA 3100Y II", x: 295, y: 130, z: 1345, rpm: 2800, power_kw: 26.0, chuck_od: 305}
+      - {key: dns_puma3100sy, name: "DN Solutions PUMA 3100SY II", kind: multichannel_mill_turn, x: 295, y: 130, z: 1345, rpm: 2800, power_kw: 26.0, chuck_od: 305, has_sub_spindle: true, channels: 2}
+      - {key: dns_puma4100m, name: "DN Solutions PUMA 4100M", x: 340, z: 1050, rpm: 2000, power_kw: 37.0, chuck_od: 381}
+      - {key: dns_puma5100m, name: "DN Solutions PUMA 5100M", x: 365, z: 2050, rpm: 1500, power_kw: 45.0, chuck_od: 457}
+      - {key: dns_puma600, name: "DN Solutions PUMA 600 Heavy Lathe", kind: lathe_2axis, x: 450, z: 1650, rpm: 1500, power_kw: 45.0, chuck_od: 533}
+      - {key: dns_puma700m, name: "DN Solutions PUMA 700M", x: 470, z: 3200, rpm: 1200, power_kw: 45.0, chuck_od: 610}
+      - {key: dns_puma800, name: "DN Solutions PUMA 800 Heavy Lathe", kind: lathe_2axis, x: 520, z: 3200, rpm: 1000, power_kw: 55.0, chuck_od: 630}
+      - {key: dns_smx2100s, name: "DN Solutions PUMA SMX 2100S", kind: multichannel_mill_turn, x: 630, y: 210, z: 1585, rpm: 5000, power_kw: 22.0, live_tool_max_rpm: 12000, chuck_od: 210, has_sub_spindle: true, channels: 2}
+      - {key: dns_smx2600s, name: "DN Solutions PUMA SMX 2600S", kind: multichannel_mill_turn, x: 630, y: 300, z: 1585, rpm: 4000, power_kw: 26.0, live_tool_max_rpm: 12000, chuck_od: 254, has_sub_spindle: true, channels: 2}
+      - {key: dns_smx3100s, name: "DN Solutions PUMA SMX 3100S", kind: multichannel_mill_turn, x: 695, y: 300, z: 1585, rpm: 3000, power_kw: 30.0, live_tool_max_rpm: 12000, chuck_od: 305, has_sub_spindle: true, channels: 2}
+      - {key: dns_smx5100l, name: "DN Solutions PUMA SMX 5100L", x: 870, y: 400, z: 3050, rpm: 2000, power_kw: 37.0, live_tool_max_rpm: 10000, chuck_od: 457}
+      - {key: dns_tt1800sy, name: "DN Solutions PUMA TT1800SY", kind: multichannel_mill_turn, x: 165, y: 100, z: 700, rpm: 5000, power_kw: 22.0, chuck_od: 210, has_sub_spindle: true, channels: 2}
+      - {key: dns_tt2100syy, name: "DN Solutions PUMA TT2100SYY", kind: multichannel_mill_turn, x: 255, y: 100, z: 800, rpm: 5000, power_kw: 22.0, chuck_od: 210, has_sub_spindle: true, channels: 2}
+      - {key: dns_tt2500sy, name: "DN Solutions PUMA TT2500SY", kind: multichannel_mill_turn, x: 255, y: 120, z: 800, rpm: 3500, power_kw: 26.0, chuck_od: 254, has_sub_spindle: true, channels: 2}
+      - {key: dns_vtr1216m, name: "DN Solutions PUMA VTR1216M Vertical", x: 1000, z: 1000, rpm: 350, power_kw: 45.0, chuck_od: 1250}
+      - {key: dns_vtr1620m, name: "DN Solutions PUMA VTR1620M Vertical", x: 1200, z: 1200, rpm: 250, power_kw: 55.0, chuck_od: 1600}
+      - {key: dns_v8300m, name: "DN Solutions PUMA V8300M Vertical", x: 470, z: 800, rpm: 2000, power_kw: 45.0, chuck_od: 610}
+      - {key: dns_tw2600m, name: "DN Solutions PUMA TW2600M Twin-Spindle", kind: multichannel_mill_turn, x: 245, z: 320, rpm: 3500, power_kw: 22.0, chuck_od: 254, has_sub_spindle: true, channels: 2}

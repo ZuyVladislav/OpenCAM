@@ -894,9 +894,117 @@ class OpenCAMService:
         self.libraries = UserLibraryStore(self.workspace_dir / "libraries")
         self._parts: dict[str, _PartSession] = {}
         self._projects: dict[str, _ProjectSession] = {}
+        self._custom_machine_trees: dict[str, dict[str, Any]] = {}
 
     def list_machines(self) -> list[dict[str, Any]]:
         return [m.model_dump() for m in self.libraries.list_machines()]
+
+    def search_machine_catalog(
+        self,
+        *,
+        brand: Optional[str] = None,
+        kind: Optional[str] = None,
+        controller: Optional[str] = None,
+        query: Optional[str] = None,
+        min_x: Optional[float] = None,
+        min_od: Optional[float] = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        from opencam.models.machine_catalog import search_machine_catalog as _search
+
+        return _search(
+            brand=brand,
+            kind=kind,
+            controller=controller,
+            query=query,
+            min_x=min_x,
+            min_od=min_od,
+            limit=limit,
+            offset=offset,
+        )
+
+    def activate_catalog_machine(self, key: str) -> dict[str, Any]:
+        from opencam.models.machine_builder import dump_machine_definition_yaml
+        from opencam.models.machine_catalog import (
+            build_parametric_machine_definition,
+            get_catalog_entry,
+        )
+        from opencam.models.machines import register_custom_machine
+
+        entry = get_catalog_entry(key)
+        if entry is None:
+            raise KeyError(f"Catalog machine '{key}' not found")
+        defn = build_parametric_machine_definition(entry)
+        profile = defn.to_machine_profile()
+        try:
+            register_custom_machine(profile)
+        except ValueError:
+            pass
+        self.libraries.upsert_machine(profile)
+        tree_spec = defn.to_collision_tree_spec()
+        self._custom_machine_trees[profile.key] = tree_spec
+        return {
+            "activated": True,
+            "entry": entry.to_summary_dict(),
+            "profile": profile.model_dump(mode="json"),
+            "yaml": dump_machine_definition_yaml(defn),
+            "kinematic_tree": tree_spec,
+        }
+
+    def import_step_machine(
+        self,
+        step_path: str | Path,
+        *,
+        machine_key: Optional[str] = None,
+        machine_name: Optional[str] = None,
+        manufacturer: str = "Custom STEP",
+        kind: str = "mill_3axis",
+        default_postprocessor: str = "fanuc",
+        role_overrides: Optional[dict[str, str]] = None,
+        include_meshes: bool = True,
+    ) -> dict[str, Any]:
+        from opencam.models.machine_builder import import_step_machine_assembly
+        from opencam.models.machines import register_custom_machine
+
+        p = Path(step_path)
+        key_hint = (machine_key or f"step_{p.stem}").strip()
+        kind_raw = kind.strip().lower()
+        kind_enum = MachineKind({"lathe_2axis": "lathe", "multichannel_mill_turn": "mill_turn_multichannel"}.get(kind_raw, kind_raw))
+        res = import_step_machine_assembly(
+            p,
+            machine_key=key_hint,
+            machine_name=machine_name,
+            manufacturer=manufacturer,
+            kind=kind_enum,
+            default_postprocessor=default_postprocessor,
+            role_overrides=role_overrides,
+        )
+        profile = res["profile"]
+        try:
+            register_custom_machine(profile)
+        except ValueError:
+            pass
+        self.libraries.upsert_machine(profile)
+        self._custom_machine_trees[profile.key] = res["kinematic_tree"]
+        tree_out = res["kinematic_tree"]
+        if not include_meshes:
+            tree_out = {
+                "machine_key": tree_out["machine_key"],
+                "collision_pairs": tree_out["collision_pairs"],
+                "nodes": [
+                    {k: v for k, v in n.items() if k not in {"mesh_vertices", "mesh_indices"}}
+                    for n in tree_out["nodes"]
+                ],
+            }
+        return {
+            "registered": True,
+            "profile": profile.model_dump(mode="json"),
+            "yaml": res["yaml"],
+            "solid_count": res["solid_count"],
+            "nodes_summary": res["nodes_summary"],
+            "kinematic_tree": tree_out,
+        }
 
     def list_materials(self) -> list[dict[str, Any]]:
         return [m.model_dump() for m in self.libraries.list_materials()]

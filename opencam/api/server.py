@@ -8,7 +8,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Optional
 
-from fastapi import Body, FastAPI, File, HTTPException, Query, UploadFile
+from fastapi import Body, FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
@@ -222,6 +222,37 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
     def api_machines() -> list[dict[str, Any]]:
         return svc.list_machines()
 
+    @app.get("/api/machines/catalog")
+    def api_machine_catalog(
+        brand: Optional[str] = Query(default=None),
+        kind: Optional[str] = Query(default=None),
+        controller: Optional[str] = Query(default=None),
+        query: Optional[str] = Query(default=None),
+        min_x: Optional[float] = Query(default=None),
+        min_od: Optional[float] = Query(default=None),
+        limit: int = Query(default=50, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
+    ) -> dict[str, Any]:
+        return svc.search_machine_catalog(
+            brand=brand,
+            kind=kind,
+            controller=controller,
+            query=query,
+            min_x=min_x,
+            min_od=min_od,
+            limit=limit,
+            offset=offset,
+        )
+
+    @app.post("/api/machines/catalog/{key}/activate")
+    def api_machine_catalog_activate(key: str) -> dict[str, Any]:
+        try:
+            return svc.activate_catalog_machine(key)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.get("/api/machines/builder/templates")
     def api_machine_builder_templates() -> dict[str, str]:
         from opencam.models.machine_builder import machine_builder_templates
@@ -258,6 +289,49 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
             defn = parse_machine_definition_text(text, fmt=fmt)
             profile = register_custom_machine(defn.to_machine_profile())
             return {"registered": True, "profile": profile.model_dump(mode="json")}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/machines/builder/import-step")
+    async def api_machine_builder_import_step(request: Request) -> dict[str, Any]:
+        ctype = (request.headers.get("content-type") or "").lower()
+        try:
+            if "multipart/form-data" in ctype:
+                form = await request.form()
+                upload = form.get("file")
+                if upload is None or not hasattr(upload, "filename"):
+                    raise HTTPException(status_code=400, detail="Missing 'file' field in multipart upload")
+                orig_name = Path(str(upload.filename or "machine.step")).name
+                dest = svc.workspace_dir / f"mach_{uuid.uuid4().hex[:8]}_{orig_name}"
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                data = await upload.read()
+                dest.write_bytes(data)
+                return svc.import_step_machine(
+                    dest,
+                    machine_key=str(form.get("machine_key") or "").strip() or None,
+                    machine_name=str(form.get("machine_name") or "").strip() or None,
+                    manufacturer=str(form.get("manufacturer") or "Custom STEP"),
+                    kind=str(form.get("kind") or "mill_3axis"),
+                    default_postprocessor=str(form.get("default_postprocessor") or "fanuc"),
+                    include_meshes=True,
+                )
+            body = await request.json()
+            if not isinstance(body, dict) or not body.get("file_path"):
+                raise HTTPException(status_code=400, detail="Provide multipart 'file' or JSON 'file_path'")
+            return svc.import_step_machine(
+                str(body["file_path"]),
+                machine_key=body.get("machine_key"),
+                machine_name=body.get("machine_name"),
+                manufacturer=str(body.get("manufacturer") or "Custom STEP"),
+                kind=str(body.get("kind") or "mill_3axis"),
+                default_postprocessor=str(body.get("default_postprocessor") or "fanuc"),
+                role_overrides=body.get("role_overrides"),
+                include_meshes=bool(body.get("include_meshes", True)),
+            )
+        except HTTPException:
+            raise
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
