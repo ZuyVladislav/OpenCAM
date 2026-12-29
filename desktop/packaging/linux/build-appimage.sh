@@ -5,7 +5,7 @@
 set -euo pipefail
 
 BUNDLE_DIR="${1:?Usage: build-appimage.sh <bundle_dir> [version] [out_dir]}"
-VERSION="${2:-0.8.8}"
+VERSION="${2:-0.8.9}"
 OUT_DIR="${3:-dist}"
 APPDIR="$(mktemp -d)/OpenCAMStudio.AppDir"
 trap 'rm -rf "$(dirname "$APPDIR")"' EXIT

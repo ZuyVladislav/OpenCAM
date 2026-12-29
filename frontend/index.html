@@ -32,7 +32,7 @@
         </svg>
         <div class="brand-text">
           <span class="brand-title">OpenCAM Studio</span>
-          <span class="brand-sub mono" id="engineStatus">v0.8.8</span>
+          <span class="brand-sub mono" id="engineStatus">v0.8.9</span>
         </div>
         <nav class="mode-tabs" id="modeTabs" aria-label="Режимы работы">
           <button type="button" class="mode-tab" data-mode="model" data-i18n="mode_model">Модель</button>
@@ -347,12 +347,12 @@
         </button>
         <div class="vc-scene">
           <div id="viewCubeInner" class="vc-cube">
-            <button type="button" class="vc-face vc-front" data-view="front" title="Вид спереди (XY)">СПЕРЕДИ</button>
-            <button type="button" class="vc-face vc-back" data-view="back" title="Вид сзади">СЗАДИ</button>
-            <button type="button" class="vc-face vc-right" data-view="right" title="Вид справа (YZ)">СПРАВА</button>
-            <button type="button" class="vc-face vc-left" data-view="left" title="Вид слева">СЛЕВА</button>
-            <button type="button" class="vc-face vc-top" data-view="top" title="Вид сверху">СВЕРХУ</button>
-            <button type="button" class="vc-face vc-bottom" data-view="bottom" title="Вид снизу">СНИЗУ</button>
+            <button type="button" class="vc-face vc-front" data-view="front" title="Вид спереди (XY)"><span>СПЕРЕДИ</span></button>
+            <button type="button" class="vc-face vc-back" data-view="back" title="Вид сзади"><span>СЗАДИ</span></button>
+            <button type="button" class="vc-face vc-right" data-view="right" title="Вид справа (YZ)"><span>СПРАВА</span></button>
+            <button type="button" class="vc-face vc-left" data-view="left" title="Вид слева"><span>СЛЕВА</span></button>
+            <button type="button" class="vc-face vc-top" data-view="top" title="Вид сверху"><span>СВЕРХУ</span></button>
+            <button type="button" class="vc-face vc-bottom" data-view="bottom" title="Вид снизу"><span>СНИЗУ</span></button>
           </div>
         </div>
         <svg id="xyzTriadSvg" class="xyz-triad-svg" width="64" height="64" viewBox="-32 -32 64 64" aria-label="Триада координат XYZ">
@@ -560,16 +560,21 @@
                   <input type="checkbox" id="pbEmitM01" checked /> M01
                 </label>
               </div>
-              <label class="pb-field pb-code">
-                <span>Шапка УП</span>
-                <textarea id="pbHeader" rows="2" class="mono" placeholder="G17 G40 G49 G80 G90" spellcheck="false"></textarea>
-              </label>
-              <label class="pb-field pb-code">
-                <span>Подвал до M30</span>
-                <textarea id="pbFooter" rows="2" class="mono" placeholder="M05&#10;G53 G00 Z0." spellcheck="false"></textarea>
-              </label>
             </div>
-            <div class="pb-actions">
+            <details class="pb-advanced">
+              <summary data-i18n="post_advanced">Шапка и подвал УП</summary>
+              <div class="pb-grid">
+                <label class="pb-field pb-code">
+                  <span>Шапка УП</span>
+                  <textarea id="pbHeader" rows="2" class="mono" placeholder="G17 G40 G49 G80 G90" spellcheck="false"></textarea>
+                </label>
+                <label class="pb-field pb-code">
+                  <span>Подвал до M30</span>
+                  <textarea id="pbFooter" rows="2" class="mono" placeholder="M05&#10;G53 G00 Z0." spellcheck="false"></textarea>
+                </label>
+              </div>
+            </details>
+            <div class="pb-actions" role="toolbar" aria-label="Профиль постпроцессора">
               <button id="btnPbSave" type="button" class="mini-btn pb-btn-primary" title="Сохранить профиль постпроцессора в библиотеку">Сохранить</button>
               <button id="btnPbExportYaml" type="button" class="mini-btn" title="Скачать профиль в формате YAML">Экспорт YAML</button>
               <button id="btnPbExportJson" type="button" class="mini-btn" title="Скачать профиль в формате JSON">Экспорт JSON</button>

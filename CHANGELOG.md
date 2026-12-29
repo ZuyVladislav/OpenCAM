@@ -5,6 +5,14 @@ All notable changes to **OpenCAM Studio** are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 While OpenCAM is in active pre-1.0 engineering development and shop-floor validation, releases follow the `0.x.y` series.
 
+## [0.8.9] - 2026-12-29
+
+### Changed
+- Studio UI v6 renders directional machining marks, helical cutters, stepped collets and replaceable turning inserts. The current frame selects the displayed tool and cutting direction markers.
+- The ViewCube, G54 flag and dimensioned tool assembly drawing adapt to both themes. The drawing shows a centerline, section hatching and arrowed dimensions.
+- The operation toolbar and property grid use aligned controls. The postprocessor editor folds the program header and footer and highlights NC words, cycles and comments while preserving frame links.
+- Expanded browser checks cover both palettes, three viewport sizes, compact and expanded post settings, and round-trip NC text.
+
 ## [0.8.8] - 2026-12-29
 
 ### Changed

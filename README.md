@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/ZuyVladislav/OpenCAM/actions/workflows/ci.yml/badge.svg)](https://github.com/ZuyVladislav/OpenCAM/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/ZuyVladislav/OpenCAM)](https://github.com/ZuyVladislav/OpenCAM/releases)
-[![Status](https://img.shields.io/badge/Pre--Release-v0.8.8-blue.svg)](PRODUCTION_MATRIX.md)
+[![Status](https://img.shields.io/badge/Pre--Release-v0.8.9-blue.svg)](PRODUCTION_MATRIX.md)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](pyproject.toml)
 [![Rust](https://img.shields.io/badge/Rust-opencam--sim-DEA584.svg)](crates/opencam-sim/Cargo.toml)
@@ -14,23 +14,24 @@
 
 ---
 
-## OpenCAM Studio UI v5 (`v0.8.8`)
+## OpenCAM Studio UI v6 (`v0.8.9`)
 
-Studio opens in the light theme. The theme switch in the title bar preserves the camera, playback position and selected operation. Both themes use the bundled Three.js renderer, procedural studio lighting and local assets.
+Studio opens in the light theme. Switch themes without losing the camera, operation or playback position. The bundled Three.js renderer uses procedural surface textures, studio reflections and contact shadows. The tool display follows the active frame. Tool and fixture graphics are illustrative and do not change collision checks.
 
 ### 1. Mill-turn machining
-Select a face or Shift-click an edge to inspect its dimensions, bind it to the current operation or create an operation. Tree actions appear on hover or keyboard focus.
-![Steel fitting in a three-jaw chuck with the active grooving operation and G54 datum](docs/images/studio_turnmill_pbr.png)
+Inspect the insert and cutting direction on a steel fitting. Select a face or Shift-click an edge to inspect dimensions and bind geometry to an operation. Tree actions are available on hover and keyboard focus.
+![Steel fitting in a three-jaw chuck with the active roughing operation and G54 datum](docs/images/studio_turnmill_pbr.png)
 
 ### 2. Five-axis inspection and postprocessor editor
-Compare the machined stock with the STEP model at ±0.01 mm. The postprocessor preview has its own ISO-6983 result. Click a mapped block to seek the corresponding frame.
+Compare stock against the STEP model at ±0.01 mm. Expand the program header and footer to edit them, then collapse them to see more NC blocks. The preview highlights motion, cycles, axes, cutting data and comments alongside its independent ISO-6983 result. Click a mapped block to jump to the corresponding frame.
 ![Indexed prism, deviation map and active Sinumerik block alongside the editable controller profile](docs/images/studio_5axis_ipw_deviation.png)
 
 ### 3. Mold finishing and Live IPW
-Scrub the timeline to inspect material removal. The BT40 assembly drawing shows the selected tool, stickout and length-to-diameter warning.
+Scrub the timeline to inspect material removal. The sectioned BT40 drawing and the 3D cutter share tool and holder dimensions. Check stickout, gauge length and the length-to-diameter warning before exporting the tool table to CSV or JSON.
 ![3D mold with T06 tool assembly, cutting parameters and tool table export](docs/images/studio_3d_mold_tooling.png)
 
 ### 4. Dark CAD workspace
+The ViewCube, work offset flag and toolpath legend follow the current theme. Direction arrows mark cutting passes of the active operation.
 ![Graphite workspace with the machined mold, fixture, paths, work coordinates and playback controls](docs/images/studio_dark_cad_theme.png)
 
 ### 5. GOST ESKD / ESTD setup sheet
@@ -40,7 +41,7 @@ To reproduce the five views, set `OPENCAM_TEST_CHROME` to the path of an install
 
 ---
 
-## Current Pre-Release Scope (`v0.8.8`)
+## Current Pre-Release Scope (`v0.8.9`)
 
 See [PRODUCTION_MATRIX.md](PRODUCTION_MATRIX.md) for the complete verification matrix.
 
@@ -111,7 +112,7 @@ Generated directly by OpenCAM's Rust `opencam-sim` 3D Dexel engine and headless 
 
 ### 3. Native Rust 3D Simulation, WASM Live Cutting & Collision Detection (`crates/opencam-sim`)
 - **`LatheDexelStock` & `MillDexelStock`**: Polar-radial 3D Dexel (`n_z × n_theta`) and 3-axis Z-Dexel heightmap simulation exporting watertight 3D triangle meshes.
-- **WebAssembly Real-Time Cutting (`frontend/wasm/opencam_sim.wasm`, ~82 KB)**: Compiled directly from Rust (`wasm32-unknown-unknown`) for zero-dependency frame-by-frame progressive 3D material removal inside Three.js at interactive frame rates.
+- **WebAssembly Real-Time Cutting (`frontend/wasm/opencam_sim.wasm`, ~114 KiB)**: Compiled directly from Rust (`wasm32-unknown-unknown`) for zero-dependency frame-by-frame progressive 3D material removal inside Three.js at interactive frame rates.
 - **Industrial Collision & Gouge Detection**: `RAPID_IN_STOCK` (`G00` crash), `CHUCK_COLLISION`, `HOLDER_COLLISION` (3D holder vs chuck jaws), and `PART_GOUGE` (Dexel vs target CAD tolerance audit).
 - **Shop-Floor Independent NC-to-3D Backplotter v2 (`opencam/simulation/backplotter.py`, `POST /api/gcode/backplot`)**: Parses raw NC text across all 8 dialects (`haas`, `fanuc`, `sinumerik`, `heidenhain`, `mazak`, `okuma`, `brother`, `syntec`), supports ISO `M98 P.. L..`/`Oxxxx..M99`, HAAS `M97`, Heidenhain `CALL LBL n REP m`/`LBL n..LBL 0` (with recursion-depth & expanded-block guards), `G70 P.. Q..` finish contour replay, `G52`/`G92` local coordinate shifts, and automatic tool diameter/nose-radius parsing from shop-floor comments, validates `R`/`CR=` & `I/J/K` arcs (`chord <= 2*R + 1e-3`), builds accurate 3D Rust Dexel removal meshes, cross-checks backplotted geometry against source CLData (`compare_backplot_to_toolpath`), and supports direct `.nc`/`.mpf`/`.eia`/`.min`/`.h` upload in Studio UI.
 - **Fast Rust G-Code Verifier**: Streaming parser checking syntax, tape delimiters, `M30`, modal polar balance (`G112`/`G113`, `G12.1`/`G13.1`, `TRANSMIT`/`TRAFOOF`), coolant balance (`M08`/`M09`), and axis limits.

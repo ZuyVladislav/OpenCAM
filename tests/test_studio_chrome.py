@@ -145,7 +145,7 @@ class Studio:
             if (r.left < canvas.left || r.right > canvas.right || r.bottom > canvas.bottom) problems.push(el.className);
           }
           if (canvas.width < 460 || canvas.height < 440) problems.push("canvas");
-          if (engineStatus.textContent !== "v0.8.8") problems.push("version");
+          if (engineStatus.textContent !== "v0.8.9") problems.push("version");
           if (document.querySelectorAll("[id]").length !== new Set([...document.querySelectorAll("[id]")].map(e=>e.id)).size)
             problems.push("duplicate id");
           return problems;
@@ -158,6 +158,12 @@ class Studio:
             self.resize(w, h)
             self.layout(name)
 
+    def themes(self, name):
+        self.matrix(name)
+        self.click('[data-palette="dark"]')
+        self.matrix(f"{name} dark")
+        self.click('[data-palette="light"]')
+
     def capture(self, name, folder):
         self.ready("document.readyState === 'complete' && (!document.getElementById('toastBar') || !toastBar.offsetWidth)")
         self.js("document.fonts.ready.then(()=>true)")
@@ -167,6 +173,52 @@ class Studio:
         image = base64.b64decode(self.call("Page.captureScreenshot", format="png", fromSurface=True)["data"])
         assert image[16:24] == bytes.fromhex("000005a000000384") and len(image) > 40000
         (folder / f"studio_{name}.png").write_bytes(image)
+
+
+def check_dual_turret(ui):
+    # На копии встроенного штуцера проверяем независимую перемотку каналов.
+    result = ui.js("""(async () => {
+      const {state:s,apiJson} = await import('/static/js/state.js');
+      const vp = await import('/static/js/viewport3d.js');
+      const setup = structuredClone(s.project.setups[0]);
+      const rough = s.project.tools.find(t=>t.category==='turning_rough');
+      const drill = setup.operations.find(op=>op.kind==='lathe_drill');
+      setup.operations = [{id:'pinch', name:'Pinch', kind:'multichannel_pinch_turn',
+        tool_id:rough.id, params:{stock_radius:20, target_radius:14, z_end:-25, depth_of_cut:1.5}}, drill];
+      const project = {...s.project, machine_key:'dual_turret_subspindle', postprocessor:'sinumerik', setups:[setup]};
+      const imported = await apiJson('/api/projects/import', {
+        method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(project)
+      });
+      const root = '/api/projects/'+imported.project_id;
+      s.simPayload = await apiJson(root+'/simulation/'+setup.id);
+      s.ganttPayload = await apiJson(root+'/multichannel/'+setup.id+'/gantt');
+      s.project = project;
+      vp.renderSceneGeometry();
+      let scene = s.partMeshRef;
+      while (scene.parent) scene = scene.parent;
+      const tools = ['CH1','CH2'].map(name=>scene.getObjectByName(name));
+      const timeline = s.ganttPayload.timeline_frames;
+      const tl = timeline.filter(k=>!k.ch1_parked && !k.ch2_parked && k.ch1_op_id==='pinch' && k.ch2_op_id==='pinch');
+      const axial = timeline.find(k=>k.ch1_op_id===drill.id && !k.ch1_parked);
+      if (!tl.length) return 'empty timeline';
+      const mid = tl[Math.floor(tl.length/2)];
+      if (!axial) return 'missing drill';
+      vp.updateDualTurretAtTime(mid.t);
+      const secondTool = tools[1].children[0];
+      vp.updateDualTurretAtTime(axial.t);
+      if (tools[0].userData.toolNumber!==s.project.tools.find(t=>t.id===drill.tool_id).number ||
+          !secondTool || tools[1].children[0]!==secondTool) return 'tool change';
+      for (const k of [mid,tl[0],mid]) {
+        vp.updateDualTurretAtTime(k.t);
+        if (!tools.every(g=>g.visible && g.children.length && g.userData.toolNumber===rough.number)) {
+          return tools.map(g=>[g.visible,g.children.length,g.userData.toolNumber]);
+        }
+        if (Math.abs(tools[0].position.x-k.ch1_x)>.01 || Math.abs(tools[1].position.x+k.ch2_x)>.01)
+          return 'position';
+      }
+      return true;
+    })()""")
+    assert result is True, result
 
 
 def exercise(ui, url, folder):
@@ -197,7 +249,15 @@ def exercise(ui, url, folder):
       clone.blur();
       return ok;
     })()""")
+    ui.click(".op-card:nth-child(2) .op-name")
+    ui.seek(18)
+    ui.click("#btnToggleRight")
+    ui.click("#btnFitView")
+    ui.ready("panelRight.classList.contains('collapsed')")
     ui.capture("turnmill_pbr", folder)
+    ui.click(".op-card:nth-child(4) .op-name")
+    ui.seek(68)
+    ui.click("#btnToggleRight")
     ui.click('[data-palette="dark"]')
     assert ui.js("localStorage.getItem('opencam.theme') === 'dark' && document.documentElement.dataset.theme === 'dark'")
     assert ui.js("S.frameIdx===67 && !ipwState.hidden")
@@ -217,28 +277,44 @@ def exercise(ui, url, folder):
     ui.ready("oldListing!==gcodeView.firstElementChild && gcodeIsoBadge.textContent==='ISO-6983: OK'")
     ui.seek(53)
     assert ui.js("document.querySelector('.active-line .gc-code').textContent.trim()==='X24.074'")
-    ui.seek(44)
-    ui.matrix("post")
+    ui.seek(39)
+    assert ui.js("""[...gcodeView.querySelectorAll('.gc-code')].map(line=>line.textContent).join('\\n')
+      === S.gcodeText.trimEnd()""")
+    assert ui.js("""['gc-word','gc-motion','gc-cycle','gc-axis','gc-feed','gc-mode','gc-comment'].every(
+        cls=>gcodeView.querySelector('.'+cls)) && !gcodeView.querySelector('.gc-cycle + .gc-comment')""")
+    assert ui.js("gcodeView.clientHeight >= 22*18 && !document.querySelector('.pb-advanced').open")
+    ui.click(".pb-advanced summary")
+    assert ui.js("pbHeader.offsetWidth && pbFooter.offsetWidth && gcodeView.clientHeight >= 16*18")
+    ui.themes("post expanded")
+    ui.click(".pb-advanced summary")
+    ui.themes("post")
     ui.click("#btnFitView")
-    ui.js("document.querySelector('.active-line').scrollIntoView({block:'center'})")
+    ui.js("document.querySelector('.gc-line:nth-child(35)').scrollIntoView({block:'start'})")
+    assert ui.js("""(() => {
+      const active = gcodeView.querySelector('.active-line').getBoundingClientRect();
+      const box = gcodeView.getBoundingClientRect();
+      return active.top>=box.top && active.bottom<=box.bottom;
+    })()""")
     assert ui.js("Number(document.querySelector('.active-line').dataset.ln)===S.simPayload.frames[S.frameIdx].gcode_line")
     ui.capture("5axis_ipw_deviation", folder)
     ui.click("#btnTogglePostBuilder")
     ui.click('[data-tab="setup"]')
-    ui.matrix("setup")
+    ui.themes("setup")
+    assert ui.js("chkTplAdaptGeom.offsetWidth === 13")
     ui.click('[data-tab="sim"]')
-    ui.matrix("simulation")
+    ui.themes("simulation")
     ui.click('[data-tab="opedit"]')
-    ui.matrix("editor")
+    ui.themes("editor")
+    assert ui.js("edOpEnabled.offsetWidth === 13")
     ui.click('[data-tab="api"]')
-    ui.matrix("api")
+    ui.themes("api")
     ui.click('[data-tab="setup"]')
     ui.js("window.__opencamPickFace(S.partMeshPayload.faces[0].face_id)")
     ui.ready("faceInspector.offsetWidth && document.querySelector('#btnBindGeomToOp') && document.querySelector('#btnFaceSetG54')")
-    ui.matrix("face")
+    ui.themes("face")
     ui.js("window.__opencamPickEdge(S.partMeshPayload.edges[0].edge_id)")
     ui.ready("faceInspector.offsetWidth && document.querySelector('#btnSetEntryFromEdge')")
-    ui.matrix("edge")
+    ui.themes("edge")
     ui.click("#btnClearFace")
     ui.click("#chkGougeMap")
     ui.load("sculpted_mold")
@@ -247,6 +323,8 @@ def exercise(ui, url, folder):
     ui.click('.tool-row[data-tidx="5"] .tool-row-head')
     ui.seek(1650)
     ui.ready("!ipwState.hidden && window.__opencamLiveIpwState.removedPercent>0 && toolPreviewSlot.innerText.includes('BT40')")
+    assert ui.js("""['Ø42','Ø6.0','G=55','L=44.2','Σ 99'].every(s=>toolAssemblyPreview.textContent.includes(s))
+        && toolAssemblyPreview.querySelectorAll('marker,pattern').length===2""")
     ui.matrix("tools")
     ui.click("#btnFitView")
     ui.capture("3d_mold_tooling", folder)
@@ -259,8 +337,19 @@ def exercise(ui, url, folder):
     ui.call("Page.reload")
     ui.ready("document.querySelector('#gcodeIsoBadge') && +simSlider.max>1")
     assert ui.js("document.documentElement.dataset.theme") == "dark"
+    check_dual_turret(ui)
+    assert ui.js(r"""import('/static/js/gcode_sync.js').then(({renderGCodeListing}) => {
+      const block = 'N30G00X-1.25Y+.8Z2. A0B90C180 F123 S2100 T2 M3 (G71 <img src=x>) G01 G02 G03 ; G83';
+      const program = block + '\nCYCLE800(1,"TABLE",2) G83 G71';
+      renderGCodeListing(program, 'sinumerik', {valid:true}, []);
+      const rows = gcodeView.querySelectorAll('.gc-code');
+      const n = (cls) => gcodeView.querySelectorAll('.gc-'+cls).length;
+      return rows[0].textContent===block && rows[1].textContent===program.split('\n')[1]
+        && !gcodeView.querySelector('img') && n('comment')===2 && n('motion')===4 && n('axis')===6
+        && n('cycle')===3 && n('feed')===2 && n('mode')===2;
+    })""")
     ui.call("Page.navigate", url=f"{url}api/projects/{fitting}/setup-sheet?format=html&lang=ru&paper=a4_landscape&currency=RUB&setup_id=setup_1")
-    ui.ready("document.querySelector('.page .print-bar') && document.body.innerText.includes('v0.8.8')")
+    ui.ready("document.querySelector('.page .print-bar') && document.body.innerText.includes('v0.8.9')")
     assert ui.js("document.body.scrollHeight<=900 && ![...document.querySelectorAll('td,th,table')].some(e=>e.scrollWidth>e.clientWidth+1)")
     ui.capture("gost_setup_sheet", folder)
     ui.call("Emulation.setEmulatedMedia", media="print")
