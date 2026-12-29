@@ -3,6 +3,8 @@
 Implements the open Model Context Protocol specification over JSON-RPC 2.0 with dual transports:
 - `stdio` (newline-delimited JSON-RPC over stdin/stdout)
 - `Streamable HTTP` (POST `/mcp` JSON-RPC endpoint, standalone or mounted into FastAPI)
+
+Provides 100% parity with all OpenCAM REST `/api/*` endpoints via `REST_TO_MCP_MAP`.
 """
 
 from __future__ import annotations
@@ -19,113 +21,376 @@ from pydantic import ValidationError
 
 from opencam import __version__
 from opencam.cam import NestingConfig
-from opencam.models import CostParameters
+from opencam.models import (
+    CostParameters,
+    FeedOptimizerConfig,
+    HolderSpec,
+    MachineProfile,
+    MaterialSpec,
+    OperationSpec,
+    ProcessTemplateSpec,
+    ProjectSpec,
+    ToolSpec,
+)
 from opencam.service import OpenCAMService
 from opencam.simulation.backplotter import SUPPORTED_BACKPLOT_DIALECTS
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
 
+# Complete 1-to-1 mapping from every REST (METHOD, path) endpoint to its MCP tool name.
+REST_TO_MCP_MAP: dict[tuple[str, str], str] = {
+    ("GET", "/api/health"): "cam_health",
+    ("GET", "/api/machines"): "cam_list_machines",
+    ("GET", "/api/machines/builder/templates"): "cam_machine_builder_templates",
+    ("POST", "/api/machines/builder/validate"): "cam_machine_builder_validate",
+    ("POST", "/api/machines/builder/register"): "cam_machine_builder_register",
+    ("GET", "/api/materials"): "cam_list_materials",
+    ("POST", "/api/materials"): "cam_upsert_material",
+    ("DELETE", "/api/materials/{material_key}"): "cam_delete_material",
+    ("POST", "/api/cutting-calc"): "cam_cutting_calc",
+    ("GET", "/api/libraries/tools"): "cam_lib_list_tools",
+    ("POST", "/api/libraries/tools"): "cam_lib_upsert_tool",
+    ("POST", "/api/libraries/tools/batch"): "cam_lib_upsert_tools_batch",
+    ("POST", "/api/libraries/tools/import"): "cam_lib_import_tools",
+    ("GET", "/api/libraries/tools/export"): "cam_lib_export_tools",
+    ("DELETE", "/api/libraries/tools/{tool_id}"): "cam_lib_delete_tool",
+    ("GET", "/api/libraries/holders"): "cam_lib_list_holders",
+    ("POST", "/api/libraries/holders"): "cam_lib_upsert_holder",
+    ("POST", "/api/libraries/holders/batch"): "cam_lib_upsert_holders_batch",
+    ("POST", "/api/libraries/holders/import"): "cam_lib_import_holders",
+    ("GET", "/api/libraries/holders/export"): "cam_lib_export_holders",
+    ("DELETE", "/api/libraries/holders/{holder_id}"): "cam_lib_delete_holder",
+    ("GET", "/api/libraries/machines"): "cam_lib_list_machines",
+    ("POST", "/api/libraries/machines"): "cam_lib_upsert_machine",
+    ("DELETE", "/api/libraries/machines/{machine_key}"): "cam_lib_delete_machine",
+    ("GET", "/api/libraries/templates"): "cam_lib_list_templates",
+    ("POST", "/api/libraries/templates"): "cam_lib_save_or_upsert_template",
+    ("DELETE", "/api/libraries/templates/{template_id}"): "cam_lib_delete_template",
+    ("GET", "/api/postprocessors"): "cam_list_postprocessors",
+    ("GET", "/api/postprocessors/definitions"): "cam_list_post_definitions",
+    ("POST", "/api/postprocessors/definitions"): "cam_upsert_post_definition",
+    ("DELETE", "/api/postprocessors/definitions/{key}"): "cam_delete_post_definition",
+    ("GET", "/api/postprocessors/definitions/{key}/export"): "cam_export_post_definition",
+    ("GET", "/api/postprocessors/presets"): "cam_list_post_presets",
+    ("POST", "/api/gcode/verify-iso"): "cam_verify_iso_gcode",
+    ("POST", "/api/gcode/backplot"): "cam_backplot_gcode",
+    ("POST", "/api/parts/upload"): "cam_import_step",
+    ("POST", "/api/parts/generate"): "cam_generate_reference_part",
+    ("GET", "/api/parts/{part_id}/mesh"): "cam_get_part_mesh",
+    ("POST", "/api/projects/plan"): "cam_plan_operations",
+    ("GET", "/api/projects/{project_id}"): "cam_get_project",
+    ("POST", "/api/projects/import"): "cam_import_project",
+    ("PUT", "/api/projects/{project_id}"): "cam_update_project",
+    ("PUT", "/api/projects/{project_id}/setups/{setup_id}"): "cam_update_setup",
+    ("POST", "/api/projects/{project_id}/operations/from-face"): "cam_add_operation_from_face",
+    ("POST", "/api/projects/{project_id}/operations/from-edge"): "cam_add_operation_from_edge",
+    ("POST", "/api/projects/{project_id}/setups/{setup_id}/operations/{op_id}/bind-geometry"): "cam_bind_geometry_to_operation",
+    ("POST", "/api/projects/{project_id}/setups/{setup_id}/operations/{op_id}/move"): "cam_move_operation",
+    ("POST", "/api/projects/{project_id}/setups/{setup_id}/operations"): "cam_add_operation",
+    ("POST", "/api/projects/{project_id}/setups/{setup_id}/operations/{op_id}/clone"): "cam_clone_operation",
+    ("POST", "/api/projects/{project_id}/setups/{setup_id}/operations/{op_id}/suppress"): "cam_suppress_operation",
+    ("DELETE", "/api/projects/{project_id}/setups/{setup_id}/operations/{op_id}"): "cam_delete_operation",
+    ("POST", "/api/projects/{project_id}/calculate"): "cam_generate_toolpath",
+    ("POST", "/api/projects/{project_id}/setups/{setup_id}/operations/{op_id}/recalculate"): "cam_recalculate_operation",
+    ("PUT", "/api/projects/{project_id}/feed-optimization"): "cam_update_feed_optimization",
+    ("POST", "/api/projects/{project_id}/apply-template/{template_id}"): "cam_apply_template",
+    ("POST", "/api/projects/{project_id}/nest"): "cam_nest_project",
+    ("GET", "/api/projects/{project_id}/economics"): "cam_estimate_economics",
+    ("GET", "/api/projects/{project_id}/setup-sheet"): "cam_generate_setup_sheet",
+    ("GET", "/api/projects/{project_id}/multichannel/{setup_id}/gantt"): "cam_multichannel_gantt",
+    ("POST", "/api/projects/{project_id}/multichannel/{setup_id}/balance"): "cam_multichannel_balance",
+    ("POST", "/api/projects/{project_id}/simulate"): "cam_simulate",
+    ("GET", "/api/projects/{project_id}/simulation/{setup_id}"): "cam_get_simulation_payload",
+    ("GET", "/api/projects/{project_id}/simulation/{setup_id}/deviation"): "cam_get_deviation_map",
+    ("GET", "/api/projects/{project_id}/simulation/{setup_id}/step/{frame_idx}"): "cam_simulation_step_mesh",
+    ("GET", "/api/projects/{project_id}/gcode"): "cam_postprocess",
+    ("POST", "/api/projects/{project_id}/gcode/preview"): "cam_preview_postprocess",
+    ("GET", "/api/projects/{project_id}/gcode/{setup_id}/download"): "cam_download_gcode",
+    ("GET", "/api/projects/{project_id}/tools/export"): "cam_export_project_tools",
+    ("POST", "/api/batch"): "cam_batch_variants",
+}
+
+
+def _schema(props: dict[str, Any] | None = None, required: list[str] | None = None) -> dict[str, Any]:
+    s: dict[str, Any] = {"type": "object", "properties": props or {}}
+    if required:
+        s["required"] = required
+    return s
+
 
 def _tool_definitions() -> list[dict[str, Any]]:
+    post_override_props: dict[str, Any] = {
+        "preset": {"type": "string"},
+        "arc_format": {"type": "string", "enum": ["R", "IJK"]},
+        "retract_mode": {"type": "string"},
+        "use_line_numbers": {"type": "boolean"},
+        "line_number_step": {"type": "integer"},
+        "hsm_smoothing_enabled": {"type": "boolean"},
+        "force_decimal_point": {"type": "boolean"},
+        "tool_change_style": {"type": "string"},
+        "coolant_on_code": {"type": "string"},
+        "coolant_off_code": {"type": "string"},
+    }
     return [
+        # --- System & Discovery ---
         {
-            "name": "cam_import_step",
-            "description": "Import a STEP/STL/DXF CAD file and run Automatic Feature Recognition (AFR: diameters, shoulders, grooves, ISO threads, hex flats, axial holes).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "file_path": {"type": "string", "description": "Path to .step/.stp/.stl/.dxf CAD file"},
-                },
-                "required": ["file_path"],
-            },
+            "name": "cam_health",
+            "description": "Return OpenCAM engine version, Rust simulation availability, and counts of machines and postprocessors.",
+            "inputSchema": _schema(),
         },
         {
-            "name": "cam_generate_reference_part",
-            "description": "Generate a clean parametric STEP benchmark part (fitting, shaft, flange, or pocket_plate) and run AFR.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "family": {
-                        "type": "string",
-                        "enum": ["fitting", "shaft", "flange", "pocket_plate"],
-                        "default": "fitting",
-                    },
-                    "params": {"type": "object", "description": "Optional parametric dimension overrides"},
-                    "out_path": {"type": "string", "description": "Optional output STEP file path"},
-                },
-            },
+            "name": "cam_list_machines",
+            "description": "List available built-in and user CNC machine kinematic profiles.",
+            "inputSchema": _schema(),
         },
         {
-            "name": "cam_plan_operations",
-            "description": "Build a complete multi-setup CNC process plan (.ocam.json) from an imported part_id.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "part_id": {"type": "string", "description": "Part identifier returned by cam_import_step"},
+            "name": "cam_list_postprocessors",
+            "description": "List available clean-room CNC postprocessors (HAAS, Fanuc, Sinumerik, Heidenhain, Mazak, Okuma, Brother, Syntec, Balt-System, and custom YAML definitions).",
+            "inputSchema": _schema(),
+        },
+        # --- Machine Builder ---
+        {
+            "name": "cam_machine_builder_templates",
+            "description": "Return starter YAML templates for the OpenCAM Machine Builder (3-axis, 5-axis trunnion, mill-turn).",
+            "inputSchema": _schema(),
+        },
+        {
+            "name": "cam_machine_builder_validate",
+            "description": "Validate a custom YAML/JSON CNC machine definition and return its kinematic node/collision summary.",
+            "inputSchema": _schema(
+                {
+                    "content": {"type": "string", "description": "YAML or JSON machine definition text"},
+                    "format": {"type": "string", "enum": ["auto", "yaml", "json"], "default": "auto"},
+                },
+                required=["content"],
+            ),
+        },
+        {
+            "name": "cam_machine_builder_register",
+            "description": "Validate and register a custom YAML/JSON CNC machine profile into the active runtime registry.",
+            "inputSchema": _schema(
+                {
+                    "content": {"type": "string", "description": "YAML or JSON machine definition text"},
+                    "format": {"type": "string", "enum": ["auto", "yaml", "json"], "default": "auto"},
+                },
+                required=["content"],
+            ),
+        },
+        # --- Materials & Cutting Calculator ---
+        {
+            "name": "cam_list_materials",
+            "description": "List all built-in GOST/DIN/AISI and custom workpiece materials with Kienzle kc1.1 constants.",
+            "inputSchema": _schema(),
+        },
+        {
+            "name": "cam_upsert_material",
+            "description": "Create or update a custom workpiece material specification in the user library.",
+            "inputSchema": _schema(
+                {"material": {"type": "object", "description": "MaterialSpec JSON object"}},
+                required=["material"],
+            ),
+        },
+        {
+            "name": "cam_delete_material",
+            "description": "Delete a custom material from the user library by material_key.",
+            "inputSchema": _schema({"material_key": {"type": "string"}}, required=["material_key"]),
+        },
+        {
+            "name": "cam_cutting_calc",
+            "description": "Calculate recommended Vc, RPM, feedrate, MRR, Kienzle cutting force, spindle torque, and power load.",
+            "inputSchema": _schema(
+                {
+                    "tool": {"type": "object", "description": "ToolSpec JSON object"},
+                    "material": {"type": "string", "default": "steel_45"},
                     "machine_key": {"type": "string", "default": "haas_sl30"},
-                    "postprocessor": {
-                        "type": "string",
-                        "description": "Controller postprocessor key (haas, fanuc, sinumerik, heidenhain, mazak, okuma, brother, syntec, or custom YAML key)",
-                    },
-                    "hex_bar_stock": {"type": "boolean", "default": False},
-                    "engraving_text": {"type": "string", "default": "OC-2026"},
-                    "use_g71": {"type": "boolean", "default": False},
-                    "use_g76": {"type": "boolean", "default": False},
-                    "use_tnrc": {"type": "boolean", "default": False},
-                    "optimize_feedrates": {"type": "boolean", "default": False},
-                    "program_base": {"type": "integer", "default": 2021},
+                    "diameter_mm": {"type": "number", "exclusiveMinimum": 0},
+                    "ap_mm": {"type": "number", "default": 2.0, "exclusiveMinimum": 0},
+                    "ae_mm": {"type": "number", "exclusiveMinimum": 0},
+                    "vc_override": {"type": "number", "exclusiveMinimum": 0},
+                    "feed_override": {"type": "number", "exclusiveMinimum": 0},
                 },
-                "required": ["part_id"],
-            },
+                required=["tool"],
+            ),
+        },
+        # --- Libraries CRUD: Tools, Holders, Machines, Templates ---
+        {
+            "name": "cam_lib_list_tools",
+            "description": "List all tools in the persistent user tool library.",
+            "inputSchema": _schema(),
         },
         {
-            "name": "cam_generate_toolpath",
-            "description": "Calculate CLData toolpaths (turning, grooving, threading, drilling, C-axis polar milling, 2.5D/3D OpenCAMLib milling) for a project.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "project_id": {"type": "string"},
-                    "setup_id": {"type": "string", "description": "Optional single setup filter"},
-                },
-                "required": ["project_id"],
-            },
+            "name": "cam_lib_upsert_tool",
+            "description": "Create or update a ToolSpec in the user tool library.",
+            "inputSchema": _schema({"tool": {"type": "object"}}, required=["tool"]),
         },
         {
-            "name": "cam_simulate",
-            "description": "Run 3D Dexel material removal simulation and collision detection (rapid-in-stock, chuck collision), optionally rendering PNG previews.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
+            "name": "cam_lib_upsert_tools_batch",
+            "description": "Batch create or update multiple ToolSpec records in the user tool library.",
+            "inputSchema": _schema(
+                {"tools": {"type": "array", "items": {"type": "object"}}},
+                required=["tools"],
+            ),
+        },
+        {
+            "name": "cam_lib_import_tools",
+            "description": "Import tools into the user library from JSON or CSV text.",
+            "inputSchema": _schema(
+                {
+                    "content": {"type": "string"},
+                    "format": {"type": "string", "default": "auto"},
+                    "merge": {"type": "boolean", "default": True},
+                    "strict": {"type": "boolean", "default": False},
+                },
+                required=["content"],
+            ),
+        },
+        {
+            "name": "cam_lib_export_tools",
+            "description": "Export the user tool library as JSON or CSV text.",
+            "inputSchema": _schema({"format": {"type": "string", "enum": ["json", "csv"], "default": "json"}}),
+        },
+        {
+            "name": "cam_lib_delete_tool",
+            "description": "Delete a tool from the user tool library by tool_id.",
+            "inputSchema": _schema({"tool_id": {"type": "string"}}, required=["tool_id"]),
+        },
+        {
+            "name": "cam_lib_list_holders",
+            "description": "List all tool holders (BT40/HSK-A63/VDI/BMT) in the user library.",
+            "inputSchema": _schema(),
+        },
+        {
+            "name": "cam_lib_upsert_holder",
+            "description": "Create or update a HolderSpec in the user holder library.",
+            "inputSchema": _schema({"holder": {"type": "object"}}, required=["holder"]),
+        },
+        {
+            "name": "cam_lib_upsert_holders_batch",
+            "description": "Batch create or update multiple HolderSpec records in the user library.",
+            "inputSchema": _schema(
+                {"holders": {"type": "array", "items": {"type": "object"}}},
+                required=["holders"],
+            ),
+        },
+        {
+            "name": "cam_lib_import_holders",
+            "description": "Import tool holders into the user library from JSON or CSV text.",
+            "inputSchema": _schema(
+                {
+                    "content": {"type": "string"},
+                    "format": {"type": "string", "default": "auto"},
+                    "merge": {"type": "boolean", "default": True},
+                    "strict": {"type": "boolean", "default": False},
+                },
+                required=["content"],
+            ),
+        },
+        {
+            "name": "cam_lib_export_holders",
+            "description": "Export the user holder library as JSON or CSV text.",
+            "inputSchema": _schema({"format": {"type": "string", "enum": ["json", "csv"], "default": "json"}}),
+        },
+        {
+            "name": "cam_lib_delete_holder",
+            "description": "Delete a holder from the user library by holder_id.",
+            "inputSchema": _schema({"holder_id": {"type": "string"}}, required=["holder_id"]),
+        },
+        {
+            "name": "cam_lib_list_machines",
+            "description": "List all built-in and user-library CNC machines.",
+            "inputSchema": _schema(),
+        },
+        {
+            "name": "cam_lib_upsert_machine",
+            "description": "Create or update a MachineProfile in the user machine library.",
+            "inputSchema": _schema({"machine": {"type": "object"}}, required=["machine"]),
+        },
+        {
+            "name": "cam_lib_delete_machine",
+            "description": "Delete a custom machine from the user library by machine_key.",
+            "inputSchema": _schema({"machine_key": {"type": "string"}}, required=["machine_key"]),
+        },
+        {
+            "name": "cam_lib_list_templates",
+            "description": "List all reusable Machining Knowledge Base process templates.",
+            "inputSchema": _schema(),
+        },
+        {
+            "name": "cam_lib_save_or_upsert_template",
+            "description": "Save an existing project setup as a reusable process template (provide project_id + name) or upsert a ProcessTemplateSpec object directly.",
+            "inputSchema": _schema(
+                {
                     "project_id": {"type": "string"},
                     "setup_id": {"type": "string"},
-                    "render_png_dir": {"type": "string", "description": "Optional directory for PNG verification snapshots"},
-                },
-                "required": ["project_id"],
-            },
+                    "name": {"type": "string"},
+                    "template_id": {"type": "string"},
+                    "description": {"type": "string"},
+                    "category": {"type": "string"},
+                    "tags": {"type": "array", "items": {"type": "string"}},
+                    "template": {"type": "object", "description": "Direct ProcessTemplateSpec JSON object"},
+                }
+            ),
         },
         {
-            "name": "cam_postprocess",
-            "description": "Postprocess CLData into verified CNC G-code (.nc/.mpf/.eia/.min/.h) for any built-in or declarative YAML controller.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "project_id": {"type": "string"},
-                    "setup_id": {"type": "string"},
-                    "postprocessor": {
-                        "type": "string",
-                        "description": "Postprocessor key (haas, fanuc, sinumerik, heidenhain, mazak, okuma, brother, syntec, or custom YAML key)",
-                    },
-                    "out_dir": {"type": "string", "description": "Optional directory to write NC files"},
+            "name": "cam_lib_delete_template",
+            "description": "Delete a custom process template from the user library by template_id.",
+            "inputSchema": _schema({"template_id": {"type": "string"}}, required=["template_id"]),
+        },
+        # --- Postprocessor Builder & G-code Audit ---
+        {
+            "name": "cam_list_post_definitions",
+            "description": "List all declarative YAML/JSON custom postprocessor definitions.",
+            "inputSchema": _schema(),
+        },
+        {
+            "name": "cam_upsert_post_definition",
+            "description": "Create or update a declarative postprocessor definition from YAML/JSON text or JSON object.",
+            "inputSchema": _schema(
+                {
+                    "content": {"type": "string"},
+                    "format": {"type": "string", "enum": ["auto", "yaml", "json"], "default": "auto"},
+                    "definition": {"type": "object"},
+                }
+            ),
+        },
+        {
+            "name": "cam_delete_post_definition",
+            "description": "Delete a declarative custom postprocessor definition by key.",
+            "inputSchema": _schema({"key": {"type": "string"}}, required=["key"]),
+        },
+        {
+            "name": "cam_export_post_definition",
+            "description": "Export a built-in or custom postprocessor definition as YAML or JSON.",
+            "inputSchema": _schema(
+                {
+                    "key": {"type": "string"},
+                    "format": {"type": "string", "enum": ["yaml", "json"], "default": "yaml"},
                 },
-                "required": ["project_id"],
-            },
+                required=["key"],
+            ),
+        },
+        {
+            "name": "cam_list_post_presets",
+            "description": "List all built-in PostProcessorConfig shop-floor presets.",
+            "inputSchema": _schema(),
+        },
+        {
+            "name": "cam_verify_iso_gcode",
+            "description": "Run independent ISO-6983 / RS-274D modal, arc-geometry, G41/G42, and axis-limit verification on raw G-code.",
+            "inputSchema": _schema(
+                {
+                    "gcode": {"type": "string"},
+                    "dialect": {"type": "string", "default": "haas"},
+                    "machine_key": {"type": "string"},
+                },
+                required=["gcode"],
+            ),
         },
         {
             "name": "cam_backplot_gcode",
             "description": "Independently parse raw CNC G-code text or an NC file, reconstruct 3D toolpath frames, expand subprograms, validate arcs, and optionally compute a Rust Dexel stock removal mesh.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
+            "inputSchema": _schema(
+                {
                     "gcode": {"type": "string", "description": "Raw NC G-code program text (provide gcode or file_path)"},
                     "file_path": {"type": "string", "description": "Optional path to an NC file to read and backplot"},
                     "dialect": {
@@ -133,62 +398,286 @@ def _tool_definitions() -> list[dict[str, Any]]:
                         "enum": ["auto", *SUPPORTED_BACKPLOT_DIALECTS],
                         "default": "auto",
                     },
-                    "machine_key": {"type": "string", "description": "Optional machine profile key"},
+                    "machine_key": {"type": "string"},
                     "include_mesh": {"type": "boolean", "default": False},
                     "arc_subdiv_deg": {"type": "number", "default": 15.0, "minimum": 2.0, "maximum": 90.0},
+                    "stock_bounds": {"type": "object"},
                     "max_call_depth": {"type": "integer", "default": 16, "minimum": 1, "maximum": 64},
                     "max_expanded_blocks": {"type": "integer", "default": 50000, "minimum": 100, "maximum": 500000},
                     "reset_g52_on_wcs_change": {"type": "boolean", "default": False},
-                },
-            },
+                }
+            ),
+        },
+        # --- CAD Parts & Geometry ---
+        {
+            "name": "cam_import_step",
+            "description": "Import a STEP/STL/OBJ/PLY/DXF CAD file and run Automatic Feature Recognition (AFR: diameters, shoulders, grooves, ISO threads, hex flats, holes, pockets, bosses, fillets, chamfers).",
+            "inputSchema": _schema(
+                {"file_path": {"type": "string", "description": "Path to .step/.stp/.stl/.dxf CAD file"}},
+                required=["file_path"],
+            ),
         },
         {
-            "name": "cam_estimate_economics",
-            "description": "Calculate Extended Taylor tool life (Vc * T^n * f^a * ap^b = C), Palmgren-Miner edge wear, and single-part / batch manufacturing cost report.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "project_id": {"type": "string"},
-                    "setup_id": {"type": "string", "description": "Optional single setup filter"},
-                    "batch_size": {"type": "integer", "default": 100, "minimum": 1, "maximum": 1000000},
-                    "machine_hourly_rate": {"type": "number", "default": 65.0, "exclusiveMinimum": 0},
-                    "setup_hourly_rate": {"type": "number", "default": 55.0, "exclusiveMinimum": 0},
-                    "setup_time_min_per_setup": {"type": "number", "default": 25.0, "minimum": 0},
-                    "part_load_unload_sec": {"type": "number", "default": 18.0, "minimum": 0},
-                    "tool_change_time_sec": {"type": "number", "default": 5.0, "minimum": 0},
-                    "material_price_per_kg": {"type": "number", "exclusiveMinimum": 0},
-                    "scrap_allowance_pct": {"type": "number", "default": 2.0, "minimum": 0, "maximum": 50},
-                    "currency": {"type": "string", "default": "USD"},
-                    "tool_cost_overrides": {"type": "object"},
-                },
-                "required": ["project_id"],
-            },
+            "name": "cam_generate_reference_part",
+            "description": "Generate a clean parametric STEP benchmark part (fitting, shaft, flange, pocket_plate, sculpted_mold, multi_face_prism, or impeller_cone) and run AFR.",
+            "inputSchema": _schema(
+                {
+                    "family": {
+                        "type": "string",
+                        "enum": [
+                            "fitting",
+                            "shaft",
+                            "flange",
+                            "pocket_plate",
+                            "sculpted_mold",
+                            "multi_face_prism",
+                            "impeller_cone",
+                        ],
+                        "default": "fitting",
+                    },
+                    "params": {"type": "object"},
+                    "out_path": {"type": "string"},
+                }
+            ),
         },
         {
-            "name": "cam_generate_setup_sheet",
-            "description": "Generate a printable CNC shop-floor setup sheet (HTML or structured JSON) with tool list, WCS, cycle times, and Taylor Economics.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
+            "name": "cam_get_part_mesh",
+            "description": "Return triangulated 3D mesh, B-Rep edge polylines, and face/edge catalog for an imported part_id.",
+            "inputSchema": _schema(
+                {
+                    "part_id": {"type": "string"},
+                    "include_geometry": {"type": "boolean", "default": False, "description": "Include full vertex/index arrays"},
+                },
+                required=["part_id"],
+            ),
+        },
+        # --- Projects, Setups & Interactive B-Rep / Operation CRUD ---
+        {
+            "name": "cam_plan_operations",
+            "description": "Build a complete multi-setup CNC process plan (.ocam.json) from an imported part_id.",
+            "inputSchema": _schema(
+                {
+                    "part_id": {"type": "string"},
+                    "machine_key": {"type": "string", "default": "haas_sl30"},
+                    "postprocessor": {"type": "string"},
+                    "hex_bar_stock": {"type": "boolean", "default": False},
+                    "engraving_text": {"type": "string", "default": "OC-2026"},
+                    "use_g71": {"type": "boolean", "default": False},
+                    "use_g76": {"type": "boolean", "default": False},
+                    "use_tnrc": {"type": "boolean", "default": False},
+                    "optimize_feedrates": {"type": "boolean", "default": False},
+                    "feed_optimization": {"type": "object"},
+                    "program_base": {"type": "integer", "default": 2021},
+                },
+                required=["part_id"],
+            ),
+        },
+        {
+            "name": "cam_get_project",
+            "description": "Retrieve the complete ProjectSpec JSON (setups, tools, operations, metadata) by project_id.",
+            "inputSchema": _schema({"project_id": {"type": "string"}}, required=["project_id"]),
+        },
+        {
+            "name": "cam_import_project",
+            "description": "Register an existing ProjectSpec JSON document into the active session.",
+            "inputSchema": _schema({"project": {"type": "object"}}, required=["project"]),
+        },
+        {
+            "name": "cam_update_project",
+            "description": "Replace/update an active ProjectSpec JSON document by project_id.",
+            "inputSchema": _schema(
+                {"project_id": {"type": "string"}, "project": {"type": "object"}},
+                required=["project_id", "project"],
+            ),
+        },
+        {
+            "name": "cam_update_setup",
+            "description": "Update setup WCS (G54..G59), material, stock dimensions, per-side allowances, stickout, or G54 datum origin.",
+            "inputSchema": _schema(
+                {
                     "project_id": {"type": "string"},
-                    "format": {"type": "string", "enum": ["html", "json"], "default": "html"},
                     "setup_id": {"type": "string"},
-                    "lang": {"type": "string", "enum": ["en", "ru"], "default": "en"},
-                    "paper": {"type": "string", "enum": ["a4_landscape", "a4_portrait"], "default": "a4_landscape"},
-                    "batch_size": {"type": "integer", "default": 100, "minimum": 1, "maximum": 1000000},
-                    "machine_hourly_rate": {"type": "number", "default": 65.0, "exclusiveMinimum": 0},
-                    "currency": {"type": "string", "default": "USD"},
-                    "out_path": {"type": "string", "description": "Optional output file path to save the setup sheet"},
+                    "wcs_code": {"type": "string"},
+                    "material": {"type": "string"},
+                    "stock_kind": {"type": "string"},
+                    "stock_diameter": {"type": "number"},
+                    "stock_width": {"type": "number"},
+                    "stock_depth": {"type": "number"},
+                    "stock_height": {"type": "number"},
+                    "face_allowance": {"type": "number"},
+                    "radial_allowance": {"type": "number"},
+                    "allow_x_pos": {"type": "number"},
+                    "allow_x_neg": {"type": "number"},
+                    "allow_y_pos": {"type": "number"},
+                    "allow_y_neg": {"type": "number"},
+                    "allow_z_top": {"type": "number"},
+                    "allow_z_bottom": {"type": "number"},
+                    "stickout_mm": {"type": "number"},
+                    "chuck_z_limit": {"type": "number"},
+                    "datum_x": {"type": "number"},
+                    "datum_y": {"type": "number"},
+                    "datum_z": {"type": "number"},
+                    "datum_preset": {"type": "string"},
+                    "datum_face_id": {"type": "integer"},
                 },
-                "required": ["project_id"],
-            },
+                required=["project_id", "setup_id"],
+            ),
+        },
+        {
+            "name": "cam_add_operation_from_face",
+            "description": "Create a CAM operation automatically from a picked B-Rep face_id (face, pocket, contour, hole, 3+2 tilted plane).",
+            "inputSchema": _schema(
+                {
+                    "project_id": {"type": "string"},
+                    "setup_id": {"type": "string", "default": "setup_1"},
+                    "face_id": {"type": "integer"},
+                    "action": {"type": "string"},
+                },
+                required=["project_id", "face_id"],
+            ),
+        },
+        {
+            "name": "cam_add_operation_from_edge",
+            "description": "Create a CAM operation (chamfer, deburr, contour) automatically from a picked B-Rep edge_id.",
+            "inputSchema": _schema(
+                {
+                    "project_id": {"type": "string"},
+                    "setup_id": {"type": "string", "default": "setup_1"},
+                    "edge_id": {"type": "integer"},
+                    "action": {"type": "string"},
+                },
+                required=["project_id", "edge_id"],
+            ),
+        },
+        {
+            "name": "cam_bind_geometry_to_operation",
+            "description": "Bind or constrain an existing operation to a picked B-Rep face_id or edge_id.",
+            "inputSchema": _schema(
+                {
+                    "project_id": {"type": "string"},
+                    "setup_id": {"type": "string"},
+                    "op_id": {"type": "string"},
+                    "face_id": {"type": "integer"},
+                    "edge_id": {"type": "integer"},
+                },
+                required=["project_id", "setup_id", "op_id"],
+            ),
+        },
+        {
+            "name": "cam_add_operation",
+            "description": "Add a new CAM operation (including Rest Machining from source_op_id) to a project setup.",
+            "inputSchema": _schema(
+                {
+                    "project_id": {"type": "string"},
+                    "setup_id": {"type": "string"},
+                    "kind": {"type": "string"},
+                    "name": {"type": "string"},
+                    "tool_id": {"type": "string"},
+                    "after_op_id": {"type": "string"},
+                    "source_op_id": {"type": "string"},
+                    "params": {"type": "object"},
+                },
+                required=["project_id", "setup_id", "kind"],
+            ),
+        },
+        {
+            "name": "cam_clone_operation",
+            "description": "Clone an existing operation inside a project setup.",
+            "inputSchema": _schema(
+                {"project_id": {"type": "string"}, "setup_id": {"type": "string"}, "op_id": {"type": "string"}},
+                required=["project_id", "setup_id", "op_id"],
+            ),
+        },
+        {
+            "name": "cam_move_operation",
+            "description": "Reorder an operation inside a project setup by direction ('up'/'down') or target_index.",
+            "inputSchema": _schema(
+                {
+                    "project_id": {"type": "string"},
+                    "setup_id": {"type": "string"},
+                    "op_id": {"type": "string"},
+                    "direction": {"type": "string", "enum": ["up", "down"]},
+                    "target_index": {"type": "integer"},
+                },
+                required=["project_id", "setup_id", "op_id"],
+            ),
+        },
+        {
+            "name": "cam_suppress_operation",
+            "description": "Enable or suppress (deactivate) an operation in a project setup.",
+            "inputSchema": _schema(
+                {
+                    "project_id": {"type": "string"},
+                    "setup_id": {"type": "string"},
+                    "op_id": {"type": "string"},
+                    "enabled": {"type": "boolean"},
+                },
+                required=["project_id", "setup_id", "op_id", "enabled"],
+            ),
+        },
+        {
+            "name": "cam_delete_operation",
+            "description": "Delete an operation from a project setup.",
+            "inputSchema": _schema(
+                {"project_id": {"type": "string"}, "setup_id": {"type": "string"}, "op_id": {"type": "string"}},
+                required=["project_id", "setup_id", "op_id"],
+            ),
+        },
+        {
+            "name": "cam_generate_toolpath",
+            "description": "Calculate CLData toolpaths (turning, grooving, threading, drilling, C-axis polar milling, 2.5D/3D/5-axis milling) for a project.",
+            "inputSchema": _schema(
+                {
+                    "project_id": {"type": "string"},
+                    "setup_id": {"type": "string"},
+                },
+                required=["project_id"],
+            ),
+        },
+        {
+            "name": "cam_recalculate_operation",
+            "description": "Recalculate a single operation with sibling CLData caching, optionally applying updated OperationSpec parameters.",
+            "inputSchema": _schema(
+                {
+                    "project_id": {"type": "string"},
+                    "setup_id": {"type": "string"},
+                    "op_id": {"type": "string"},
+                    "updated_op": {"type": "object"},
+                },
+                required=["project_id", "setup_id", "op_id"],
+            ),
+        },
+        {
+            "name": "cam_update_feed_optimization",
+            "description": "Configure intelligent feedrate optimization (pre-corner braking, concave arc compensation, air-cut speedup) on a project.",
+            "inputSchema": _schema(
+                {
+                    "project_id": {"type": "string"},
+                    "config": {"type": "object", "description": "FeedOptimizerConfig JSON object"},
+                },
+                required=["project_id", "config"],
+            ),
+        },
+        {
+            "name": "cam_apply_template",
+            "description": "Apply a reusable Machining Knowledge Base process template to a project setup with Kienzle regime recalculation and optional AFR geometry adaptation.",
+            "inputSchema": _schema(
+                {
+                    "project_id": {"type": "string"},
+                    "template_id": {"type": "string"},
+                    "setup_id": {"type": "string"},
+                    "replace_operations": {"type": "boolean", "default": True},
+                    "material_override": {"type": "string"},
+                    "adapt_geometry": {"type": "boolean", "default": True},
+                },
+                required=["project_id", "template_id"],
+            ),
         },
         {
             "name": "cam_nest_project",
             "description": "Nest a project setup onto a multi-part fixture plate in single_wcs or multi_wcs mode with tool-change consolidation and NC verification.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
+            "inputSchema": _schema(
+                {
                     "project_id": {"type": "string"},
                     "setup_id": {"type": "string"},
                     "part_count": {"type": "integer", "default": 4, "minimum": 1, "maximum": 64},
@@ -206,59 +695,204 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "z_safe_mm": {"type": "number", "default": 50.0, "exclusiveMinimum": 0},
                     "postprocessor": {"type": "string"},
                     "run_backplot": {"type": "boolean", "default": True},
-                    "out_dir": {"type": "string", "description": "Optional directory to write the nested NC program"},
+                    "out_dir": {"type": "string"},
                 },
-                "required": ["project_id"],
-            },
+                required=["project_id"],
+            ),
+        },
+        # --- Economics, Setup Sheet & Multi-Channel ---
+        {
+            "name": "cam_estimate_economics",
+            "description": "Calculate Extended Taylor tool life (Vc * T^n * f^a * ap^b = C), Palmgren-Miner edge wear, and single-part / batch manufacturing cost report.",
+            "inputSchema": _schema(
+                {
+                    "project_id": {"type": "string"},
+                    "setup_id": {"type": "string"},
+                    "batch_size": {"type": "integer", "default": 100, "minimum": 1, "maximum": 1000000},
+                    "machine_hourly_rate": {"type": "number", "default": 65.0, "exclusiveMinimum": 0},
+                    "setup_hourly_rate": {"type": "number", "default": 55.0, "exclusiveMinimum": 0},
+                    "setup_time_min_per_setup": {"type": "number", "default": 25.0, "minimum": 0},
+                    "part_load_unload_sec": {"type": "number", "default": 18.0, "minimum": 0},
+                    "tool_change_time_sec": {"type": "number", "default": 5.0, "minimum": 0},
+                    "material_price_per_kg": {"type": "number", "exclusiveMinimum": 0},
+                    "scrap_allowance_pct": {"type": "number", "default": 2.0, "minimum": 0, "maximum": 50},
+                    "currency": {"type": "string", "default": "USD"},
+                    "tool_cost_overrides": {"type": "object"},
+                },
+                required=["project_id"],
+            ),
         },
         {
-            "name": "cam_apply_template",
-            "description": "Apply a reusable Machining Knowledge Base process template to a project setup with Kienzle regime recalculation and optional AFR geometry adaptation.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
+            "name": "cam_generate_setup_sheet",
+            "description": "Generate a printable CNC shop-floor setup sheet (HTML or structured JSON) with tool list, WCS, cycle times, and Taylor Economics.",
+            "inputSchema": _schema(
+                {
                     "project_id": {"type": "string"},
-                    "template_id": {"type": "string"},
+                    "format": {"type": "string", "enum": ["html", "json"], "default": "html"},
                     "setup_id": {"type": "string"},
-                    "replace_operations": {"type": "boolean", "default": True},
-                    "material_override": {"type": "string"},
-                    "adapt_geometry": {"type": "boolean", "default": True},
+                    "lang": {"type": "string", "enum": ["en", "ru"], "default": "en"},
+                    "paper": {"type": "string", "enum": ["a4_landscape", "a4_portrait"], "default": "a4_landscape"},
+                    "batch_size": {"type": "integer", "default": 100, "minimum": 1, "maximum": 1000000},
+                    "machine_hourly_rate": {"type": "number", "default": 65.0, "exclusiveMinimum": 0},
+                    "currency": {"type": "string", "default": "USD"},
+                    "out_path": {"type": "string"},
                 },
-                "required": ["project_id", "template_id"],
-            },
+                required=["project_id"],
+            ),
         },
+        {
+            "name": "cam_multichannel_gantt",
+            "description": "Compute dual-turret / multi-channel WAITM synchronization Gantt chart and turret-to-turret clearance report.",
+            "inputSchema": _schema(
+                {
+                    "project_id": {"type": "string"},
+                    "setup_id": {"type": "string"},
+                    "ch2_azimuth_deg": {"type": "number", "default": 180.0},
+                    "min_clearance_mm": {"type": "number", "default": 1.5},
+                },
+                required=["project_id", "setup_id"],
+            ),
+        },
+        {
+            "name": "cam_multichannel_balance",
+            "description": "Auto-balance operations across dual-turret channels with WAITM sync marks and collision clearance verification.",
+            "inputSchema": _schema(
+                {
+                    "project_id": {"type": "string"},
+                    "setup_id": {"type": "string"},
+                    "ch2_azimuth_deg": {"type": "number", "default": 180.0},
+                    "min_clearance_mm": {"type": "number", "default": 1.5},
+                    "apply_result": {"type": "boolean", "default": True},
+                },
+                required=["project_id", "setup_id"],
+            ),
+        },
+        # --- Simulation, Deviation & Progressive Step ---
+        {
+            "name": "cam_simulate",
+            "description": "Run 3D Dexel/Voxel material removal simulation and BVH collision detection, optionally rendering PNG previews.",
+            "inputSchema": _schema(
+                {
+                    "project_id": {"type": "string"},
+                    "setup_id": {"type": "string"},
+                    "render_png_dir": {"type": "string"},
+                },
+                required=["project_id"],
+            ),
+        },
+        {
+            "name": "cam_get_simulation_payload",
+            "description": "Retrieve detailed simulation result (frames, collisions, deviation summary, kinematic assembly) for a setup.",
+            "inputSchema": _schema(
+                {
+                    "project_id": {"type": "string"},
+                    "setup_id": {"type": "string"},
+                    "include_mesh": {"type": "boolean", "default": False},
+                    "include_frames": {"type": "boolean", "default": False},
+                },
+                required=["project_id", "setup_id"],
+            ),
+        },
+        {
+            "name": "cam_get_deviation_map",
+            "description": "Compute 3D Gouge / In-Tolerance / Rest Stock deviation map (IPW vs target STEP) at a requested tolerance_mm.",
+            "inputSchema": _schema(
+                {
+                    "project_id": {"type": "string"},
+                    "setup_id": {"type": "string"},
+                    "tolerance_mm": {"type": "number", "default": 0.08, "exclusiveMinimum": 0},
+                    "include_vertex_colors": {"type": "boolean", "default": False},
+                },
+                required=["project_id", "setup_id"],
+            ),
+        },
+        {
+            "name": "cam_simulation_step_mesh",
+            "description": "Compute progressive Live IPW material-removal 3D stock state at an exact animation frame_idx.",
+            "inputSchema": _schema(
+                {
+                    "project_id": {"type": "string"},
+                    "setup_id": {"type": "string"},
+                    "frame_idx": {"type": "integer", "minimum": 0},
+                    "include_geometry": {"type": "boolean", "default": False},
+                },
+                required=["project_id", "setup_id", "frame_idx"],
+            ),
+        },
+        # --- Postprocessing, Live Preview, Download & Tool Export ---
+        {
+            "name": "cam_postprocess",
+            "description": "Postprocess CLData into verified CNC G-code (.nc/.mpf/.eia/.min/.h) for any built-in or declarative YAML controller.",
+            "inputSchema": _schema(
+                {
+                    "project_id": {"type": "string"},
+                    "setup_id": {"type": "string"},
+                    "postprocessor": {"type": "string"},
+                    "out_dir": {"type": "string"},
+                    **post_override_props,
+                },
+                required=["project_id"],
+            ),
+        },
+        {
+            "name": "cam_preview_postprocess",
+            "description": "Preview live G-code output and ISO-6983 verification for in-flight Postprocessor Builder configuration edits.",
+            "inputSchema": _schema(
+                {
+                    "project_id": {"type": "string"},
+                    "setup_id": {"type": "string"},
+                    "postprocessor": {"type": "string"},
+                    "base_dialect": {"type": "string"},
+                    "post_config": {"type": "object"},
+                    "code_replacements": {"type": "object"},
+                    "comment_banner": {"type": "string"},
+                },
+                required=["project_id"],
+            ),
+        },
+        {
+            "name": "cam_download_gcode",
+            "description": "Generate and return downloadable NC program text and suggested filename for a specific setup_id.",
+            "inputSchema": _schema(
+                {
+                    "project_id": {"type": "string"},
+                    "setup_id": {"type": "string"},
+                    "postprocessor": {"type": "string"},
+                    "out_path": {"type": "string"},
+                    **post_override_props,
+                },
+                required=["project_id", "setup_id"],
+            ),
+        },
+        {
+            "name": "cam_export_project_tools",
+            "description": "Export the project's active tool table as CSV or JSON.",
+            "inputSchema": _schema(
+                {
+                    "project_id": {"type": "string"},
+                    "format": {"type": "string", "enum": ["csv", "json"], "default": "csv"},
+                },
+                required=["project_id"],
+            ),
+        },
+        # --- Batch & Legacy Inspection ---
         {
             "name": "cam_batch_variants",
             "description": "Run automated batch CAM generation (STEP -> AFR -> toolpaths -> simulation -> verified G-code -> PNG snapshots -> report) for N parametric variants.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
+            "inputSchema": _schema(
+                {
                     "out_dir": {"type": "string"},
                     "count": {"type": "integer", "default": 5, "minimum": 1, "maximum": 25},
                     "variants": {"type": "array", "items": {"type": "object"}},
                     "render_snapshots": {"type": "boolean", "default": True},
                 },
-                "required": ["out_dir"],
-            },
-        },
-        {
-            "name": "cam_list_machines",
-            "description": "List available built-in CNC machine kinematic profiles.",
-            "inputSchema": {"type": "object", "properties": {}},
-        },
-        {
-            "name": "cam_list_postprocessors",
-            "description": "List available clean-room CNC postprocessors (HAAS, Fanuc, Sinumerik, Heidenhain, Mazak, Okuma, Brother, Syntec, and custom YAML definitions).",
-            "inputSchema": {"type": "object", "properties": {}},
+                required=["out_dir"],
+            ),
         },
         {
             "name": "cam_inspect_stcp",
             "description": "Read-only inspection of .stcp container metadata (machine type and operations list).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {"file_path": {"type": "string"}},
-                "required": ["file_path"],
-            },
+            "inputSchema": _schema({"file_path": {"type": "string"}}, required=["file_path"]),
         },
     ]
 
@@ -299,31 +933,28 @@ class OpenCAMMCPServer:
             elif method == "resources/list":
                 result = {
                     "resources": [
-                        {
-                            "uri": "opencam://machines",
-                            "name": "CNC Machine Profiles",
-                            "mimeType": "application/json",
-                        },
-                        {
-                            "uri": "opencam://postprocessors",
-                            "name": "CNC Postprocessors",
-                            "mimeType": "application/json",
-                        },
-                        {
-                            "uri": "opencam://templates",
-                            "name": "Machining Process Templates",
-                            "mimeType": "application/json",
-                        },
+                        {"uri": "opencam://machines", "name": "CNC Machine Profiles", "mimeType": "application/json"},
+                        {"uri": "opencam://materials", "name": "Workpiece Materials (GOST/DIN/AISI)", "mimeType": "application/json"},
+                        {"uri": "opencam://postprocessors", "name": "CNC Postprocessors", "mimeType": "application/json"},
+                        {"uri": "opencam://templates", "name": "Machining Process Templates", "mimeType": "application/json"},
+                        {"uri": "opencam://tools", "name": "User Tool Library", "mimeType": "application/json"},
+                        {"uri": "opencam://holders", "name": "User Holder Library", "mimeType": "application/json"},
                     ]
                 }
             elif method == "resources/read":
                 uri = params.get("uri", "")
                 if uri == "opencam://machines":
                     text = json.dumps(self.service.list_machines(), indent=2)
+                elif uri == "opencam://materials":
+                    text = json.dumps(self.service.list_materials(), indent=2)
                 elif uri == "opencam://postprocessors":
                     text = json.dumps(self.service.list_postprocessors(), indent=2)
                 elif uri == "opencam://templates":
                     text = json.dumps(self.service.list_library_templates(), indent=2)
+                elif uri == "opencam://tools":
+                    text = json.dumps([t.model_dump() for t in self.service.libraries.list_tools()], indent=2)
+                elif uri == "opencam://holders":
+                    text = json.dumps([h.model_dump() for h in self.service.libraries.list_holders()], indent=2)
                 else:
                     raise ValueError(f"Unknown resource URI: {uri}")
                 result = {"contents": [{"uri": uri, "mimeType": "application/json", "text": text}]}
@@ -346,7 +977,7 @@ class OpenCAMMCPServer:
             if req_id is None:
                 return None
             return {"jsonrpc": "2.0", "id": req_id, "result": result}
-        except (ValueError, TypeError, ValidationError) as exc:
+        except (ValueError, TypeError, ValidationError, KeyError) as exc:
             if req_id is None:
                 return None
             return {
@@ -398,49 +1029,205 @@ class OpenCAMMCPServer:
             raise ValueError(f"Parameter '{key}' must be a number, not boolean")
         return float(val)
 
+    @staticmethod
+    def _extract_post_config_overrides(args: dict[str, Any]) -> Optional[dict[str, Any]]:
+        keys = (
+            "arc_format",
+            "retract_mode",
+            "use_line_numbers",
+            "line_number_step",
+            "hsm_smoothing_enabled",
+            "force_decimal_point",
+            "tool_change_style",
+            "coolant_on_code",
+            "coolant_off_code",
+        )
+        cfg = {k: args[k] for k in keys if k in args and args[k] is not None}
+        return cfg or None
+
     def _dispatch_tool(self, name: str, args: dict[str, Any]) -> Any:
         if not isinstance(args, dict):
             raise ValueError("Tool 'arguments' must be a JSON object")
         s = self.service
-        if name == "cam_import_step":
-            return s.import_part(self._req_str(args, "file_path")).model_dump()
-        if name == "cam_generate_reference_part":
-            return s.generate_reference_part(
-                family=self._opt_str(args, "family", "fitting"),
-                params=args.get("params"),
-                out_path=args.get("out_path"),
-            ).model_dump()
-        if name == "cam_plan_operations":
-            return s.plan_operations(
-                part_id=self._req_str(args, "part_id"),
+
+        # --- System & Discovery ---
+        if name == "cam_health":
+            from opencam.simulation.engine import HAS_RUST_SIM
+
+            return {
+                "status": "ok",
+                "version": __version__,
+                "rust_sim_enabled": HAS_RUST_SIM,
+                "machines": len(s.list_machines()),
+                "postprocessors": len(s.list_postprocessors()),
+            }
+        if name == "cam_list_machines":
+            return {"machines": s.list_machines()}
+        if name == "cam_list_postprocessors":
+            return {"postprocessors": s.list_postprocessors()}
+
+        # --- Machine Builder ---
+        if name == "cam_machine_builder_templates":
+            from opencam.models.machine_builder import machine_builder_templates
+
+            return {"templates": machine_builder_templates()}
+        if name == "cam_machine_builder_validate":
+            from opencam.models.machine_builder import parse_machine_definition_text
+
+            defn = parse_machine_definition_text(
+                self._req_str(args, "content"), fmt=self._opt_str(args, "format", "auto")
+            )
+            return {
+                "valid": True,
+                "key": defn.key,
+                "name": defn.name,
+                "node_count": len(defn.nodes),
+                "collision_pair_count": len(defn.collision_pairs),
+                "profile": defn.to_machine_profile().model_dump(mode="json"),
+            }
+        if name == "cam_machine_builder_register":
+            from opencam.models.machine_builder import parse_machine_definition_text
+            from opencam.models.machines import register_custom_machine
+
+            defn = parse_machine_definition_text(
+                self._req_str(args, "content"), fmt=self._opt_str(args, "format", "auto")
+            )
+            profile = register_custom_machine(defn.to_machine_profile())
+            return {"registered": True, "profile": profile.model_dump(mode="json")}
+
+        # --- Materials & Cutting Calculator ---
+        if name == "cam_list_materials":
+            return {"materials": s.list_materials()}
+        if name == "cam_upsert_material":
+            mat_raw = args.get("material")
+            if not isinstance(mat_raw, dict):
+                raise ValueError("Missing required object parameter 'material'")
+            return {"materials": s.upsert_library_material(MaterialSpec.model_validate(mat_raw))}
+        if name == "cam_delete_material":
+            return {"materials": s.delete_library_material(self._req_str(args, "material_key"))}
+        if name == "cam_cutting_calc":
+            tool_raw = args.get("tool")
+            if not isinstance(tool_raw, dict):
+                raise ValueError("Missing required object parameter 'tool'")
+            return s.calculate_cutting_regime(
+                tool=ToolSpec.model_validate(tool_raw),
+                material=self._opt_str(args, "material", "steel_45"),
                 machine_key=self._opt_str(args, "machine_key", "haas_sl30"),
-                postprocessor=args.get("postprocessor"),
-                hex_bar_stock=self._opt_bool(args, "hex_bar_stock", False),
-                engraving_text=self._opt_str(args, "engraving_text", "OC-2026"),
-                use_g71=self._opt_bool(args, "use_g71", False),
-                use_g76=self._opt_bool(args, "use_g76", False),
-                use_tnrc=self._opt_bool(args, "use_tnrc", False),
-                optimize_feedrates=self._opt_bool(args, "optimize_feedrates", False),
-                program_base=self._opt_int(args, "program_base", 2021),
-            ).model_dump()
-        if name == "cam_generate_toolpath":
-            return s.generate_toolpath(
-                project_id=self._req_str(args, "project_id"),
-                setup_id=args.get("setup_id"),
-            ).model_dump()
-        if name == "cam_simulate":
-            return s.simulate(
-                project_id=self._req_str(args, "project_id"),
-                setup_id=args.get("setup_id"),
-                render_png_dir=args.get("render_png_dir"),
-                include_mesh=False,
-            ).model_dump()
-        if name == "cam_postprocess":
-            return s.postprocess(
-                project_id=self._req_str(args, "project_id"),
-                setup_id=args.get("setup_id"),
-                postprocessor=args.get("postprocessor"),
-                out_dir=args.get("out_dir"),
+                diameter_mm=args.get("diameter_mm"),
+                ap_mm=self._opt_float(args, "ap_mm", 2.0),
+                ae_mm=args.get("ae_mm"),
+                vc_override=args.get("vc_override"),
+                feed_override=args.get("feed_override"),
+            )
+
+        # --- Libraries CRUD ---
+        if name == "cam_lib_list_tools":
+            return {"tools": [t.model_dump() for t in s.libraries.list_tools()]}
+        if name == "cam_lib_upsert_tool":
+            t_raw = args.get("tool")
+            if not isinstance(t_raw, dict):
+                raise ValueError("Missing required object parameter 'tool'")
+            return {"tools": s.upsert_library_tool(ToolSpec.model_validate(t_raw))}
+        if name == "cam_lib_upsert_tools_batch":
+            t_list = args.get("tools")
+            if not isinstance(t_list, list):
+                raise ValueError("Missing required array parameter 'tools'")
+            return {"tools": s.upsert_library_tools_batch([ToolSpec.model_validate(x) for x in t_list])}
+        if name == "cam_lib_import_tools":
+            return s.import_library_tools(
+                content=self._req_str(args, "content"),
+                fmt=self._opt_str(args, "format", "auto"),
+                merge=self._opt_bool(args, "merge", True),
+                strict=self._opt_bool(args, "strict", False),
+            )
+        if name == "cam_lib_export_tools":
+            fmt = self._opt_str(args, "format", "json").strip().lower()
+            return {"format": fmt, "content": s.export_library_tools(fmt=fmt)}
+        if name == "cam_lib_delete_tool":
+            return {"tools": s.delete_library_tool(self._req_str(args, "tool_id"))}
+
+        if name == "cam_lib_list_holders":
+            return {"holders": [h.model_dump() for h in s.libraries.list_holders()]}
+        if name == "cam_lib_upsert_holder":
+            h_raw = args.get("holder")
+            if not isinstance(h_raw, dict):
+                raise ValueError("Missing required object parameter 'holder'")
+            return {"holders": s.upsert_library_holder(HolderSpec.model_validate(h_raw))}
+        if name == "cam_lib_upsert_holders_batch":
+            h_list = args.get("holders")
+            if not isinstance(h_list, list):
+                raise ValueError("Missing required array parameter 'holders'")
+            return {"holders": s.upsert_library_holders_batch([HolderSpec.model_validate(x) for x in h_list])}
+        if name == "cam_lib_import_holders":
+            return s.import_library_holders(
+                content=self._req_str(args, "content"),
+                fmt=self._opt_str(args, "format", "auto"),
+                merge=self._opt_bool(args, "merge", True),
+                strict=self._opt_bool(args, "strict", False),
+            )
+        if name == "cam_lib_export_holders":
+            fmt = self._opt_str(args, "format", "json").strip().lower()
+            return {"format": fmt, "content": s.export_library_holders(fmt=fmt)}
+        if name == "cam_lib_delete_holder":
+            return {"holders": s.delete_library_holder(self._req_str(args, "holder_id"))}
+
+        if name == "cam_lib_list_machines":
+            return {"machines": s.list_machines()}
+        if name == "cam_lib_upsert_machine":
+            m_raw = args.get("machine")
+            if not isinstance(m_raw, dict):
+                raise ValueError("Missing required object parameter 'machine'")
+            return {"machines": s.upsert_library_machine(MachineProfile.model_validate(m_raw))}
+        if name == "cam_lib_delete_machine":
+            return {"machines": s.delete_library_machine(self._req_str(args, "machine_key"))}
+
+        if name == "cam_lib_list_templates":
+            return {"templates": s.list_library_templates()}
+        if name == "cam_lib_save_or_upsert_template":
+            if args.get("project_id"):
+                return s.save_project_as_template(
+                    project_id=self._req_str(args, "project_id"),
+                    name=self._req_str(args, "name"),
+                    setup_id=args.get("setup_id"),
+                    template_id=args.get("template_id") or args.get("id"),
+                    description=self._opt_str(args, "description", ""),
+                    category=args.get("category"),
+                    tags=args.get("tags"),
+                )
+            tpl_raw = args.get("template")
+            if not isinstance(tpl_raw, dict):
+                raise ValueError("Provide either 'project_id' + 'name' or a 'template' object")
+            return s.upsert_library_template(ProcessTemplateSpec.model_validate(tpl_raw))
+        if name == "cam_lib_delete_template":
+            return {"templates": s.delete_library_template(self._req_str(args, "template_id"))}
+
+        # --- Postprocessor Builder & G-code Verification ---
+        if name == "cam_list_post_definitions":
+            return {"definitions": s.list_post_definitions()}
+        if name == "cam_upsert_post_definition":
+            if args.get("content") is not None:
+                return s.upsert_post_definition(str(args["content"]), fmt=self._opt_str(args, "format", "auto"))
+            if isinstance(args.get("definition"), dict):
+                return s.upsert_post_definition(args["definition"])
+            raise ValueError("Provide either 'content' (YAML/JSON text) or 'definition' object")
+        if name == "cam_delete_post_definition":
+            return {"definitions": s.delete_post_definition(self._req_str(args, "key"))}
+        if name == "cam_export_post_definition":
+            fmt = self._opt_str(args, "format", "yaml").strip().lower()
+            content, media, fname = s.export_post_definition(self._req_str(args, "key"), fmt=fmt)
+            return {"format": fmt, "media_type": media, "filename": fname, "content": content}
+        if name == "cam_list_post_presets":
+            return {"presets": s.list_post_config_presets()}
+        if name == "cam_verify_iso_gcode":
+            from opencam.models.machines import get_machine_profile
+            from opencam.postprocessors.iso_verifier import verify_iso6983
+
+            mkey = args.get("machine_key")
+            mach = get_machine_profile(str(mkey)) if mkey else None
+            return verify_iso6983(
+                self._req_str(args, "gcode"),
+                dialect=self._opt_str(args, "dialect", "haas"),
+                machine=mach,
             ).model_dump()
         if name == "cam_backplot_gcode":
             gcode_text = args.get("gcode")
@@ -466,6 +1253,227 @@ class OpenCAMMCPServer:
                 reset_g52_on_wcs_change=self._opt_bool(args, "reset_g52_on_wcs_change", False),
                 filename=filename_hint,
             ).model_dump()
+
+        # --- CAD Parts & Geometry ---
+        if name == "cam_import_step":
+            return s.import_part(self._req_str(args, "file_path")).model_dump()
+        if name == "cam_generate_reference_part":
+            return s.generate_reference_part(
+                family=self._opt_str(args, "family", "fitting"),
+                params=args.get("params"),
+                out_path=args.get("out_path"),
+            ).model_dump()
+        if name == "cam_get_part_mesh":
+            payload = s.get_part_mesh_payload(self._req_str(args, "part_id"))
+            if not self._opt_bool(args, "include_geometry", False):
+                faces = payload.get("faces", [])
+                edges = payload.get("edges", [])
+                return {
+                    "part_id": payload.get("part_id"),
+                    "vertex_count": len(payload.get("vertices", [])) // 3,
+                    "triangle_count": len(payload.get("indices", [])) // 3,
+                    "face_count": len(faces),
+                    "edge_count": len(edges),
+                    "bbox_min": payload.get("bbox_min"),
+                    "bbox_max": payload.get("bbox_max"),
+                    "faces": faces,
+                    "edges": edges,
+                }
+            return payload
+
+        # --- Projects, Setups & Operation CRUD ---
+        if name == "cam_plan_operations":
+            fo_raw = args.get("feed_optimization")
+            fo_cfg = FeedOptimizerConfig.model_validate(fo_raw) if isinstance(fo_raw, dict) else None
+            return s.plan_operations(
+                part_id=self._req_str(args, "part_id"),
+                machine_key=self._opt_str(args, "machine_key", "haas_sl30"),
+                postprocessor=args.get("postprocessor"),
+                hex_bar_stock=self._opt_bool(args, "hex_bar_stock", False),
+                engraving_text=self._opt_str(args, "engraving_text", "OC-2026"),
+                use_g71=self._opt_bool(args, "use_g71", False),
+                use_g76=self._opt_bool(args, "use_g76", False),
+                use_tnrc=self._opt_bool(args, "use_tnrc", False),
+                optimize_feedrates=self._opt_bool(args, "optimize_feedrates", False),
+                feed_optimization=fo_cfg,
+                program_base=self._opt_int(args, "program_base", 2021),
+            ).model_dump()
+        if name == "cam_get_project":
+            return s.get_project(self._req_str(args, "project_id")).model_dump()
+        if name == "cam_import_project":
+            p_raw = args.get("project")
+            if not isinstance(p_raw, dict):
+                raise ValueError("Missing required object parameter 'project'")
+            return s.register_project(ProjectSpec.model_validate(p_raw)).model_dump()
+        if name == "cam_update_project":
+            p_raw = args.get("project")
+            if not isinstance(p_raw, dict):
+                raise ValueError("Missing required object parameter 'project'")
+            return s.update_project(self._req_str(args, "project_id"), ProjectSpec.model_validate(p_raw)).model_dump()
+        if name == "cam_update_setup":
+            setup_keys = (
+                "wcs_code",
+                "material",
+                "stock_kind",
+                "stock_diameter",
+                "stock_width",
+                "stock_depth",
+                "stock_height",
+                "face_allowance",
+                "radial_allowance",
+                "allow_x_pos",
+                "allow_x_neg",
+                "allow_y_pos",
+                "allow_y_neg",
+                "allow_z_top",
+                "allow_z_bottom",
+                "stickout_mm",
+                "chuck_z_limit",
+                "datum_x",
+                "datum_y",
+                "datum_z",
+                "datum_preset",
+                "datum_face_id",
+            )
+            kwargs = {k: args[k] for k in setup_keys if k in args and args[k] is not None}
+            return s.update_setup_config(
+                project_id=self._req_str(args, "project_id"),
+                setup_id=self._req_str(args, "setup_id"),
+                **kwargs,
+            ).model_dump()
+        if name == "cam_add_operation_from_face":
+            return s.add_operation_from_face(
+                project_id=self._req_str(args, "project_id"),
+                setup_id=self._opt_str(args, "setup_id", "setup_1"),
+                face_id=self._opt_int(args, "face_id", 0),
+                action=args.get("action"),
+            )
+        if name == "cam_add_operation_from_edge":
+            return s.add_operation_from_edge(
+                project_id=self._req_str(args, "project_id"),
+                setup_id=self._opt_str(args, "setup_id", "setup_1"),
+                edge_id=self._opt_int(args, "edge_id", 0),
+                action=args.get("action"),
+            )
+        if name == "cam_bind_geometry_to_operation":
+            return s.bind_geometry_to_operation(
+                project_id=self._req_str(args, "project_id"),
+                setup_id=self._req_str(args, "setup_id"),
+                op_id=self._req_str(args, "op_id"),
+                face_id=args.get("face_id"),
+                edge_id=args.get("edge_id"),
+            )
+        if name == "cam_add_operation":
+            return s.add_operation(
+                project_id=self._req_str(args, "project_id"),
+                setup_id=self._req_str(args, "setup_id"),
+                kind=self._req_str(args, "kind"),
+                name=args.get("name"),
+                tool_id=args.get("tool_id"),
+                after_op_id=args.get("after_op_id"),
+                source_op_id=args.get("source_op_id"),
+                params=args.get("params") or {},
+            )
+        if name == "cam_clone_operation":
+            return s.clone_operation(
+                project_id=self._req_str(args, "project_id"),
+                setup_id=self._req_str(args, "setup_id"),
+                op_id=self._req_str(args, "op_id"),
+            )
+        if name == "cam_move_operation":
+            return s.move_operation(
+                project_id=self._req_str(args, "project_id"),
+                setup_id=self._req_str(args, "setup_id"),
+                op_id=self._req_str(args, "op_id"),
+                direction=args.get("direction"),
+                target_index=args.get("target_index"),
+            )
+        if name == "cam_suppress_operation":
+            if "enabled" not in args:
+                raise ValueError("Missing required boolean parameter 'enabled'")
+            return s.set_operation_enabled(
+                project_id=self._req_str(args, "project_id"),
+                setup_id=self._req_str(args, "setup_id"),
+                op_id=self._req_str(args, "op_id"),
+                enabled=bool(args["enabled"]),
+            )
+        if name == "cam_delete_operation":
+            return s.delete_operation(
+                project_id=self._req_str(args, "project_id"),
+                setup_id=self._req_str(args, "setup_id"),
+                op_id=self._req_str(args, "op_id"),
+            )
+        if name == "cam_generate_toolpath":
+            return s.generate_toolpath(
+                project_id=self._req_str(args, "project_id"),
+                setup_id=args.get("setup_id"),
+            ).model_dump()
+        if name == "cam_recalculate_operation":
+            upd_raw = args.get("updated_op")
+            upd_op = OperationSpec.model_validate(upd_raw) if isinstance(upd_raw, dict) else None
+            return s.recalculate_operation(
+                project_id=self._req_str(args, "project_id"),
+                setup_id=self._req_str(args, "setup_id"),
+                op_id=self._req_str(args, "op_id"),
+                updated_op=upd_op,
+            ).model_dump()
+        if name == "cam_update_feed_optimization":
+            cfg_raw = args.get("config")
+            if not isinstance(cfg_raw, dict):
+                raise ValueError("Missing required object parameter 'config'")
+            return s.update_feed_optimization(
+                self._req_str(args, "project_id"),
+                FeedOptimizerConfig.model_validate(cfg_raw),
+            ).model_dump()
+        if name == "cam_apply_template":
+            return s.apply_template(
+                project_id=self._req_str(args, "project_id"),
+                template_id=self._req_str(args, "template_id"),
+                setup_id=args.get("setup_id"),
+                replace_operations=self._opt_bool(args, "replace_operations", True),
+                material_override=args.get("material_override"),
+                adapt_geometry=self._opt_bool(args, "adapt_geometry", True),
+            ).model_dump()
+        if name == "cam_nest_project":
+            project_id = self._req_str(args, "project_id")
+            cfg_fields: dict[str, Any] = {}
+            for key in (
+                "setup_id",
+                "part_count",
+                "fill_sheet",
+                "sheet_width_mm",
+                "sheet_depth_mm",
+                "margin_x_mm",
+                "margin_y_mm",
+                "clearance_mm",
+                "layout_mode",
+                "allowed_rotations_deg",
+                "output_mode",
+                "base_wcs",
+                "consolidate_tools",
+                "z_safe_mm",
+                "part_width_mm",
+                "part_depth_mm",
+                "tool_change_time_sec",
+                "postprocessor",
+                "run_backplot",
+            ):
+                if key in args and args[key] is not None:
+                    cfg_fields[key] = args[key]
+            cfg = NestingConfig(**cfg_fields)
+            res = s.nest_project(project_id=project_id, config=cfg)
+            payload = res.model_dump()
+            out_dir = args.get("out_dir")
+            if out_dir:
+                proj = s.get_project(project_id)
+                post_obj, _ = s._resolve_postprocessor(cfg.postprocessor or proj.postprocessor)
+                p_out = Path(str(out_dir)) / f"{project_id}_{res.setup_id}_nested{post_obj.file_extension}"
+                p_out.parent.mkdir(parents=True, exist_ok=True)
+                p_out.write_text(res.gcode, encoding="utf-8")
+                payload["output_file"] = str(p_out)
+            return payload
+
+        # --- Economics, Setup Sheet & Multi-Channel ---
         if name == "cam_estimate_economics":
             project_id = self._req_str(args, "project_id")
             cost_fields: dict[str, Any] = {}
@@ -543,55 +1551,120 @@ class OpenCAMMCPServer:
                 "output_file": out_file,
                 "setup_sheet": data_dump,
             }
-        if name == "cam_nest_project":
-            project_id = self._req_str(args, "project_id")
-            cfg_fields: dict[str, Any] = {}
-            for key in (
-                "setup_id",
-                "part_count",
-                "fill_sheet",
-                "sheet_width_mm",
-                "sheet_depth_mm",
-                "margin_x_mm",
-                "margin_y_mm",
-                "clearance_mm",
-                "layout_mode",
-                "allowed_rotations_deg",
-                "output_mode",
-                "base_wcs",
-                "consolidate_tools",
-                "z_safe_mm",
-                "part_width_mm",
-                "part_depth_mm",
-                "tool_change_time_sec",
-                "postprocessor",
-                "run_backplot",
-            ):
-                if key in args and args[key] is not None:
-                    cfg_fields[key] = args[key]
-            cfg = NestingConfig(**cfg_fields)
-            res = s.nest_project(project_id=project_id, config=cfg)
-            payload = res.model_dump()
-            out_dir = args.get("out_dir")
-            if out_dir:
-                proj = s.get_project(project_id)
-                post_obj, _ = s._resolve_postprocessor(cfg.postprocessor or proj.postprocessor)
-                p_out = Path(str(out_dir)) / f"{project_id}_{res.setup_id}_nested{post_obj.file_extension}"
-                p_out.parent.mkdir(parents=True, exist_ok=True)
-                p_out.write_text(res.gcode, encoding="utf-8")
-                payload["output_file"] = str(p_out)
-            return payload
-        if name == "cam_apply_template":
-            project_id = self._req_str(args, "project_id")
-            template_id = self._req_str(args, "template_id")
-            return s.apply_template(
-                project_id=project_id,
-                template_id=template_id,
-                setup_id=args.get("setup_id"),
-                replace_operations=self._opt_bool(args, "replace_operations", True),
-                material_override=args.get("material_override"),
-                adapt_geometry=self._opt_bool(args, "adapt_geometry", True),
+        if name == "cam_multichannel_gantt":
+            return s.get_multichannel_gantt(
+                self._req_str(args, "project_id"),
+                self._req_str(args, "setup_id"),
+                ch2_azimuth_deg=self._opt_float(args, "ch2_azimuth_deg", 180.0),
+                min_clearance_mm=self._opt_float(args, "min_clearance_mm", 1.5),
             ).model_dump()
+        if name == "cam_multichannel_balance":
+            return s.balance_multichannel_setup(
+                self._req_str(args, "project_id"),
+                self._req_str(args, "setup_id"),
+                ch2_azimuth_deg=self._opt_float(args, "ch2_azimuth_deg", 180.0),
+                min_clearance_mm=self._opt_float(args, "min_clearance_mm", 1.5),
+                apply_result=self._opt_bool(args, "apply_result", True),
+            ).model_dump()
+
+        # --- Simulation, Deviation & Progressive Step ---
+        if name == "cam_simulate":
+            return s.simulate(
+                project_id=self._req_str(args, "project_id"),
+                setup_id=args.get("setup_id"),
+                render_png_dir=args.get("render_png_dir"),
+                include_mesh=False,
+            ).model_dump()
+        if name == "cam_get_simulation_payload":
+            sim = s.get_simulation_payload(
+                self._req_str(args, "project_id"),
+                self._req_str(args, "setup_id"),
+            )
+            dump = sim.model_dump()
+            if not self._opt_bool(args, "include_mesh", False):
+                dump["vertex_count"] = len(dump.get("mesh_vertices", [])) // 3
+                dump["triangle_count"] = len(dump.get("mesh_indices", [])) // 3
+                dump["mesh_vertices"] = []
+                dump["mesh_indices"] = []
+            if not self._opt_bool(args, "include_frames", False):
+                dump["frame_count"] = len(dump.get("frames", []))
+                dump["frames"] = []
+            return dump
+        if name == "cam_get_deviation_map":
+            res = s.get_deviation_map(
+                self._req_str(args, "project_id"),
+                self._req_str(args, "setup_id"),
+                tolerance_mm=self._opt_float(args, "tolerance_mm", 0.08),
+            )
+            if not self._opt_bool(args, "include_vertex_colors", False) and isinstance(res.get("deviation_map"), dict):
+                res = dict(res)
+                dm = dict(res["deviation_map"])
+                dm["vertex_colors"] = []
+                res["deviation_map"] = dm
+            return res
+        if name == "cam_simulation_step_mesh":
+            return s.get_simulation_step_mesh(
+                self._req_str(args, "project_id"),
+                self._req_str(args, "setup_id"),
+                self._opt_int(args, "frame_idx", 0),
+                include_geometry=self._opt_bool(args, "include_geometry", False),
+            )
+
+        # --- Postprocessing, Live Preview, Download & Tool Export ---
+        if name == "cam_postprocess":
+            return s.postprocess(
+                project_id=self._req_str(args, "project_id"),
+                setup_id=args.get("setup_id"),
+                postprocessor=args.get("postprocessor"),
+                out_dir=args.get("out_dir"),
+                post_config=self._extract_post_config_overrides(args),
+                preset=args.get("preset"),
+            ).model_dump()
+        if name == "cam_preview_postprocess":
+            return s.preview_postprocess(
+                self._req_str(args, "project_id"),
+                setup_id=args.get("setup_id"),
+                postprocessor=args.get("postprocessor"),
+                base_dialect=args.get("base_dialect"),
+                post_config=args.get("post_config"),
+                code_replacements=args.get("code_replacements"),
+                comment_banner=args.get("comment_banner"),
+            )
+        if name == "cam_download_gcode":
+            project_id = self._req_str(args, "project_id")
+            setup_id = self._req_str(args, "setup_id")
+            res = s.postprocess(
+                project_id,
+                setup_id=setup_id,
+                postprocessor=args.get("postprocessor"),
+                post_config=self._extract_post_config_overrides(args),
+                preset=args.get("preset"),
+            )
+            if not res.setups:
+                raise KeyError(f"Setup '{setup_id}' not found")
+            st = res.setups[0]
+            fname = f"{project_id}_{setup_id}{st.file_extension}"
+            out_path = args.get("out_path")
+            out_file: Optional[str] = None
+            if out_path:
+                p_out = Path(str(out_path))
+                p_out.parent.mkdir(parents=True, exist_ok=True)
+                p_out.write_text(st.gcode, encoding="utf-8")
+                out_file = str(p_out)
+            return {
+                "project_id": project_id,
+                "setup_id": setup_id,
+                "filename": fname,
+                "dialect": st.dialect,
+                "output_file": out_file,
+                "gcode": st.gcode,
+            }
+        if name == "cam_export_project_tools":
+            fmt = self._opt_str(args, "format", "csv").strip().lower()
+            payload, media, fname = s.export_project_tools(self._req_str(args, "project_id"), fmt=fmt)
+            return {"format": fmt, "media_type": media, "filename": fname, "content": payload}
+
+        # --- Batch & Legacy Inspection ---
         if name == "cam_batch_variants":
             return s.batch_variants(
                 out_dir=self._req_str(args, "out_dir"),
@@ -599,12 +1672,9 @@ class OpenCAMMCPServer:
                 count=self._opt_int(args, "count", 5),
                 render_snapshots=self._opt_bool(args, "render_snapshots", True),
             ).model_dump()
-        if name == "cam_list_machines":
-            return {"machines": s.list_machines()}
-        if name == "cam_list_postprocessors":
-            return {"postprocessors": s.list_postprocessors()}
         if name == "cam_inspect_stcp":
             return s.inspect_stcp_file(self._req_str(args, "file_path")).model_dump()
+
         raise ValueError(f"Unknown MCP tool: {name}")
 
     def run_stdio(self) -> int:
@@ -654,6 +1724,8 @@ def create_mcp_router(mcp_server: OpenCAMMCPServer) -> APIRouter:
             "version": __version__,
             "protocolVersion": MCP_PROTOCOL_VERSION,
             "tools": [t["name"] for t in mcp_server.tools],
+            "tool_count": len(mcp_server.tools),
+            "rest_parity_count": len(REST_TO_MCP_MAP),
         }
 
     return router
