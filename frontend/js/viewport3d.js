@@ -31,6 +31,13 @@ let _suppressGanttSync = false;
 let _vcCubeEl = null;
 let _triadEls = null;
 let _brushedMetalTex = null;
+let ground, datum;
+const isDark = () => document.documentElement.dataset.theme === "dark";
+const pathColors = {
+  light: [0xc85642, 0x25805a, 0xba7317, 0x1859bc, 0x177d9a, 0xc92952],
+  dark: [0xd97152, 0x389164, 0xd68c36, 0x376bc2, 0x2691a7, 0xe04267],
+};
+const pathColor = (index) => pathColors[isDark() ? "dark" : "light"][index];
 let _stockMat = null;
 let _stockWireMat = null;
 let _stockMeshObj = null;
@@ -38,6 +45,8 @@ let _stockWireObj = null;
 let _stockWireTimer = null;
 let _sceneCenter = new THREE.Vector3(0, 0, -24);
 let _sceneRadius = 70;
+const _cubeRotation = new THREE.Matrix4();
+const _millCubeBasis = new THREE.Matrix4().makeRotationX(Math.PI / 2);
 const _invCamQuat = new THREE.Quaternion();
 const _viewAxisX = new THREE.Vector3(1, 0, 0);
 const _viewAxisY = new THREE.Vector3(0, 1, 0);
@@ -49,7 +58,10 @@ function _updateViewCubeAndTriad() {
   _invCamQuat.copy(camera.quaternion).invert();
 
   if (_vcCubeEl) {
-    const m = new THREE.Matrix4().makeRotationFromQuaternion(_invCamQuat).elements;
+    const view = _cubeRotation.makeRotationFromQuaternion(_invCamQuat);
+    // На фрезерном станке вид сверху соответствует +Z, спереди соответствует -Y.
+    if (camera.up.z === 1) view.multiply(_millCubeBasis);
+    const m = view.elements;
     _vcCubeEl.style.transform =
       `matrix3d(${m[0].toFixed(4)},${(-m[1]).toFixed(4)},${m[2].toFixed(4)},0,` +
       `${(-m[4]).toFixed(4)},${m[5].toFixed(4)},${(-m[6]).toFixed(4)},0,` +
@@ -81,7 +93,8 @@ function clearGroup(g) {
   while (g && g.children.length) {
     const obj = g.children[0];
     if (obj.children && obj.children.length) clearGroup(obj);
-    if (obj.geometry) obj.geometry.dispose();
+    if (obj.isSprite) obj.material.map?.dispose();
+    else if (obj.geometry) obj.geometry.dispose();
     if (obj.material) {
       if (Array.isArray(obj.material)) obj.material.forEach((m) => m?.dispose());
       else obj.material.dispose();
@@ -115,8 +128,8 @@ function buildIndexedMesh(vertices, indices, material) {
     const x = posAttr.getX(i);
     const y = posAttr.getY(i);
     const z = posAttr.getZ(i);
-    uvs[i * 2] = (x + y) * 0.04;
-    uvs[i * 2 + 1] = z * 0.04;
+    uvs[i * 2] = (x + y * .15) * .025;
+    uvs[i * 2 + 1] = (z + y * .32) * .025;
   }
   geom.setAttribute("uv", new THREE.BufferAttribute(uvs, 2));
   if (indices instanceof Uint32Array) {
@@ -243,8 +256,9 @@ function createCadSkyTexture() {
   const ctx = canvas.getContext("2d");
   // Светлый инженерный CAD-фон в стиле СПРУТКАМ 20 / ENCY / Siemens NX 24
   const g = ctx.createLinearGradient(0, 0, 0, 256);
-  g.addColorStop(0, "#DCE4EE");
-  g.addColorStop(1, "#F4F6F9");
+  g.addColorStop(0, isDark() ? "#202935" : "#cedae7");
+  g.addColorStop(0.57, isDark() ? "#394655" : "#eaf0f6");
+  g.addColorStop(1, isDark() ? "#28313c" : "#f8fafc");
   ctx.fillStyle = g;
   ctx.fillRect(0, 0, 4, 256);
   const tex = new THREE.CanvasTexture(canvas);
@@ -282,7 +296,8 @@ function createBrushedMetalTexture() {
   const tex = new THREE.CanvasTexture(canvas);
   tex.wrapS = THREE.RepeatWrapping;
   tex.wrapT = THREE.RepeatWrapping;
-  tex.repeat.set(3, 3);
+  tex.repeat.set(1, 2);
+  tex.anisotropy = Math.min(4, renderer.capabilities.getMaxAnisotropy());
   _brushedMetalTex = tex;
   return tex;
 }
@@ -302,31 +317,44 @@ function getPartMetalPreset(materialKey) {
     return { color: 0x9aa4b0, metalness: 0.65, roughness: 0.42, envMapIntensity: 0.92 };
   }
   // Сатинированная конструкционная / нержавеющая сталь по умолчанию
-  return { color: 0xe0e4e9, metalness: 0.89, roughness: 0.32, envMapIntensity: 1.28 };
+  return { color: 0xc4cbd4, metalness: 0.89, roughness: 0.39, envMapIntensity: 0.94 };
 }
 
 function buildStudioEnvMap(glRenderer) {
   const pmrem = new THREE.PMREMGenerator(glRenderer);
   const envScene = new THREE.Scene();
-  envScene.background = new THREE.Color(0x8995a3);
-
-  const mkPanel = (color, intensity, w, h, pos, lookAt) => {
-    const mat = new THREE.MeshBasicMaterial({ color: new THREE.Color(color).multiplyScalar(intensity) });
-    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(w, h), mat);
-    mesh.position.set(pos[0], pos[1], pos[2]);
-    mesh.lookAt(lookAt[0], lookAt[1], lookAt[2]);
-    envScene.add(mesh);
-  };
-  // Светлые полосы софтбоксов разделены темными промежутками для читаемых фасок.
-  mkPanel(0xfffcf6, 3.8, 29, 9, [13, 14, 14], [0, 0, 0]);
-  mkPanel(0xe4efff, 2.2, 22, 14, [-15, 7, 10], [0, 0, 0]);
-  mkPanel(0xffffff, 3.4, 22, 7, [0, 11, -17], [0, 0, 0]);
-  mkPanel(0xeef4fb, 2.1, 25, 6, [16, -4, -10], [0, 0, 0]);
-  mkPanel(0xc3cfdd, 0.85, 32, 24, [0, -16, 0], [0, 0, 0]);
-  mkPanel(0xf7fafc, 1.85, 28, 12, [0, 18, 0], [0, 0, 0]);
-  mkPanel(0xffffff, 2.5, 6, 22, [-4, -7, 17], [0, 0, 0]);
-
-  const rt = pmrem.fromScene(envScene, 0.035);
+  // Полусферы в линейном HDR. Три рассеивателя и узкий контровой источник.
+  const dome = new THREE.Mesh(new THREE.SphereGeometry(12, 32, 16), new THREE.ShaderMaterial({
+    side: THREE.BackSide,
+    vertexShader: `
+      varying vec3 ray;
+      void main() {
+        ray = position;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.);
+      }`,
+    fragmentShader: `
+      varying vec3 ray;
+      float softbox(vec3 v, vec3 dir, vec2 halfSize) {
+        vec3 n = normalize(dir);
+        float z = dot(v, n);
+        vec3 x = normalize(cross(vec3(0., 1., 0.), n));
+        vec2 uv = vec2(dot(v, x), dot(v, cross(n, x))) / max(z, .001);
+        vec2 d = abs(uv) / halfSize;
+        return step(0., z) * (1. - smoothstep(.73, 1., max(d.x,d.y)));
+      }
+      void main() {
+        vec3 v = normalize(ray);
+        vec3 base = mix(vec3(.30,.275,.25), vec3(.32,.40,.52), smoothstep(-.4,.5,v.y));
+        base += vec3(.48,.51,.56) * exp(-32. * pow(abs(v.y + .12), 2.));
+        base += vec3(4.7,4.5,4.1) * softbox(v, vec3(.6,.78,.5), vec2(.88,.23));
+        base += vec3(2.7,3.1,3.6) * softbox(v, vec3(-.8,.35,.4), vec2(.29,.85));
+        base += vec3(2.6,2.65,2.75) * softbox(v, vec3(.3,-.68,.6), vec2(.84,.25));
+        base += vec3(5.5,6.1,6.8) * softbox(v, vec3(-.18,.6,-1.), vec2(1.25,.105));
+        gl_FragColor = vec4(base, 1.);
+      }`,
+  }));
+  envScene.add(dome);
+  const rt = pmrem.fromScene(envScene, 0.015);
   clearGroup(envScene);
   pmrem.dispose();
   return rt.texture;
@@ -348,7 +376,7 @@ export function initViewport({ onFrameChanged, onOperationAdded, onBeforeMutate,
   renderer = new THREE.WebGLRenderer({ antialias: true });
   renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 1.08;
+  renderer.toneMappingExposure = 0.91;
   container.appendChild(renderer.domElement);
   scene.environment = buildStudioEnvMap(renderer);
 
@@ -358,7 +386,7 @@ export function initViewport({ onFrameChanged, onOperationAdded, onBeforeMutate,
   controls.target.set(0, 0, -28);
 
   // Сбалансированный 3-точечный студийный свет без провалов теней
-  scene.add(new THREE.HemisphereLight(0xf8fafc, 0x8b98a8, 0.85));
+  scene.add(new THREE.HemisphereLight(0xf8fafc, 0xbecbda, 1.06));
   const keyLight = new THREE.DirectionalLight(0xfffbf4, 1.48);
   keyLight.position.set(140, 175, 130);
   scene.add(keyLight);
@@ -402,6 +430,8 @@ export function initViewport({ onFrameChanged, onOperationAdded, onBeforeMutate,
   grpPathRetract = new THREE.Group();
   grpActiveSegment = new THREE.Group();
   grpPaths.add(grpPathRapid, grpPathLeadIn, grpPathCut, grpPathRetract, grpActiveSegment);
+  ground = new THREE.Group();
+  scene.add(ground);
   grpHelpers = new THREE.Group();
   grpTool = new THREE.Group();
   grpToolCh2 = new THREE.Group();
@@ -484,7 +514,9 @@ function animate(ts) {
     }
   }
   controls.update();
+  camera.updateMatrixWorld();
   _updateViewCubeAndTriad();
+  updateDatumScale();
   renderer.render(scene, camera);
 }
 
@@ -530,14 +562,14 @@ export function fitCameraToScene(preset = "iso") {
     if (isMill) {
       c.z += _sceneRadius * (state.simPayload?.is_5axis ? -0.12 : 0.17);
     } else {
-      c.x += _sceneRadius * 0.71;
+      c.x += _sceneRadius * 0.84;
       c.y -= _sceneRadius * 0.10;
       c.z -= _sceneRadius * 0.4;
     }
   }
   const aspectScale = Math.max(1, 1.1 / camera.aspect);
-  const millDistance = state.simPayload?.is_5axis ? 3.13 : 2.96;
-  const scale = preset === "iso" ? (isMill ? millDistance : 4.68) : 3.5;
+  const millDistance = state.simPayload?.is_5axis ? 3.32 : 3.25;
+  const scale = preset === "iso" ? (isMill ? millDistance : 5.03) : 3.5;
   const dist = aspectScale * Math.max(125, _sceneRadius * scale);
   camera.far = Math.max(2400, dist + 4 * _sceneRadius);
   camera.updateProjectionMatrix();
@@ -559,7 +591,7 @@ export function fitCameraToScene(preset = "iso") {
     }
   } else {
     if (preset === "iso") {
-      camera.position.set(c.x + dist * 0.69, c.y + dist * 0.28, c.z + dist * 0.83);
+      camera.position.set(c.x + dist * 0.60, c.y + dist * 0.35, c.z + dist * 0.91);
     } else if (preset === "side" || preset === "right") {
       camera.position.set(c.x + dist, c.y, c.z);
     } else if (preset === "left") {
@@ -594,6 +626,7 @@ export function setCameraPreset(mode) {
 export function setLayerVisibility(layer, visible) {
   if (layer === "chuck") {
     if (grpChuck) grpChuck.visible = visible;
+    if (ground) ground.visible = visible;
     if (grpVise) grpVise.visible = visible;
     if (grpSubSpindle) grpSubSpindle.visible = visible;
     return;
@@ -609,7 +642,9 @@ export function setLayerVisibility(layer, visible) {
     return;
   }
   const map = { part: grpPart, edges: grpEdges, stock: grpStock, paths: grpPaths };
+  if (layer === "stock") visible = visible && !document.getElementById("chkGougeMap").checked;
   if (map[layer]) map[layer].visible = visible;
+  if (layer === "stock") updateIpwStatus();
 }
 
 export function setPathSubLayerVisibility(kind, visible) {
@@ -624,51 +659,85 @@ export function setPathSubLayerVisibility(kind, visible) {
   if (map[kind]) map[kind].visible = Boolean(visible);
 }
 
+// Сетка неподвижна в системе станка даже при повороте стола в режиме Machine World.
+function buildGround(sim) {
+  clearGroup(ground);
+  const mill = sim.is_mill_3axis;
+  const asm = sim.kinematic_assembly;
+  const box = new THREE.Box3();
+  if (mill) {
+    if (asm?.has_trunnion) box.expandByObject(grpChuck);
+    else box.expandByObject(grpVise);
+  } else if (grpChuck.children.length) box.expandByObject(grpChuck.children[0]);
+  if (box.isEmpty()) return;
+  const size = box.getSize(new THREE.Vector3());
+  const span = Math.max(size.x, size.y, size.z) * 3.3;
+  const step = 10 * Math.max(1, Math.ceil(span / 1200));
+  const footprint = new THREE.Vector2(size.x, mill ? size.y : size.z).multiplyScalar(.5);
+  const mat = new THREE.ShaderMaterial({
+    transparent: true, depthWrite: false,
+    uniforms: {
+      cells: { value: span / step }, dark: { value: Number(isDark()) },
+      contact: { value: footprint.divideScalar(span) },
+      kind: { value: !mill ? 0 : asm?.has_trunnion ? 2 : 1 },
+    },
+    vertexShader: `
+      varying vec2 plane;
+      void main() {
+        plane = uv - 0.5;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }`,
+    fragmentShader: `
+      varying vec2 plane;
+      uniform float cells, dark;
+      uniform vec2 contact;
+      uniform int kind;
+      float footprintAO(vec2 p, vec2 halfSize, float blur) {
+        vec2 d = max(abs(p) - halfSize, 0.);
+        return exp(-dot(d, d) / (blur * blur));
+      }
+      void main() {
+        vec2 pos = plane * cells;
+        vec2 pixel = max(fwidth(pos), vec2(.0001));
+        vec2 dist = abs(fract(pos + .5) - .5) / pixel;
+        vec2 lines = (1. - smoothstep(vec2(.0), vec2(.9), dist))
+                   * (1. - smoothstep(vec2(.18), vec2(.5), pixel));
+        float fade = 1. - smoothstep(.12, .49, length(plane));
+        float grid = .21 * fade * max(lines.x, lines.y);
+        float ao = .23 * footprintAO(plane - vec2(.008,.005), contact * .88, .045);
+        if (kind == 2) {
+          vec2 feet = contact.x > contact.y ? vec2(contact.x - .011, 0.) : vec2(0., contact.y - .011);
+          ao = .19 * exp(-dot(plane, plane) / .017)
+             + .48 * footprintAO(abs(plane) - feet, vec2(.009,.016), .012);
+        } else if (kind == 1) {
+          ao += .34 * footprintAO(plane, contact * .985, .012);
+        } else {
+          ao += .42 * footprintAO(plane, contact * vec2(.22,1.), .024);
+        }
+        vec3 ink = mix(vec3(.22,.30,.4), vec3(.26,.35,.46), dark);
+        float alpha = ao + grid * (1. - ao);
+        vec3 shadow = mix(vec3(.046,.066,.10),vec3(.008,.012,.02),dark);
+        gl_FragColor = vec4(mix(ink, shadow, ao / max(alpha, .001)), alpha);
+        #include <colorspace_fragment>
+      }`,
+  });
+  const plane = new THREE.Mesh(new THREE.PlaneGeometry(span, span), mat);
+  box.getCenter(plane.position);
+  if (mill) plane.position.z = box.min.z - .15;
+  else {
+    plane.rotation.x = -Math.PI / 2;
+    plane.position.y = box.min.y - .15;
+  }
+  plane.renderOrder = -1;
+  ground.add(plane);
+  ground.visible = grpChuck.visible;
+}
+
 function buildCadHelpers(sim, setup) {
   clearGroup(grpHelpers);
+  datum = null;
   if (!sim) return;
-  if (sim.is_mill_3axis) {
-    // Сетка лежит под тисками. Ширина линии зависит от размера пикселя на плоскости.
-    const stockSize = Math.max(100, setup?.stock?.width || 0, setup?.stock?.depth || 0);
-    const span = stockSize * 3.4;
-    const step = 10 * Math.max(1, Math.ceil(stockSize / 300));
-    const assembly = sim.kinematic_assembly;
-    const pedestalBase = assembly?.has_trunnion ? (assembly.trunnion_pivot_z ?? -38) - 38 : Infinity;
-    const floor = Math.min(
-      pedestalBase,
-      (setup?.wcs?.origin_z || 0) - (setup?.stock?.height || 0),
-      ...(assembly?.fixture_boxes || []).map((box) => box.bmin[2])
-    );
-    const grid = new THREE.Mesh(new THREE.PlaneGeometry(span, span), new THREE.ShaderMaterial({
-      transparent: true,
-      depthWrite: false,
-      side: THREE.DoubleSide,
-      uniforms: { cells: { value: span / step }, ink: { value: new THREE.Color(0x8192a5) } },
-      vertexShader: `
-        varying vec2 plane;
-        void main() {
-          plane = uv - 0.5;
-          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-        }`,
-      fragmentShader: `
-        varying vec2 plane;
-        uniform float cells;
-        uniform vec3 ink;
-        void main() {
-          vec2 pos = plane * cells;
-          vec2 pixel = max(fwidth(pos), vec2(0.0001));
-          vec2 d = abs(fract(pos + 0.5) - 0.5) / pixel;
-          vec2 lines = (1.0 - smoothstep(vec2(0.0), vec2(0.85), d))
-                     * (1.0 - smoothstep(vec2(0.18), vec2(0.50), pixel));
-          float fade = 1.0 - smoothstep(0.13, 0.50, length(plane));
-          gl_FragColor = vec4(ink, 0.36 * fade * max(lines.x, lines.y));
-          #include <colorspace_fragment>
-        }`,
-    }));
-    grid.position.z = floor - 0.3;
-    grid.renderOrder = -1;
-    grpHelpers.add(grid);
-  } else {
+  if (!sim.is_mill_3axis) {
     // Осевая линия шпинделя Z (штрих-пунктир) для токарных деталей
     const zLen = (setup?.wcs?.part_z_length || 60) + 32;
     const axisPts = [new THREE.Vector3(0, 0, -zLen), new THREE.Vector3(0, 0, 26)];
@@ -704,14 +773,14 @@ function _makeWcsLabelSprite(text) {
     ctx.fill();
     ctx.stroke();
     ctx.fillStyle = "#14263d";
-    ctx.font = "bold 32px Consolas, Menlo, monospace";
+    ctx.font = "bold 39px Consolas, Menlo, monospace";
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
     ctx.fillText(text, canvas.width / 2, canvas.height / 2 + 1);
   }
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
-  const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false, depthWrite: false });
+  const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, toneMapped: false, depthTest: false, depthWrite: false });
   const sp = new THREE.Sprite(mat);
   sp.renderOrder = 26;
   return sp;
@@ -740,6 +809,7 @@ function _buildWcsDatumTriad(sim, setup) {
     arr.traverse((obj) => {
       if (obj.material) {
         obj.material.depthTest = false;
+        obj.material.depthWrite = false;
         obj.material.transparent = true;
         obj.material.opacity = 0.95;
       }
@@ -760,12 +830,49 @@ function _buildWcsDatumTriad(sim, setup) {
   triadGrp.add(dot);
 
   const label = _makeWcsLabelSprite(code);
-  label.position.set(axisLen * 0.55, axisLen * 0.45, axisLen * 0.55);
-  label.scale.set(axisLen * 0.9, axisLen * 0.36, 1);
+  label.scale.set(axisLen * 1.55, axisLen * .67, 1);
+  const leader = new THREE.Line(
+    new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3(1, 0, 0)]),
+    new THREE.LineBasicMaterial({ color: 0x59799a, transparent: true, depthTest: false, depthWrite: false })
+  );
+  leader.renderOrder = 23;
+  leader.frustumCulled = false;
+  triadGrp.add(leader);
+  datum = { triadGrp, label, axisLen, leader, offset: new THREE.Vector3(), rotation: new THREE.Quaternion() };
   triadGrp.add(label);
 
   grpHelpers.add(triadGrp);
   window.__opencamWcsTriad = { code, x: dx, y: dy, z: dz, axisLen };
+}
+
+// Постоянный размер в пикселях и выноска в экранной плоскости, вне стрелок и зоны резания.
+function updateDatumScale() {
+  if (!datum) return;
+  const { triadGrp, label, axisLen, leader, offset, rotation } = datum;
+  triadGrp.getWorldPosition(offset).applyMatrix4(camera.matrixWorldInverse);
+  const mmPerPixel = -2 * offset.z / (camera.projectionMatrix.elements[5] * (container.clientHeight || 1));
+  triadGrp.visible = mmPerPixel > 0;
+  if (!triadGrp.visible) return;
+  triadGrp.scale.setScalar(27 * mmPerPixel / axisLen);
+  triadGrp.getWorldQuaternion(rotation).invert().multiply(camera.quaternion);
+  if (state.simPayload?.is_mill_3axis) offset.set(-2.2, -2.35, 0);
+  else offset.set(-2.35, -1.55, 0);
+  offset.multiplyScalar(axisLen).applyQuaternion(rotation);
+  label.position.copy(offset);
+  const attr = leader.geometry.attributes.position;
+  attr.setXYZ(1, offset.x, offset.y, offset.z);
+  attr.needsUpdate = true;
+}
+
+export function refreshViewportTheme() {
+  if (!scene) return;
+  scene.background.dispose();
+  scene.background = createCadSkyTexture();
+  if (ground.children.length) ground.children[0].material.uniforms.dark.value = Number(isDark());
+  grpPaths.traverse((obj) => {
+    const index = obj.material?.userData.pathIndex;
+    if (index !== undefined) obj.material.color.set(pathColor(index));
+  });
 }
 
 // Фаски только на визуальной модели оснастки. Наружные габариты остаются расчетными.
@@ -795,16 +902,16 @@ function buildMachineFixtures(zFace = -58, outerDiam = 110, asm = null) {
   trunnionPivotZ = asm?.trunnion_pivot_z ?? -38;
 
   const bodyMat = new THREE.MeshStandardMaterial({
-    color: 0x303947, metalness: 0.81, roughness: 0.35, envMapIntensity: 1.24,
+    color: 0x525d69, metalness: 0.74, roughness: 0.41, envMapIntensity: 1.05,
     polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1,
   });
   const jawMat = new THREE.MeshStandardMaterial({
-    color: 0x374151, metalness: 0.84, roughness: 0.27, envMapIntensity: 1.45,
+    color: 0x8a97a5, metalness: 0.81, roughness: 0.43, envMapIntensity: 1.05,
     roughnessMap: createBrushedMetalTexture(),
     polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1,
   });
   const accentMat = new THREE.MeshStandardMaterial({
-    color: 0x262d36,
+    color: 0x3c4756,
     metalness: 0.62,
     roughness: 0.48,
     polygonOffset: true,
@@ -841,7 +948,7 @@ function buildMachineFixtures(zFace = -58, outerDiam = 110, asm = null) {
       if (isTiltingTable) {
         for (const side of [-1, 1]) {
           const pedestal = new THREE.Mesh(
-            new THREE.BoxGeometry(isBC ? 42 : 20, isBC ? 20 : 42, 48),
+            fixtureBlock(isBC ? 42 : 20, isBC ? 20 : 42, 48),
             accentMat
           );
           if (isBC) {
@@ -860,7 +967,7 @@ function buildMachineFixtures(zFace = -58, outerDiam = 110, asm = null) {
 
       if (isTiltingTable) {
         const bridge = new THREE.Mesh(
-          new THREE.BoxGeometry(isBC ? 32 : (platterR + 14) * 2, isBC ? (platterR + 14) * 2 : 32, 12),
+          fixtureBlock(isBC ? 32 : (platterR + 14) * 2, isBC ? (platterR + 14) * 2 : 32, 12),
           bodyMat
         );
         bridge.position.set(0, 0, -(platterH + 6));
@@ -868,7 +975,7 @@ function buildMachineFixtures(zFace = -58, outerDiam = 110, asm = null) {
 
         for (const side of [-1, 1]) {
           const yoke = new THREE.Mesh(
-            new THREE.BoxGeometry(isBC ? yokeD : yokeW, isBC ? yokeW : yokeD, yokeH),
+            fixtureBlock(isBC ? yokeD : yokeW, isBC ? yokeW : yokeD, yokeH),
             bodyMat
           );
           if (isBC) {
@@ -970,7 +1077,7 @@ function buildToolVisual(isLive = false, asm = null) {
   clearGroup(grpTool);
   clearGroup(grpToolCh2);
   const shankMat = new THREE.MeshStandardMaterial({
-    color: 0x374151,
+    color: 0x637080,
     metalness: 0.68,
     roughness: 0.38,
     polygonOffset: true,
@@ -978,7 +1085,7 @@ function buildToolVisual(isLive = false, asm = null) {
     polygonOffsetUnits: 1,
   });
   const headMat = new THREE.MeshStandardMaterial({
-    color: 0x262f3b,
+    color: 0x404d5e,
     metalness: 0.62,
     roughness: 0.44,
     polygonOffset: true,
@@ -986,7 +1093,7 @@ function buildToolVisual(isLive = false, asm = null) {
     polygonOffsetUnits: 1,
   });
   const tipMat = new THREE.MeshStandardMaterial({
-    color: 0xc9961a,
+    color: 0xdfa849,
     metalness: 0.88,
     roughness: 0.2,
   });
@@ -995,7 +1102,7 @@ function buildToolVisual(isLive = false, asm = null) {
     const flute = asm?.flute_length_mm || 24;
     const hLen = asm?.holder_length_mm || 44;
     const hRad = (asm?.holder_radius_mm || 15) * 0.8;
-    const cutter = new THREE.Mesh(new THREE.CylinderGeometry(3.2, 3.2, flute, 24), tipMat);
+    const cutter = new THREE.Mesh(new THREE.CylinderGeometry(3.2, 3.2, flute, 48), tipMat);
     cutter.rotation.x = Math.PI / 2;
     cutter.position.z = flute / 2;
     const holder = new THREE.Mesh(new THREE.CylinderGeometry(hRad * 1.15, hRad * 0.75, hLen, 24), shankMat);
@@ -1005,11 +1112,22 @@ function buildToolVisual(isLive = false, asm = null) {
     spindleNose.rotation.x = Math.PI / 2;
     spindleNose.position.z = flute + hLen + 17;
     grpTool.add(cutter, holder, spindleNose);
-    for (const [radius, z] of [[hRad * 0.77, flute + 2], [hRad * 1.12, flute + hLen - 4], [24.5, flute + hLen + 3]]) {
-      const band = new THREE.Mesh(new THREE.CylinderGeometry(radius, radius, 1.8, 64), headMat);
-      band.rotation.x = Math.PI / 2;
-      band.position.z = z;
-      grpTool.add(band);
+    // Ступени цанговой гайки и проточки носка шпинделя внутри габарита сборки.
+    const steel = new THREE.MeshStandardMaterial({ color: 0x99a6b4, metalness: .84, roughness: .29 });
+    const recess = new THREE.MeshStandardMaterial({ color: 0x283343, metalness: .68, roughness: .46 });
+    const noseZ = flute + hLen;
+    for (const [r, z, h, material] of [
+      [hRad * .81, flute + 2.6, 4.5, recess],
+      [hRad * .82, flute + 5, .75, steel],
+      [hRad * 1.14, noseZ - 3.5, 2.5, recess],
+      [24.9, noseZ + 6, 1.3, steel],
+      [25.4, noseZ + 9, 2, recess],
+      [27.95, noseZ + 32, 1.4, steel],
+    ]) {
+      const ring = new THREE.Mesh(new THREE.CylinderGeometry(r, r, h, 80), material);
+      ring.rotation.x = Math.PI / 2;
+      ring.position.z = z;
+      grpTool.add(ring);
     }
     addCrispEdges(holder, grpTool, 0x141b24, 0.55, 28);
     addCrispEdges(spindleNose, grpTool, 0x141b24, 0.55, 28);
@@ -1029,14 +1147,30 @@ function buildToolVisual(isLive = false, asm = null) {
     hub.position.copy(turret.position);
     hub.position.z += 11.5;
     grpTool.add(hub);
+    // Обработанные посадочные поверхности и концентрические канавки револьверной головки.
+    const rimMat = new THREE.MeshStandardMaterial({
+      color: 0x9ca8b3, metalness: .84, roughness: .33, roughnessMap: createBrushedMetalTexture(),
+    });
+    for (const [inner, outer, z, material] of [
+      [.715, .74, 11.15, rimMat], [.61, .62, 12.04, headMat],
+      [.30, .315, 12.05, headMat], [.21, .29, 12.06, rimMat], [0, .21, 12.08, headMat],
+    ]) {
+      const ring = new THREE.Mesh(new THREE.RingGeometry(turretR * inner, turretR * outer, 96), material);
+      ring.position.copy(turret.position);
+      ring.position.z += z;
+      grpTool.add(ring);
+    }
     addCrispEdges(hub, grpTool, 0x141b24, 0.5);
     const socketMat = new THREE.MeshStandardMaterial({ color: 0x1d2530, roughness: 0.48, metalness: 0.55 });
     for (let i = 0; i < 12; i++) {
       const a = i * Math.PI / 6;
-      const socket = new THREE.Mesh(new THREE.CylinderGeometry(2.2, 2.7, 0.5, 6), socketMat);
+      const socket = new THREE.Mesh(new THREE.CylinderGeometry(2.3, 2.65, .7, 6), socketMat);
       socket.rotation.x = Math.PI / 2;
       socket.position.set(turret.position.x + Math.cos(a) * turretR * 0.84, Math.sin(a) * turretR * 0.84, 7.25);
-      grpTool.add(socket);
+      const washer = new THREE.Mesh(new THREE.RingGeometry(2.2, 3.1, 32), rimMat);
+      washer.position.copy(socket.position);
+      washer.position.z -= .2;
+      grpTool.add(washer, socket);
     }
     addCrispEdges(shank, grpTool, 0x141b24, 0.33, 25);
     addCrispEdges(turret, grpTool, 0x141b24, 0.65, 22);
@@ -1063,20 +1197,25 @@ function buildToolVisual(isLive = false, asm = null) {
   }
 }
 
+function updateIpwStatus() {
+  const tag = document.getElementById("ipwState");
+  tag.hidden = !(grpStock.visible && window.__opencamLiveIpwState?.active);
+}
+
 function _ensureStockMaterials() {
   if (!_stockMat) {
     _stockMat = new THREE.MeshStandardMaterial({
-      color: 0x5c85ad,
+      color: 0x78a5c1,
       metalness: 0.22,
       roughness: 0.36,
       transparent: true,
-      opacity: 0.26,
+      opacity: 0.19,
       depthWrite: false,
       side: THREE.DoubleSide,
     });
   }
   if (!_stockWireMat) {
-    _stockWireMat = new THREE.LineBasicMaterial({ color: 0x3b6289, transparent: true, opacity: 0.36 });
+    _stockWireMat = new THREE.LineBasicMaterial({ color: 0x436c89, transparent: true, opacity: 0.18 });
   }
 }
 
@@ -1088,7 +1227,7 @@ function _rebuildStockWireframe() {
     _stockWireObj = null;
   }
   _ensureStockMaterials();
-  const stockEdges = new THREE.EdgesGeometry(_stockMeshObj.geometry, 32);
+  const stockEdges = new THREE.EdgesGeometry(_stockMeshObj.geometry, 50);
   _stockWireObj = new THREE.LineSegments(stockEdges, _stockWireMat);
   _stockWireObj.renderOrder = 1;
   grpStock.add(_stockWireObj);
@@ -1181,7 +1320,7 @@ function _updateActiveFrameHighlight(frames, idx) {
   if (p0.distanceToSquared(p1) > 1e-6) {
     const segGeom = new THREE.BufferGeometry().setFromPoints([p0, p1]);
     const segMat = new THREE.LineBasicMaterial({
-      color: 0xe11d48,
+      color: pathColor(5), userData: { pathIndex: 5 },
       depthTest: false,
       transparent: true,
       opacity: 0.98,
@@ -1194,7 +1333,7 @@ function _updateActiveFrameHighlight(frames, idx) {
   const r = Math.max(0.55, Math.min(1.25, _computeMarkerScale() * 0.34));
   const dot = new THREE.Mesh(
     new THREE.SphereGeometry(r, 14, 14),
-    new THREE.MeshBasicMaterial({ color: 0xe11d48, depthTest: false })
+    new THREE.MeshBasicMaterial({ color: pathColor(5), userData: { pathIndex: 5 }, depthTest: false })
   );
   dot.position.copy(p1);
   dot.renderOrder = 11;
@@ -1477,7 +1616,7 @@ function highlightBRepEdge(edgeInfo) {
   `;
   const selOp = _getSelectedOperation();
   const bindBtnHtml = selOp
-    ? `<button class="face-op-btn face-bind-btn" id="btnBindGeomToOp" title="${isRu ? "Ограничить выбранную операцию этой кромкой и пересчитать УП" : "Restrict selected op to this edge"}">${isRu ? "Ограничить:" : "Restrict:"} ${translateOpName(selOp.name)}</button>`
+    ? `<button class="face-op-btn face-bind-btn" id="btnBindGeomToOp" title="${isRu ? "Ограничить выбранную операцию этой кромкой и пересчитать УП" : "Restrict selected op to this edge"}">${isRu ? "Привязать к операции" : "Bind to operation"} ${String(selOp.name).match(/^\d+/)?.[0] || ""}</button>`
     : "";
   const circleDrillBtn = edgeInfo.diameter != null && edgeInfo.diameter <= 40
     ? `<button class="face-op-btn" data-edge-action="lathe_drill">${isRu ? "+ Отверстие" : "+ Drill"}</button>`
@@ -1491,6 +1630,7 @@ function highlightBRepEdge(edgeInfo) {
     <button class="face-op-btn" id="btnSetEntryFromEdge">${isRu ? "Точка врезания" : "Set Entry"}</button>
     ${bindBtnHtml}
   `;
+  window.dispatchEvent(new Event("opencam:inspect-geometry"));
   edgeActionsEl.querySelectorAll("[data-edge-action]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       if (!state.projectId) return;
@@ -1618,7 +1758,7 @@ function highlightBRepFace(faceId) {
   const ops = _filterSuggestedOpsForMachine(faceInfo.suggested_ops, faceInfo, isMill);
   const selOp = _getSelectedOperation();
   const bindBtnHtml = selOp
-    ? `<button class="face-op-btn face-bind-btn" id="btnBindGeomToOp" title="${isRu ? "Ограничить выбранную операцию этой гранью и пересчитать траекторию/УП" : "Restrict selected op to this face"}">${isRu ? "Ограничить:" : "Restrict:"} ${translateOpName(selOp.name)}</button>`
+    ? `<button class="face-op-btn face-bind-btn" id="btnBindGeomToOp" title="${isRu ? "Ограничить выбранную операцию этой гранью и пересчитать траекторию/УП" : "Restrict selected op to this face"}">${isRu ? "Привязать к операции" : "Bind to operation"} ${String(selOp.name).match(/^\d+/)?.[0] || ""}</button>`
     : "";
   const wcsCode = state.project?.setups?.find((s) => s.id === state.activeSetupId)?.wcs?.code || "G54";
   const g54BtnHtml = `<button class="face-op-btn" id="btnFaceSetG54" title="${isRu ? `Перенести ноль рабочей СК ${wcsCode} в центр выбранной грани` : `Relocate ${wcsCode} zero to this face`}">${isRu ? `Ноль ${wcsCode} сюда` : `Set ${wcsCode} here`}</button>`;
@@ -1628,6 +1768,7 @@ function highlightBRepFace(faceId) {
       .map((opKey) => `<button class="face-op-btn" data-action="${opKey}">${_opButtonLabel(opKey, isMill, isRu)}</button>`)
       .join("") + bindBtnHtml + g54BtnHtml;
 
+  window.dispatchEvent(new Event("opencam:inspect-geometry"));
   actionsEl.querySelectorAll("[data-action]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       if (!state.projectId) return;
@@ -1802,7 +1943,7 @@ function _buildSprutToolpathGeometry(sim) {
   if (rapidPts.length) {
     const g = new THREE.BufferGeometry().setFromPoints(rapidPts);
     const mat = new THREE.LineDashedMaterial({
-      color: 0xdc2626,
+      color: pathColor(0), userData: { pathIndex: 0 },
       dashSize: 2.2,
       gapSize: 1.4,
       transparent: true,
@@ -1818,7 +1959,7 @@ function _buildSprutToolpathGeometry(sim) {
   if (approachPts.length) {
     const seg = new THREE.LineSegments(
       new THREE.BufferGeometry().setFromPoints(approachPts),
-      new THREE.LineBasicMaterial({ color: 0x15803d })
+      new THREE.LineBasicMaterial({ color: pathColor(1), userData: { pathIndex: 1 } })
     );
     seg.renderOrder = 5;
     grpPathLeadIn.add(seg);
@@ -1826,7 +1967,7 @@ function _buildSprutToolpathGeometry(sim) {
   if (plungePts.length) {
     const seg = new THREE.LineSegments(
       new THREE.BufferGeometry().setFromPoints(plungePts),
-      new THREE.LineBasicMaterial({ color: 0xd97706 })
+      new THREE.LineBasicMaterial({ color: pathColor(2), userData: { pathIndex: 2 } })
     );
     seg.renderOrder = 5;
     grpPathLeadIn.add(seg);
@@ -1836,7 +1977,7 @@ function _buildSprutToolpathGeometry(sim) {
   if (cutPts.length) {
     const seg = new THREE.LineSegments(
       new THREE.BufferGeometry().setFromPoints(cutPts),
-      new THREE.LineBasicMaterial({ color: 0x0044cc })
+      new THREE.LineBasicMaterial({ color: pathColor(3), userData: { pathIndex: 3 } })
     );
     seg.renderOrder = 6;
     grpPathCut.add(seg);
@@ -1846,7 +1987,7 @@ function _buildSprutToolpathGeometry(sim) {
   if (retractPts.length) {
     const seg = new THREE.LineSegments(
       new THREE.BufferGeometry().setFromPoints(retractPts),
-      new THREE.LineBasicMaterial({ color: 0x0891b2 })
+      new THREE.LineBasicMaterial({ color: pathColor(4), userData: { pathIndex: 4 } })
     );
     seg.renderOrder = 5;
     grpPathRetract.add(seg);
@@ -1901,8 +2042,8 @@ export function renderSceneGeometry() {
         : (isRu ? `Коллизий: ${sim.collisions?.length || 0}` : `Collisions: ${sim.collisions?.length || 0}`);
       document.getElementById("devStats").innerHTML = isRu
         ? `Допуск: <b>±${Number(devMap.tolerance_mm).toFixed(2)} мм</b> · В доп.: <b>${devMap.in_tolerance_percent}%</b><br/>` +
-          `Макс. зарез: <b style="color:#b91c1c">${devMap.max_gouge_mm} мм</b> (${devMap.gouge_count} верш.)<br/>` +
-          `Макс. припуск: <b style="color:#1d4ed8">${devMap.max_rest_mm} мм</b> (${devMap.rest_count} верш.)<br/>` +
+          `Макс. зарез: <b style="color:var(--red)">${devMap.max_gouge_mm} мм</b> (${devMap.gouge_count} верш.)<br/>` +
+          `Макс. припуск: <b style="color:var(--accent)">${devMap.max_rest_mm} мм</b> (${devMap.rest_count} верш.)<br/>` +
           `${collTxt}`
         : `Tol ±${Number(devMap.tolerance_mm).toFixed(2)}mm · In-Tol: <b>${devMap.in_tolerance_percent}%</b><br/>` +
           `Max Gouge: <b>${devMap.max_gouge_mm}mm</b> (${devMap.gouge_count})<br/>` +
@@ -1931,13 +2072,14 @@ export function renderSceneGeometry() {
           polygonOffsetUnits: 1,
           side: THREE.DoubleSide,
         })
-      : new THREE.MeshStandardMaterial({
+      : new THREE.MeshPhysicalMaterial({
+          anisotropy: 0.32,
           color: preset.color,
           metalness: preset.metalness,
           roughness: preset.roughness,
           roughnessMap: brushedTex,
           bumpMap: brushedTex,
-          bumpScale: 0.035,
+          bumpScale: 0.018,
           envMapIntensity: preset.envMapIntensity,
           polygonOffset: true,
           polygonOffsetFactor: 1,
@@ -1953,9 +2095,9 @@ export function renderSceneGeometry() {
     grpPart.add(mesh);
 
     // Чёткие тёмно-графитовые B-Rep рёбра (без z-fighting)
-    const edgeMat = new THREE.LineBasicMaterial({ color: 0x202935, transparent: true, opacity: 0.88 });
-    const creEdges = new THREE.EdgesGeometry(mesh.geometry, 24);
-    const creLines = new THREE.LineSegments(creEdges, edgeMat);
+    const edgeMat = new THREE.LineBasicMaterial({ color: 0x172939, transparent: true, opacity: 0.84, depthWrite: false });
+    const creEdges = new THREE.EdgesGeometry(mesh.geometry, 30);
+    const creLines = new THREE.LineSegments(creEdges, pm.edges?.length ? new THREE.LineBasicMaterial({ color: 0x35475c, transparent: true, opacity: .33 }) : edgeMat);
     creLines.renderOrder = 2;
     applyPartSetupTransform(creLines, sim);
     grpEdges.add(creLines);
@@ -1974,6 +2116,7 @@ export function renderSceneGeometry() {
 
   // 2. Живая полупрозрачная IPW-заготовка (Rust WASM: Lathe Dexel / Mill Heightfield / 3+2 & 5-Axis Voxel SDF)
   const liveCut = Boolean(document.getElementById("chkLiveCut")?.checked);
+  window.__opencamLiveIpwState = null;
   if (state.wasmSim && liveCut && setup) {
     const asm = sim.kinematic_assembly || null;
     if (sim.is_volumetric_ipw && state.wasmSim.hasVoxelSupport?.()) {
@@ -2062,6 +2205,7 @@ export function renderSceneGeometry() {
   // При активной карте отклонений временно приглушаем заготовку IPW, чтобы не искажать цвета
   const visStockChk = document.getElementById("visStock");
   grpStock.visible = showGouge ? false : Boolean(visStockChk?.checked ?? true);
+  updateIpwStatus();
 
   // 3. Контрастная 3D-оснастка
   const asm = sim.kinematic_assembly || null;
@@ -2083,6 +2227,7 @@ export function renderSceneGeometry() {
   }
 
   // 4. Контрастная цветовая кодировка траекторий СПРУТКАМ 20
+  buildGround(sim);
   _buildSprutToolpathGeometry(sim);
 
   buildToolVisual(sim.is_mill_3axis, asm);

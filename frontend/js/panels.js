@@ -451,7 +451,7 @@ export function renderProjectTree(tpSummary) {
       const isLive = m ? m.live_tool : Boolean(tool?.live_tool);
       const isPolar = m ? m.is_polar : false;
       const isExp = op.kind.includes("5axis") || op.kind.includes("multichannel") || op.kind.includes("subspindle");
-      const displayName = translateOpName(op.name);
+      const displayName = translateOpName(op.name).replace("(copy)", isRu ? "(копия)" : "(copy)");
       const rowName = displayName
         .replace("3+2 Наклонная грань", "3+2 Грань")
         .replace("5-ось чистовая поверхность RTCP", "5 осей, чистовая RTCP")
@@ -463,8 +463,9 @@ export function renderProjectTree(tpSummary) {
       const tipDown = isRu ? "Переместить операцию ниже" : "Move operation down";
       const tipClone = isRu ? "Клонировать операцию" : "Clone operation";
       const tipRecalc = isRu ? "Пересчитать только эту операцию" : "Recalculate this operation only";
+      const tipDelete = isRu ? "Удалить операцию" : "Delete operation";
       const restMeta = op.kind === "mill_rest_machining" && op.params?.prev_tool_diameter
-        ? `<span>Rest Ø${op.params.prev_tool_diameter}</span>`
+        ? `<span class="rest-mark mono">Rest Ø${Number(op.params.prev_tool_diameter)}</span>`
         : "";
       return `
       <div role="listitem" draggable="true" class="op-card ${op.enabled ? "" : "disabled-op"} ${state.selectedOpId === op.id ? "selected-op" : ""} ${dimCls}" data-op-id="${escAttr(op.id)}" data-op-idx="${opIdx}">
@@ -474,6 +475,7 @@ export function renderProjectTree(tpSummary) {
             <span class="op-icon">${getOperationIconSvg(op.kind)}</span>
             <button type="button" class="op-name" title="${escAttr(displayName)} (${escAttr(translateOpKind(op.kind))})">${escAttr(rowName)}</button>
           </div>
+          ${restMeta}
           ${isExp ? `<span class="op-exp">${escAttr(t("exp_badge"))}</span>` : ""}
           <span class="op-tool mono" title="${isLive ? (isRu ? "Приводной инструмент" : "Live tool") : t("tree_tool_count")}">T${String(tnum).padStart(2, "0")}${isPolar ? " C" : ""}</span>
           <span class="op-controls">
@@ -481,17 +483,23 @@ export function renderProjectTree(tpSummary) {
             <button type="button" class="op-move-btn" data-op-id="${escAttr(op.id)}" data-dir="down" title="${tipDown}" aria-label="${tipDown}" ${opIdx === specOps.length - 1 ? "disabled" : ""}>${_MOVE_DOWN_SVG}</button>
             <button type="button" class="op-clone-btn" data-op-id="${escAttr(op.id)}" title="${tipClone}" aria-label="${tipClone}">${_CLONE_SVG}</button>
             <button type="button" class="op-recalc-btn" data-op-id="${escAttr(op.id)}" title="${tipRecalc}" aria-label="${tipRecalc}">${_RECALC_SVG}</button>
+            <button type="button" class="op-delete-btn" data-op-id="${escAttr(op.id)}" title="${tipDelete}" aria-label="${tipDelete}">${_DEL_SVG}</button>
           </span>
         </div>
         <div class="op-meta mono">
           <span>${m ? `${m.cutting_length_mm} ${t("unit_mm")}` : (isRu ? "подавлена" : t("disabled_lbl"))}</span>
           <span>${m ? `${m.estimated_time_sec} ${t("unit_sec")}` : "--"}</span>
           <span>${m ? `${m.block_count} ${t("unit_blk")}` : ""}</span>
-          ${restMeta}
         </div>
       </div>`;
     })
     .join("");
+
+  list.querySelectorAll(".op-meta").forEach((meta) => {
+    const row = meta.closest(".op-card");
+    row.title = [...meta.children].map((cell) => cell.textContent).filter(Boolean).join(" · ");
+    row.querySelector(".op-name").title += "  ·  " + row.title;
+  });
 
   const _runOpAction = async (undoLabel, url, method, bodyObj, nextSelectedFn, toastMsg) => {
     if (!state.projectId || !state.activeSetupId) return;
@@ -571,8 +579,8 @@ export function renderProjectTree(tpSummary) {
     );
   });
 
-  document.getElementById("btnTreeDeleteOp")?.addEventListener("click", () => {
-    const target = specOps.find((o) => o.id === state.selectedOpId);
+  function deleteOperation(opId) {
+    const target = specOps.find((o) => o.id === opId);
     if (!target) return;
     _runOpAction(
       `${isRu ? "Удалить операцию" : "Delete op"} ${translateOpName(target.name)}`,
@@ -582,6 +590,13 @@ export function renderProjectTree(tpSummary) {
       (res) => res.project?.setups?.find((s) => s.id === state.activeSetupId)?.operations?.[0]?.id || null,
       isRu ? "Операция удалена" : "Operation deleted"
     );
+  }
+  document.getElementById("btnTreeDeleteOp")?.addEventListener("click", () => deleteOperation(state.selectedOpId));
+  list.querySelectorAll(".op-delete-btn").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      deleteOperation(btn.dataset.opId);
+    });
   });
 
   list.querySelectorAll(".op-clone-btn").forEach((btn) => {
@@ -812,10 +827,15 @@ export function renderSetupConfigPanel() {
     }
   };
 
+  const templateNames = {
+    turning_threaded_fitting: "Штуцер с резьбой и шестигранником",
+    mill_deep_pocket_hsm: "Глубокий карман с чистовым контуром",
+    millturn_baxis_port: "Наклонное отверстие по оси B",
+  };
   const tplOpts = (state.templates || [])
     .map(
       (tpl) =>
-        `<option value="${escAttr(tpl.id)}">[${escAttr(tpl.category || (isRu ? "цех" : "custom"))}] ${escAttr(tpl.name)} (${(tpl.operations || []).length} ${isRu ? "оп." : "ops"})</option>`
+        `<option value="${escAttr(tpl.id)}">${escAttr(isRu ? templateNames[tpl.id] || tpl.name : tpl.name)} (${(tpl.operations || []).length} ${isRu ? "оп." : "ops"})</option>`
     )
     .join("");
 
@@ -840,19 +860,19 @@ export function renderSetupConfigPanel() {
           <rect x="${rx.toFixed(1)}" y="${ry.toFixed(1)}" width="${rw.toFixed(1)}" height="${rh.toFixed(1)}"
             fill="#e2ecf6" stroke="#1b5e9f" stroke-width="1.2" rx="1" />
           <text x="${(rx + rw * 0.5).toFixed(1)}" y="${(ry + rh * 0.5 + 3).toFixed(1)}"
-            text-anchor="middle" fill="#1b2430" font-size="8.5" font-family="monospace">${escAttr(lbl)}</text>`;
+            text-anchor="middle" fill="var(--text)" font-size="8.5" font-family="monospace">${escAttr(lbl)}</text>`;
       })
       .join("");
     return `
       <svg class="nest-svg" viewBox="0 0 ${vbW} ${vbH}" role="img" aria-label="Схема раскроя на плите">
         <rect x="${ox.toFixed(1)}" y="${oy.toFixed(1)}" width="${(sw * sc).toFixed(1)}" height="${(sd * sc).toFixed(1)}"
-          fill="#f8fafc" stroke="#64748b" stroke-dasharray="3 2" stroke-width="1" />
+          fill="#f8fafc" stroke="var(--muted)" stroke-dasharray="3 2" stroke-width="1" />
         ${rects}
       </svg>`;
   };
 
   const renderNestSummaryHtml = (nr) => {
-    if (!nr) return `<div style="color:#525f70;font-size:10.5px;margin-top:4px">${pt("nestHint")}</div>`;
+    if (!nr) return `<div style="color:var(--muted);font-size:10.5px;margin-top:4px">${pt("nestHint")}</div>`;
     const vOk = Boolean(nr.verification?.valid);
     const bpOk = nr.backplot_valid !== false;
     return `
@@ -868,9 +888,9 @@ export function renderSetupConfigPanel() {
 
   const activeMach = (state.machines || []).find((m) => m.key === state.project?.machine_key);
   const machCardHtml = activeMach
-    ? `<div class="stat-card" id="machineInfoCard" style="margin-bottom:6px">
-        <div style="font-weight:700;margin-bottom:3px">${escAttr(isRu ? "Станок ЧПУ" : "CNC Machine")}: ${escAttr(activeMach.name || activeMach.key)}</div>
-        <div class="mono" style="font-size:10px;color:#525f70">
+    ? `<div class="stat-card" id="machineInfoCard">
+        <div style="font-weight:700;margin-bottom:3px">${escAttr(isRu ? "Станок ЧПУ" : "CNC Machine")}: ${escAttr(isRu ? document.getElementById("machineSelect").selectedOptions[0]?.textContent || activeMach.name : activeMach.name || activeMach.key)}</div>
+        <div class="mono" style="font-size:10px;color:var(--muted)">
           ${isRu ? "Шпиндель" : "Spindle"}: ${activeMach.spindle_max_rpm || "--"} ${isRu ? "об/мин" : "RPM"} · ${activeMach.spindle_power_kw || "--"} ${isRu ? "кВт" : "kW"}
           · ${isRu ? "Каналов" : "Ch"}: ${activeMach.channels || 1}
         </div>
@@ -1318,7 +1338,7 @@ export async function renderOperationEditor() {
     </div>
     <div class="stat-card">
       <div style="font-weight:700;margin-bottom:6px">${pt("opParams")}</div>
-      ${paramRows || `<div style="color:#525f70">${pt("geomDriven")}</div>`}
+      ${paramRows || `<div style="color:var(--muted)">${pt("geomDriven")}</div>`}
     </div>
     <button id="btnApplyOp" class="btn btn-accent" style="width:100%">${pt("applyOp")}</button>
   `;
@@ -1419,7 +1439,7 @@ export async function renderOperationEditor() {
       const cls = calc.spindle_overload ? "err-tag" : (pct > 80 ? "warn-tag" : "ok-tag");
       const matDisp = translateMaterial(calc.material_key, state.materials);
       const recLine = calc.recommended_ap_mm != null
-        ? `<div style="margin-top:2px;color:#525f70">Рек. ap=${calc.recommended_ap_mm} мм${calc.recommended_ae_mm != null ? ` · ae=${calc.recommended_ae_mm} мм` : ""}${calc.recommended_fz_mm != null ? ` · fz=${calc.recommended_fz_mm} мм` : ""}</div>`
+        ? `<div style="margin-top:2px;color:var(--muted)">Рек. ap=${calc.recommended_ap_mm} мм${calc.recommended_ae_mm != null ? ` · ae=${calc.recommended_ae_mm} мм` : ""}${calc.recommended_fz_mm != null ? ` · fz=${calc.recommended_fz_mm} мм` : ""}</div>`
         : "";
       const warnLine = calc.spindle_overload || calc.torque_overload
         ? `<div class="err-tag" style="margin-top:2px">Перегрузка шпинделя — уменьшите ap/fz</div>`
@@ -1518,19 +1538,19 @@ function _buildToolAssemblyPreviewHtml(tool) {
   const rTaperTop = Math.max(8, rBody * 0.52);
   const rTaperBot = Math.max(11, rBody * 0.88);
 
-  const stickColor = isSlender ? "#b91c1c" : "#1b5e9f";
+  const stickColor = isSlender ? "var(--red)" : "#1b5e9f";
   const fluteColor = isSlender ? "#dc2626" : "#d97706";
 
   let toolShapeSvg = "";
   if (isTurning) {
     toolShapeSvg = `
-      <rect x="${(cx - rTool).toFixed(1)}" y="${yColletBot.toFixed(1)}" width="${(rTool * 2).toFixed(1)}" height="${Math.max(4, yTip - yColletBot - 8).toFixed(1)}" fill="#cbd5e1" stroke="#334155" stroke-width="1" />
+      <rect x="${(cx - rTool).toFixed(1)}" y="${yColletBot.toFixed(1)}" width="${(rTool * 2).toFixed(1)}" height="${Math.max(4, yTip - yColletBot - 8).toFixed(1)}" fill="#cbd5e1" stroke="var(--ink)" stroke-width="1" />
       <polygon points="${(cx - rTool * 0.8).toFixed(1)},${(yTip - 10).toFixed(1)} ${(cx + rTool * 0.9).toFixed(1)},${(yTip - 6).toFixed(1)} ${cx.toFixed(1)},${yTip.toFixed(1)}" fill="#d97706" stroke="#78350f" stroke-width="1" />
     `;
   } else {
     const shankH = Math.max(0, yFluteTop - yColletBot);
     const shankSvg = shankH > 0.5
-      ? `<rect x="${(cx - rTool).toFixed(1)}" y="${yColletBot.toFixed(1)}" width="${(rTool * 2).toFixed(1)}" height="${shankH.toFixed(1)}" fill="#cbd5e1" stroke="#334155" stroke-width="0.9" />`
+      ? `<rect x="${(cx - rTool).toFixed(1)}" y="${yColletBot.toFixed(1)}" width="${(rTool * 2).toFixed(1)}" height="${shankH.toFixed(1)}" fill="#cbd5e1" stroke="var(--ink)" stroke-width="0.9" />`
       : "";
     if (cat === "drill" || cat === "engraver") {
       const angRad = (Math.max(30, Math.min(160, Number(tool.tip_angle_deg || 118))) * Math.PI) / 360;
@@ -1571,21 +1591,21 @@ function _buildToolAssemblyPreviewHtml(tool) {
       </div>
       <svg class="tool-preview-svg" viewBox="0 0 ${svgW} ${svgH}" role="img" aria-label="Эскиз сборки инструмента и оправки">
         <line x1="${cx}" y1="4" x2="${cx}" y2="${svgH - 4}" stroke="#94a3b8" stroke-dasharray="4 3" stroke-width="0.9" />
-        <polygon points="${(cx - rTaperTop).toFixed(1)},${yTaperTop.toFixed(1)} ${(cx + rTaperTop).toFixed(1)},${yTaperTop.toFixed(1)} ${(cx + rTaperBot).toFixed(1)},${yGaugeTop.toFixed(1)} ${(cx - rTaperBot).toFixed(1)},${yGaugeTop.toFixed(1)}" fill="#e2e8f0" stroke="#334155" stroke-width="1" />
-        <rect x="${(cx - rBody).toFixed(1)}" y="${yGaugeTop.toFixed(1)}" width="${(rBody * 2).toFixed(1)}" height="${(yBodyBot - yGaugeTop).toFixed(1)}" rx="1" fill="#cbd5e1" stroke="#334155" stroke-width="1.1" />
+        <polygon points="${(cx - rTaperTop).toFixed(1)},${yTaperTop.toFixed(1)} ${(cx + rTaperTop).toFixed(1)},${yTaperTop.toFixed(1)} ${(cx + rTaperBot).toFixed(1)},${yGaugeTop.toFixed(1)} ${(cx - rTaperBot).toFixed(1)},${yGaugeTop.toFixed(1)}" fill="#e2e8f0" stroke="var(--ink)" stroke-width="1" />
+        <rect x="${(cx - rBody).toFixed(1)}" y="${yGaugeTop.toFixed(1)}" width="${(rBody * 2).toFixed(1)}" height="${(yBodyBot - yGaugeTop).toFixed(1)}" rx="1" fill="#cbd5e1" stroke="var(--ink)" stroke-width="1.1" />
         <rect x="${(cx - rCollet).toFixed(1)}" y="${yBodyBot.toFixed(1)}" width="${(rCollet * 2).toFixed(1)}" height="${Math.max(4, yColletBot - yBodyBot).toFixed(1)}" rx="1" fill="#e2ecf6" stroke="#1b5e9f" stroke-width="1" />
         ${toolShapeSvg}
-        <line x1="${dimX1.toFixed(1)}" y1="${yGaugeTop.toFixed(1)}" x2="${dimX1.toFixed(1)}" y2="${yColletBot.toFixed(1)}" stroke="#475569" stroke-width="1" />
-        <line x1="${(dimX1 - 4).toFixed(1)}" y1="${yGaugeTop.toFixed(1)}" x2="${(dimX1 + 4).toFixed(1)}" y2="${yGaugeTop.toFixed(1)}" stroke="#475569" stroke-width="1" />
-        <line x1="${(dimX1 - 4).toFixed(1)}" y1="${yColletBot.toFixed(1)}" x2="${(dimX1 + 4).toFixed(1)}" y2="${yColletBot.toFixed(1)}" stroke="#475569" stroke-width="1" />
-        <text x="${(dimX1 + 5).toFixed(1)}" y="${((yGaugeTop + yColletBot) * 0.5 + 3).toFixed(1)}" fill="#1b2430" font-size="9.5" font-family="monospace">G=${gaugeL.toFixed(0)}</text>
+        <line x1="${dimX1.toFixed(1)}" y1="${yGaugeTop.toFixed(1)}" x2="${dimX1.toFixed(1)}" y2="${yColletBot.toFixed(1)}" stroke="var(--muted)" stroke-width="1" />
+        <line x1="${(dimX1 - 4).toFixed(1)}" y1="${yGaugeTop.toFixed(1)}" x2="${(dimX1 + 4).toFixed(1)}" y2="${yGaugeTop.toFixed(1)}" stroke="var(--muted)" stroke-width="1" />
+        <line x1="${(dimX1 - 4).toFixed(1)}" y1="${yColletBot.toFixed(1)}" x2="${(dimX1 + 4).toFixed(1)}" y2="${yColletBot.toFixed(1)}" stroke="var(--muted)" stroke-width="1" />
+        <text x="${(dimX1 + 5).toFixed(1)}" y="${((yGaugeTop + yColletBot) * 0.5 + 3).toFixed(1)}" fill="var(--text)" font-size="9.5" font-family="monospace">G=${gaugeL.toFixed(0)}</text>
         <line x1="${dimX1.toFixed(1)}" y1="${yColletBot.toFixed(1)}" x2="${dimX1.toFixed(1)}" y2="${yTip.toFixed(1)}" stroke="${stickColor}" stroke-width="1.2" />
         <line x1="${(dimX1 - 4).toFixed(1)}" y1="${yTip.toFixed(1)}" x2="${(dimX1 + 4).toFixed(1)}" y2="${yTip.toFixed(1)}" stroke="${stickColor}" stroke-width="1.2" />
         <text x="${(dimX1 + 5).toFixed(1)}" y="${((yColletBot + yTip) * 0.5 + 3).toFixed(1)}" fill="${stickColor}" font-size="9.5" font-family="monospace">L=${stickout.toFixed(1)}</text>
-        <line x1="${dimX2.toFixed(1)}" y1="${yGaugeTop.toFixed(1)}" x2="${dimX2.toFixed(1)}" y2="${yTip.toFixed(1)}" stroke="#64748b" stroke-width="0.9" stroke-dasharray="2 2" />
-        <text x="${(dimX2 + 4).toFixed(1)}" y="${((yGaugeTop + yTip) * 0.5 + 3).toFixed(1)}" fill="#475569" font-size="9" font-family="monospace">Σ ${totalReach.toFixed(0)}</text>
-        <text x="6" y="${(yGaugeTop - 4).toFixed(1)}" fill="#475569" font-size="9" font-family="monospace">${escAttr(holder.taper)}</text>
-        <text x="6" y="${((yGaugeTop + yBodyBot) * 0.5 + 3).toFixed(1)}" fill="#1b2430" font-size="9" font-family="monospace">Ø${bodyD.toFixed(0)}</text>
+        <line x1="${dimX2.toFixed(1)}" y1="${yGaugeTop.toFixed(1)}" x2="${dimX2.toFixed(1)}" y2="${yTip.toFixed(1)}" stroke="var(--muted)" stroke-width="0.9" stroke-dasharray="2 2" />
+        <text x="${(dimX2 + 4).toFixed(1)}" y="${((yGaugeTop + yTip) * 0.5 + 3).toFixed(1)}" fill="var(--muted)" font-size="9" font-family="monospace">Σ ${totalReach.toFixed(0)}</text>
+        <text x="6" y="${(yGaugeTop - 4).toFixed(1)}" fill="var(--muted)" font-size="9" font-family="monospace">${escAttr(holder.taper)}</text>
+        <text x="6" y="${((yGaugeTop + yBodyBot) * 0.5 + 3).toFixed(1)}" fill="var(--text)" font-size="9" font-family="monospace">Ø${bodyD.toFixed(0)}</text>
         <text x="6" y="${((yColletBot + yTip) * 0.5 + 3).toFixed(1)}" fill="#92400e" font-size="9.5" font-family="monospace">Ø${effD.toFixed(1)}</text>
       </svg>
       <div class="tool-preview-metrics mono">
@@ -2088,7 +2108,7 @@ export function renderSimReport() {
                 <span class="pill mono">${rangeLabel}</span>
               </div>
               <div>(${escAttr(c.operation_id)}) ${escAttr(c.message)}</div>
-              <div class="mono" style="font-size:10px;color:#525f70;margin-top:3px">
+              <div class="mono" style="font-size:10px;color:var(--muted);margin-top:3px">
                 XYZ (${Number(c.x || 0).toFixed(2)}, ${Number(c.y || 0).toFixed(2)}, ${Number(c.z || 0).toFixed(2)}) — ${isRu ? "клик для обзора в 3D" : "click to inspect 3D"}
               </div>
             </div>

@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/ZuyVladislav/OpenCAM/actions/workflows/ci.yml/badge.svg)](https://github.com/ZuyVladislav/OpenCAM/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/ZuyVladislav/OpenCAM)](https://github.com/ZuyVladislav/OpenCAM/releases)
-[![Status](https://img.shields.io/badge/Pre--Release-v0.8.7-blue.svg)](PRODUCTION_MATRIX.md)
+[![Status](https://img.shields.io/badge/Pre--Release-v0.8.8-blue.svg)](PRODUCTION_MATRIX.md)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](pyproject.toml)
 [![Rust](https://img.shields.io/badge/Rust-opencam--sim-DEA584.svg)](crates/opencam-sim/Cargo.toml)
@@ -14,23 +14,33 @@
 
 ---
 
-## OpenCAM Studio UI v4 Showcase (`v0.8.7`)
+## OpenCAM Studio UI v5 (`v0.8.8`)
 
-### 1. Mill-Turn Machining, Operation Tree and Property Grid
-![A steel fitting in a three-jaw chuck with the turning path and machine coordinates](docs/images/studio_turnmill_pbr.png)
+Studio opens in the light theme. The theme switch in the title bar preserves the camera, playback position and selected operation. Both themes use the bundled Three.js renderer, procedural studio lighting and local assets.
 
-### 2. Five-Axis Trunnion, IPW Deviation Map (±0.01 mm) and Synchronized G-Code
-![Indexed machining of a prism alongside the active Sinumerik program block](docs/images/studio_5axis_ipw_deviation.png)
+### 1. Mill-turn machining
+Select a face or Shift-click an edge to inspect its dimensions, bind it to the current operation or create an operation. Tree actions appear on hover or keyboard focus.
+![Steel fitting in a three-jaw chuck with the active grooving operation and G54 datum](docs/images/studio_turnmill_pbr.png)
 
-### 3. 3D Mold Finishing, BT40 Tool Assembly and Stickout Check
-![Mold finishing toolpaths and the T06 tool assembly with its length-to-diameter warning](docs/images/studio_3d_mold_tooling.png)
+### 2. Five-axis inspection and postprocessor editor
+Compare the machined stock with the STEP model at ±0.01 mm. The postprocessor preview has its own ISO-6983 result. Click a mapped block to seek the corresponding frame.
+![Indexed prism, deviation map and active Sinumerik block alongside the editable controller profile](docs/images/studio_5axis_ipw_deviation.png)
 
-### 4. GOST ESKD / ESTD Setup Sheet
-![Setup preview with a chuck sketch, cutting parameters, spindle power and tool life](docs/images/studio_gost_setup_sheet.png)
+### 3. Mold finishing and Live IPW
+Scrub the timeline to inspect material removal. The BT40 assembly drawing shows the selected tool, stickout and length-to-diameter warning.
+![3D mold with T06 tool assembly, cutting parameters and tool table export](docs/images/studio_3d_mold_tooling.png)
+
+### 4. Dark CAD workspace
+![Graphite workspace with the machined mold, fixture, paths, work coordinates and playback controls](docs/images/studio_dark_cad_theme.png)
+
+### 5. GOST ESKD / ESTD setup sheet
+![Monochrome setup sheet with chuck sketch, work offsets, cutting data and tool list](docs/images/studio_gost_setup_sheet.png)
+
+To reproduce the five views, set `OPENCAM_TEST_CHROME` to the path of an installed Chrome executable and run `python -m pytest -s tests/test_studio_chrome.py` with the test dependencies. The test uses a temporary workspace and built-in parts. It prints the PNG output directory and checks the interface at 1280×800, 1440×900 and 1920×1080.
 
 ---
 
-## Current Pre-Release Scope (`v0.8.7`)
+## Current Pre-Release Scope (`v0.8.8`)
 
 See [PRODUCTION_MATRIX.md](PRODUCTION_MATRIX.md) for the complete verification matrix.
 

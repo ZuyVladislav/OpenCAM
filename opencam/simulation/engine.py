@@ -294,6 +294,9 @@ def bind_frames_to_gcode_lines(
             return False
         if is_sinumerik and "G17 G71 G90" in s_clean:
             return False
+        # После первого G0/G1 стойка разрешает кадры с одной осью, например N70 Y-6.218.
+        if re.match(r"^[XYZABCUVW][+-]?(?:\d|\.\d)", s_clean):
+            return True
         tokens = (
             "G00", "G01", "G02", "G03", "G32", "G33", "G76", "G81", "G83", "G84", "G85",
             "G0 ", "G1 ", "G2 ", "G3 ", "CYCLE83", "CYCLE84", "CYCLE97", " X", " Y", " Z", " C", " W",
@@ -327,6 +330,19 @@ def bind_frames_to_gcode_lines(
                 sec_motion = [start_ln]
             m_len = len(sec_motion)
             f_len = len(frame_indices)
+            # При смене операции повторный выход в ту же точку может не попасть в УП.
+            first = frame_indices[0]
+            if first and f_len == m_len + 1:
+                prev, cur = frames[first - 1], frames[first]
+                if (
+                    prev.motion == cur.motion == "rapid"
+                    and prev.channel == cur.channel
+                    and prev.tool_number == cur.tool_number
+                    and all(getattr(prev, axis) == getattr(cur, axis) for axis in "xyzabc")
+                ):
+                    cur.gcode_line = prev.gcode_line
+                    frame_indices = frame_indices[1:]
+                    f_len -= 1
             for k, fi in enumerate(frame_indices):
                 mapped = sec_motion[min(m_len - 1, int(round(k * (m_len - 1) / max(f_len - 1, 1))))]
                 frames[fi].gcode_line = mapped

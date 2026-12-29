@@ -99,6 +99,7 @@ def test_process_management_lifecycle_and_rest_machining(tmp_path: Path) -> None
     gc = client.get(f"/api/projects/{pid}/gcode?setup_id={sid}&postprocessor=fanuc")
     assert gc.status_code == 200
     assert gc.json()["all_valid"] is True
+    assert gc.json()["setups"][0]["iso_verification"]["valid"] is True
 
 
 def test_studio_dom_id_contracts_preserved() -> None:

@@ -86,6 +86,7 @@ from opencam.postprocessors import (
     DeclarativePostDefinition,
     DeclarativePostProcessor,
     GCodeVerificationReport,
+    IsoVerificationReport,
     PostProcessor,
     PostProcessorConfig,
     apply_post_config_transforms,
@@ -205,6 +206,7 @@ class PostprocessSetupResult(BaseModel):
     file_extension: str
     output_file: Optional[str] = None
     verification: GCodeVerificationReport
+    iso_verification: IsoVerificationReport
     gcode: str
     frame_gcode_lines: list[Optional[int]] = Field(default_factory=list)
 
@@ -2779,6 +2781,7 @@ class OpenCAMService:
                     file_extension=post.file_extension,
                     output_file=out_file,
                     verification=rep,
+                    iso_verification=verify_iso6983(gcode, dialect=verify_dialect, machine=machine),
                     gcode=gcode,
                     frame_gcode_lines=frame_lines,
                 )

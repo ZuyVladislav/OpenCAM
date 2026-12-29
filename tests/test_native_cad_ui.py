@@ -127,6 +127,7 @@ def test_frontend_js_modules_syntax_and_static_serving() -> None:
         for fp in sorted((FRONTEND_DIR / "js").glob("*.js")):
             proc = subprocess.run(
                 [node_bin, "--check", str(fp)],
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 capture_output=True,
                 text=True,
                 check=False,

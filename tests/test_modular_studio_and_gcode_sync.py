@@ -56,3 +56,31 @@ def test_modular_frontend_es_modules_and_brep_edges_and_gcode_sync(tmp_path):
 
     gc = client.get(f"/api/projects/{proj_id}/gcode?setup_id=setup_1&postprocessor=haas").json()["setups"][0]["gcode"]
     assert "G55" in gc
+
+
+def test_modal_axes_and_repeated_rapid_at_operation_boundary():
+    from opencam.simulation.engine import SimulationFrame, bind_frames_to_gcode_lines
+
+    def frame(op, motion, x, z):
+        return SimulationFrame(op_id=op, op_name=op, motion=motion, x=x, y=0, z=z, tool_number=2)
+
+    frames = [
+        frame("one", "rapid", 0, 72),
+        frame("two", "rapid", 0, 72),
+        frame("two", "rapid", 0, 35),
+        frame("two", "linear", 0, 8),
+        frame("two", "linear", -24, 8),
+        frame("two", "linear", -24, 5),
+        frame("two", "rapid", -24, 35),
+    ]
+    program = """; 01 A
+G0 Z72.
+; 02 B
+CYCLE800()
+G0 Z35.
+G1 Z8. F401.1
+N70 X-24.
+Z5. F401.1
+G0 Z35.
+M30"""
+    assert bind_frames_to_gcode_lines(frames, program, "sinumerik") == [2, 2, 5, 6, 7, 8, 9]

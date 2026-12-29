@@ -134,6 +134,7 @@ def test_mcp_stdio_transport_roundtrip(tmp_path: Path) -> None:
         [sys.executable, "-m", "opencam.mcp.server", "--transport", "stdio", "--workspace", str(tmp_path / "stdio_ws")],
         input=stdin_data,
         text=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         capture_output=True,
         timeout=60,
         check=True,

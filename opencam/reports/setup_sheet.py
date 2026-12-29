@@ -1606,7 +1606,8 @@ def generate_setup_sheet_html(
       .sheet-process .setup-block:first-child, .setup-block:first-child h2 {{ margin-top: 0; }}
       .page .mono {{ font-size: 10px; }}
       .page h3 {{ margin: 8px 0 4px; }}
-      .page td {{ overflow-wrap: break-word; }}
+      .page td {{ overflow-wrap: break-word; text-wrap: pretty; }}
+      .page th {{ text-wrap: balance; }}
       .page th.num {{ white-space: normal; }}
       .page table.data-table :is(th,td), .page table.meta-table :is(th,td) {{ padding: 2px 3px; }}
       .page .setup-sketch svg {{ margin: 0 auto; height: auto; width: min(100%, 334px); }}

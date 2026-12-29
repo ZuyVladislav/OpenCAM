@@ -12,15 +12,15 @@ const _BASE_16 =
 
 // Палитра строгих инженерных акцентов (без неоновых оттенков)
 export const ICON_ACCENTS = {
-  ink: "#2c3748",
-  cad: "#1B5AA0",
-  turning: "#1B5AA0",
-  milling: "#1B5AA0",
-  drilling: "#1B5AA0",
-  edm: "#1B5AA0",
-  sim: "#1B5AA0",
-  collision: "#b91c1c",
-  neutral: "#475569",
+  ink: "var(--ink)",
+  cad: "var(--accent)",
+  turning: "var(--accent)",
+  milling: "var(--accent)",
+  drilling: "var(--accent)",
+  edm: "var(--accent)",
+  sim: "var(--accent)",
+  collision: "var(--red)",
+  neutral: "var(--muted)",
 };
 
 // Одна проекция куба для всех видов. Подсветка показывает выбранную плоскость.

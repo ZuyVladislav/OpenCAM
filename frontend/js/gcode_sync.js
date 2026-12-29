@@ -93,8 +93,11 @@ export function populatePostBuilderFromEntry(entry) {
   const ftrEl = document.getElementById("pbFooter");
 
   if (keyEl) keyEl.value = entry.declarative ? entry.key : `${dialect}_shop`;
-  if (nameEl) nameEl.value = entry.declarative ? entry.name : `${entry.name || dialect.toUpperCase()} (Цеховой)`;
   if (dialEl && [...dialEl.options].some((o) => o.value === dialect)) dialEl.value = dialect;
+  if (nameEl) {
+    const baseName = dialEl?.selectedOptions[0]?.textContent || dialect.toUpperCase();
+    nameEl.value = entry.declarative ? entry.name : `${baseName} · ${getLang() === "en" ? "Shop" : "Цех"}`;
+  }
   if (tcEl) tcEl.value = cfg.tool_change_style || "auto";
   if (cOnEl) cOnEl.value = cfg.coolant_on_code ?? "M08";
   if (cOffEl) cOffEl.value = cfg.coolant_off_code ?? "M09";
@@ -106,7 +109,16 @@ export function populatePostBuilderFromEntry(entry) {
 }
 
 function escapeHtml(str) {
-  return String(str ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  return String(str ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+
+function formatBlock(text) {
+  const safe = escapeHtml(text);
+  if (/^\s*(?:N\d+\s+)?[;(]/.test(text)) return `<span class="gc-comment">${safe}</span>`;
+  return safe.replace(/\b([GMFS])\d+(?:\.\d*)?/g, (word, letter) => {
+    const cls = letter === "F" || letter === "S" ? "gc-feed" : "gc-word";
+    return `<span class="${cls}">${word}</span>`;
+  });
 }
 
 function localizeBadgeText(rawBadge, valid) {
@@ -142,7 +154,7 @@ export function renderGCodeListing(gcodeText, dialect, meta, frames, isoMeta = n
       <span class="pill">${escapeHtml(String(dialect || "iso").toUpperCase())}</span>
       <span class="pill">${lineCount} ${escapeHtml(t("unit_lines"))}</span>
       ${arcsCount ? `<span class="pill">${arcsCount} ${escapeHtml(t("unit_arcs"))}</span>` : ""}
-      <span class="pill">${escapeHtml(cycles.join(", ") || t("gcode_linear"))}</span>
+      <span class="pill gc-cycles">${escapeHtml(cycles.join(", ") || t("gcode_linear"))}</span>
     `;
   }
 
@@ -178,7 +190,7 @@ export function renderGCodeListing(gcodeText, dialect, meta, frames, isoMeta = n
       const errMsg = issueByLine.get(ln);
       const errCls = errMsg ? " gc-error" : "";
       const titleAttr = errMsg ? ` title="${escapeHtml(errMsg)}"` : "";
-      return `<div class="gc-line ${clickable}${errCls}" data-ln="${ln}" data-frame="${mappedFrame}"${titleAttr}><span class="gc-ln">${String(ln).padStart(3, " ")}</span><span class="gc-code">${escapeHtml(text)}</span></div>`;
+      return `<div class="gc-line ${clickable}${errCls}" data-ln="${ln}" data-frame="${mappedFrame}"${titleAttr}><span class="gc-ln">${String(ln).padStart(3, " ")}</span><span class="gc-code">${formatBlock(text)}</span></div>`;
     })
     .join("");
 
@@ -201,10 +213,13 @@ export function renderGCodeListing(gcodeText, dialect, meta, frames, isoMeta = n
   }
 }
 
+let listingRevision = 0;
+
 export async function previewPostBuilderGCode() {
   if (!state.projectId) return;
   const dialect = document.getElementById("pbDialect")?.value || document.getElementById("postSelect")?.value || "fanuc";
   const cfg = readPostBuilderConfig();
+  const revision = ++listingRevision;
   const res = await apiJson(`/api/projects/${state.projectId}/gcode/preview`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -214,6 +229,7 @@ export async function previewPostBuilderGCode() {
       post_config: cfg,
     }),
   });
+  if (revision !== listingRevision) return;
   const frames = state.simPayload?.frames || [];
   if (Array.isArray(res.frame_gcode_lines) && res.frame_gcode_lines.length === frames.length) {
     for (let i = 0; i < frames.length; i++) {
@@ -230,10 +246,12 @@ export async function refreshGCode() {
     return;
   }
   const qs = buildGCodeQueryParams();
+  const revision = ++listingRevision;
   const res = await apiJson(`/api/projects/${state.projectId}/gcode?setup_id=${state.activeSetupId}&${qs}`);
   const s = res.setups[0];
   if (!s) return;
 
+  if (revision !== listingRevision) return;
   const frames = state.simPayload?.frames || [];
   if (Array.isArray(s.frame_gcode_lines) && s.frame_gcode_lines.length === frames.length) {
     for (let i = 0; i < frames.length; i++) {
@@ -241,7 +259,7 @@ export async function refreshGCode() {
     }
   }
 
-  renderGCodeListing(s.gcode, s.dialect, s.verification, frames);
+  renderGCodeListing(s.gcode, s.dialect, s.verification, frames, s.iso_verification);
 }
 
 export function highlightActiveGCodeLine(frame) {
@@ -256,11 +274,12 @@ export function highlightActiveGCodeLine(frame) {
     if (badge) {
       const total = view.querySelectorAll(".gc-line").length;
       const opDisplay = frame.op_name ? translateOpName(frame.op_name) : (frame.op_id || "");
+      badge.title = opDisplay;
       if (getLang() === "en") {
         const opTag = opDisplay ? ` | Op: ${opDisplay}` : "";
         badge.textContent = `Line ${frame.gcode_line} / ${total}${opTag}`;
       } else {
-        const opTag = opDisplay ? ` | Операция: ${opDisplay}` : "";
+        const opTag = opDisplay ? `  ·  ${opDisplay.replace("3+2 Наклонная грань", "3+2 Грань")}` : "";
         badge.textContent = `Строка ${frame.gcode_line} / ${total}${opTag}`;
       }
     }
