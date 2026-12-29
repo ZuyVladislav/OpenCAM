@@ -80,6 +80,8 @@ class OperationKind(str, Enum):
     MILL_3PLUS2_INDEXED = "mill_3plus2_indexed"
     MILL_5AXIS_SURFACE = "mill_5axis_surface"
     MILL_5AXIS_SWARF = "mill_5axis_swarf"
+    MILL_5AXIS_IMPELLER_BLADE = "mill_5axis_impeller_blade"
+    MILL_5AXIS_PORT_MACHINING = "mill_5axis_port_machining"
     LATHE_SUBSPINDLE_TRANSFER = "lathe_subspindle_transfer"
     MULTICHANNEL_PINCH_TURN = "multichannel_pinch_turn"
     SWISS_GUIDE_BUSHING_TURN = "swiss_guide_bushing_turn"

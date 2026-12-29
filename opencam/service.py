@@ -22,8 +22,12 @@ from pydantic import BaseModel, Field
 
 from opencam.batch import BatchReport, BatchVariantSpec, default_25_fitting_variants, run_batch
 from opencam.cam import (
+    ImpellerMachiningResult,
+    ImpellerSpec,
     NestingConfig,
     NestingResult,
+    PortMachiningResult,
+    PortMachiningSpec,
     SwissPartSpec,
     SwissProgramResult,
     aggregate_feed_optimization_stats,
@@ -31,6 +35,8 @@ from opencam.cam import (
     calculate_operation,
     calculate_project,
     calculate_setup,
+    generate_impeller_blade_5axis,
+    generate_port_machining_5axis,
     list_swiss_presets,
     nest_setup_toolpath,
     optimize_operation_feedrates,
@@ -3784,3 +3790,22 @@ class OpenCAMService:
             dialect_override=dialect_override,
             channels_override=channels_override,
         )
+
+    # ------------------------------------------------------------------
+    # 5-Axis Impeller / Blisk & Internal Curved Port Machining
+    # ------------------------------------------------------------------
+    def generate_impeller_5axis(
+        self,
+        spec: ImpellerSpec | dict[str, Any] | None = None,
+    ) -> ImpellerMachiningResult:
+        """Generate collision-free 5-axis impeller/blisk toolpath audited via Rust TriangleBvh."""
+        obj = spec if isinstance(spec, ImpellerSpec) else ImpellerSpec.model_validate(spec or {})
+        return generate_impeller_blade_5axis(obj)
+
+    def generate_port_5axis(
+        self,
+        spec: PortMachiningSpec | dict[str, Any] | None = None,
+    ) -> PortMachiningResult:
+        """Generate dual-end 5-axis curved internal port toolpath audited via Rust TriangleBvh."""
+        obj = spec if isinstance(spec, PortMachiningSpec) else PortMachiningSpec.model_validate(spec or {})
+        return generate_port_machining_5axis(obj)

@@ -112,6 +112,8 @@ REST_TO_MCP_MAP: dict[tuple[str, str], str] = {
     ("GET", "/api/projects/{project_id}/tools/export"): "cam_export_project_tools",
     ("GET", "/api/swiss/presets"): "cam_swiss_presets",
     ("POST", "/api/swiss/plan-and-post"): "cam_swiss_plan_and_post",
+    ("POST", "/api/cam/impeller-5axis"): "cam_generate_impeller_5axis",
+    ("POST", "/api/cam/port-5axis"): "cam_generate_port_5axis",
     ("POST", "/api/batch"): "cam_batch_variants",
 }
 
@@ -939,6 +941,25 @@ def _tool_definitions() -> list[dict[str, Any]]:
                 }
             ),
         },
+        # --- 5-Axis Impeller / Blisk & Port Machining ---
+        {
+            "name": "cam_generate_impeller_5axis",
+            "description": "Generate collision-free 5-axis impeller/blisk/turbine blade toolpaths (channel roughing, spiral blade flank finishing, hub fillet) verified against hub and adjacent blades with Rust TriangleBvh.",
+            "inputSchema": _schema(
+                {
+                    "spec": {"type": "object", "description": "ImpellerSpec JSON fields (blade_count, splitter_blades, hub/shroud radii, axial_length_mm, twist_angle_deg, tool_diameter_mm, scallop_height_mm, dialect)"},
+                }
+            ),
+        },
+        {
+            "name": "cam_generate_port_5axis",
+            "description": "Generate dual-end 5-axis curved internal port / cylinder-head machining toolpath (inlet + outlet spiral halves with overlap) audited for shank collisions via Rust TriangleBvh.",
+            "inputSchema": _schema(
+                {
+                    "spec": {"type": "object", "description": "PortMachiningSpec JSON fields (port_length_mm, bend_angle_deg, inlet/throat/outlet radii, tool_diameter_mm, shank_diameter_mm, overlap_mm, dialect)"},
+                }
+            ),
+        },
         # --- Batch & Legacy Inspection ---
         {
             "name": "cam_batch_variants",
@@ -1763,6 +1784,14 @@ class OpenCAMMCPServer:
                 dialect_override=args.get("dialect_override"),
                 channels_override=int(ch_ov) if ch_ov is not None else None,
             ).model_dump()
+
+        # --- 5-Axis Impeller / Port Machining ---
+        if name == "cam_generate_impeller_5axis":
+            spec_arg = args.get("spec") if isinstance(args.get("spec"), dict) else args
+            return s.generate_impeller_5axis(spec_arg).model_dump()
+        if name == "cam_generate_port_5axis":
+            spec_arg = args.get("spec") if isinstance(args.get("spec"), dict) else args
+            return s.generate_port_5axis(spec_arg).model_dump()
 
         # --- Batch & Legacy Inspection ---
         if name == "cam_batch_variants":
