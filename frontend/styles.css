@@ -1967,6 +1967,24 @@ input[type="range"]::-moz-range-thumb { width: 7px; height: 14px; border: 0; bor
   border-radius: 5px;
   color: var(--text);
 }
+.robotics-anim-row { display: flex; align-items: center; gap: 6px; margin: 5px 0 4px 0; }
+.robotics-slider { flex: 1; accent-color: var(--accent); cursor: pointer; }
+.robotics-joints-readout { font-size: 9.5px; color: var(--muted); margin-bottom: 4px; line-height: 1.35; }
+.robotics-chart-wrap {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 5px 6px;
+  margin-bottom: 6px;
+}
+.robotics-chart-hdr {
+  display: flex;
+  justify-content: space-between;
+  font-size: 9.5px;
+  color: var(--muted);
+  margin-bottom: 3px;
+}
+.robotics-chart-svg { width: 100%; height: 96px; display: block; }
 
 .power-bar {
   width: 100%;
