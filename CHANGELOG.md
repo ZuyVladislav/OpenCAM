@@ -5,6 +5,16 @@ All notable changes to **OpenCAM Studio** are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 While OpenCAM is in active pre-1.0 engineering development and shop-floor validation, releases follow the `0.x.y` series.
 
+## [0.8.11] - 2026-12-29
+
+### Added
+- **100% REST-to-MCP Parity (`72/72` API Routes):** expanded `opencam/mcp/server.py` with `REST_TO_MCP_MAP`, `73` registered JSON-RPC MCP tools covering every FastAPI `/api/*` endpoint (B-Rep `from-face`/`from-edge`/`bind-geometry`, full operation CRUD, `verify-iso`, Postprocessor Builder, Machine Builder & STEP assembly import, 910+ Machine Catalog search/activation, tool/holder/machine/template libraries CRUD, multi-channel Gantt/balance, cutting calculator, feed optimization, progressive IPW step mesh, deviation map), expanded MCP resources (`machines`, `materials`, `postprocessors`, `templates`, `tools`, `holders`), and added an automated 100% REST<->MCP route parity test suite (#135, #137).
+- **Full 3D Hierarchical Machine Digital Twin & Collision Tree (`MachineCollisionTree`):** implemented SE(3) forward kinematics and fast broad-phase AABB + exact 3D SAT OBB and `TriangleBvh` collision checking in Rust (`crates/opencam-sim/src/machine_tree.rs`), WebAssembly C-ABI (`wasm_machine_tree_*`), PyO3, Python simulation kinematics/engine (`opencam/simulation/kinematics.py`, `engine.py`), and Three.js WebGL (`frontend/js/viewport3d.js`) across bed, enclosure, table, A/B/C cradles, spindle head, turret with neighbor station tools, sub-spindle, tailstock, steady rest, fixture, and workpiece (#136).
+- **Modular Parametric Catalog of 910 CNC Digital Twins & STEP Machine Assembly Import UI:** added 9 compact manufacturer YAML matrices (`opencam/data/machines/*.yaml`, 910 unique industrial machines across 106 global and CIS brands including Haas, DMG MORI, Mazak, Okuma, DN Solutions, Fanuc, Brother, Citizen, Star, Hermle, STAN, 16A20, IR500, BaltSystem) with `<1 ms` parametric 3D kinematic tree generation (`opencam/models/machine_catalog.py`), OpenCASCADE STEP machine assembly solid extraction (`import_step_machine_assembly`, `POST /api/machines/builder/import-step`), and native Russian UI v6 controls for catalog search/activation and 3D STEP machine preview (#137).
+
+### Verified
+- Zero regressions across industrial benchmarks with `MachineCollisionTree` active: `hard988` `988/988` (`100.00%`, `8,892/8,892` NC PASS, `0` collisions, `0` gouges `> 0.01 mm`), `web1000` `991/991` valid (`100.00%`, `8,919/8,919` NC PASS, `0` collisions, `0` gouges `> 0.01 mm`), and AFR benchmark `98.18%–99.60%` across all 5/5 feature classes.
+
 ## [0.8.10] - 2026-12-29
 
 ### Added
