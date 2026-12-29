@@ -1,0 +1,212 @@
+# Parametric Industrial 6-Axis Robot Catalog for OpenCAM Robotics CAM (Apache-2.0)
+# Standard DH parameters (mm, deg): a1..a6, d1..d6, alpha1..alpha6
+# External axes: E1 linear rail (track_x, mm) and E2 rotary table positioner (turntable_c, deg)
+
+robots:
+  - key: kuka_kr60_3
+    name: KUKA KR 60-3
+    brand: KUKA
+    controller: krl
+    kinematic_family: spherical_wrist
+    payload_kg: 60.0
+    reach_mm: 2033.0
+    repeatability_mm: 0.06
+    brand_color_hex: "#f97316"
+    dh:
+      a: [350.0, 850.0, 145.0, 0.0, 0.0, 0.0]
+      d: [815.0, 0.0, 0.0, 820.0, 0.0, 170.0]
+      alpha_deg: [90.0, 0.0, 90.0, -90.0, 90.0, 0.0]
+      theta_offset_deg: [0.0, 90.0, 0.0, 0.0, 0.0, 0.0]
+    joint_limits_deg:
+      - [-185.0, 185.0]
+      - [-135.0, 35.0]
+      - [-120.0, 158.0]
+      - [-350.0, 350.0]
+      - [-119.0, 119.0]
+      - [-350.0, 350.0]
+    max_joint_vel_deg_s: [128.0, 102.0, 128.0, 260.0, 245.0, 322.0]
+    link_radii_mm: [240.0, 165.0, 135.0, 105.0, 85.0, 68.0]
+    default_track_limits_mm: [-2000.0, 2000.0]
+    default_turntable_limits_deg: [-360.0, 360.0]
+
+  - key: kuka_kr210_r2700
+    name: KUKA KR 210 R2700-2
+    brand: KUKA
+    controller: krl
+    kinematic_family: spherical_wrist
+    payload_kg: 210.0
+    reach_mm: 2701.0
+    repeatability_mm: 0.05
+    brand_color_hex: "#ea580c"
+    dh:
+      a: [330.0, 1150.0, 115.0, 0.0, 0.0, 0.0]
+      d: [645.0, 0.0, 0.0, 1220.0, 0.0, 215.0]
+      alpha_deg: [90.0, 0.0, 90.0, -90.0, 90.0, 0.0]
+      theta_offset_deg: [0.0, 90.0, 0.0, 0.0, 0.0, 0.0]
+    joint_limits_deg:
+      - [-185.0, 185.0]
+      - [-140.0, 5.0]
+      - [-120.0, 168.0]
+      - [-350.0, 350.0]
+      - [-125.0, 125.0]
+      - [-350.0, 350.0]
+    max_joint_vel_deg_s: [105.0, 101.0, 107.0, 136.0, 129.0, 206.0]
+    link_radii_mm: [310.0, 210.0, 175.0, 135.0, 105.0, 85.0]
+    default_track_limits_mm: [-3000.0, 3000.0]
+    default_turntable_limits_deg: [-360.0, 360.0]
+
+  - key: abb_irb6700_200
+    name: ABB IRB 6700-200/2.60
+    brand: ABB
+    controller: rapid
+    kinematic_family: spherical_wrist
+    payload_kg: 200.0
+    reach_mm: 2600.0
+    repeatability_mm: 0.05
+    brand_color_hex: "#d97706"
+    dh:
+      a: [320.0, 1125.0, 200.0, 0.0, 0.0, 0.0]
+      d: [780.0, 0.0, 0.0, 1142.5, 0.0, 200.0]
+      alpha_deg: [90.0, 0.0, 90.0, -90.0, 90.0, 0.0]
+      theta_offset_deg: [0.0, 90.0, 0.0, 0.0, 0.0, 0.0]
+    joint_limits_deg:
+      - [-170.0, 170.0]
+      - [-65.0, 85.0]
+      - [-180.0, 70.0]
+      - [-300.0, 300.0]
+      - [-130.0, 130.0]
+      - [-360.0, 360.0]
+    max_joint_vel_deg_s: [110.0, 110.0, 110.0, 190.0, 150.0, 210.0]
+    link_radii_mm: [300.0, 205.0, 170.0, 130.0, 100.0, 80.0]
+    default_track_limits_mm: [-3000.0, 3000.0]
+    default_turntable_limits_deg: [-360.0, 360.0]
+
+  - key: abb_irb2600_20
+    name: ABB IRB 2600-20/1.65
+    brand: ABB
+    controller: rapid
+    kinematic_family: spherical_wrist
+    payload_kg: 20.0
+    reach_mm: 1650.0
+    repeatability_mm: 0.04
+    brand_color_hex: "#f59e0b"
+    dh:
+      a: [150.0, 700.0, 115.0, 0.0, 0.0, 0.0]
+      d: [445.0, 0.0, 0.0, 795.0, 0.0, 85.0]
+      alpha_deg: [90.0, 0.0, 90.0, -90.0, 90.0, 0.0]
+      theta_offset_deg: [0.0, 90.0, 0.0, 0.0, 0.0, 0.0]
+    joint_limits_deg:
+      - [-180.0, 180.0]
+      - [-95.0, 155.0]
+      - [-180.0, 75.0]
+      - [-400.0, 400.0]
+      - [-120.0, 120.0]
+      - [-400.0, 400.0]
+    max_joint_vel_deg_s: [175.0, 175.0, 175.0, 360.0, 360.0, 500.0]
+    link_radii_mm: [185.0, 125.0, 105.0, 82.0, 68.0, 52.0]
+    default_track_limits_mm: [-1800.0, 1800.0]
+    default_turntable_limits_deg: [-360.0, 360.0]
+
+  - key: fanuc_m20id_25
+    name: Fanuc M-20iD/25
+    brand: Fanuc
+    controller: fanuc_ls
+    kinematic_family: spherical_wrist
+    payload_kg: 25.0
+    reach_mm: 1831.0
+    repeatability_mm: 0.02
+    brand_color_hex: "#eab308"
+    dh:
+      a: [75.0, 840.0, 215.0, 0.0, 0.0, 0.0]
+      d: [525.0, 0.0, 0.0, 890.0, 0.0, 90.0]
+      alpha_deg: [90.0, 0.0, 90.0, -90.0, 90.0, 0.0]
+      theta_offset_deg: [0.0, 90.0, 0.0, 0.0, 0.0, 0.0]
+    joint_limits_deg:
+      - [-185.0, 185.0]
+      - [-100.0, 160.0]
+      - [-185.0, 273.0]
+      - [-200.0, 200.0]
+      - [-180.0, 180.0]
+      - [-450.0, 450.0]
+    max_joint_vel_deg_s: [210.0, 210.0, 265.0, 420.0, 420.0, 720.0]
+    link_radii_mm: [195.0, 130.0, 110.0, 85.0, 70.0, 55.0]
+    default_track_limits_mm: [-2000.0, 2000.0]
+    default_turntable_limits_deg: [-360.0, 360.0]
+
+  - key: fanuc_r2000ic_210f
+    name: Fanuc R-2000iC/210F
+    brand: Fanuc
+    controller: fanuc_ls
+    kinematic_family: spherical_wrist
+    payload_kg: 210.0
+    reach_mm: 2655.0
+    repeatability_mm: 0.05
+    brand_color_hex: "#ca8a04"
+    dh:
+      a: [312.0, 1075.0, 225.0, 0.0, 0.0, 0.0]
+      d: [670.0, 0.0, 0.0, 1280.0, 0.0, 215.0]
+      alpha_deg: [90.0, 0.0, 90.0, -90.0, 90.0, 0.0]
+      theta_offset_deg: [0.0, 90.0, 0.0, 0.0, 0.0, 0.0]
+    joint_limits_deg:
+      - [-185.0, 185.0]
+      - [-60.0, 76.0]
+      - [-132.0, 180.0]
+      - [-360.0, 360.0]
+      - [-125.0, 125.0]
+      - [-360.0, 360.0]
+    max_joint_vel_deg_s: [120.0, 105.0, 110.0, 140.0, 140.0, 220.0]
+    link_radii_mm: [305.0, 205.0, 175.0, 130.0, 102.0, 82.0]
+    default_track_limits_mm: [-3000.0, 3000.0]
+    default_turntable_limits_deg: [-360.0, 360.0]
+
+  - key: yaskawa_gp50
+    name: Yaskawa Motoman GP50
+    brand: Yaskawa
+    controller: inform
+    kinematic_family: spherical_wrist
+    payload_kg: 50.0
+    reach_mm: 2061.0
+    repeatability_mm: 0.03
+    brand_color_hex: "#2563eb"
+    dh:
+      a: [145.0, 870.0, 210.0, 0.0, 0.0, 0.0]
+      d: [540.0, 0.0, 0.0, 1025.0, 0.0, 175.0]
+      alpha_deg: [90.0, 0.0, 90.0, -90.0, 90.0, 0.0]
+      theta_offset_deg: [0.0, 90.0, 0.0, 0.0, 0.0, 0.0]
+    joint_limits_deg:
+      - [-180.0, 180.0]
+      - [-90.0, 135.0]
+      - [-80.0, 206.0]
+      - [-360.0, 360.0]
+      - [-125.0, 125.0]
+      - [-360.0, 360.0]
+    max_joint_vel_deg_s: [180.0, 180.0, 180.0, 250.0, 250.0, 360.0]
+    link_radii_mm: [220.0, 150.0, 125.0, 96.0, 78.0, 62.0]
+    default_track_limits_mm: [-2200.0, 2200.0]
+    default_turntable_limits_deg: [-360.0, 360.0]
+
+  - key: ur10e
+    name: Universal Robots UR10e
+    brand: Universal Robots
+    controller: urscript
+    kinematic_family: ur_offset_wrist
+    payload_kg: 12.5
+    reach_mm: 1300.0
+    repeatability_mm: 0.05
+    brand_color_hex: "#0284c7"
+    dh:
+      a: [0.0, -612.7, -571.55, 0.0, 0.0, 0.0]
+      d: [180.7, 0.0, 0.0, 174.15, 119.85, 116.55]
+      alpha_deg: [90.0, 0.0, 0.0, 90.0, -90.0, 0.0]
+      theta_offset_deg: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    joint_limits_deg:
+      - [-360.0, 360.0]
+      - [-360.0, 360.0]
+      - [-360.0, 360.0]
+      - [-360.0, 360.0]
+      - [-360.0, 360.0]
+      - [-360.0, 360.0]
+    max_joint_vel_deg_s: [120.0, 120.0, 180.0, 180.0, 180.0, 180.0]
+    link_radii_mm: [95.0, 78.0, 66.0, 56.0, 52.0, 46.0]
+    default_track_limits_mm: [-1500.0, 1500.0]
+    default_turntable_limits_deg: [-360.0, 360.0]

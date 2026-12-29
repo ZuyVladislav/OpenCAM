@@ -117,6 +117,10 @@ REST_TO_MCP_MAP: dict[tuple[str, str], str] = {
     ("POST", "/api/cam/wire-edm-4axis"): "cam_generate_wire_edm_4axis",
     ("POST", "/api/cam/laser-plasma-5axis"): "cam_generate_laser_plasma_5axis",
     ("POST", "/api/cam/gear-skiving"): "cam_generate_gear_skiving",
+    ("GET", "/api/robotics/catalog"): "cam_robotics_catalog",
+    ("POST", "/api/robotics/kinematics/solve"): "cam_robotics_solve_kinematics",
+    ("POST", "/api/robotics/reachability"): "cam_robotics_reachability",
+    ("POST", "/api/robotics/check-collisions"): "cam_robotics_check_collisions",
     ("POST", "/api/batch"): "cam_batch_variants",
 }
 
@@ -991,6 +995,64 @@ def _tool_definitions() -> list[dict[str, Any]]:
                 }
             ),
         },
+        # --- Industrial Robotics CAM (6-8 Axis Kinematics, Reachability & Collision) ---
+        {
+            "name": "cam_robotics_catalog",
+            "description": "List industrial 6-axis robots from the parametric YAML catalog (KUKA, ABB, Fanuc, Yaskawa, UR) with DH parameters and external axis limits.",
+            "inputSchema": _schema(
+                {
+                    "brand": {"type": "string"},
+                    "controller": {"type": "string", "enum": ["krl", "rapid", "fanuc_ls", "inform", "urscript"]},
+                }
+            ),
+        },
+        {
+            "name": "cam_robotics_solve_kinematics",
+            "description": "Solve 6-8X robot DH inverse kinematics (up to 8 configurations + E1 linear rail / E2 rotary table) with automatic singularity and windup avoidance.",
+            "inputSchema": _schema(
+                {
+                    "robot_key": {"type": "string", "default": "kuka_kr60_3"},
+                    "poses": {"type": "array", "items": {"type": "object"}},
+                    "external_axes": {"type": "object"},
+                    "tool_length_mm": {"type": "number", "default": 140.0},
+                    "optimize_redundancy": {"type": "boolean", "default": True},
+                    "avoid_singularities": {"type": "boolean", "default": True},
+                },
+                required=["poses"],
+            ),
+        },
+        {
+            "name": "cam_robotics_reachability",
+            "description": "Compute 3D workspace reachability and Yoshikawa manipulability map for an industrial robot.",
+            "inputSchema": _schema(
+                {
+                    "robot_key": {"type": "string", "default": "kuka_kr60_3"},
+                    "center_mm": {"type": "array", "items": {"type": "number"}},
+                    "span_mm": {"type": "array", "items": {"type": "number"}},
+                    "grid_counts": {"type": "array", "items": {"type": "integer"}},
+                    "tool_orientation_deg": {"type": "array", "items": {"type": "number"}},
+                    "tool_length_mm": {"type": "number", "default": 140.0},
+                    "external_axes": {"type": "object"},
+                }
+            ),
+        },
+        {
+            "name": "cam_robotics_check_collisions",
+            "description": "Audit 6-8X robot link capsules against cell fixtures/obstacles and self via native Rust TriangleBvh.",
+            "inputSchema": _schema(
+                {
+                    "robot_key": {"type": "string", "default": "kuka_kr60_3"},
+                    "joint_trajectory": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}},
+                    "e1_trajectory_mm": {"type": "array", "items": {"type": "number"}},
+                    "external_axes": {"type": "object"},
+                    "tool_length_mm": {"type": "number", "default": 140.0},
+                    "tool_radius_mm": {"type": "number", "default": 24.0},
+                    "obstacle_boxes": {"type": "array", "items": {"type": "object"}},
+                    "check_self_collision": {"type": "boolean", "default": True},
+                },
+                required=["joint_trajectory"],
+            ),
+        },
         # --- Batch & Legacy Inspection ---
         {
             "name": "cam_batch_variants",
@@ -1834,6 +1896,44 @@ class OpenCAMMCPServer:
         if name == "cam_generate_gear_skiving":
             spec_arg = args.get("spec") if isinstance(args.get("spec"), dict) else args
             return s.generate_gear_skiving(spec_arg).model_dump()
+
+        # --- Industrial Robotics CAM ---
+        if name == "cam_robotics_catalog":
+            return s.list_robotics_catalog(brand=args.get("brand"), controller=args.get("controller"))
+        if name == "cam_robotics_solve_kinematics":
+            return s.solve_robotics_kinematics(
+                self._opt_str(args, "robot_key", "kuka_kr60_3"),
+                list(args.get("poses") or []),
+                external_axes=args.get("external_axes"),
+                tool_length_mm=float(args.get("tool_length_mm", 140.0)),
+                optimize_redundancy=self._opt_bool(args, "optimize_redundancy", True),
+                avoid_singularities=self._opt_bool(args, "avoid_singularities", True),
+            )
+        if name == "cam_robotics_reachability":
+            center = tuple(float(v) for v in args.get("center_mm", [1100.0, 0.0, 650.0]))
+            span = tuple(float(v) for v in args.get("span_mm", [900.0, 900.0, 600.0]))
+            grid = tuple(int(v) for v in args.get("grid_counts", [5, 5, 4]))
+            ori = tuple(float(v) for v in args.get("tool_orientation_deg", [0.0, 180.0, 0.0]))
+            return s.compute_robotics_reachability(
+                self._opt_str(args, "robot_key", "kuka_kr60_3"),
+                center_mm=(center[0], center[1], center[2]),
+                span_mm=(span[0], span[1], span[2]),
+                grid_counts=(grid[0], grid[1], grid[2]),
+                tool_orientation_deg=(ori[0], ori[1], ori[2]),
+                tool_length_mm=float(args.get("tool_length_mm", 140.0)),
+                external_axes=args.get("external_axes"),
+            )
+        if name == "cam_robotics_check_collisions":
+            return s.check_robotics_collisions(
+                self._opt_str(args, "robot_key", "kuka_kr60_3"),
+                list(args.get("joint_trajectory") or []),
+                e1_trajectory_mm=args.get("e1_trajectory_mm"),
+                external_axes=args.get("external_axes"),
+                tool_length_mm=float(args.get("tool_length_mm", 140.0)),
+                tool_radius_mm=float(args.get("tool_radius_mm", 24.0)),
+                obstacle_boxes=args.get("obstacle_boxes"),
+                check_self_collision=self._opt_bool(args, "check_self_collision", True),
+            )
 
         # --- Batch & Legacy Inspection ---
         if name == "cam_batch_variants":

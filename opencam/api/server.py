@@ -1214,6 +1214,73 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
         except (ValueError, TypeError, ValidationError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    @app.get("/api/robotics/catalog")
+    def api_robotics_catalog(
+        brand: Optional[str] = Query(default=None),
+        controller: Optional[str] = Query(default=None),
+    ) -> list[dict[str, Any]]:
+        return svc.list_robotics_catalog(brand=brand, controller=controller)
+
+    @app.post("/api/robotics/kinematics/solve")
+    def api_robotics_solve_kinematics(req: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+        try:
+            robot_key = str(req.get("robot_key") or "kuka_kr60_3")
+            poses = list(req.get("poses") or [])
+            return svc.solve_robotics_kinematics(
+                robot_key,
+                poses,
+                external_axes=req.get("external_axes"),
+                tool_length_mm=float(req.get("tool_length_mm", 140.0)),
+                optimize_redundancy=bool(req.get("optimize_redundancy", True)),
+                avoid_singularities=bool(req.get("avoid_singularities", True)),
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, TypeError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/robotics/reachability")
+    def api_robotics_reachability(req: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+        try:
+            robot_key = str(req.get("robot_key") or "kuka_kr60_3")
+            center = tuple(float(v) for v in req.get("center_mm", [1100.0, 0.0, 650.0]))
+            span = tuple(float(v) for v in req.get("span_mm", [900.0, 900.0, 600.0]))
+            grid = tuple(int(v) for v in req.get("grid_counts", [5, 5, 4]))
+            ori = tuple(float(v) for v in req.get("tool_orientation_deg", [0.0, 180.0, 0.0]))
+            return svc.compute_robotics_reachability(
+                robot_key,
+                center_mm=(center[0], center[1], center[2]),
+                span_mm=(span[0], span[1], span[2]),
+                grid_counts=(grid[0], grid[1], grid[2]),
+                tool_orientation_deg=(ori[0], ori[1], ori[2]),
+                tool_length_mm=float(req.get("tool_length_mm", 140.0)),
+                external_axes=req.get("external_axes"),
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, TypeError, ValidationError, IndexError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/robotics/check-collisions")
+    def api_robotics_check_collisions(req: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+        try:
+            robot_key = str(req.get("robot_key") or "kuka_kr60_3")
+            j_traj = list(req.get("joint_trajectory") or [])
+            return svc.check_robotics_collisions(
+                robot_key,
+                j_traj,
+                e1_trajectory_mm=req.get("e1_trajectory_mm"),
+                external_axes=req.get("external_axes"),
+                tool_length_mm=float(req.get("tool_length_mm", 140.0)),
+                tool_radius_mm=float(req.get("tool_radius_mm", 24.0)),
+                obstacle_boxes=req.get("obstacle_boxes"),
+                check_self_collision=bool(req.get("check_self_collision", True)),
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, TypeError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     @app.post("/api/batch")
     def api_batch(req: BatchRequest) -> dict[str, Any]:
         try:
