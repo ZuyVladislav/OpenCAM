@@ -5,6 +5,19 @@ All notable changes to **OpenCAM Studio** are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 While OpenCAM is in active pre-1.0 engineering development and shop-floor validation, releases follow the `0.x.y` series.
 
+## [0.8.12] - 2026-12-29
+
+### Added
+- **Swiss-Type Multi-Channel Automatic Lathes (`opencam/cam/swiss_turn.py`):** added full 2- and 3-channel sliding-headstock CAM planning and postprocessing for **Citizen Cincom** (`!L`), **Star Micronics** (`M200`/`!L`), **Tsugami** (`M500`/`!L`), and **Sinumerik 840D sl** (`WAITM`) with guide-bushing automatic long-shaft rechuck zones, gang/live/back stations, spindle-synchronized pickoff & parting, exact multi-channel Gantt timeline & deadlock verification, interactive Studio UI v6 2/3-channel Gantt card, and REST/MCP parity (`GET /api/swiss/presets`, `POST /api/swiss/plan-and-post`, `cam_swiss_presets`, `cam_swiss_plan_and_post`) (#139).
+- **5-Axis Complex Surface Strategies (`opencam/cam/impeller_5axis.py`):** added **Impeller / Blisk / Turbine Blade 5-Axis** (hub + main/splitter blade triangulation, channel roughing, constant-scallop spiral blade-flank finishing, hub fillet finishing, smooth lead/tilt collision avoidance via native Rust `TriangleBvh`) and **Curved Internal Port Machining 5-Axis** (cubic Bezier spine with variable inlet/throat/outlet radii, Bishop-frame tubular wall mesh, dual-end spiral machining with verified throat overlap, and Rust `TriangleBvh` shank collision clearance) across Sinumerik/Fanuc/Heidenhain/Haas/Mazak/Okuma with REST/MCP parity (#140).
+- **Shop-Floor Specialty Engines (`wire_edm.py`, `laser_plasma_5axis.py`, `gear_skiving.py`):**
+  - **4-Axis Wire EDM XYUV:** independent upper/lower contours with automatic twist-free winding/start-vertex alignment, arc-length and vertex-pair sync, taper limit verification, multi-pass rough+skim offsets, slug-retention tabs (`M00`), and 4 postprocessors (**Fanuc Robocut**, **AgieCharmilles**, **Mitsubishi MV**, **Sodick**).
+  - **5-Axis Laser / Plasma:** surface-normal-aligned cutting on tubes/domes/cones/freeform meshes with pierce height & dwell (`G04`), standoff offset, corner-angle dynamic power modulation, and assist gas control.
+  - **Gear Skiving (GOST 13755-81):** exact external/internal spur & helical involute gear geometry, undercut check, crossed-axis angle `Sigma`, electronic gearbox spindle synchronization (`EGDEF`/`EGON`, `G81.4`, `G114.1`), and helical `C`-phase tracking, plus interactive Studio UI v6 card and `79/79` REST<->MCP parity (`80` MCP tools) (#141).
+
+### Verified
+- Zero regressions across industrial benchmarks: `hard988` `988/988` (`100.00%`, `8,892/8,892` NC PASS, `0` collisions, `0` gouges `> 0.01 mm`), `web1000` `991/991` valid (`100.00%`, `8,919/8,919` NC PASS, `0` collisions, `0` gouges `> 0.01 mm`), AFR `98.18%–99.60%` across all 5/5 feature classes, `100%` REST<->MCP route parity (`79/79`), `238/238` Studio UI v6 DOM contracts, and headless Chrome `1440x900` visual QA (`0` console errors, `0` overflow).
+
 ## [0.8.11] - 2026-12-29
 
 ### Added
