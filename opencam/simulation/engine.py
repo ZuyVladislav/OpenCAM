@@ -8,7 +8,7 @@ import re
 from typing import Any, Optional
 
 import numpy as np
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, computed_field
 
 from opencam.models.cldata import MotionType, SetupToolpath
 from opencam.models.machines import MachineKind, MachineProfile
@@ -124,6 +124,21 @@ class SimulationResult(BaseModel):
     multichannel_gantt: Optional[dict[str, Any]] = None
     carried_ipw: Optional[Any] = Field(default=None, exclude=True)
     ipw_carried_over: bool = False
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def volume_removed_pct(self) -> float:
+        return round(float(self.removal_percent), 2)
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def in_tolerance_pct(self) -> Optional[float]:
+        return self.deviation_map.in_tolerance_percent if self.deviation_map else None
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def max_rest_mm(self) -> Optional[float]:
+        return self.deviation_map.max_rest_mm if self.deviation_map else None
 
 
 class _FallbackLatheStock:
