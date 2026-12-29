@@ -1,0 +1,83 @@
+brand: Okuma
+default_postprocessor: okuma
+series:
+  - name: MU-V / MU-H 5-Axis Universal Machining Centers
+    defaults:
+      kind: mill_5axis
+      five_axis_kinematics: AC_TABLE
+      rpm: 15000
+      power_kw: 26.0
+      rapid: 40000
+      turret_positions: 48
+    models:
+      - {key: okuma_mu4000v, name: "Okuma MU-4000V 5-Axis", x: 762, y: 460, z: 460, rpm: 15000}
+      - {key: okuma_mu5000v_l, name: "Okuma MU-5000V-L Turn-Mill 5-Axis", x: 800, y: 1050, z: 600, rpm: 15000, power_kw: 30.0}
+      - {key: okuma_mu6300v, name: "Okuma MU-6300V 5-Axis", x: 900, y: 1060, z: 600, rpm: 15000, power_kw: 30.0}
+      - {key: okuma_mu8000v, name: "Okuma MU-8000V 5-Axis", x: 1000, y: 1250, z: 710, rpm: 12000, power_kw: 37.0}
+      - {key: okuma_mu10000h, name: "Okuma MU-10000H Horizontal 5-Axis", x: 1400, y: 1300, z: 1250, five_axis_kinematics: BC_TABLE, rpm: 12000, power_kw: 45.0}
+      - {key: okuma_mcr_a5cii_25x40, name: "Okuma MCR-A5CII 25x40 Double-Column", x: 4200, y: 2700, z: 800, five_axis_kinematics: BC_HEAD_TABLE, rpm: 6000, power_kw: 30.0}
+      - {key: okuma_mcr_a5cii_35x65, name: "Okuma MCR-A5CII 35x65 Double-Column", x: 6500, y: 3700, z: 1000, five_axis_kinematics: BC_HEAD_TABLE, rpm: 6000, power_kw: 37.0}
+      - {key: okuma_mcr_biii_25x40, name: "Okuma MCR-BIII 25x40 Double-Column", x: 4200, y: 2700, z: 800, five_axis_kinematics: BC_HEAD_TABLE, rpm: 6000, power_kw: 37.0}
+      - {key: okuma_mcr_s_20x30, name: "Okuma MCR-S 20x30 High-Speed Gantry", x: 3200, y: 2200, z: 800, five_axis_kinematics: BC_HEAD_TABLE, rpm: 15000, power_kw: 30.0}
+      - {key: okuma_mcr_bv_30x50, name: "Okuma MCR-BV 30x50 Heavy Gantry", x: 5200, y: 3200, z: 1000, five_axis_kinematics: BC_HEAD_TABLE, rpm: 6000, power_kw: 45.0}
+  - name: MULTUS / VTM / LB / LU / GENOS Turning & Turn-Mill
+    defaults:
+      kind: mill_turn
+      rpm: 4000
+      power_kw: 22.0
+      live_tool_max_rpm: 12000
+      turret_positions: 12
+    models:
+      - {key: okuma_multus_b200ii, name: "Okuma MULTUS B200II", x: 500, y: 160, z: 800, rpm: 5000, chuck_od: 210}
+      - {key: okuma_multus_b250ii, name: "Okuma MULTUS B250II", x: 500, y: 160, z: 800, rpm: 5000, chuck_od: 210}
+      - {key: okuma_multus_b250iiw, name: "Okuma MULTUS B250II-W", kind: multichannel_mill_turn, x: 500, y: 160, z: 800, rpm: 5000, chuck_od: 210, has_sub_spindle: true, channels: 2}
+      - {key: okuma_multus_b300ii, name: "Okuma MULTUS B300II", x: 580, y: 160, z: 935, rpm: 5000, power_kw: 22.0, chuck_od: 254}
+      - {key: okuma_multus_b300iiw, name: "Okuma MULTUS B300II-W", kind: multichannel_mill_turn, x: 580, y: 160, z: 935, rpm: 5000, power_kw: 22.0, chuck_od: 254, has_sub_spindle: true, channels: 2}
+      - {key: okuma_multus_b400ii, name: "Okuma MULTUS B400II", x: 690, y: 230, z: 1545, rpm: 3800, power_kw: 30.0, chuck_od: 305}
+      - {key: okuma_multus_b550, name: "Okuma MULTUS B550", x: 870, y: 360, z: 2045, rpm: 2800, power_kw: 37.0, chuck_od: 457}
+      - {key: okuma_multus_b750, name: "Okuma MULTUS B750", x: 1030, y: 400, z: 3045, rpm: 2000, power_kw: 45.0, chuck_od: 630}
+      - {key: okuma_multus_u3000_2sw, name: "Okuma MULTUS U3000 2SW", kind: multichannel_mill_turn, x: 645, y: 250, z: 1045, rpm: 5000, power_kw: 22.0, chuck_od: 254, has_sub_spindle: true, channels: 2}
+      - {key: okuma_multus_u4000, name: "Okuma MULTUS U4000", x: 695, y: 300, z: 1545, rpm: 3800, power_kw: 30.0, chuck_od: 305}
+      - {key: okuma_multus_u4000_2sw, name: "Okuma MULTUS U4000 2SW", kind: multichannel_mill_turn, x: 695, y: 300, z: 1545, rpm: 3800, power_kw: 30.0, chuck_od: 305, has_sub_spindle: true, channels: 2}
+      - {key: okuma_multus_u5000, name: "Okuma MULTUS U5000", x: 845, y: 300, z: 2045, rpm: 2800, power_kw: 37.0, chuck_od: 457}
+      - {key: okuma_vtm100, name: "Okuma VTM-100 Vertical Turn-Mill", x: 1000, y: 700, z: 800, rpm: 600, power_kw: 37.0, chuck_od: 1000}
+      - {key: okuma_vtm120yb, name: "Okuma VTM-120YB Vertical Turn-Mill", x: 1200, y: 800, z: 1000, rpm: 500, power_kw: 45.0, chuck_od: 1200}
+      - {key: okuma_vtm1200yb, name: "Okuma VTM-1200YB Vertical Turn-Mill", x: 1250, y: 900, z: 1050, rpm: 500, power_kw: 45.0, chuck_od: 1250}
+      - {key: okuma_vtm2000yb, name: "Okuma VTM-2000YB Heavy Vertical", x: 2000, y: 1200, z: 1400, rpm: 350, power_kw: 55.0, chuck_od: 2000}
+      - {key: okuma_lb2000exii_my, name: "Okuma LB2000 EX II MY", x: 215, y: 95, z: 520, rpm: 5000, power_kw: 15.0, chuck_od: 210}
+      - {key: okuma_lb3000exii_my, name: "Okuma LB3000 EX II MY", x: 260, y: 120, z: 950, rpm: 5000, power_kw: 22.0, chuck_od: 254}
+      - {key: okuma_lb3000exii_myw, name: "Okuma LB3000 EX II MYW", kind: multichannel_mill_turn, x: 260, y: 120, z: 950, rpm: 5000, power_kw: 22.0, chuck_od: 254, has_sub_spindle: true, channels: 2}
+      - {key: okuma_lb4000exii_my, name: "Okuma LB4000 EX II MY", x: 300, y: 120, z: 1545, rpm: 3000, power_kw: 30.0, chuck_od: 305}
+      - {key: okuma_lu3000ex, name: "Okuma LU3000 EX 4-Axis Dual-Turret", kind: multichannel_mill_turn, x: 260, y: 0, z: 1000, rpm: 5000, power_kw: 22.0, chuck_od: 254, channels: 2}
+      - {key: okuma_lu4000ex, name: "Okuma LU4000 EX 4-Axis Dual-Turret", kind: multichannel_mill_turn, x: 310, y: 0, z: 1550, rpm: 3000, power_kw: 30.0, chuck_od: 305, channels: 2}
+      - {key: okuma_lu7000ex, name: "Okuma LU7000 EX Heavy 4-Axis", kind: multichannel_mill_turn, x: 460, y: 0, z: 2500, rpm: 1500, power_kw: 45.0, chuck_od: 533, channels: 2}
+      - {key: okuma_genos_l200e, name: "Okuma GENOS L200E-e Lathe", kind: lathe_2axis, x: 185, z: 360, rpm: 4500, power_kw: 11.0, chuck_od: 165}
+      - {key: okuma_genos_l250ii, name: "Okuma GENOS L250II-e Lathe", kind: lathe_2axis, x: 205, z: 520, rpm: 4500, power_kw: 11.0, chuck_od: 210}
+      - {key: okuma_genos_l3000e_my, name: "Okuma GENOS L3000-e MY", x: 260, y: 110, z: 850, rpm: 3800, power_kw: 15.0, chuck_od: 254}
+      - {key: okuma_genos_l400ii, name: "Okuma GENOS L400II-e Lathe", kind: lathe_2axis, x: 260, z: 1020, rpm: 3000, power_kw: 22.0, chuck_od: 305}
+      - {key: okuma_2sp_150h, name: "Okuma 2SP-150H Twin-Spindle", kind: multichannel_mill_turn, x: 160, z: 260, rpm: 4500, power_kw: 15.0, chuck_od: 165, has_sub_spindle: true, channels: 2}
+      - {key: okuma_2sp_2500h, name: "Okuma 2SP-2500H Twin-Spindle", kind: multichannel_mill_turn, x: 230, z: 320, rpm: 3800, power_kw: 22.0, chuck_od: 254, has_sub_spindle: true, channels: 2}
+  - name: GENOS M / MB-V / MA-H Machining Centers
+    defaults:
+      kind: mill_3axis
+      rpm: 15000
+      power_kw: 22.0
+      rapid: 40000
+      turret_positions: 32
+    models:
+      - {key: okuma_genos_m460v, name: "Okuma GENOS M460V-5AX/3X", x: 762, y: 460, z: 460}
+      - {key: okuma_genos_m560v, name: "Okuma GENOS M560-V", x: 1050, y: 560, z: 460}
+      - {key: okuma_genos_m660v, name: "Okuma GENOS M660-V", x: 1530, y: 660, z: 650}
+      - {key: okuma_mb46v, name: "Okuma MB-46V VMC", x: 762, y: 460, z: 460}
+      - {key: okuma_mb56v, name: "Okuma MB-56V VMC", x: 1050, y: 560, z: 460}
+      - {key: okuma_mb66v, name: "Okuma MB-66V VMC", x: 1530, y: 660, z: 650}
+      - {key: okuma_mb80v, name: "Okuma MB-80V VMC", x: 1600, y: 1050, z: 600, power_kw: 30.0}
+      - {key: okuma_ma400h, name: "Okuma MA-400HII HMC", x: 560, y: 610, z: 625, turret_positions: 60}
+      - {key: okuma_ma500h, name: "Okuma MA-500HII HMC", x: 700, y: 900, z: 780, power_kw: 30.0, turret_positions: 60}
+      - {key: okuma_ma600h, name: "Okuma MA-600HIII HMC", x: 1000, y: 900, z: 1000, power_kw: 37.0, turret_positions: 60}
+      - {key: okuma_ma800h, name: "Okuma MA-800H HMC", x: 1400, y: 1200, z: 1350, power_kw: 45.0, turret_positions: 60}
+      - {key: okuma_ma12500h, name: "Okuma MA-12500H Heavy HMC", x: 2200, y: 1600, z: 1650, rpm: 6000, power_kw: 55.0, turret_positions: 60}
+      - {key: okuma_millac_852v, name: "Okuma MILLAC 852V II", x: 2050, y: 850, z: 750, rpm: 6000, power_kw: 30.0}
+      - {key: okuma_millac_1052v, name: "Okuma MILLAC 1052V II", x: 3050, y: 1060, z: 800, rpm: 6000, power_kw: 37.0}
+      - {key: okuma_mb4000h, name: "Okuma MB-4000H HMC", x: 560, y: 560, z: 625, rpm: 15000, turret_positions: 48}
+      - {key: okuma_mb5000h, name: "Okuma MB-5000H HMC", x: 760, y: 760, z: 760, rpm: 15000, turret_positions: 48}

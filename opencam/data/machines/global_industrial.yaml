@@ -1,0 +1,389 @@
+brand: Hyundai WIA / Mori / Sodick / Tsugami / Matsuura / Datron
+default_postprocessor: fanuc
+series:
+  - name: Hyundai WIA Machining & Turning Centers
+    defaults:
+      brand: Hyundai WIA
+      kind: mill_3axis
+      default_postprocessor: fanuc
+      rpm: 12000
+      power_kw: 18.5
+      rapid: 36000
+      turret_positions: 30
+    models:
+      - {key: hw_kf4600, name: "Hyundai WIA KF4600 II VMC", x: 800, y: 460, z: 520}
+      - {key: hw_kf5600, name: "Hyundai WIA KF5600 II VMC", x: 1100, y: 560, z: 520}
+      - {key: hw_kf6700, name: "Hyundai WIA KF6700D VMC", x: 1400, y: 670, z: 635}
+      - {key: hw_kf7500, name: "Hyundai WIA KF7500 VMC", x: 1650, y: 760, z: 650, power_kw: 22.0}
+      - {key: hw_xf6300, name: "Hyundai WIA XF6300 5-Axis", kind: mill_5axis, five_axis_kinematics: AC_TABLE, x: 650, y: 600, z: 500, rpm: 15000, power_kw: 30.0, turret_positions: 40}
+      - {key: hw_xf8500, name: "Hyundai WIA XF8500 5-Axis", kind: mill_5axis, five_axis_kinematics: AC_TABLE, x: 850, y: 800, z: 600, rpm: 15000, power_kw: 35.0, turret_positions: 60}
+      - {key: hw_kh5000, name: "Hyundai WIA KH5000 HMC", x: 760, y: 705, z: 650, rpm: 12000, power_kw: 26.0, turret_positions: 60}
+      - {key: hw_kh63g, name: "Hyundai WIA KH63G HMC", x: 950, y: 825, z: 760, rpm: 10000, power_kw: 30.0, turret_positions: 60}
+      - {key: hw_hd2200y, name: "Hyundai WIA HD2200Y", kind: mill_turn, x: 215, y: 105, z: 560, rpm: 4500, power_kw: 18.5, chuck_od: 210, turret_positions: 12}
+      - {key: hw_hd2600y, name: "Hyundai WIA HD2600Y", kind: mill_turn, x: 230, y: 105, z: 680, rpm: 3500, power_kw: 22.0, chuck_od: 254, turret_positions: 12}
+      - {key: hw_hd3100y, name: "Hyundai WIA HD3100Y", kind: mill_turn, x: 270, y: 120, z: 1280, rpm: 2800, power_kw: 26.0, chuck_od: 305, turret_positions: 12}
+      - {key: hw_se2200lsy, name: "Hyundai WIA SE2200LSY", kind: multichannel_mill_turn, x: 210, y: 105, z: 580, rpm: 4500, power_kw: 18.5, chuck_od: 210, has_sub_spindle: true, channels: 2, turret_positions: 12}
+      - {key: hw_xm2600s, name: "Hyundai WIA XM2600S Turn-Mill", kind: multichannel_mill_turn, x: 630, y: 260, z: 1550, rpm: 4000, power_kw: 26.0, chuck_od: 254, has_sub_spindle: true, channels: 2, turret_positions: 40}
+      - {key: hw_lv800rm, name: "Hyundai WIA LV800RM Vertical Lathe", kind: mill_turn, x: 460, z: 800, rpm: 2000, power_kw: 37.0, chuck_od: 610, turret_positions: 12}
+  - name: Matsuura / Tsugami / Datron / Yasda / Breton / Fidia
+    defaults:
+      brand: Matsuura
+      kind: mill_5axis
+      default_postprocessor: fanuc
+      five_axis_kinematics: AC_TABLE
+      rpm: 15000
+      power_kw: 22.0
+      rapid: 40000
+      turret_positions: 60
+    models:
+      - {key: matsuura_mx330, name: "Matsuura MX-330 5-Axis", x: 435, y: 465, z: 560, rpm: 15000}
+      - {key: matsuura_mx520, name: "Matsuura MX-520 5-Axis", x: 630, y: 560, z: 510, rpm: 15000}
+      - {key: matsuura_mx850, name: "Matsuura MX-850 5-Axis", x: 940, y: 850, z: 650, rpm: 15000, power_kw: 30.0}
+      - {key: matsuura_mam72_35v, name: "Matsuura MAM72-35V 5-Axis", x: 550, y: 440, z: 580, rpm: 15000}
+      - {key: matsuura_mam72_70v, name: "Matsuura MAM72-70V 5-Axis", x: 760, y: 845, z: 660, rpm: 15000, power_kw: 30.0}
+      - {key: matsuura_mam72_100h, name: "Matsuura MAM72-100H 5-Axis HMC", five_axis_kinematics: BC_TABLE, x: 1050, y: 1000, z: 980, rpm: 12000, power_kw: 37.0}
+      - {key: matsuura_cublex35, name: "Matsuura CUBLEX-35 Mill-Turn 5-Axis", x: 550, y: 440, z: 580, rpm: 15000}
+      - {key: matsuura_cublex63, name: "Matsuura CUBLEX-63 Mill-Turn 5-Axis", x: 760, y: 845, z: 660, rpm: 15000, power_kw: 30.0}
+      - {key: tsugami_b0125, name: "Tsugami B0125-III Swiss", brand: Tsugami, kind: multichannel_mill_turn, x: 115, y: 170, z: 160, rpm: 12000, power_kw: 3.7, chuck_od: 32, has_sub_spindle: true, channels: 2, turret_positions: 20}
+      - {key: tsugami_b0205, name: "Tsugami B0205-III Swiss", brand: Tsugami, kind: multichannel_mill_turn, x: 150, y: 240, z: 210, rpm: 10000, power_kw: 5.5, chuck_od: 42, has_sub_spindle: true, channels: 2, turret_positions: 24}
+      - {key: tsugami_b0325, name: "Tsugami B0325-III Swiss", brand: Tsugami, kind: multichannel_mill_turn, x: 180, y: 310, z: 320, rpm: 8000, power_kw: 7.5, chuck_od: 60, has_sub_spindle: true, channels: 2, turret_positions: 24}
+      - {key: tsugami_b0385, name: "Tsugami B0385-II Swiss", brand: Tsugami, kind: multichannel_mill_turn, x: 195, y: 330, z: 340, rpm: 7000, power_kw: 11.0, chuck_od: 68, has_sub_spindle: true, channels: 2, turret_positions: 24}
+      - {key: tsugami_ss207, name: "Tsugami SS207-5AX B-Axis Swiss", brand: Tsugami, kind: multichannel_mill_turn, x: 150, y: 250, z: 220, rpm: 10000, power_kw: 5.5, chuck_od: 42, has_sub_spindle: true, channels: 2, turret_positions: 26}
+      - {key: tsugami_ss327, name: "Tsugami SS327-5AX B-Axis Swiss", brand: Tsugami, kind: multichannel_mill_turn, x: 185, y: 320, z: 320, rpm: 8000, power_kw: 7.5, chuck_od: 60, has_sub_spindle: true, channels: 2, turret_positions: 26}
+      - {key: tsugami_m08sy, name: "Tsugami M08SY-II Turn-Mill", brand: Tsugami, kind: multichannel_mill_turn, x: 215, y: 100, z: 540, rpm: 4500, power_kw: 18.5, chuck_od: 210, has_sub_spindle: true, channels: 2, turret_positions: 12}
+      - {key: tsugami_tma8f, name: "Tsugami TMA8F Multi-Tasking", brand: Tsugami, kind: multichannel_mill_turn, x: 450, y: 200, z: 800, rpm: 5000, power_kw: 22.0, chuck_od: 210, has_sub_spindle: true, channels: 2, turret_positions: 36}
+      - {key: datron_neo, name: "DATRON neo High-Speed Mill", brand: DATRON, kind: mill_3axis, x: 520, y: 420, z: 220, rpm: 40000, power_kw: 2.0, turret_positions: 24}
+      - {key: datron_m8cube, name: "DATRON M8Cube High-Speed Mill", brand: DATRON, kind: mill_3axis, x: 1020, y: 830, z: 245, rpm: 40000, power_kw: 3.0, turret_positions: 20}
+      - {key: datron_mxcube, name: "DATRON MXCube High-Speed Mill", brand: DATRON, kind: mill_3axis, x: 1020, y: 720, z: 250, rpm: 40000, power_kw: 8.0, turret_positions: 36}
+      - {key: yasda_ybm640v, name: "YASDA YBM 640V Jig Borer", brand: YASDA, kind: mill_3axis, x: 600, y: 400, z: 350, rpm: 24000, power_kw: 15.0}
+      - {key: yasda_ybm950v, name: "YASDA YBM 950V Jig Borer", brand: YASDA, kind: mill_3axis, x: 900, y: 500, z: 400, rpm: 20000, power_kw: 18.5}
+      - {key: yasda_px30i, name: "YASDA PX30i 5-Axis Precision", brand: YASDA, x: 500, y: 500, z: 450, rpm: 20000, power_kw: 22.0}
+      - {key: yasda_ybm_vi40, name: "YASDA YBM Vi40 5-Axis", brand: YASDA, x: 900, y: 500, z: 400, rpm: 24000, power_kw: 22.0}
+      - {key: breton_xceed1200, name: "Breton Xceed 1200 5-Axis Gantry", brand: Breton, default_postprocessor: heidenhain, five_axis_kinematics: BC_HEAD_TABLE, x: 1200, y: 1200, z: 600, rpm: 24000, power_kw: 32.0}
+      - {key: breton_matrix1000, name: "Breton Matrix 1000 5-Axis Gantry", brand: Breton, default_postprocessor: heidenhain, five_axis_kinematics: BC_HEAD_TABLE, x: 3000, y: 2000, z: 1000, rpm: 18000, power_kw: 37.0}
+      - {key: breton_ultima, name: "Breton Ultima 5-Axis Aerospace", brand: Breton, default_postprocessor: sinumerik, five_axis_kinematics: BC_HEAD_TABLE, x: 5000, y: 3000, z: 1500, rpm: 20000, power_kw: 45.0}
+      - {key: fidia_g996, name: "Fidia G996 5-Axis Gantry", brand: Fidia, default_postprocessor: heidenhain, five_axis_kinematics: BC_HEAD_TABLE, x: 3000, y: 2200, z: 1100, rpm: 24000, power_kw: 30.0}
+      - {key: fidia_d321, name: "Fidia D321 High-Speed 5-Axis", brand: Fidia, default_postprocessor: heidenhain, five_axis_kinematics: BC_HEAD_TABLE, x: 1200, y: 1000, z: 600, rpm: 24000, power_kw: 24.0}
+      - {key: grobg350, name: "GROB G350 5-Axis Universal", brand: GROB, default_postprocessor: sinumerik, five_axis_kinematics: BC_TABLE, x: 600, y: 855, z: 750, rpm: 16000, power_kw: 32.0}
+      - {key: grobg550, name: "GROB G550 5-Axis Universal", brand: GROB, default_postprocessor: sinumerik, five_axis_kinematics: BC_TABLE, x: 800, y: 1020, z: 970, rpm: 16000, power_kw: 35.0}
+      - {key: grobg750, name: "GROB G750 5-Axis Universal", brand: GROB, default_postprocessor: sinumerik, five_axis_kinematics: BC_TABLE, x: 1000, y: 1100, z: 1170, rpm: 12000, power_kw: 42.0}
+      - {key: starrag_stc800, name: "Starrag STC 800 Aerospace 5-Axis", brand: Starrag, default_postprocessor: sinumerik, five_axis_kinematics: BC_TABLE, x: 1600, y: 1300, z: 1400, rpm: 12000, power_kw: 52.0}
+      - {key: starrag_lx051, name: "Starrag LX 051 Turbine Blade 5-Axis", brand: Starrag, default_postprocessor: sinumerik, five_axis_kinematics: AC_TABLE, x: 800, y: 650, z: 600, rpm: 24000, power_kw: 37.0}
+      - {key: wfl_m40_millturn, name: "WFL M40 MILLTURN", brand: WFL, kind: multichannel_mill_turn, default_postprocessor: sinumerik, x: 680, y: 300, z: 2000, rpm: 4000, power_kw: 37.0, chuck_od: 315, has_sub_spindle: true, channels: 2, turret_positions: 60}
+      - {key: wfl_m65_millturn, name: "WFL M65 MILLTURN", brand: WFL, kind: multichannel_mill_turn, default_postprocessor: sinumerik, x: 820, y: 360, z: 3000, rpm: 2500, power_kw: 48.0, chuck_od: 500, has_sub_spindle: true, channels: 2, turret_positions: 80}
+      - {key: wfl_m120_millturn, name: "WFL M120 Heavy MILLTURN", brand: WFL, kind: multichannel_mill_turn, default_postprocessor: sinumerik, x: 1180, y: 650, z: 5000, rpm: 1250, power_kw: 68.0, chuck_od: 800, has_sub_spindle: true, channels: 2, turret_positions: 80}
+      - {key: emco_hyperturn45, name: "EMCO HYPERTURN 45 G3", brand: EMCO, kind: multichannel_mill_turn, default_postprocessor: sinumerik, x: 170, y: 70, z: 510, rpm: 7000, power_kw: 15.0, chuck_od: 165, has_sub_spindle: true, channels: 2, turret_positions: 24}
+      - {key: emco_hyperturn65, name: "EMCO HYPERTURN 65 Powermill", brand: EMCO, kind: multichannel_mill_turn, default_postprocessor: sinumerik, x: 380, y: 200, z: 1300, rpm: 5000, power_kw: 29.0, chuck_od: 254, has_sub_spindle: true, channels: 2, turret_positions: 40}
+      - {key: emco_maxxmill500, name: "EMCO MAXXMILL 500 5-Axis", brand: EMCO, default_postprocessor: heidenhain, x: 650, y: 550, z: 500, rpm: 12000, power_kw: 22.0, turret_positions: 30}
+      - {key: emco_umill1000, name: "EMCO UMILL 1000 5-Axis", brand: EMCO, default_postprocessor: heidenhain, x: 1000, y: 1000, z: 700, rpm: 15000, power_kw: 35.0, turret_positions: 60}
+      - {key: victor_vcenter_p106, name: "Victor Taichung Vcenter-P106", brand: Victor Taichung, kind: mill_3axis, x: 1060, y: 600, z: 560, rpm: 12000, power_kw: 18.5, turret_positions: 30}
+      - {key: victor_vturn_a26y, name: "Victor Taichung Vturn-A26Y", brand: Victor Taichung, kind: mill_turn, x: 250, y: 110, z: 620, rpm: 4000, power_kw: 22.0, chuck_od: 254, turret_positions: 12}
+      - {key: hardinge_t42, name: "Hardinge T42 Super-Precision", brand: Hardinge, kind: mill_turn, x: 180, y: 80, z: 380, rpm: 6000, power_kw: 15.0, chuck_od: 165, turret_positions: 12}
+      - {key: hardinge_t51_sp, name: "Hardinge T51 Super-Precision", brand: Hardinge, kind: mill_turn, x: 200, y: 80, z: 575, rpm: 5000, power_kw: 18.5, chuck_od: 210, turret_positions: 12}
+      - {key: hardinge_gx1000, name: "Hardinge Bridgeport GX 1000", brand: Hardinge, kind: mill_3axis, x: 1020, y: 540, z: 540, rpm: 12000, power_kw: 18.5, turret_positions: 24}
+      - {key: hardinge_xr1000, name: "Hardinge Bridgeport XR 1000", brand: Hardinge, kind: mill_3axis, x: 1020, y: 610, z: 610, rpm: 12000, power_kw: 22.0, turret_positions: 30}
+      - {key: syntec_vmc850_ma, name: "Syntec VMC-850 22MA", brand: Syntec, kind: mill_3axis, default_postprocessor: syntec, x: 850, y: 500, z: 550, rpm: 12000, power_kw: 15.0, turret_positions: 24}
+      - {key: syntec_vmc1160_ma, name: "Syntec VMC-1160 22MA", brand: Syntec, kind: mill_3axis, default_postprocessor: syntec, x: 1100, y: 600, z: 600, rpm: 12000, power_kw: 18.5, turret_positions: 24}
+      - {key: syntec_ck6150_ta, name: "Syntec CK6150 22TA", brand: Syntec, kind: lathe_2axis, default_postprocessor: syntec, x: 250, z: 1000, rpm: 3000, power_kw: 11.0, chuck_od: 250, turret_positions: 8}
+      - {key: syntec_5ax_650_ma, name: "Syntec U650 5-Axis (22MA)", brand: Syntec, default_postprocessor: syntec, x: 650, y: 550, z: 500, rpm: 15000, power_kw: 22.0, turret_positions: 32}
+      - {key: fadals_vmc4020, name: "Fadal VMC 4020HT", brand: Fadal, kind: mill_3axis, x: 1016, y: 508, z: 508, rpm: 10000, power_kw: 16.5, turret_positions: 21}
+      - {key: fadals_vmc6030, name: "Fadal VMC 6030HT", brand: Fadal, kind: mill_3axis, x: 1524, y: 762, z: 762, rpm: 10000, power_kw: 16.5, turret_positions: 21}
+      - {key: maho_mh600e, name: "DMG Maho MH 600E Universal", brand: DMG MORI, kind: mill_3axis, default_postprocessor: heidenhain, x: 600, y: 450, z: 450, rpm: 4000, power_kw: 7.5, turret_positions: 20}
+      - {key: deckel_fp4nc, name: "Deckel FP4NC Universal", brand: DMG MORI, kind: mill_3axis, default_postprocessor: heidenhain, x: 560, y: 500, z: 450, rpm: 4000, power_kw: 7.5, turret_positions: 20}
+      - {key: alzare_5ax_3000, name: "Soraluce FXR-W 5-Axis Gantry", brand: Soraluce, default_postprocessor: heidenhain, five_axis_kinematics: BC_HEAD_TABLE, x: 4000, y: 1500, z: 1600, rpm: 6000, power_kw: 45.0, turret_positions: 60}
+      - {key: soraluce_ta25, name: "Soraluce TA-25 Bed Mill", brand: Soraluce, kind: mill_3axis, default_postprocessor: heidenhain, x: 2500, y: 1000, z: 1000, rpm: 6000, power_kw: 32.0, turret_positions: 40}
+      - {key: soraluce_flp6000, name: "Soraluce FLP-6000 Floor Type", brand: Soraluce, default_postprocessor: heidenhain, five_axis_kinematics: BC_HEAD_TABLE, x: 6000, y: 1600, z: 2200, rpm: 5000, power_kw: 52.0, turret_positions: 60}
+      - {key: pama_speedram1000, name: "PAMA Speedram 1000 Boring Mill", brand: PAMA, kind: mill_3axis, default_postprocessor: sinumerik, x: 4000, y: 2000, z: 1500, rpm: 4000, power_kw: 55.0, turret_positions: 60}
+      - {key: toshiba_btp110r3, name: "Shibaura BTD-110.R16 Boring Mill", brand: Shibaura, kind: mill_3axis, x: 2000, y: 1500, z: 1450, rpm: 3000, power_kw: 30.0, turret_positions: 60}
+      - {key: toshiba_mpf2114, name: "Shibaura MPF-2114 Double-Column", brand: Shibaura, kind: mill_3axis, x: 4000, y: 2100, z: 900, rpm: 6000, power_kw: 30.0, turret_positions: 60}
+      - {key: mitsubishi_mvr30, name: "Mitsubishi MVR30 Double-Column", brand: Mitsubishi, kind: mill_3axis, x: 3200, y: 2500, z: 900, rpm: 6000, power_kw: 30.0, turret_positions: 60}
+      - {key: mitsubishi_mvr40, name: "Mitsubishi MVR40 Double-Column", brand: Mitsubishi, kind: mill_3axis, x: 4200, y: 3100, z: 1000, rpm: 6000, power_kw: 37.0, turret_positions: 60}
+      - {key: takisawa_ex310, name: "Takisawa EX-310 Turning Center", brand: Takisawa, kind: mill_turn, x: 220, y: 90, z: 550, rpm: 4500, power_kw: 18.5, chuck_od: 210, turret_positions: 12}
+      - {key: takisawa_tm4000y2, name: "Takisawa TM-4000Y2 Twin-Turret", brand: Takisawa, kind: multichannel_mill_turn, x: 225, y: 100, z: 650, rpm: 4500, power_kw: 22.0, chuck_od: 254, has_sub_spindle: true, channels: 2, turret_positions: 24}
+      - {key: takisawa_tmm250m1, name: "Takisawa TMM-250M1 Turn-Mill", brand: Takisawa, kind: mill_turn, x: 240, y: 100, z: 600, rpm: 4000, power_kw: 18.5, chuck_od: 254, turret_positions: 12}
+      - {key: moriseiki_sl2500y, name: "Mori Seiki SL-2500Y", brand: DMG MORI, kind: mill_turn, x: 260, y: 100, z: 750, rpm: 4000, power_kw: 18.5, chuck_od: 254, turret_positions: 12}
+      - {key: moriseiki_nt4250, name: "Mori Seiki NT4250 DCG", brand: DMG MORI, kind: multichannel_mill_turn, x: 640, y: 260, z: 1550, rpm: 4000, power_kw: 26.0, chuck_od: 254, has_sub_spindle: true, channels: 2, turret_positions: 40}
+      - {key: leadwell_v40i, name: "Leadwell V-40iT VMC", brand: Leadwell, kind: mill_3axis, x: 1020, y: 510, z: 510, rpm: 10000, power_kw: 15.0, turret_positions: 24}
+      - {key: leadwell_ltc25, name: "Leadwell LTC-25BL Lathe", brand: Leadwell, kind: lathe_2axis, x: 240, z: 1000, rpm: 3500, power_kw: 18.5, chuck_od: 254, turret_positions: 12}
+      - {key: goodway_gls2000y, name: "Goodway GLS-2000Y", brand: Goodway, kind: mill_turn, x: 220, y: 100, z: 550, rpm: 4500, power_kw: 18.5, chuck_od: 210, turret_positions: 12}
+      - {key: goodway_gs2800my, name: "Goodway GS-2800MY", brand: Goodway, kind: mill_turn, x: 260, y: 110, z: 800, rpm: 3500, power_kw: 22.0, chuck_od: 254, turret_positions: 12}
+      - {key: goodway_sw20, name: "Goodway SW-20 Swiss", brand: Goodway, kind: multichannel_mill_turn, x: 150, y: 240, z: 210, rpm: 10000, power_kw: 5.5, chuck_od: 42, has_sub_spindle: true, channels: 2, turret_positions: 24}
+      - {key: goodway_sw32, name: "Goodway SW-32 Swiss", brand: Goodway, kind: multichannel_mill_turn, x: 180, y: 310, z: 320, rpm: 8000, power_kw: 7.5, chuck_od: 60, has_sub_spindle: true, channels: 2, turret_positions: 24}
+      - {key: hanwha_xd20iii, name: "Hanwha XD20III Swiss", brand: Hanwha, kind: multichannel_mill_turn, x: 150, y: 240, z: 210, rpm: 10000, power_kw: 5.5, chuck_od: 42, has_sub_spindle: true, channels: 2, turret_positions: 22}
+      - {key: hanwha_xd32iii, name: "Hanwha XD32III Swiss", brand: Hanwha, kind: multichannel_mill_turn, x: 180, y: 310, z: 320, rpm: 8000, power_kw: 7.5, chuck_od: 60, has_sub_spindle: true, channels: 2, turret_positions: 24}
+      - {key: hanwha_xd38ii, name: "Hanwha XD38II Swiss", brand: Hanwha, kind: multichannel_mill_turn, x: 195, y: 340, z: 350, rpm: 7000, power_kw: 11.0, chuck_od: 68, has_sub_spindle: true, channels: 2, turret_positions: 24}
+      - {key: tornos_swissnano, name: "Tornos SwissNano Micro", brand: Tornos, kind: multichannel_mill_turn, x: 85, y: 120, z: 100, rpm: 16000, power_kw: 2.2, chuck_od: 20, has_sub_spindle: true, channels: 2, turret_positions: 18}
+      - {key: tornos_swissgt26, name: "Tornos Swiss GT 26", brand: Tornos, kind: multichannel_mill_turn, x: 165, y: 270, z: 260, rpm: 10000, power_kw: 7.5, chuck_od: 52, has_sub_spindle: true, channels: 2, turret_positions: 28}
+      - {key: tornos_swissgt32, name: "Tornos Swiss GT 32", brand: Tornos, kind: multichannel_mill_turn, x: 180, y: 310, z: 310, rpm: 8000, power_kw: 10.5, chuck_od: 60, has_sub_spindle: true, channels: 2, turret_positions: 30}
+      - {key: tornos_evodeco16, name: "Tornos EvoDECO 16/10", brand: Tornos, kind: multichannel_mill_turn, x: 130, y: 200, z: 190, rpm: 12000, power_kw: 5.5, chuck_od: 36, has_sub_spindle: true, channels: 2, turret_positions: 26}
+      - {key: tornos_evodeco32, name: "Tornos EvoDECO 32/10", brand: Tornos, kind: multichannel_mill_turn, x: 180, y: 310, z: 310, rpm: 8000, power_kw: 11.0, chuck_od: 60, has_sub_spindle: true, channels: 2, turret_positions: 28}
+      - {key: schaublin_102cnc, name: "Schaublin 102-CNC High-Precision", brand: Schaublin, kind: lathe_2axis, x: 120, z: 250, rpm: 6000, power_kw: 5.5, chuck_od: 110, turret_positions: 8}
+      - {key: schaublin_142_mi, name: "Schaublin 142-MI Turn-Mill", brand: Schaublin, kind: mill_turn, x: 180, y: 80, z: 420, rpm: 6000, power_kw: 11.0, chuck_od: 140, turret_positions: 12}
+      - {key: schaublin_302, name: "Schaublin 302 CNC Precision", brand: Schaublin, kind: mill_turn, x: 200, y: 90, z: 500, rpm: 5000, power_kw: 15.0, chuck_od: 175, turret_positions: 12}
+      - {key: feeler_vmp45a, name: "Feeler VMP-45A VMC", brand: Feeler, kind: mill_3axis, x: 1100, y: 610, z: 610, rpm: 12000, power_kw: 18.5, turret_positions: 24}
+      - {key: feeler_ftc350, name: "Feeler FTC-350 Lathe", brand: Feeler, kind: lathe_2axis, x: 260, z: 800, rpm: 3000, power_kw: 22.0, chuck_od: 254, turret_positions: 12}
+      - {key: dahlih_mcv1020ba, name: "Dahlih MCV-1020BA VMC", brand: Dahlih, kind: mill_3axis, x: 1020, y: 550, z: 560, rpm: 10000, power_kw: 15.0, turret_positions: 24}
+      - {key: dahlih_mcv1450, name: "Dahlih MCV-1450 VMC", brand: Dahlih, kind: mill_3axis, x: 1450, y: 760, z: 700, rpm: 8000, power_kw: 22.0, turret_positions: 32}
+      - {key: quaser_mv184p, name: "Quaser MV184P VMC", brand: Quaser, kind: mill_3axis, x: 1020, y: 610, z: 610, rpm: 12000, power_kw: 18.5, turret_positions: 30}
+      - {key: quaser_mf620u, name: "Quaser MF620U 5-Axis", brand: Quaser, x: 620, y: 620, z: 510, rpm: 15000, power_kw: 22.0, turret_positions: 48}
+      - {key: hedlius_t6_magnum, name: "Hedelius T6 Magnum 5-Axis", brand: Hedelius, default_postprocessor: heidenhain, five_axis_kinematics: BC_HEAD_TABLE, x: 2600, y: 650, z: 650, rpm: 14000, power_kw: 29.0, turret_positions: 64}
+      - {key: hedlius_acura65, name: "Hedelius Acura 65 5-Axis", brand: Hedelius, default_postprocessor: heidenhain, x: 700, y: 650, z: 600, rpm: 14000, power_kw: 29.0, turret_positions: 65}
+      - {key: almatec_umc600, name: "Alzmetall GS 800/5-T 5-Axis", brand: Alzmetall, default_postprocessor: heidenhain, x: 800, y: 800, z: 600, rpm: 18000, power_kw: 35.0, turret_positions: 60}
+      - {key: alzmetall_gs1000, name: "Alzmetall GS 1000/5-T 5-Axis", brand: Alzmetall, default_postprocessor: heidenhain, x: 1000, y: 1000, z: 700, rpm: 16000, power_kw: 38.0, turret_positions: 60}
+      - {key: matec_30hv, name: "matec 30HV Traveling Column", brand: matec, default_postprocessor: sinumerik, five_axis_kinematics: BC_HEAD_TABLE, x: 3000, y: 800, z: 1000, rpm: 12000, power_kw: 32.0, turret_positions: 60}
+      - {key: unisign_unipro5000, name: "Unisign Unipro 5000 5-Axis", brand: Unisign, default_postprocessor: sinumerik, five_axis_kinematics: BC_HEAD_TABLE, x: 4000, y: 1000, z: 800, rpm: 12000, power_kw: 40.0, turret_positions: 60}
+      - {key: cms_ares_4826, name: "CMS Ares 4826 5-Axis Composite", brand: CMS, default_postprocessor: sinumerik, five_axis_kinematics: BC_HEAD_TABLE, x: 4800, y: 2600, z: 1500, rpm: 24000, power_kw: 15.0, turret_positions: 16}
+      - {key: cms_poseidon, name: "CMS Poseidon Large 5-Axis", brand: CMS, default_postprocessor: sinumerik, five_axis_kinematics: BC_HEAD_TABLE, x: 8000, y: 4000, z: 2500, rpm: 24000, power_kw: 18.0, turret_positions: 24}
+      - {key: kuka_kr210_mill, name: "Cell 6-Axis Robot Milling (KR210)", brand: Robotic CAM, default_postprocessor: fanuc, five_axis_kinematics: BC_HEAD_TABLE, x: 2500, y: 2500, z: 1800, rpm: 18000, power_kw: 12.0, turret_positions: 12}
+      - {key: abbey_vtm1600, name: "Pietro Carnaghi AP 16 TM Vertical", brand: Pietro Carnaghi, kind: mill_turn, default_postprocessor: sinumerik, x: 1800, y: 1000, z: 1400, rpm: 320, power_kw: 65.0, chuck_od: 1600, turret_positions: 40}
+      - {key: carnaghi_ap25, name: "Pietro Carnaghi AP 25 TM Vertical", brand: Pietro Carnaghi, kind: mill_turn, default_postprocessor: sinumerik, x: 2600, y: 1200, z: 1800, rpm: 200, power_kw: 85.0, chuck_od: 2500, turret_positions: 40}
+      - {key: schiess_vertimaster20, name: "Schiess VertiMaster 20 VTL", brand: Schiess, kind: mill_turn, default_postprocessor: sinumerik, x: 2200, z: 1600, rpm: 250, power_kw: 70.0, chuck_od: 2000, turret_positions: 24}
+      - {key: toskurin_frfq250, name: "TOS Kurim FRFQ 250-VR/A8 Gantry", brand: TOS Kurim, default_postprocessor: heidenhain, five_axis_kinematics: BC_HEAD_TABLE, x: 4000, y: 2500, z: 1250, rpm: 6000, power_kw: 45.0, turret_positions: 60}
+      - {key: tosv_whn13, name: "TOS Varnsdorf WHN 13 CNC Boring", brand: TOS Varnsdorf, kind: mill_3axis, default_postprocessor: heidenhain, x: 3500, y: 2000, z: 1250, rpm: 3000, power_kw: 37.0, turret_positions: 40}
+      - {key: skoda_fcw140, name: "SKODA FCW 140 Heavy Boring", brand: SKODA, kind: mill_3axis, default_postprocessor: sinumerik, x: 6000, y: 3000, z: 1600, rpm: 3000, power_kw: 65.0, turret_positions: 60}
+      - {key: zayer_kairos, name: "Zayer Kairos 5-Axis Bed Mill", brand: Zayer, default_postprocessor: heidenhain, five_axis_kinematics: BC_HEAD_TABLE, x: 4000, y: 1500, z: 1500, rpm: 6000, power_kw: 42.0, turret_positions: 60}
+      - {key: correa_fox40, name: "Nicolas Correa FOX 40 Gantry", brand: Correa, default_postprocessor: heidenhain, five_axis_kinematics: BC_HEAD_TABLE, x: 4000, y: 2500, z: 1250, rpm: 6000, power_kw: 40.0, turret_positions: 60}
+      - {key: danobat_vg1000, name: "Danobat VG-1000 Vertical Lathe", brand: Danobat, kind: mill_turn, default_postprocessor: sinumerik, x: 1100, z: 1000, rpm: 500, power_kw: 45.0, chuck_od: 1000, turret_positions: 12}
+      - {key: haitian_vmc850ii, name: "Haitian Precision VMC850II", brand: Haitian, kind: mill_3axis, x: 850, y: 550, z: 550, rpm: 10000, power_kw: 15.0, turret_positions: 24}
+      - {key: haitian_vmc1100ii, name: "Haitian Precision VMC1100II", brand: Haitian, kind: mill_3axis, x: 1100, y: 600, z: 600, rpm: 10000, power_kw: 18.5, turret_positions: 24}
+      - {key: haitian_htc250, name: "Haitian Precision HTC250Y", brand: Haitian, kind: mill_turn, x: 240, y: 100, z: 600, rpm: 4000, power_kw: 18.5, chuck_od: 254, turret_positions: 12}
+      - {key: haitian_gru20x30, name: "Haitian Precision GRU20x30 Gantry", brand: Haitian, kind: mill_3axis, x: 3000, y: 2200, z: 900, rpm: 6000, power_kw: 26.0, turret_positions: 32}
+      - {key: smt_ck6140, name: "SMTCL CK6140 CNC Lathe", brand: SMTCL, kind: lathe_2axis, x: 220, z: 1000, rpm: 2500, power_kw: 7.5, chuck_od: 200, turret_positions: 6}
+      - {key: smt_ck6150, name: "SMTCL CK6150 CNC Lathe", brand: SMTCL, kind: lathe_2axis, x: 260, z: 1500, rpm: 2000, power_kw: 11.0, chuck_od: 250, turret_positions: 8}
+      - {key: smt_vmc850b, name: "SMTCL VMC850B VMC", brand: SMTCL, kind: mill_3axis, x: 850, y: 500, z: 540, rpm: 8000, power_kw: 11.0, turret_positions: 24}
+      - {key: smt_htc2050, name: "SMTCL HTC2050 Slant Bed", brand: SMTCL, kind: lathe_2axis, x: 210, z: 500, rpm: 4500, power_kw: 11.0, chuck_od: 210, turret_positions: 8}
+      - {key: dmt_ck6163, name: "DMTG CKE6163z Heavy Lathe", brand: DMTG, kind: lathe_2axis, x: 320, z: 2000, rpm: 1600, power_kw: 15.0, chuck_od: 315, turret_positions: 8}
+      - {key: dmt_vdl850a, name: "DMTG VDL850A VMC", brand: DMTG, kind: mill_3axis, x: 850, y: 500, z: 550, rpm: 8000, power_kw: 11.0, turret_positions: 24}
+      - {key: dmt_vdl1000a, name: "DMTG VDL1000A VMC", brand: DMTG, kind: mill_3axis, x: 1000, y: 550, z: 600, rpm: 10000, power_kw: 15.0, turret_positions: 24}
+      - {key: neway_vm1150h, name: "Neway VM1150H VMC", brand: Neway, kind: mill_3axis, x: 1100, y: 610, z: 610, rpm: 10000, power_kw: 18.5, turret_positions: 24}
+      - {key: neway_nl251sy, name: "Neway NL251SY Turn-Mill", brand: Neway, kind: multichannel_mill_turn, x: 230, y: 100, z: 600, rpm: 4000, power_kw: 18.5, chuck_od: 254, has_sub_spindle: true, channels: 2, turret_positions: 12}
+      - {key: neway_nl361hm, name: "Neway NL361HM Heavy Turn-Mill", brand: Neway, kind: mill_turn, x: 310, z: 1500, rpm: 2500, power_kw: 26.0, chuck_od: 315, turret_positions: 12}
+      - {key: neway_pm2030h, name: "Neway PM2030H Double-Column", brand: Neway, kind: mill_3axis, x: 3200, y: 2000, z: 900, rpm: 6000, power_kw: 26.0, turret_positions: 32}
+      - {key: headman_t55m, name: "Headman T55M Mill-Turn", brand: Headman, kind: mill_turn, x: 220, y: 90, z: 550, rpm: 4500, power_kw: 15.0, chuck_od: 210, turret_positions: 12}
+      - {key: headman_t65sy, name: "Headman T65SY Dual-Spindle", brand: Headman, kind: multichannel_mill_turn, x: 240, y: 105, z: 620, rpm: 4000, power_kw: 18.5, chuck_od: 254, has_sub_spindle: true, channels: 2, turret_positions: 12}
+      - {key: wele_aa1165, name: "WELE AA1165 VMC", brand: WELE, kind: mill_3axis, x: 1100, y: 650, z: 610, rpm: 12000, power_kw: 18.5, turret_positions: 30}
+      - {key: wele_ug630, name: "WELE UG630 5-Axis", brand: WELE, x: 650, y: 650, z: 550, rpm: 15000, power_kw: 22.0, turret_positions: 40}
+      - {key: wele_rb316, name: "WELE RB316 Double-Column", brand: WELE, kind: mill_3axis, x: 3000, y: 1600, z: 800, rpm: 6000, power_kw: 26.0, turret_positions: 32}
+      - {key: ycm_nxv1020a, name: "YCM NXV 1020A VMC", brand: YCM, kind: mill_3axis, x: 1020, y: 520, z: 540, rpm: 12000, power_kw: 18.5, turret_positions: 24}
+      - {key: ycm_fx380a, name: "YCM FX380A 5-Axis", brand: YCM, x: 700, y: 520, z: 480, rpm: 15000, power_kw: 22.0, turret_positions: 40}
+      - {key: ycm_nt2000sy, name: "YCM NT2000SY Turn-Mill", brand: YCM, kind: multichannel_mill_turn, x: 220, y: 100, z: 550, rpm: 4500, power_kw: 18.5, chuck_od: 210, has_sub_spindle: true, channels: 2, turret_positions: 12}
+      - {key: lmw_jv55, name: "LMW JV 55 VMC", brand: LMW, kind: mill_3axis, x: 800, y: 510, z: 510, rpm: 8000, power_kw: 11.0, turret_positions: 20}
+      - {key: lmw_ll20t_l5, name: "LMW LL20T L5 Turning Center", brand: LMW, kind: lathe_2axis, x: 200, z: 520, rpm: 4000, power_kw: 11.0, chuck_od: 210, turret_positions: 8}
+      - {key: bfw_agny_5x, name: "BFW XTRON 544 5-Axis", brand: BFW, x: 500, y: 400, z: 400, rpm: 12000, power_kw: 18.5, turret_positions: 32}
+      - {key: tormach_1100mx, name: "Tormach 1100MX Benchtop VMC", brand: Tormach, kind: mill_3axis, x: 457, y: 279, z: 412, rpm: 10000, power_kw: 1.5, turret_positions: 12}
+      - {key: tormach_15l_slx, name: "Tormach 15L Slant-PRO Lathe", brand: Tormach, kind: lathe_2axis, x: 254, z: 305, rpm: 3500, power_kw: 2.2, chuck_od: 150, turret_positions: 8}
+      - {key: syil_x7, name: "SYIL X7 Compact VMC", brand: SYIL, kind: mill_3axis, x: 400, y: 300, z: 400, rpm: 12000, power_kw: 3.7, turret_positions: 12}
+      - {key: syil_x9, name: "SYIL X9 Compact VMC", brand: SYIL, kind: mill_3axis, x: 500, y: 400, z: 450, rpm: 12000, power_kw: 5.5, turret_positions: 16}
+      - {key: syil_x11, name: "SYIL X11 Compact VMC", brand: SYIL, kind: mill_3axis, x: 600, y: 450, z: 500, rpm: 12000, power_kw: 7.5, turret_positions: 20}
+      - {key: pocketnc_v2_50, name: "Penta Machine Pocket NC V2-50", brand: Penta Machine, x: 115, y: 128, z: 90, rpm: 50000, power_kw: 0.4, turret_positions: 1}
+      - {key: lang_ecosprint, name: "Reiden RX10 5-Axis", brand: Reiden, default_postprocessor: heidenhain, x: 1000, y: 1100, z: 810, rpm: 16000, power_kw: 35.0, turret_positions: 60}
+      - {key: reiden_rx18, name: "Reiden RX18 5-Axis", brand: Reiden, default_postprocessor: heidenhain, x: 1800, y: 1600, z: 1100, rpm: 14000, power_kw: 45.0, turret_positions: 60}
+      - {key: matec_40p, name: "matec 40P Portal 5-Axis", brand: matec, default_postprocessor: sinumerik, five_axis_kinematics: BC_HEAD_TABLE, x: 4000, y: 2000, z: 1100, rpm: 12000, power_kw: 37.0, turret_positions: 60}
+      - {key: akira_seiki_v4xp, name: "Akira-Seiki Performa V4XP", brand: Akira-Seiki, kind: mill_3axis, x: 1020, y: 530, z: 560, rpm: 12000, power_kw: 15.0, turret_positions: 24}
+      - {key: akira_seiki_sl35, name: "Akira-Seiki SL35 Lathe", brand: Akira-Seiki, kind: lathe_2axis, x: 250, z: 650, rpm: 3500, power_kw: 18.5, chuck_od: 254, turret_positions: 12}
+      - {key: emag_vlc100, name: "EMAG VLC 100 Y Pick-Up Lathe", brand: EMAG, kind: mill_turn, default_postprocessor: sinumerik, x: 200, y: 60, z: 320, rpm: 6000, power_kw: 18.0, chuck_od: 160, turret_positions: 12}
+      - {key: emag_vlc250, name: "EMAG VLC 250 Pick-Up Lathe", brand: EMAG, kind: mill_turn, default_postprocessor: sinumerik, x: 260, z: 450, rpm: 4500, power_kw: 26.0, chuck_od: 250, turret_positions: 12}
+      - {key: emag_vsc400, name: "EMAG VSC 400 Vertical Turn-Mill", brand: EMAG, kind: mill_turn, default_postprocessor: sinumerik, x: 380, z: 500, rpm: 3200, power_kw: 35.0, chuck_od: 400, turret_positions: 12}
+      - {key: monforts_rnc400, name: "Monforts RNC 400 SingleTurn", brand: Monforts, kind: mill_turn, default_postprocessor: sinumerik, x: 250, z: 650, rpm: 4000, power_kw: 22.0, chuck_od: 250, turret_positions: 12}
+      - {key: monforts_rnc600, name: "Monforts RNC 600 SingleTurn", brand: Monforts, kind: mill_turn, default_postprocessor: sinumerik, x: 350, z: 1200, rpm: 2500, power_kw: 35.0, chuck_od: 400, turret_positions: 12}
+      - {key: rambaudi_rammatic, name: "Rambaudi Ram-Matic 5-Axis", brand: Rambaudi, default_postprocessor: heidenhain, five_axis_kinematics: BC_HEAD_TABLE, x: 4000, y: 2000, z: 1200, rpm: 18000, power_kw: 35.0, turret_positions: 40}
+      - {key: jobs_jomach22, name: "Jobs Jomach 22 5-Axis Aerospace", brand: Jobs, default_postprocessor: sinumerik, five_axis_kinematics: BC_HEAD_TABLE, x: 4500, y: 2500, z: 1200, rpm: 24000, power_kw: 45.0, turret_positions: 60}
+      - {key: parpas_xs, name: "Parpas XS 5-Axis High-Speed", brand: Parpas, default_postprocessor: heidenhain, five_axis_kinematics: BC_HEAD_TABLE, x: 2600, y: 1800, z: 1000, rpm: 24000, power_kw: 32.0, turret_positions: 40}
+      - {key: fpt_dinomax, name: "FPT Dinomax 5-Axis Gantry", brand: FPT, default_postprocessor: heidenhain, five_axis_kinematics: BC_HEAD_TABLE, x: 4000, y: 2500, z: 1250, rpm: 18000, power_kw: 37.0, turret_positions: 60}
+      - {key: fpt_spirit, name: "FPT Spirit Floor-Type Boring", brand: FPT, kind: mill_3axis, default_postprocessor: heidenhain, x: 6000, y: 2500, z: 1600, rpm: 5000, power_kw: 52.0, turret_positions: 60}
+      - {key: mcm_clock800, name: "MCM Clock 800 5-Axis HMC", brand: MCM, default_postprocessor: fanuc, five_axis_kinematics: BC_TABLE, x: 800, y: 800, z: 800, rpm: 16000, power_kw: 35.0, turret_positions: 120}
+      - {key: mcm_tank1300, name: "MCM Tank 1300 5-Axis HMC", brand: MCM, default_postprocessor: fanuc, five_axis_kinematics: BC_TABLE, x: 1300, y: 1100, z: 1200, rpm: 12000, power_kw: 45.0, turret_positions: 120}
+      - {key: hellermc_hf3500, name: "HELLER HF 3500 5-Axis", brand: HELLER, default_postprocessor: sinumerik, five_axis_kinematics: BC_TABLE, x: 710, y: 750, z: 710, rpm: 16000, power_kw: 35.0, turret_positions: 80}
+      - {key: hellermc_hf5500, name: "HELLER HF 5500 5-Axis", brand: HELLER, default_postprocessor: sinumerik, five_axis_kinematics: BC_TABLE, x: 900, y: 950, z: 900, rpm: 16000, power_kw: 40.0, turret_positions: 80}
+      - {key: hellermc_fp8000, name: "HELLER FP 8000 5-Axis", brand: HELLER, default_postprocessor: sinumerik, five_axis_kinematics: BC_HEAD_TABLE, x: 1400, y: 1200, z: 1400, rpm: 12000, power_kw: 45.0, turret_positions: 80}
+      - {key: hellermc_h4000, name: "HELLER H 4000 4-Axis HMC", brand: HELLER, kind: mill_3axis, default_postprocessor: sinumerik, x: 800, y: 800, z: 800, rpm: 12000, power_kw: 37.0, turret_positions: 80}
+      - {key: hellermc_h6000, name: "HELLER H 6000 4-Axis HMC", brand: HELLER, kind: mill_3axis, default_postprocessor: sinumerik, x: 1000, y: 1000, z: 1000, rpm: 10000, power_kw: 45.0, turret_positions: 80}
+      - {key: waldrich_profi, name: "Waldrich Coburg ProfiMill 5-Axis", brand: Waldrich Coburg, default_postprocessor: sinumerik, five_axis_kinematics: BC_HEAD_TABLE, x: 6000, y: 3500, z: 1800, rpm: 6000, power_kw: 75.0, turret_positions: 80}
+      - {key: zimmermann_fz33, name: "Zimmermann FZ33 Compact 5-Axis", brand: Zimmermann, default_postprocessor: sinumerik, five_axis_kinematics: BC_HEAD_TABLE, x: 3000, y: 2500, z: 1250, rpm: 24000, power_kw: 42.0, turret_positions: 40}
+      - {key: zimmermann_fz37, name: "Zimmermann FZ37 Aerospace 5-Axis", brand: Zimmermann, default_postprocessor: sinumerik, five_axis_kinematics: BC_HEAD_TABLE, x: 4000, y: 3000, z: 1500, rpm: 24000, power_kw: 45.0, turret_positions: 60}
+      - {key: zimmermann_fz100, name: "Zimmermann FZ100 Heavy 5-Axis", brand: Zimmermann, default_postprocessor: sinumerik, five_axis_kinematics: BC_HEAD_TABLE, x: 6000, y: 3500, z: 1800, rpm: 20000, power_kw: 60.0, turret_positions: 60}
+      - {key: roeders_rxp500ds, name: "Roeders RXP500DS 5-Axis HSC", brand: Roeders, x: 500, y: 400, z: 300, rpm: 42000, power_kw: 18.0, turret_positions: 48}
+      - {key: roeders_rxp601ds, name: "Roeders RXP601DS 5-Axis HSC", brand: Roeders, x: 600, y: 500, z: 360, rpm: 42000, power_kw: 20.0, turret_positions: 60}
+      - {key: roeders_rxu1201ds, name: "Roeders RXU1201DS 5-Axis HSC", brand: Roeders, x: 1200, y: 1000, z: 500, rpm: 36000, power_kw: 26.0, turret_positions: 60}
+      - {key: kern_micro_hd, name: "KERN Micro HD 5-Axis Ultra-Precision", brand: KERN, default_postprocessor: heidenhain, x: 350, y: 220, z: 250, rpm: 42000, power_kw: 15.0, turret_positions: 90}
+      - {key: kern_pyramid_nano, name: "KERN Pyramid Nano 5-Axis", brand: KERN, default_postprocessor: heidenhain, x: 500, y: 500, z: 400, rpm: 42000, power_kw: 15.0, turret_positions: 95}
+      - {key: willemin_408mt, name: "Willemin-Macodel 408MT 5-Axis", brand: Willemin-Macodel, default_postprocessor: fanuc, x: 400, y: 200, z: 420, rpm: 42000, power_kw: 12.0, turret_positions: 48}
+      - {key: willemin_508mt2, name: "Willemin-Macodel 508MT2 Mill-Turn", brand: Willemin-Macodel, default_postprocessor: fanuc, x: 500, y: 250, z: 500, rpm: 42000, power_kw: 15.0, turret_positions: 72}
+      - {key: bumotec_s191, name: "Starrag Bumotec s191 5-Axis Mill-Turn", brand: Starrag, default_postprocessor: fanuc, x: 410, y: 200, z: 400, rpm: 40000, power_kw: 15.0, turret_positions: 90}
+      - {key: bumotec_s181, name: "Starrag Bumotec s181 5-Axis Mill-Turn", brand: Starrag, default_postprocessor: fanuc, x: 360, y: 180, z: 360, rpm: 40000, power_kw: 12.0, turret_positions: 90}
+      - {key: fehrmann_picomax95, name: "Fehlmann PICOMAX 95 5-Axis", brand: Fehlmann, default_postprocessor: heidenhain, x: 800, y: 500, z: 510, rpm: 18000, power_kw: 22.0, turret_positions: 48}
+      - {key: fehlmann_versa825, name: "Fehlmann VERSA 825 5-Axis", brand: Fehlmann, default_postprocessor: heidenhain, x: 820, y: 650, z: 500, rpm: 24000, power_kw: 26.0, turret_positions: 60}
+      - {key: fehlmann_versa645, name: "Fehlmann VERSA 645 linear 5-Axis", brand: Fehlmann, default_postprocessor: heidenhain, x: 640, y: 500, z: 450, rpm: 30000, power_kw: 22.0, turret_positions: 60}
+      - {key: ops_ingersoll_gantry500, name: "OPS-INGERSOLL Eagle V5 5-Axis", brand: OPS-INGERSOLL, default_postprocessor: heidenhain, x: 550, y: 400, z: 400, rpm: 42000, power_kw: 18.0, turret_positions: 60}
+      - {key: ops_ingersoll_v9, name: "OPS-INGERSOLL Eagle V9 5-Axis", brand: OPS-INGERSOLL, default_postprocessor: heidenhain, x: 900, y: 650, z: 500, rpm: 36000, power_kw: 22.0, turret_positions: 60}
+      - {key: exeron_hsc600, name: "exeron HSC 600/5 5-Axis", brand: exeron, default_postprocessor: heidenhain, x: 600, y: 600, z: 400, rpm: 42000, power_kw: 15.0, turret_positions: 40}
+      - {key: stama_mc531, name: "STAMA MC 531 Twin 5-Axis", brand: Chiron, default_postprocessor: sinumerik, x: 850, y: 600, z: 550, rpm: 14000, power_kw: 30.0, turret_positions: 64}
+      - {key: stama_mt733, name: "STAMA MT 733 Two Mill-Turn", brand: Chiron, kind: multichannel_mill_turn, default_postprocessor: sinumerik, x: 450, y: 260, z: 1000, rpm: 5000, power_kw: 28.0, chuck_od: 254, has_sub_spindle: true, channels: 2, turret_positions: 64}
+      - {key: sw_ba_w06_22, name: "SW BA W06-22 Twin-Spindle", brand: SW, default_postprocessor: sinumerik, x: 600, y: 600, z: 500, rpm: 17500, power_kw: 30.0, turret_positions: 60}
+      - {key: sw_ba_space3, name: "SW BA space3 5-Axis", brand: SW, default_postprocessor: sinumerik, x: 1600, y: 1200, z: 800, rpm: 15000, power_kw: 45.0, turret_positions: 80}
+      - {key: niigata_hn80d, name: "Niigata HN80D-II Heavy HMC", brand: Niigata, kind: mill_3axis, x: 1500, y: 1200, z: 1250, rpm: 8000, power_kw: 37.0, turret_positions: 60}
+      - {key: niigata_spn701, name: "Niigata SPN701 HMC", brand: Niigata, kind: mill_3axis, x: 1100, y: 900, z: 1000, rpm: 12000, power_kw: 30.0, turret_positions: 60}
+      - {key: enshu_ge480h, name: "ENSHU GE480H HMC", brand: ENSHU, kind: mill_3axis, x: 600, y: 600, z: 600, rpm: 15000, power_kw: 22.0, turret_positions: 60}
+      - {key: toyoda_fh630sx, name: "JTEKT Toyoda FH630SX-i HMC", brand: Toyoda, kind: mill_3axis, x: 1000, y: 800, z: 850, rpm: 12000, power_kw: 37.0, turret_positions: 60}
+      - {key: toyoda_fh800sx, name: "JTEKT Toyoda FH800SX-i HMC", brand: Toyoda, kind: mill_3axis, x: 1350, y: 1150, z: 1150, rpm: 10000, power_kw: 45.0, turret_positions: 60}
+      - {key: toyoda_fv1680, name: "JTEKT Toyoda FV1680 VMC", brand: Toyoda, kind: mill_3axis, x: 1600, y: 800, z: 750, rpm: 10000, power_kw: 26.0, turret_positions: 40}
+      - {key: mitsui_seiki_hu63a, name: "Mitsui Seiki HU63A-5X Precision", brand: Mitsui Seiki, five_axis_kinematics: BC_TABLE, x: 1000, y: 800, z: 900, rpm: 12000, power_kw: 37.0, turret_positions: 60}
+      - {key: mitsui_seiki_vertex55x, name: "Mitsui Seiki Vertex 55X III", brand: Mitsui Seiki, x: 550, y: 600, z: 510, rpm: 15000, power_kw: 22.0, turret_positions: 60}
+      - {key: mitsui_seiki_vertex75x, name: "Mitsui Seiki Vertex 75X III", brand: Mitsui Seiki, x: 750, y: 800, z: 610, rpm: 15000, power_kw: 30.0, turret_positions: 60}
+      - {key: mhi_maf_rs150, name: "MHI MAF-RS150 Floor Boring", brand: Mitsubishi, kind: mill_3axis, x: 5000, y: 2500, z: 1500, rpm: 3000, power_kw: 55.0, turret_positions: 60}
+      - {key: kuraki_kbm11x, name: "Kuraki KBM-11X Horizontal Boring", brand: Kuraki, kind: mill_3axis, x: 1500, y: 1200, z: 1000, rpm: 3000, power_kw: 22.0, turret_positions: 40}
+      - {key: kuraki_kbt13w, name: "Kuraki KBT-13W Horizontal Boring", brand: Kuraki, kind: mill_3axis, x: 3000, y: 2000, z: 1500, rpm: 3000, power_kw: 37.0, turret_positions: 60}
+      - {key: muratec_mw200, name: "Muratec MW200 Twin-Spindle Lathe", brand: Muratec, kind: multichannel_mill_turn, x: 185, z: 220, rpm: 4500, power_kw: 15.0, chuck_od: 210, has_sub_spindle: true, channels: 2, turret_positions: 16}
+      - {key: muratec_mt200, name: "Muratec MT200 Dual-Turret Turn-Mill", brand: Muratec, kind: multichannel_mill_turn, x: 215, y: 90, z: 620, rpm: 4500, power_kw: 22.0, chuck_od: 210, has_sub_spindle: true, channels: 2, turret_positions: 30}
+      - {key: fuji_tnw300, name: "Fuji TNW-300 Twin-Spindle", brand: Fuji, kind: multichannel_mill_turn, x: 210, z: 300, rpm: 4500, power_kw: 18.5, chuck_od: 210, has_sub_spindle: true, channels: 2, turret_positions: 16}
+      - {key: miyano_abx80, name: "Citizen Miyano ABX-80SYY", brand: Citizen, kind: multichannel_mill_turn, x: 240, y: 100, z: 520, rpm: 3500, power_kw: 22.0, chuck_od: 210, has_sub_spindle: true, channels: 2, turret_positions: 24}
+      - {key: dmg_ctx_alpha300, name: "DMG MORI CTX alpha 300", brand: DMG MORI, kind: mill_turn, default_postprocessor: sinumerik, x: 180, y: 70, z: 450, rpm: 6000, power_kw: 18.0, chuck_od: 175, turret_positions: 12}
+      - {key: dmg_dmc55_h, name: "DMG MORI DMC 55 H duoBLOCK", brand: DMG MORI, default_postprocessor: sinumerik, five_axis_kinematics: BC_TABLE, x: 560, y: 640, z: 660, rpm: 18000, power_kw: 35.0, turret_positions: 60}
+      - {key: dmg_dmu45, name: "DMG MORI DMU 45 5-Axis", brand: DMG MORI, default_postprocessor: sinumerik, x: 500, y: 450, z: 400, rpm: 15000, power_kw: 25.0, turret_positions: 30}
+      - {key: dmg_dmu600p, name: "DMG MORI DMU 600 P Portal", brand: DMG MORI, default_postprocessor: sinumerik, five_axis_kinematics: BC_HEAD_TABLE, x: 6000, y: 4800, z: 1500, rpm: 12000, power_kw: 62.0, turret_positions: 60}
+      - {key: mazak_ud400, name: "Mazak UD-400/5X High-Speed", brand: Mazak, default_postprocessor: mazak, x: 400, y: 400, z: 320, rpm: 45000, power_kw: 12.0, turret_positions: 30}
+      - {key: mazak_vortex_i800v, name: "Mazak VORTEX i-800V/8 5-Axis", brand: Mazak, default_postprocessor: mazak, five_axis_kinematics: BC_HEAD_TABLE, x: 1750, y: 1250, z: 950, rpm: 10000, power_kw: 45.0, turret_positions: 60}
+      - {key: mazak_vortex_e1600v, name: "Mazak VORTEX e-1600V/10 5-Axis", brand: Mazak, default_postprocessor: mazak, five_axis_kinematics: BC_HEAD_TABLE, x: 2500, y: 1600, z: 1250, rpm: 10000, power_kw: 45.0, turret_positions: 60}
+      - {key: mazak_slanteurn_500m, name: "Mazak SLANT TURN 500M Heavy", brand: Mazak, kind: mill_turn, default_postprocessor: mazak, x: 480, z: 3000, rpm: 1500, power_kw: 45.0, chuck_od: 610, turret_positions: 12}
+      - {key: mazak_megaturn_900m, name: "Mazak MEGA TURN 900M Vertical", brand: Mazak, kind: mill_turn, default_postprocessor: mazak, x: 550, z: 850, rpm: 650, power_kw: 45.0, chuck_od: 900, turret_positions: 12}
+      - {key: mazak_megaturn_1600m, name: "Mazak MEGA TURN 1600M Vertical", brand: Mazak, kind: mill_turn, default_postprocessor: mazak, x: 1000, z: 1200, rpm: 320, power_kw: 55.0, chuck_od: 1600, turret_positions: 12}
+      - {key: okuma_v920ex, name: "Okuma V920EX Vertical Lathe", brand: Okuma, kind: mill_turn, default_postprocessor: okuma, x: 550, z: 860, rpm: 800, power_kw: 37.0, chuck_od: 915, turret_positions: 12}
+      - {key: okuma_v100r, name: "Okuma V100R Heavy Vertical Lathe", brand: Okuma, kind: mill_turn, default_postprocessor: okuma, x: 640, z: 950, rpm: 500, power_kw: 45.0, chuck_od: 1000, turret_positions: 12}
+      - {key: okuma_armroid_lb3000, name: "Okuma LB3000 EX II ARMROID", brand: Okuma, kind: mill_turn, default_postprocessor: okuma, x: 260, y: 120, z: 950, rpm: 5000, power_kw: 22.0, chuck_od: 254, turret_positions: 12}
+      - {key: okuma_laserex_mu6300, name: "Okuma LASER EX MU-6300V Hybrid", brand: Okuma, default_postprocessor: okuma, x: 900, y: 1060, z: 600, rpm: 15000, power_kw: 30.0, turret_positions: 48}
+      - {key: okuma_space_center_ma600, name: "Okuma Space Center MA-600HB", brand: Okuma, kind: mill_3axis, default_postprocessor: okuma, x: 1000, y: 900, z: 1000, rpm: 10000, power_kw: 37.0, turret_positions: 60}
+      - {key: haas_vr8, name: "Haas VR-8 5-Axis Gantry", brand: Haas, default_postprocessor: haas, five_axis_kinematics: BC_HEAD_TABLE, x: 1626, y: 1016, z: 762, rpm: 20000, power_kw: 22.4, turret_positions: 30}
+      - {key: haas_vr9, name: "Haas VR-9 5-Axis Gantry", brand: Haas, default_postprocessor: haas, five_axis_kinematics: BC_HEAD_TABLE, x: 2134, y: 1016, z: 762, rpm: 20000, power_kw: 22.4, turret_positions: 30}
+      - {key: haas_vr11, name: "Haas VR-11 5-Axis Gantry", brand: Haas, default_postprocessor: haas, five_axis_kinematics: BC_HEAD_TABLE, x: 3048, y: 1016, z: 762, rpm: 20000, power_kw: 22.4, turret_positions: 30}
+      - {key: haas_gr510, name: "Haas GR-510 Gantry Router", brand: Haas, kind: mill_3axis, default_postprocessor: haas, x: 3073, y: 1549, z: 279, rpm: 10000, power_kw: 11.2, turret_positions: 10}
+      - {key: haas_gr712, name: "Haas GR-712 Gantry Router", brand: Haas, kind: mill_3axis, default_postprocessor: haas, x: 3683, y: 2159, z: 279, rpm: 10000, power_kw: 11.2, turret_positions: 10}
+      - {key: haas_dc4, name: "Haas DC-4 Drill/Tap Center", brand: Haas, kind: mill_3axis, default_postprocessor: haas, x: 1016, y: 508, z: 457, rpm: 15000, power_kw: 14.9, turret_positions: 20}
+      - {key: haas_vc400, name: "Haas VC-400 Pallet Mill", brand: Haas, kind: mill_3axis, default_postprocessor: haas, x: 559, y: 406, z: 508, rpm: 12000, power_kw: 22.4, turret_positions: 40}
+      - {key: haas_st20l, name: "Haas ST-20L Long-Bed Lathe", brand: Haas, kind: lathe_2axis, default_postprocessor: haas, x: 213, z: 1118, rpm: 4000, power_kw: 14.9, chuck_od: 210, turret_positions: 12}
+      - {key: haas_st20ly, name: "Haas ST-20LY Long-Bed Mill-Turn", brand: Haas, kind: mill_turn, default_postprocessor: haas, x: 213, y: 102, z: 1118, rpm: 4000, power_kw: 14.9, chuck_od: 210, turret_positions: 12}
+      - {key: haas_st30l, name: "Haas ST-30L Long-Bed Lathe", brand: Haas, kind: lathe_2axis, default_postprocessor: haas, x: 318, z: 1118, rpm: 3400, power_kw: 22.4, chuck_od: 254, turret_positions: 12}
+      - {key: haas_st30ly, name: "Haas ST-30LY Long-Bed Mill-Turn", brand: Haas, kind: mill_turn, default_postprocessor: haas, x: 318, y: 102, z: 1118, rpm: 3400, power_kw: 22.4, chuck_od: 254, turret_positions: 12}
+      - {key: haas_st35ly, name: "Haas ST-35LY Long-Bed Mill-Turn", brand: Haas, kind: mill_turn, default_postprocessor: haas, x: 318, y: 102, z: 1118, rpm: 2400, power_kw: 29.8, chuck_od: 305, turret_positions: 12}
+      - {key: haas_st40l, name: "Haas ST-40L Extra-Long Lathe", brand: Haas, kind: lathe_2axis, default_postprocessor: haas, x: 432, z: 2032, rpm: 2400, power_kw: 29.8, chuck_od: 381, turret_positions: 12}
+      - {key: haas_st45l, name: "Haas ST-45L Big-Bore Long Lathe", brand: Haas, kind: lathe_2axis, default_postprocessor: haas, x: 432, z: 2032, rpm: 1400, power_kw: 41.0, chuck_od: 457, turret_positions: 12}
+      - {key: haas_cl1, name: "Haas CL-1 Chucker Lathe", brand: Haas, kind: lathe_2axis, default_postprocessor: haas, x: 203, z: 203, rpm: 6000, power_kw: 5.6, chuck_od: 102, turret_positions: 8}
+      - {key: haas_tl4, name: "Haas TL-4 Big-Bore Toolroom", brand: Haas, kind: lathe_2axis, default_postprocessor: haas, x: 457, z: 2032, rpm: 1000, power_kw: 22.4, chuck_od: 457, turret_positions: 4}
+      - {key: dns_puma_mx2600st, name: "DN Solutions PUMA MX2600ST", brand: DN Solutions, kind: multichannel_mill_turn, x: 630, y: 230, z: 1585, rpm: 4000, power_kw: 26.0, chuck_od: 254, has_sub_spindle: true, channels: 2, turret_positions: 40}
+      - {key: dns_puma_mx3100st, name: "DN Solutions PUMA MX3100ST", brand: DN Solutions, kind: multichannel_mill_turn, x: 630, y: 230, z: 1585, rpm: 3000, power_kw: 30.0, chuck_od: 305, has_sub_spindle: true, channels: 2, turret_positions: 40}
+      - {key: dns_hp5100ii, name: "DN Solutions HP 5100 II HMC", brand: DN Solutions, kind: mill_3axis, x: 850, y: 700, z: 750, rpm: 14000, power_kw: 35.0, turret_positions: 60}
+      - {key: dns_hm1250, name: "DN Solutions HM 1250 Heavy HMC", brand: DN Solutions, kind: mill_3axis, x: 2100, y: 1500, z: 1500, rpm: 6000, power_kw: 45.0, turret_positions: 60}
+      - {key: dns_db130c, name: "DN Solutions DBC 130II Boring Mill", brand: DN Solutions, kind: mill_3axis, x: 3000, y: 2000, z: 1600, rpm: 3000, power_kw: 37.0, turret_positions: 60}
+      - {key: dns_bm2035, name: "DN Solutions BM 2035 Double-Column", brand: DN Solutions, kind: mill_3axis, x: 3600, y: 2100, z: 900, rpm: 6000, power_kw: 30.0, turret_positions: 40}
+      - {key: dns_bm3050, name: "DN Solutions BM 3050 Double-Column", brand: DN Solutions, kind: mill_3axis, x: 5200, y: 3100, z: 1000, rpm: 6000, power_kw: 37.0, turret_positions: 40}
+      - {key: dns_vcf5500l, name: "DN Solutions VCF 5500L Traveling Column", brand: DN Solutions, kind: mill_3axis, x: 3000, y: 550, z: 600, rpm: 12000, power_kw: 22.0, turret_positions: 30}
+      - {key: dns_dnm4000, name: "DN Solutions DNM 4000 Compact", brand: DN Solutions, kind: mill_3axis, x: 762, y: 435, z: 510, rpm: 12000, power_kw: 18.5, turret_positions: 30}
+      - {key: dns_dnm500, name: "DN Solutions DNM 500 II", brand: DN Solutions, kind: mill_3axis, x: 1020, y: 540, z: 510, rpm: 12000, power_kw: 18.5, turret_positions: 30}
+      - {key: dns_dnm650, name: "DN Solutions DNM 650 II", brand: DN Solutions, kind: mill_3axis, x: 1270, y: 670, z: 625, rpm: 12000, power_kw: 18.5, turret_positions: 30}
+      - {key: dns_lynx2100l, name: "DN Solutions LYNX 2100L", brand: DN Solutions, kind: lathe_2axis, x: 205, z: 550, rpm: 4500, power_kw: 15.0, chuck_od: 210, turret_positions: 12}
+      - {key: dns_lynx2100m, name: "DN Solutions LYNX 2100M", brand: DN Solutions, kind: mill_turn, x: 205, z: 550, rpm: 4500, power_kw: 15.0, chuck_od: 210, turret_positions: 12}
+      - {key: dns_lynx2600m, name: "DN Solutions LYNX 2600M", brand: DN Solutions, kind: mill_turn, x: 230, z: 610, rpm: 3500, power_kw: 18.5, chuck_od: 254, turret_positions: 12}
+      - {key: dns_puma_v8300, name: "DN Solutions PUMA V8300 Vertical", brand: DN Solutions, kind: lathe_2axis, x: 470, z: 800, rpm: 2000, power_kw: 45.0, chuck_od: 610, turret_positions: 12}
+      - {key: dns_puma_vtr2025m, name: "DN Solutions PUMA VTR2025M Ø2500", brand: DN Solutions, kind: mill_turn, x: 1450, z: 1400, rpm: 200, power_kw: 65.0, chuck_od: 2000, turret_positions: 24}
+      - {key: stan_1516f4, name: "Коломна 1516Ф4 Карусельный + Фрез.", brand: "Коломна / ТЗТС", kind: mill_turn, default_postprocessor: baltsystem, x: 900, z: 1100, rpm: 250, power_kw: 55.0, chuck_od: 1400, turret_positions: 12}
+      - {key: stan_16m30f4, name: "16М30Ф4 Токарно-фрезерный (NC-210)", brand: "Красный Пролетарий", kind: mill_turn, default_postprocessor: baltsystem, x: 315, y: 100, z: 1400, rpm: 2000, power_kw: 22.0, chuck_od: 400, turret_positions: 12}
+      - {key: stan_sv500_5x, name: "Савеловский СВ-500 5-осевой", brand: "СТАН", default_postprocessor: baltsystem, x: 650, y: 550, z: 500, rpm: 12000, power_kw: 22.0, turret_positions: 32}
+      - {key: stan_sv1000_5x, name: "Савеловский СВ-1000 5-осевой", brand: "СТАН", default_postprocessor: sinumerik, x: 1100, y: 800, z: 650, rpm: 12000, power_kw: 30.0, turret_positions: 40}
+      - {key: stan_rsv_16k25, name: "16К25Ф3 (Рязань, NC-210)", brand: "Рязанский СЗ", kind: lathe_2axis, default_postprocessor: baltsystem, x: 250, z: 1500, rpm: 2000, power_kw: 15.0, chuck_od: 315, turret_positions: 8}
+      - {key: stan_ir1600pmf4, name: "ИР1600ПМФ4 Тяжелый ГФЦ (Иваново)", brand: "СТАН", kind: mill_3axis, default_postprocessor: baltsystem, x: 2000, y: 1600, z: 1400, rpm: 4000, power_kw: 37.0, turret_positions: 60}
+      - {key: stan_65a60f4, name: "65А60Ф4 Вертикально-фрезерный", brand: "СТАН", kind: mill_3axis, default_postprocessor: baltsystem, x: 1250, y: 630, z: 630, rpm: 3150, power_kw: 15.0, turret_positions: 24}
+      - {key: stan_65a80f4, name: "65А80Ф4 Тяжелый фрезерный", brand: "СТАН", kind: mill_3axis, default_postprocessor: baltsystem, x: 1600, y: 800, z: 710, rpm: 2500, power_kw: 22.0, turret_positions: 30}
+      - {key: stan_2622vf4, name: "2622ВФ4 Горизонтально-расточной", brand: "СТАН", kind: mill_3axis, default_postprocessor: baltsystem, x: 1250, y: 1000, z: 1000, rpm: 2000, power_kw: 15.0, turret_positions: 24}
+      - {key: stan_2637gf4, name: "2637ГФ4 Тяжелый расточной", brand: "СТАН", kind: mill_3axis, default_postprocessor: baltsystem, x: 2000, y: 1600, z: 1600, rpm: 1600, power_kw: 30.0, turret_positions: 40}
+      - {key: balt_nc230_lathe, name: "Балт-Систем NC-230 (Токарный 4 оси)", brand: "Балт-Систем", kind: mill_turn, default_postprocessor: baltsystem, x: 240, y: 100, z: 1000, rpm: 3500, power_kw: 18.5, chuck_od: 250, turret_positions: 12}
+      - {key: balt_nc201m_lathe, name: "Балт-Систем NC-201M (Токарный 2 оси)", brand: "Балт-Систем", kind: lathe_2axis, default_postprocessor: baltsystem, x: 200, z: 750, rpm: 2500, power_kw: 11.0, chuck_od: 250, turret_positions: 8}
+      - {key: balt_nc310_gantry, name: "Балт-Систем NC-310 (Портал 2500x1200)", brand: "Балт-Систем", kind: mill_3axis, default_postprocessor: baltsystem, x: 2500, y: 1200, z: 800, rpm: 8000, power_kw: 30.0, turret_positions: 32}
+      - {key: balt_nc400_turnmill, name: "Балт-Систем NC-400 (Токарно-фрез. 2-кан)", brand: "Балт-Систем", kind: multichannel_mill_turn, default_postprocessor: baltsystem, x: 300, y: 120, z: 1200, rpm: 4000, power_kw: 26.0, chuck_od: 315, has_sub_spindle: true, channels: 2, turret_positions: 24}
+      - {key: stan_500v_nc310, name: "СТАН 500V (Балт-Систем NC-310)", brand: "СТАН", kind: mill_3axis, default_postprocessor: baltsystem, x: 600, y: 500, z: 500, rpm: 10000, power_kw: 18.5, turret_positions: 24}
+      - {key: stan_800v_nc310, name: "СТАН 800V (Балт-Систем NC-310)", brand: "СТАН", kind: mill_3axis, default_postprocessor: baltsystem, x: 850, y: 550, z: 550, rpm: 10000, power_kw: 22.0, turret_positions: 24}
+      - {key: stan_1000v_nc310, name: "СТАН 1000V (Балт-Систем NC-310)", brand: "СТАН", kind: mill_3axis, default_postprocessor: baltsystem, x: 1050, y: 600, z: 600, rpm: 10000, power_kw: 22.0, turret_positions: 30}
+      - {key: stan_1600v_nc310, name: "СТАН 1600V (Балт-Систем NC-310)", brand: "СТАН", kind: mill_3axis, default_postprocessor: baltsystem, x: 1600, y: 800, z: 700, rpm: 8000, power_kw: 30.0, turret_positions: 30}
+      - {key: citizen_cincom_l20e, name: "Citizen Cincom L20E-2M8 Swiss", brand: Citizen, kind: multichannel_mill_turn, x: 150, y: 260, z: 220, rpm: 10000, power_kw: 5.5, chuck_od: 42, has_sub_spindle: true, channels: 2, turret_positions: 24}
+      - {key: citizen_cincom_m32_v, name: "Citizen Cincom M32-V Swiss", brand: Citizen, kind: multichannel_mill_turn, x: 180, y: 320, z: 320, rpm: 8000, power_kw: 7.5, chuck_od: 60, has_sub_spindle: true, channels: 2, turret_positions: 24}
+      - {key: star_sr20r_iii, name: "Star SR-20R III Swiss", brand: Star, kind: multichannel_mill_turn, x: 150, y: 240, z: 210, rpm: 10000, power_kw: 3.7, chuck_od: 42, has_sub_spindle: true, channels: 2, turret_positions: 24}
+      - {key: star_sr32j_n, name: "Star SR-32J Type N Swiss", brand: Star, kind: multichannel_mill_turn, x: 180, y: 310, z: 310, rpm: 8000, power_kw: 7.5, chuck_od: 60, has_sub_spindle: true, channels: 2, turret_positions: 24}
+      - {key: fanuc_robodrill_d21sib5_adv, name: "Fanuc ROBODRILL a-D21SiB5 ADV", brand: Fanuc, kind: mill_3axis, x: 300, y: 300, z: 400, rpm: 24000, power_kw: 14.2, turret_positions: 21}
+      - {key: fanuc_robodrill_d14lib5_5ax, name: "Fanuc ROBODRILL a-D14LiB5 5-Axis", brand: Fanuc, x: 700, y: 400, z: 400, rpm: 24000, power_kw: 14.2, turret_positions: 14}
+      - {key: brother_s500xd1, name: "Brother SPEEDIO S500Xd1", brand: Brother, kind: mill_3axis, default_postprocessor: brother, x: 500, y: 400, z: 380, rpm: 16000, power_kw: 11.2, turret_positions: 21}
+      - {key: brother_s700xd1, name: "Brother SPEEDIO S700Xd1", brand: Brother, kind: mill_3axis, default_postprocessor: brother, x: 700, y: 400, z: 380, rpm: 16000, power_kw: 11.2, turret_positions: 21}
+      - {key: brother_r450xd1, name: "Brother SPEEDIO R450Xd1", brand: Brother, kind: mill_3axis, default_postprocessor: brother, x: 450, y: 320, z: 380, rpm: 16000, power_kw: 11.2, turret_positions: 22}
+      - {key: brother_r650xd1, name: "Brother SPEEDIO R650Xd1", brand: Brother, kind: mill_3axis, default_postprocessor: brother, x: 650, y: 400, z: 380, rpm: 16000, power_kw: 11.2, turret_positions: 22}
+      - {key: brother_f600x1, name: "Brother SPEEDIO F600X1", brand: Brother, kind: mill_3axis, default_postprocessor: brother, x: 600, y: 400, z: 380, rpm: 16000, power_kw: 11.2, turret_positions: 21}
+      - {key: dmg_ctx_tc1250_4a, name: "DMG MORI CTX beta 1250 TC 4A", brand: DMG MORI, kind: multichannel_mill_turn, default_postprocessor: sinumerik, x: 450, y: 200, z: 1300, rpm: 4000, power_kw: 34.0, chuck_od: 315, has_sub_spindle: true, channels: 2, turret_positions: 36}
+      - {key: dmg_dmu160_fd, name: "DMG MORI DMU 160 FD duoBLOCK", brand: DMG MORI, default_postprocessor: sinumerik, five_axis_kinematics: BC_TABLE, x: 1600, y: 1600, z: 1100, rpm: 12000, power_kw: 46.0, turret_positions: 60}
+      - {key: dmg_dmu200_fd, name: "DMG MORI DMU 200 FD duoBLOCK", brand: DMG MORI, default_postprocessor: sinumerik, five_axis_kinematics: BC_HEAD_TABLE, x: 2000, y: 2000, z: 1200, rpm: 12000, power_kw: 52.0, turret_positions: 60}
+      - {key: dmg_dmu80_p_db, name: "DMG MORI DMU 80 P duoBLOCK", brand: DMG MORI, default_postprocessor: sinumerik, five_axis_kinematics: BC_TABLE, x: 800, y: 1050, z: 850, rpm: 15000, power_kw: 35.0, turret_positions: 60}
+      - {key: dmg_dmu100_p_db, name: "DMG MORI DMU 100 P duoBLOCK", brand: DMG MORI, default_postprocessor: sinumerik, five_axis_kinematics: BC_TABLE, x: 1000, y: 1250, z: 1000, rpm: 15000, power_kw: 44.0, turret_positions: 60}
+      - {key: mazak_integrex_i200s_ag, name: "Mazak INTEGREX i-200S AG Gear", brand: Mazak, kind: multichannel_mill_turn, default_postprocessor: mazak, x: 615, y: 260, z: 1585, rpm: 5000, power_kw: 22.0, chuck_od: 210, has_sub_spindle: true, channels: 2, turret_positions: 36}
+      - {key: mazak_integrex_i300s_ag, name: "Mazak INTEGREX i-300S AG Gear", brand: Mazak, kind: multichannel_mill_turn, default_postprocessor: mazak, x: 615, y: 260, z: 1585, rpm: 4000, power_kw: 30.0, chuck_od: 254, has_sub_spindle: true, channels: 2, turret_positions: 36}
+      - {key: mazak_variaxis_i700t, name: "Mazak VARIAXIS i-700T Turn-Mill", brand: Mazak, default_postprocessor: mazak, x: 630, y: 1100, z: 600, rpm: 12000, power_kw: 35.0, turret_positions: 40}
+      - {key: mazak_variaxis_i800t, name: "Mazak VARIAXIS i-800T Turn-Mill", brand: Mazak, default_postprocessor: mazak, x: 730, y: 1200, z: 600, rpm: 12000, power_kw: 37.0, turret_positions: 40}
+      - {key: okuma_mu4000v_l, name: "Okuma MU-4000V-L Turn-Mill 5-Axis", brand: Okuma, default_postprocessor: okuma, x: 762, y: 460, z: 460, rpm: 15000, power_kw: 26.0, turret_positions: 48}
+      - {key: okuma_mu6300v_l, name: "Okuma MU-6300V-L Turn-Mill 5-Axis", brand: Okuma, default_postprocessor: okuma, x: 900, y: 1060, z: 600, rpm: 15000, power_kw: 35.0, turret_positions: 48}
+      - {key: okuma_mu8000v_l, name: "Okuma MU-8000V-L Turn-Mill 5-Axis", brand: Okuma, default_postprocessor: okuma, x: 1000, y: 1250, z: 710, rpm: 12000, power_kw: 37.0, turret_positions: 48}
+      - {key: okuma_multus_u5000_2sw, name: "Okuma MULTUS U5000 2SW", brand: Okuma, kind: multichannel_mill_turn, default_postprocessor: okuma, x: 845, y: 300, z: 2045, rpm: 2800, power_kw: 37.0, chuck_od: 457, has_sub_spindle: true, channels: 2, turret_positions: 40}
+      - {key: okuma_genos_m460_5ax, name: "Okuma GENOS M460V-5AX", brand: Okuma, default_postprocessor: okuma, x: 762, y: 460, z: 460, rpm: 15000, power_kw: 22.0, turret_positions: 32}
+      - {key: okuma_genos_m560_5ax, name: "Okuma GENOS M560V-5AX", brand: Okuma, default_postprocessor: okuma, x: 1050, y: 560, z: 460, rpm: 15000, power_kw: 22.0, turret_positions: 32}
+      - {key: haas_vf2_tr_hd, name: "Haas VF-2TR HD 5-Axis", brand: Haas, default_postprocessor: haas, x: 762, y: 406, z: 508, rpm: 12000, power_kw: 22.4, turret_positions: 30}
+      - {key: haas_vf3_yt_50, name: "Haas VF-3YT/50 Heavy", brand: Haas, kind: mill_3axis, default_postprocessor: haas, x: 1016, y: 660, z: 635, rpm: 7500, power_kw: 22.4, turret_positions: 30}
+      - {key: haas_vf4_ss_yt, name: "Haas VF-4SSYT", brand: Haas, kind: mill_3axis, default_postprocessor: haas, x: 1270, y: 660, z: 635, rpm: 12000, power_kw: 22.4, turret_positions: 30}
+      - {key: haas_umc500_duo, name: "Haas UMC-500-DUO", brand: Haas, default_postprocessor: haas, five_axis_kinematics: BC_TABLE, x: 610, y: 406, z: 406, rpm: 12000, power_kw: 22.4, turret_positions: 30}
+      - {key: haas_umc750_duo, name: "Haas UMC-750-DUO", brand: Haas, default_postprocessor: haas, five_axis_kinematics: BC_TABLE, x: 762, y: 508, z: 508, rpm: 12000, power_kw: 22.4, turret_positions: 40}
+      - {key: haas_st15l, name: "Haas ST-15L Long-Bed Lathe", brand: Haas, kind: lathe_2axis, default_postprocessor: haas, x: 200, z: 813, rpm: 4000, power_kw: 14.9, chuck_od: 210, turret_positions: 12}
+      - {key: haas_st25l, name: "Haas ST-25L Long-Bed Lathe", brand: Haas, kind: lathe_2axis, default_postprocessor: haas, x: 213, z: 1118, rpm: 3400, power_kw: 22.4, chuck_od: 254, turret_positions: 12}
+      - {key: haas_st25ly, name: "Haas ST-25LY Long-Bed Mill-Turn", brand: Haas, kind: mill_turn, default_postprocessor: haas, x: 213, y: 102, z: 1118, rpm: 3400, power_kw: 22.4, chuck_od: 254, turret_positions: 12}
+      - {key: haas_st50, name: "Haas ST-50 Heavy Lathe", brand: Haas, kind: lathe_2axis, default_postprocessor: haas, x: 432, z: 2032, rpm: 1400, power_kw: 41.0, chuck_od: 457, turret_positions: 12}
+      - {key: haas_dc2, name: "Haas DC-2 Drill/Tap Center", brand: Haas, kind: mill_3axis, default_postprocessor: haas, x: 508, y: 406, z: 394, rpm: 20000, power_kw: 11.2, turret_positions: 20}
+      - {key: haas_dm1, name: "Haas DM-1 Drill/Mill Center", brand: Haas, kind: mill_3axis, default_postprocessor: haas, x: 508, y: 406, z: 394, rpm: 15000, power_kw: 11.2, turret_positions: 18}
+      - {key: haas_dt2, name: "Haas DT-2 Drill/Tap Center", brand: Haas, kind: mill_3axis, default_postprocessor: haas, x: 711, y: 406, z: 394, rpm: 15000, power_kw: 11.2, turret_positions: 20}
+      - {key: haas_ec400_5ax, name: "Haas EC-400 5-Axis HMC", brand: Haas, default_postprocessor: haas, five_axis_kinematics: BC_TABLE, x: 559, y: 635, z: 559, rpm: 12000, power_kw: 22.4, turret_positions: 50}
+      - {key: haas_ec500_5ax, name: "Haas EC-500 5-Axis HMC", brand: Haas, default_postprocessor: haas, five_axis_kinematics: BC_TABLE, x: 813, y: 635, z: 711, rpm: 12000, power_kw: 22.4, turret_positions: 50}
+      - {key: haas_ec1600, name: "Haas EC-1600 HMC", brand: Haas, kind: mill_3axis, default_postprocessor: haas, x: 1626, y: 1016, z: 813, rpm: 7500, power_kw: 22.4, turret_positions: 30}
+      - {key: haas_gm2_3ax, name: "Haas GM-2-3AX Gantry Mill", brand: Haas, kind: mill_3axis, default_postprocessor: haas, x: 3683, y: 2223, z: 508, rpm: 10000, power_kw: 22.4, turret_positions: 20}
+      - {key: haas_mini_mill_2, name: "Haas Mini Mill 2", brand: Haas, kind: mill_3axis, default_postprocessor: haas, x: 508, y: 406, z: 356, rpm: 6000, power_kw: 5.6, turret_positions: 10}
+      - {key: haas_mini_mill_edu, name: "Haas Mini Mill EDU", brand: Haas, kind: mill_3axis, default_postprocessor: haas, x: 406, y: 305, z: 254, rpm: 6000, power_kw: 5.6, turret_positions: 10}
+      - {key: haas_umc1600_h, name: "Haas UMC-1600-H Horizontal 5-Axis", brand: Haas, default_postprocessor: haas, five_axis_kinematics: BC_TABLE, x: 1626, y: 1016, z: 813, rpm: 7500, power_kw: 22.4, turret_positions: 50}
+      - {key: haas_st10_s, name: "Haas ST-10S Compact Lathe", brand: Haas, kind: lathe_2axis, default_postprocessor: haas, x: 200, z: 356, rpm: 6000, power_kw: 11.2, chuck_od: 165, turret_positions: 12}
+      - {key: haas_st15_s, name: "Haas ST-15S Compact Lathe", brand: Haas, kind: lathe_2axis, default_postprocessor: haas, x: 200, z: 356, rpm: 4000, power_kw: 14.9, chuck_od: 210, turret_positions: 12}
+      - {key: haas_st20_ssy, name: "Haas ST-20SSY Super-Speed", brand: Haas, kind: mill_turn, default_postprocessor: haas, x: 213, y: 102, z: 572, rpm: 5000, power_kw: 22.4, chuck_od: 210, turret_positions: 12}
+      - {key: haas_st25_ssy, name: "Haas ST-25SSY Super-Speed", brand: Haas, kind: mill_turn, default_postprocessor: haas, x: 213, y: 102, z: 572, rpm: 4800, power_kw: 22.4, chuck_od: 254, turret_positions: 12}
+      - {key: haas_st30_ssy, name: "Haas ST-30SSY Super-Speed", brand: Haas, kind: mill_turn, default_postprocessor: haas, x: 318, y: 102, z: 660, rpm: 4800, power_kw: 22.4, chuck_od: 254, turret_positions: 12}
+      - {key: haas_st35_l, name: "Haas ST-35L Long-Bed Lathe", brand: Haas, kind: lathe_2axis, default_postprocessor: haas, x: 318, z: 1118, rpm: 2400, power_kw: 29.8, chuck_od: 305, turret_positions: 12}
+      - {key: haas_vf1_tr, name: "Haas VF-1TR 5-Axis Trunnion", brand: Haas, default_postprocessor: haas, x: 508, y: 406, z: 508, rpm: 12000, power_kw: 22.4, turret_positions: 30}
+      - {key: haas_vf3_tr, name: "Haas VF-3TR 5-Axis Trunnion", brand: Haas, default_postprocessor: haas, x: 1016, y: 508, z: 635, rpm: 12000, power_kw: 22.4, turret_positions: 30}
+      - {key: haas_vf5_tr, name: "Haas VF-5TR 5-Axis Trunnion", brand: Haas, default_postprocessor: haas, x: 1270, y: 660, z: 635, rpm: 12000, power_kw: 22.4, turret_positions: 30}
+      - {key: haas_vf6_tr, name: "Haas VF-6TR 5-Axis Trunnion", brand: Haas, default_postprocessor: haas, x: 1626, y: 813, z: 762, rpm: 12000, power_kw: 22.4, turret_positions: 30}
+      - {key: haas_vf2_he, name: "Haas VF-2HE High-Efficiency", brand: Haas, kind: mill_3axis, default_postprocessor: haas, x: 762, y: 406, z: 508, rpm: 10000, power_kw: 22.4, turret_positions: 30}
+      - {key: haas_vf3_he, name: "Haas VF-3HE High-Efficiency", brand: Haas, kind: mill_3axis, default_postprocessor: haas, x: 1016, y: 508, z: 635, rpm: 10000, power_kw: 22.4, turret_positions: 30}
+      - {key: haas_vf4_he, name: "Haas VF-4HE High-Efficiency", brand: Haas, kind: mill_3axis, default_postprocessor: haas, x: 1270, y: 508, z: 635, rpm: 10000, power_kw: 22.4, turret_positions: 30}
+      - {key: haas_vf2_ss_he, name: "Haas VF-2SSHE High-Speed", brand: Haas, kind: mill_3axis, default_postprocessor: haas, x: 762, y: 406, z: 508, rpm: 15000, power_kw: 22.4, turret_positions: 30}
+      - {key: haas_vf4_ss_he, name: "Haas VF-4SSHE High-Speed", brand: Haas, kind: mill_3axis, default_postprocessor: haas, x: 1270, y: 508, z: 635, rpm: 15000, power_kw: 22.4, turret_positions: 30}
+      - {key: haas_vf6_40_xt, name: "Haas VF-6/40XT Extended", brand: Haas, kind: mill_3axis, default_postprocessor: haas, x: 2134, y: 813, z: 762, rpm: 8100, power_kw: 22.4, turret_positions: 30}
+      - {key: haas_vf6_50_xt, name: "Haas VF-6/50XT Extended", brand: Haas, kind: mill_3axis, default_postprocessor: haas, x: 2134, y: 813, z: 762, rpm: 7500, power_kw: 22.4, turret_positions: 30}
+      - {key: haas_vf8_50_xt, name: "Haas VF-8/50XT Extended", brand: Haas, kind: mill_3axis, default_postprocessor: haas, x: 2134, y: 1016, z: 762, rpm: 7500, power_kw: 22.4, turret_positions: 30}
+      - {key: haas_vf9_50_xt, name: "Haas VF-9/50XT Extended", brand: Haas, kind: mill_3axis, default_postprocessor: haas, x: 2540, y: 1016, z: 762, rpm: 7500, power_kw: 22.4, turret_positions: 30}
+      - {key: haas_vf10_40, name: "Haas VF-10/40 Large VMC", brand: Haas, kind: mill_3axis, default_postprocessor: haas, x: 3048, y: 813, z: 762, rpm: 8100, power_kw: 22.4, turret_positions: 30}
+      - {key: haas_vf11_40, name: "Haas VF-11/40 Large VMC", brand: Haas, kind: mill_3axis, default_postprocessor: haas, x: 3048, y: 1016, z: 762, rpm: 8100, power_kw: 22.4, turret_positions: 30}
+      - {key: haas_vf12_40, name: "Haas VF-12/40 Large VMC", brand: Haas, kind: mill_3axis, default_postprocessor: haas, x: 3810, y: 813, z: 762, rpm: 8100, power_kw: 22.4, turret_positions: 30}
+      - {key: haas_vf2_yt_ss, name: "Haas VF-2YTSS", brand: Haas, kind: mill_3axis, default_postprocessor: haas, x: 762, y: 508, z: 508, rpm: 15000, power_kw: 22.4, turret_positions: 30}
+      - {key: haas_vm2_ss, name: "Haas VM-2SS Mold Maker", brand: Haas, kind: mill_3axis, default_postprocessor: haas, x: 762, y: 508, z: 508, rpm: 15000, power_kw: 22.4, turret_positions: 30}
+      - {key: haas_vm3_ss, name: "Haas VM-3SS Mold Maker", brand: Haas, kind: mill_3axis, default_postprocessor: haas, x: 1016, y: 660, z: 635, rpm: 15000, power_kw: 22.4, turret_positions: 30}
+      - {key: haas_vm6_ss, name: "Haas VM-6SS Mold Maker", brand: Haas, kind: mill_3axis, default_postprocessor: haas, x: 1626, y: 813, z: 762, rpm: 15000, power_kw: 22.4, turret_positions: 30}
+      - {key: haas_umc1000_duo, name: "Haas UMC-1000-DUO", brand: Haas, default_postprocessor: haas, five_axis_kinematics: BC_TABLE, x: 1016, y: 635, z: 635, rpm: 12000, power_kw: 22.4, turret_positions: 40}
+      - {key: haas_umc1250_ss, name: "Haas UMC-1250SS 5-Axis", brand: Haas, default_postprocessor: haas, five_axis_kinematics: BC_TABLE, x: 1270, y: 762, z: 762, rpm: 12000, power_kw: 22.4, turret_positions: 50}
+      - {key: haas_umc1500_ss, name: "Haas UMC-1500SS-DUO 5-Axis", brand: Haas, default_postprocessor: haas, five_axis_kinematics: BC_TABLE, x: 1524, y: 635, z: 635, rpm: 12000, power_kw: 22.4, turret_positions: 50}
+      - {key: haas_st10_l, name: "Haas ST-10L Long-Bed", brand: Haas, kind: lathe_2axis, default_postprocessor: haas, x: 200, z: 660, rpm: 6000, power_kw: 11.2, chuck_od: 165, turret_positions: 12}
+      - {key: haas_st15_ly, name: "Haas ST-15LY Long-Bed Mill-Turn", brand: Haas, kind: mill_turn, default_postprocessor: haas, x: 200, y: 102, z: 813, rpm: 4000, power_kw: 14.9, chuck_od: 210, turret_positions: 12}
+      - {key: haas_ds30y_l, name: "Haas DS-30YL Dual-Spindle", brand: Haas, kind: multichannel_mill_turn, default_postprocessor: haas, x: 318, y: 102, z: 914, rpm: 4800, power_kw: 22.4, chuck_od: 210, has_sub_spindle: true, channels: 2, turret_positions: 12}
+      - {key: haas_tl2_w, name: "Haas TL-2W Wide Toolroom", brand: Haas, kind: lathe_2axis, default_postprocessor: haas, x: 254, z: 1219, rpm: 1800, power_kw: 11.2, chuck_od: 254, turret_positions: 4}
+      - {key: haas_tm0p, name: "Haas TM-0P Compact Toolroom", brand: Haas, kind: mill_3axis, default_postprocessor: haas, x: 508, y: 305, z: 406, rpm: 6000, power_kw: 5.6, turret_positions: 10}
+      - {key: haas_tm1, name: "Haas TM-1 Open Toolroom", brand: Haas, kind: mill_3axis, default_postprocessor: haas, x: 762, y: 305, z: 406, rpm: 4000, power_kw: 5.6, turret_positions: 10}
+      - {key: haas_tm2, name: "Haas TM-2 Open Toolroom", brand: Haas, kind: mill_3axis, default_postprocessor: haas, x: 1016, y: 406, z: 406, rpm: 4000, power_kw: 5.6, turret_positions: 10}
+      - {key: haas_tm3, name: "Haas TM-3 Open Toolroom", brand: Haas, kind: mill_3axis, default_postprocessor: haas, x: 1016, y: 508, z: 406, rpm: 4000, power_kw: 5.6, turret_positions: 10}
+      - {key: haas_ec400_pp, name: "Haas EC-400 Pallet Pool HMC", brand: Haas, kind: mill_3axis, default_postprocessor: haas, x: 559, y: 635, z: 559, rpm: 12000, power_kw: 22.4, turret_positions: 100}
+      - {key: haas_ec500_pp, name: "Haas EC-500 Pallet Pool HMC", brand: Haas, kind: mill_3axis, default_postprocessor: haas, x: 813, y: 635, z: 711, rpm: 12000, power_kw: 22.4, turret_positions: 100}
+      - {key: haas_vr14, name: "Haas VR-14 Large 5-Axis Gantry", brand: Haas, default_postprocessor: haas, five_axis_kinematics: BC_HEAD_TABLE, x: 3810, y: 1016, z: 762, rpm: 20000, power_kw: 22.4, turret_positions: 30}

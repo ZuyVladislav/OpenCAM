@@ -1142,8 +1142,25 @@ export function buildMachineTreeVisual(treeSpec) {
   }
 
   const deg2rad = Math.PI / 180;
-  // Roles already rendered with rich procedural meshes by buildMachineFixtures / buildToolVisual
-  const skipBoxesRoles = new Set(["workpiece", "fixture", "turret", "subspindle", "tailstock", "cradle_a", "cradle_b", "rotary_c"]);
+  // Standard procedural machines already render rich PBR chuck/vise/turret/trunnion meshes;
+  // draw procedural fallback boxes only for explicit extra attachments (steady rest), while always
+  // rendering full user-imported STEP/STL machine assembly meshes (`hasCustomMesh`).
+  const skipBoxesRoles = new Set([
+    "bed",
+    "enclosure",
+    "table",
+    "workpiece",
+    "fixture",
+    "spindle_head",
+    "turret",
+    "turret_neighbor_tool",
+    "subspindle",
+    "sub_spindle",
+    "tailstock",
+    "cradle_a",
+    "cradle_b",
+    "rotary_c",
+  ]);
 
   for (const spec of treeSpec.nodes) {
     const staticGrp = new THREE.Group();
@@ -1174,8 +1191,8 @@ export function buildMachineTreeVisual(treeSpec) {
       geo.setIndex(spec.mesh_indices);
       geo.computeVertexNormals();
       const mat = role === "enclosure"
-        ? new THREE.MeshStandardMaterial({ color: baseHex, transparent: true, opacity: 0.12, depthWrite: false, roughness: 0.6, metalness: 0.2 })
-        : satinMetal(baseHex, 0.45);
+        ? new THREE.MeshStandardMaterial({ color: baseHex, transparent: true, opacity: 0.14, depthWrite: false, roughness: 0.6, metalness: 0.2 })
+        : satinMetal(role === "bed" ? 0x6b7a8c : baseHex, 0.42);
       const mesh = new THREE.Mesh(geo, mat);
       jointGrp.add(mesh);
       addCrispEdges(mesh, jointGrp, 0x1b2430, role === "enclosure" ? 0.22 : 0.45, 28);

@@ -42,10 +42,19 @@ from .machine_builder import (
     check_capsules_against_machine_nodes,
     compute_node_world_transform,
     dump_machine_definition_yaml,
+    import_step_machine_assembly,
     load_machine_definition_file,
     load_node_mesh_world,
     machine_builder_templates,
     parse_machine_definition_text,
+)
+from .machine_catalog import (
+    CatalogMachineEntry,
+    build_parametric_machine_definition,
+    catalog_count,
+    get_catalog_entry,
+    get_catalog_machine_profile,
+    search_machine_catalog,
 )
 from .machines import (
     AxisLimits,
@@ -92,6 +101,7 @@ from .tools import (
 __all__ = [
     "ApplyTemplateResult",
     "AxisLimits",
+    "CatalogMachineEntry",
     "ChuckSpec",
     "CoolantMode",
     "CostParameters",
@@ -138,6 +148,8 @@ __all__ = [
     "WorkpieceCoordinateSystem",
     "apply_template_to_setup",
     "build_machine_collision_mesh",
+    "build_parametric_machine_definition",
+    "catalog_count",
     "check_capsules_against_machine_nodes",
     "compute_node_world_transform",
     "compute_cutting_conditions",
@@ -153,9 +165,12 @@ __all__ = [
     "estimate_taylor_tool_life",
     "export_holders_csv",
     "export_tools_csv",
+    "get_catalog_entry",
+    "get_catalog_machine_profile",
     "get_machine_profile",
     "get_material",
     "import_holders",
+    "import_step_machine_assembly",
     "import_tools",
     "list_machine_profiles",
     "list_materials",
@@ -164,6 +179,7 @@ __all__ = [
     "machine_builder_templates",
     "parse_machine_definition_text",
     "register_custom_machine",
+    "search_machine_catalog",
     "slugify_template_id",
     "unregister_custom_machine",
 ]

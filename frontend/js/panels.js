@@ -24,6 +24,7 @@ import {
 import { toolAssembly } from "./tool_assembly.js";
 import { TREE_ICONS_16, getOperationIcon16 } from "./icons.js";
 import { apiJson, state } from "./state.js";
+import { buildMachineTreeVisual } from "./viewport3d.js";
 
 let onSelectSetupFn = null;
 let onSaveProjectFn = null;
@@ -888,15 +889,67 @@ export function renderSetupConfigPanel() {
   };
 
   const activeMach = (state.machines || []).find((m) => m.key === state.project?.machine_key);
-  const machCardHtml = activeMach
-    ? `<div class="stat-card" id="machineInfoCard">
-        <div style="font-weight:700;margin-bottom:3px">${escAttr(isRu ? "Станок ЧПУ" : "CNC Machine")}: ${escAttr(isRu ? document.getElementById("machineSelect").selectedOptions[0]?.textContent || activeMach.name : activeMach.name || activeMach.key)}</div>
-        <div class="mono" style="font-size:10px;color:var(--muted)">
+  const machTitle = activeMach
+    ? (isRu ? document.getElementById("machineSelect")?.selectedOptions?.[0]?.textContent || activeMach.name : activeMach.name || activeMach.key)
+    : (state.project?.machine_key || "—");
+  const machCardHtml = `<div class="stat-card" id="machineInfoCard">
+        <div style="font-weight:700;margin-bottom:3px">${escAttr(isRu ? "Станок ЧПУ" : "CNC Machine")}: ${escAttr(machTitle)}</div>
+        ${activeMach ? `<div class="mono" style="font-size:10px;color:var(--muted);margin-bottom:6px">
           ${isRu ? "Шпиндель" : "Spindle"}: ${activeMach.spindle_max_rpm || "--"} ${isRu ? "об/мин" : "RPM"} · ${activeMach.spindle_power_kw || "--"} ${isRu ? "кВт" : "kW"}
           · ${isRu ? "Каналов" : "Ch"}: ${activeMach.channels || 1}
+        </div>` : ""}
+        <div class="mach-twin-actions">
+          <button id="btnToggleMachineCatalog" type="button" class="mini-btn" aria-expanded="false">${isRu ? "Каталог 500+ станков" : "500+ Machine Catalog"}</button>
+          <button id="btnToggleStepMachineImport" type="button" class="mini-btn" aria-expanded="false">${isRu ? "Импорт STEP станка" : "Import STEP Machine"}</button>
         </div>
-      </div>`
-    : "";
+        <div id="machineCatalogPanel" class="mach-subpanel" style="display:none">
+          <div class="mach-cat-filters">
+            <input id="machCatQuery" type="text" placeholder="${isRu ? "Поиск: Haas, DMU, СТАН, 16А20, Citizen..." : "Search: Haas, DMU, Mazak, Citizen..."}" />
+            <div class="mach-cat-selects">
+              <select id="machCatBrand"><option value="">${isRu ? "Все бренды" : "All brands"}</option></select>
+              <select id="machCatKind">
+                <option value="">${isRu ? "Все типы" : "All kinds"}</option>
+                <option value="mill_3axis">${isRu ? "3-осевой фрезерный" : "3-Axis Mill"}</option>
+                <option value="mill_5axis">${isRu ? "5-осевой центр" : "5-Axis Mill"}</option>
+                <option value="mill_turn">${isRu ? "Токарно-фрезерный" : "Mill-Turn"}</option>
+                <option value="lathe">${isRu ? "Токарный 2 оси" : "2-Axis Lathe"}</option>
+                <option value="mill_turn_multichannel">${isRu ? "2-канальный / автомат" : "Multi-Channel / Swiss"}</option>
+              </select>
+            </div>
+          </div>
+          <div id="machCatCount" class="mach-cat-meta mono">${isRu ? "Загрузка каталога..." : "Loading catalog..."}</div>
+          <div id="machCatList" class="mach-cat-list"></div>
+        </div>
+        <div id="stepMachineImportPanel" class="mach-subpanel" style="display:none">
+          <div class="mach-step-grid">
+            <label class="mach-step-lbl">${isRu ? "Файл STEP-сборки станка" : "Machine STEP assembly"}
+              <input id="stepMachineFile" type="file" accept=".step,.stp" />
+            </label>
+            <label class="mach-step-lbl">${isRu ? "Название цифрового двойника" : "Digital twin name"}
+              <input id="stepMachineName" type="text" placeholder="${isRu ? "Мой станок ЧПУ (STEP)" : "Custom STEP Machine"}" />
+            </label>
+            <div class="mach-cat-selects">
+              <select id="stepMachineKind">
+                <option value="mill_3axis">${isRu ? "3-осевой фрезерный" : "3-Axis Mill"}</option>
+                <option value="mill_5axis">${isRu ? "5-осевой центр" : "5-Axis Mill"}</option>
+                <option value="mill_turn">${isRu ? "Токарно-фрезерный" : "Mill-Turn"}</option>
+                <option value="lathe">${isRu ? "Токарный" : "Lathe"}</option>
+              </select>
+              <select id="stepMachinePost">
+                <option value="fanuc">Fanuc</option>
+                <option value="baltsystem">${isRu ? "Балт-Систем" : "BaltSystem"}</option>
+                <option value="sinumerik">Sinumerik</option>
+                <option value="haas">HAAS</option>
+                <option value="heidenhain">Heidenhain</option>
+                <option value="mazak">Mazak</option>
+                <option value="okuma">Okuma</option>
+              </select>
+            </div>
+            <button id="btnUploadStepMachine" type="button" class="btn btn-primary" style="width:100%">${isRu ? "Импортировать 3D STEP-сборку" : "Import 3D STEP Assembly"}</button>
+            <div id="stepMachineStatus" class="mach-cat-meta mono"></div>
+          </div>
+        </div>
+      </div>`;
 
   box.innerHTML = `
     ${machCardHtml}
@@ -1091,6 +1144,173 @@ export function renderSetupConfigPanel() {
         window.dispatchEvent(new CustomEvent("opencam:error", { detail: err?.message || String(err) }));
       }
     });
+  });
+
+  const _ensureMachineSelectOption = (prof) => {
+    const sel = document.getElementById("machineSelect");
+    if (!sel || !prof?.key) return;
+    let opt = Array.from(sel.options).find((o) => o.value === prof.key);
+    if (!opt) {
+      let grp = sel.querySelector('optgroup[data-catalog-group="1"]');
+      if (!grp) {
+        grp = document.createElement("optgroup");
+        grp.label = isRu ? "Каталог / STEP-двойники" : "Catalog / STEP Twins";
+        grp.setAttribute("data-catalog-group", "1");
+        sel.appendChild(grp);
+      }
+      opt = document.createElement("option");
+      opt.value = prof.key;
+      opt.textContent = prof.name || prof.key;
+      grp.appendChild(opt);
+    }
+    if (!state.machines.some((m) => m.key === prof.key)) {
+      state.machines.push(prof);
+    }
+    sel.value = prof.key;
+  };
+
+  const loadMachineCatalog = async () => {
+    const q = (document.getElementById("machCatQuery")?.value || "").trim();
+    const brand = document.getElementById("machCatBrand")?.value || "";
+    const kind = document.getElementById("machCatKind")?.value || "";
+    const countEl = document.getElementById("machCatCount");
+    const listEl = document.getElementById("machCatList");
+    const brandEl = document.getElementById("machCatBrand");
+    if (!listEl) return;
+    try {
+      const qs = new URLSearchParams({ limit: "30", offset: "0" });
+      if (q) qs.set("query", q);
+      if (brand) qs.set("brand", brand);
+      if (kind) qs.set("kind", kind);
+      const data = await apiJson(`/api/machines/catalog?${qs.toString()}`);
+      if (brandEl && brandEl.options.length <= 1 && Array.isArray(data.brands)) {
+        for (const b of data.brands) {
+          const o = document.createElement("option");
+          o.value = b;
+          o.textContent = b;
+          brandEl.appendChild(o);
+        }
+        brandEl.value = brand;
+      }
+      if (countEl) {
+        countEl.textContent = isRu
+          ? `Найдено ${data.filtered} из ${data.total} цифровых двойников (показано ${data.items.length})`
+          : `Matched ${data.filtered} of ${data.total} digital twins (showing ${data.items.length})`;
+      }
+      const kindLabels = {
+        mill_3axis: isRu ? "3-ось" : "3-Ax",
+        mill_5axis: isRu ? "5-ось" : "5-Ax",
+        mill_turn: isRu ? "Ток.-фрез." : "Mill-Turn",
+        lathe: isRu ? "Ток. 2о" : "Lathe",
+        mill_turn_multichannel: isRu ? "2-кан." : "Multi-Ch",
+      };
+      listEl.innerHTML = (data.items || [])
+        .map(
+          (item) => `
+          <div class="mach-cat-item">
+            <div class="mach-cat-item-info">
+              <div class="mach-cat-item-name">${escAttr(item.name)}</div>
+              <div class="mach-cat-item-sub mono">${escAttr(kindLabels[item.kind] || item.kind)} · X${Math.round(item.x_travel_mm)}×Z${Math.round(item.z_travel_mm)} · ${item.spindle_max_rpm} об/мин · ${escAttr(item.default_postprocessor)}</div>
+            </div>
+            <button type="button" class="mini-btn" data-activate-catalog="${escAttr(item.key)}">${isRu ? "Выбрать" : "Select"}</button>
+          </div>`
+        )
+        .join("") || `<div class="mach-cat-meta">${isRu ? "Ничего не найдено" : "No machines found"}</div>`;
+
+      listEl.querySelectorAll("[data-activate-catalog]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const mkey = btn.getAttribute("data-activate-catalog");
+          if (!mkey) return;
+          try {
+            const act = await apiJson(`/api/machines/catalog/${encodeURIComponent(mkey)}/activate`, { method: "POST" });
+            _ensureMachineSelectOption(act.profile);
+            if (act.kinematic_tree) buildMachineTreeVisual(act.kinematic_tree);
+            const postSel = document.getElementById("postSelect");
+            if (postSel && act.profile?.default_postprocessor) {
+              const hasPost = Array.from(postSel.options).some((o) => o.value === act.profile.default_postprocessor);
+              if (hasPost) postSel.value = act.profile.default_postprocessor;
+            }
+            document.getElementById("machineSelect")?.dispatchEvent(new Event("change"));
+            window.dispatchEvent(
+              new CustomEvent("opencam:toast", {
+                detail: `${isRu ? "Активирован цифровой двойник" : "Activated digital twin"}: ${act.profile?.name || mkey}`,
+              })
+            );
+          } catch (err) {
+            window.dispatchEvent(new CustomEvent("opencam:error", { detail: err?.message || String(err) }));
+          }
+        });
+      });
+    } catch (err) {
+      if (countEl) countEl.textContent = err?.message || String(err);
+    }
+  };
+
+  document.getElementById("btnToggleMachineCatalog")?.addEventListener("click", (e) => {
+    const panel = document.getElementById("machineCatalogPanel");
+    const stepPanel = document.getElementById("stepMachineImportPanel");
+    if (!panel) return;
+    const open = panel.style.display === "none";
+    panel.style.display = open ? "block" : "none";
+    if (stepPanel && open) stepPanel.style.display = "none";
+    e.currentTarget.setAttribute("aria-expanded", String(open));
+    if (open) loadMachineCatalog();
+  });
+
+  document.getElementById("btnToggleStepMachineImport")?.addEventListener("click", (e) => {
+    const panel = document.getElementById("stepMachineImportPanel");
+    const catPanel = document.getElementById("machineCatalogPanel");
+    if (!panel) return;
+    const open = panel.style.display === "none";
+    panel.style.display = open ? "block" : "none";
+    if (catPanel && open) catPanel.style.display = "none";
+    e.currentTarget.setAttribute("aria-expanded", String(open));
+  });
+
+  let _machCatDebounce = null;
+  document.getElementById("machCatQuery")?.addEventListener("input", () => {
+    clearTimeout(_machCatDebounce);
+    _machCatDebounce = setTimeout(loadMachineCatalog, 160);
+  });
+  document.getElementById("machCatBrand")?.addEventListener("change", loadMachineCatalog);
+  document.getElementById("machCatKind")?.addEventListener("change", loadMachineCatalog);
+
+  document.getElementById("btnUploadStepMachine")?.addEventListener("click", async () => {
+    const fileInput = document.getElementById("stepMachineFile");
+    const statusEl = document.getElementById("stepMachineStatus");
+    const file = fileInput?.files?.[0];
+    if (!file) {
+      if (statusEl) statusEl.textContent = isRu ? "Выберите .step/.stp файл сборки станка" : "Select a .step/.stp file first";
+      return;
+    }
+    try {
+      if (statusEl) statusEl.textContent = isRu ? "Импорт STEP-сборки и построение BVH..." : "Importing STEP assembly & building BVH...";
+      const fd = new FormData();
+      fd.append("file", file);
+      const customName = (document.getElementById("stepMachineName")?.value || "").trim();
+      if (customName) fd.append("machine_name", customName);
+      fd.append("kind", document.getElementById("stepMachineKind")?.value || "mill_3axis");
+      fd.append("default_postprocessor", document.getElementById("stepMachinePost")?.value || "fanuc");
+      const resp = await fetch("/api/machines/builder/import-step", { method: "POST", body: fd });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
+      _ensureMachineSelectOption(data.profile);
+      if (data.kinematic_tree) buildMachineTreeVisual(data.kinematic_tree);
+      const rolesTxt = (data.nodes_summary || []).map((n) => `${n.name}(${n.role})`).join(", ");
+      if (statusEl) {
+        statusEl.textContent = isRu
+          ? `Загружено тел: ${data.solid_count} [${rolesTxt}]`
+          : `Imported ${data.solid_count} solids [${rolesTxt}]`;
+      }
+      window.dispatchEvent(
+        new CustomEvent("opencam:toast", {
+          detail: `${isRu ? "STEP-сборка станка загружена" : "STEP machine imported"}: ${data.profile?.name} (${isRu ? "узлов" : "nodes"}: ${data.solid_count})`,
+        })
+      );
+    } catch (err) {
+      if (statusEl) statusEl.textContent = err?.message || String(err);
+      window.dispatchEvent(new CustomEvent("opencam:error", { detail: err?.message || String(err) }));
+    }
   });
 
   document.getElementById("btnSaveTemplate")?.addEventListener("click", async () => {
