@@ -22,21 +22,30 @@ from pydantic import BaseModel, Field
 
 from opencam.batch import BatchReport, BatchVariantSpec, default_25_fitting_variants, run_batch
 from opencam.cam import (
+    GearSkivingResult,
+    GearSkivingSpec,
     ImpellerMachiningResult,
     ImpellerSpec,
+    LaserPlasma5AxisResult,
+    LaserPlasma5AxisSpec,
     NestingConfig,
     NestingResult,
     PortMachiningResult,
     PortMachiningSpec,
     SwissPartSpec,
     SwissProgramResult,
+    WireEdm4AxisResult,
+    WireEdm4AxisSpec,
     aggregate_feed_optimization_stats,
     build_auto_project,
     calculate_operation,
     calculate_project,
     calculate_setup,
+    generate_gear_skiving,
     generate_impeller_blade_5axis,
+    generate_laser_plasma_5axis,
     generate_port_machining_5axis,
+    generate_wire_edm_4axis,
     list_swiss_presets,
     nest_setup_toolpath,
     optimize_operation_feedrates,
@@ -3809,3 +3818,30 @@ class OpenCAMService:
         """Generate dual-end 5-axis curved internal port toolpath audited via Rust TriangleBvh."""
         obj = spec if isinstance(spec, PortMachiningSpec) else PortMachiningSpec.model_validate(spec or {})
         return generate_port_machining_5axis(obj)
+
+    # ------------------------------------------------------------------
+    # Special Shop Strategies: 4X Wire EDM, 5X Laser/Plasma, Gear Skiving
+    # ------------------------------------------------------------------
+    def generate_wire_edm_4axis(
+        self,
+        spec: WireEdm4AxisSpec | dict[str, Any] | None = None,
+    ) -> WireEdm4AxisResult:
+        """Generate 4-axis XYUV Wire EDM synchronized path and Fanuc/AgieCharmilles/Mitsubishi/Sodick NC."""
+        obj = spec if isinstance(spec, WireEdm4AxisSpec) else WireEdm4AxisSpec.model_validate(spec or {})
+        return generate_wire_edm_4axis(obj)
+
+    def generate_laser_plasma_5axis(
+        self,
+        spec: LaserPlasma5AxisSpec | dict[str, Any] | None = None,
+    ) -> LaserPlasma5AxisResult:
+        """Generate 5-axis surface-normal Laser/Plasma cutting path with pierce & dynamic power modulation."""
+        obj = spec if isinstance(spec, LaserPlasma5AxisSpec) else LaserPlasma5AxisSpec.model_validate(spec or {})
+        return generate_laser_plasma_5axis(obj)
+
+    def generate_gear_skiving(
+        self,
+        spec: GearSkivingSpec | dict[str, Any] | None = None,
+    ) -> GearSkivingResult:
+        """Generate GOST 13755-81 involute gear geometry and synchronized multi-pass Gear Skiving NC."""
+        obj = spec if isinstance(spec, GearSkivingSpec) else GearSkivingSpec.model_validate(spec or {})
+        return generate_gear_skiving(obj)
