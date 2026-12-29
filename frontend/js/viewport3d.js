@@ -15,7 +15,7 @@ import { OP_LABELS, apiJson, state } from "./state.js";
 
 let scene, camera, renderer, controls, container;
 let workpiecePivot, workpiecePlatter, workpieceLocalOffset;
-let grpPart, grpEdges, grpHighlight, grpStock, grpVise, grpChuck, grpSubSpindle, grpMachineTree, grpRobotics, grpPaths, grpHelpers;
+let grpPart, grpEdges, grpHighlight, grpStock, grpVise, grpChuck, grpSubSpindle, grpMachineTree, grpRobotics, grpCadPreview, grpPaths, grpHelpers;
 let grpPathRapid, grpPathLeadIn, grpPathCut, grpPathRetract, grpActiveSegment;
 let grpTool, grpToolCh2, grpCollisionMarker;
 let _machineTreeNodes = new Map();
@@ -478,6 +478,8 @@ export function initViewport({ onFrameChanged, onOperationAdded, onBeforeMutate,
   grpMachineTree.name = "MachineDigitalTwinTree";
   grpRobotics = new THREE.Group();
   grpRobotics.name = "RoboticsCell3D";
+  grpCadPreview = new THREE.Group();
+  grpCadPreview.name = "CadPreview3D";
 
   workpieceLocalOffset.add(
     grpHelpers,
@@ -496,6 +498,7 @@ export function initViewport({ onFrameChanged, onOperationAdded, onBeforeMutate,
     grpSubSpindle,
     grpMachineTree,
     grpRobotics,
+    grpCadPreview,
     grpTool,
     grpToolCh2
   );
@@ -3081,6 +3084,69 @@ export function renderRoboticsCell3D(payload, frameIdx = 0, options = {}) {
     const cz = 740 * scale;
     controls.target.set(cx, cy, cz);
     camera.position.set(cx + 185, cy - 315, cz + 135);
+    camera.updateProjectionMatrix();
+    controls.update();
+  }
+}
+
+// =============================================================================
+// Built-in Parametric 2D/3D CAD Modeler 3D B-Rep Preview
+// =============================================================================
+
+export function clearCadPreview3D() {
+  if (grpCadPreview) clearGroup(grpCadPreview);
+  _setCncSceneVisible(true);
+  window.__opencamCadPreviewState = { active: false, faces: 0, volumeMm3: 0 };
+  fitCameraToScene("iso");
+}
+
+export function renderCadPreview3D(buildRes, focusCamera = true) {
+  if (!grpCadPreview || !buildRes || !Array.isArray(buildRes.mesh_vertices) || buildRes.mesh_vertices.length < 9) return;
+  clearGroup(grpCadPreview);
+  if (grpRobotics) clearGroup(grpRobotics);
+  _setCncSceneVisible(false);
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute("position", new THREE.Float32BufferAttribute(buildRes.mesh_vertices, 3));
+  geo.setIndex(buildRes.mesh_indices || []);
+  geo.computeVertexNormals();
+
+  const mat = satinMetal(0xb8c4d0, 0.34);
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  grpCadPreview.add(mesh);
+
+  const edgeGeo = new THREE.EdgesGeometry(geo, 22);
+  const edgeMat = new THREE.LineBasicMaterial({ color: 0x1e293b, transparent: true, opacity: 0.78 });
+  grpCadPreview.add(new THREE.LineSegments(edgeGeo, edgeMat));
+
+  const bmin = buildRes.bbox_min_mm || [0, 0, 0];
+  const bmax = buildRes.bbox_max_mm || [100, 100, 30];
+  const cx = 0.5 * (Number(bmin[0]) + Number(bmax[0]));
+  const cy = 0.5 * (Number(bmin[1]) + Number(bmax[1]));
+  const cz = 0.5 * (Number(bmin[2]) + Number(bmax[2]));
+  const diag = Math.max(
+    45,
+    Math.hypot(Number(bmax[0]) - Number(bmin[0]), Number(bmax[1]) - Number(bmin[1]), Number(bmax[2]) - Number(bmin[2]))
+  );
+
+  // Subtle datum axes triad at CAD origin
+  const axes = new THREE.AxesHelper(Math.max(18, diag * 0.25));
+  grpCadPreview.add(axes);
+
+  window.__opencamCadPreviewState = {
+    active: true,
+    name: buildRes.name || "",
+    faces: Number(buildRes.face_count || 0),
+    edges: Number(buildRes.edge_count || 0),
+    volumeMm3: Number(buildRes.volume_mm3 || 0),
+  };
+
+  if (focusCamera && camera && controls) {
+    camera.up.set(0, 0, 1);
+    controls.target.set(cx, cy, cz);
+    camera.position.set(cx + diag * 1.15, cy - diag * 1.25, cz + diag * 0.92);
     camera.updateProjectionMatrix();
     controls.update();
   }

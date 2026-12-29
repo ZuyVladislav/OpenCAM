@@ -1985,6 +1985,49 @@ input[type="range"]::-moz-range-thumb { width: 7px; height: 14px; border: 0; bor
   margin-bottom: 3px;
 }
 .robotics-chart-svg { width: 100%; height: 96px; display: block; }
+.cad-section-lbl { font-size: 10px; font-weight: 700; color: var(--muted); margin: 5px 0 3px 0; text-transform: uppercase; letter-spacing: 0.03em; }
+.cad-params-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; margin-bottom: 5px; }
+.cad-param-chip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 2px 5px;
+  font-size: 10px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+}
+.cad-param-input {
+  width: 54px;
+  padding: 1px 4px;
+  font-size: 10.5px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  background: var(--surface);
+  color: var(--text);
+}
+.cad-sketch-wrap {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 4px 6px;
+  margin-bottom: 5px;
+}
+.cad-sketch-svg { width: 100%; height: 92px; display: block; }
+.cad-tree-list { display: flex; flex-direction: column; gap: 3px; }
+.cad-tree-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 2px 5px;
+  font-size: 10.5px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+}
+.cad-tree-chk { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
 
 .power-bar {
   width: 100%;

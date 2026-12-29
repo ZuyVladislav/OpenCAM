@@ -5,6 +5,17 @@ All notable changes to **OpenCAM Studio** are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 While OpenCAM is in active pre-1.0 engineering development and shop-floor validation, releases follow the `0.x.y` series.
 
+## [0.8.14] - 2026-12-30
+
+### Added
+- **Built-in Parametric 2D/3D CAD Modeler on OpenCASCADE (`opencam/cad/`):**
+  - **2D Parametric Sketcher & Constraint Solver (`sketch.py`):** safe AST arithmetic expression evaluator (`W/2`, `D - 4`, `sqrt(...)`), 2D primitives (`line`, `arc`, `circle`, `rect` with analytical corner fillet/chamfer, `polygon`, `slot`, `polyline`), geometric/dimensional constraints (`horizontal`, `vertical`, `coincident`, `distance`, `radius`, `equal`, `concentric`, `symmetric`, `angle`), and exact datum-plane (`XY`/`XZ`/`YZ` + offset) compilation into OpenCASCADE `TopoDS_Face` (#146).
+  - **3D Feature-Tree Modeler & Exporters (`modeler.py`):** `extrude`, `cut`, `revolve`, `fillet`, `chamfer`, `hole` (blind/through/counterbore), `boolean` (`fuse`/`cut`/`common`), `pattern_linear`, `pattern_circular`, `stock_fixture`, 4 industrial parametric presets, native **STEP / IGES / STL** export, and one-click **CAD -> CAM** bridge (`POST /api/cad/to-cam`) (#146).
+  - **Studio UI v6 CAD Modeler & 100% REST<->MCP Parity (`89/89` routes, `90` MCP tools):** interactive parameter grid, 2D SVG sketch preview, 3D feature tree with live suppression/rebuild, 3D PBR + B-Rep edge preview in `viewport3d.js`, STEP/IGES/STL download, and one-click «В CAM» transfer into AFR + toolpath generation while preserving all `238/238` baseline DOM IDs.
+
+### Verified
+- `100%` REST<->MCP parity (`89/89` routes), `238/238` Studio UI v6 DOM contracts, `cargo test 13/13` + `clippy` native/wasm32 `0` warnings, rebuilt `frontend/wasm/opencam_sim.wasm`, and headless Chrome `1440x900` visual QA (`v0.8.14`, CAD 3D preview + 2D sketch + one-click CAD->CAM, `0` errors, `0` overflow).
+
 ## [0.8.13] - 2026-12-30
 
 ### Added
