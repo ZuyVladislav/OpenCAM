@@ -6,6 +6,7 @@
 pub mod bvh;
 pub mod dexel;
 pub mod gcode;
+pub mod machine_tree;
 pub mod voxel_ipw;
 #[cfg(any(target_arch = "wasm32", feature = "wasm"))]
 pub mod wasm;
@@ -13,6 +14,10 @@ pub mod wasm;
 pub use bvh::{CapsuleHit, TriangleBvh};
 pub use dexel::{CollisionEvent, LatheDexelStock, MeshData, MillDexelStock};
 pub use gcode::{parse_and_verify_gcode, FastGCodeStats};
+pub use machine_tree::{
+    CollisionPairRule, JointKind, LocalBox, MachineCollisionTree, MachineLinkSpec, MachinePose,
+    MachinePoseCheckReport, MachineTreeCollisionEvent, MachineTreeSpec, NodeRole,
+};
 pub use voxel_ipw::{compute_mesh_deviation_map, DeviationMapReport, ToolSweep5Axis, VoxelIpwStock};
 
 /// Serialize fast G-code verification stats to JSON (used by Tauri/WASM/Python callers).
@@ -534,6 +539,116 @@ mod py_bindings {
         }
     }
 
+    #[pyclass(name = "MachineCollisionTree")]
+    pub struct PyMachineCollisionTree {
+        inner: MachineCollisionTree,
+    }
+
+    #[pymethods]
+    impl PyMachineCollisionTree {
+        #[staticmethod]
+        fn from_json(spec_json: &str) -> PyResult<Self> {
+            let inner = MachineCollisionTree::from_json(spec_json)
+                .map_err(pyo3::exceptions::PyValueError::new_err)?;
+            Ok(Self { inner })
+        }
+
+        fn node_count(&self) -> usize {
+            self.inner.node_count()
+        }
+
+        fn pair_count(&self) -> usize {
+            self.inner.pair_count()
+        }
+
+        fn node_ids(&self) -> Vec<String> {
+            self.inner.node_ids()
+        }
+
+        fn add_node_mesh(
+            &mut self,
+            node_id: &str,
+            vertices: Vec<f32>,
+            indices: Vec<u32>,
+        ) -> PyResult<()> {
+            self.inner
+                .add_node_mesh(node_id, &vertices, &indices)
+                .map_err(pyo3::exceptions::PyValueError::new_err)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        #[pyo3(signature = (x=0.0, y=0.0, z=0.0, w=0.0, a_deg=0.0, b_deg=0.0, c_deg=0.0, active_station=0, op_id="", frame_index=0, safety_margin_mm=0.0))]
+        fn check_pose_json(
+            &self,
+            x: f64,
+            y: f64,
+            z: f64,
+            w: f64,
+            a_deg: f64,
+            b_deg: f64,
+            c_deg: f64,
+            active_station: usize,
+            op_id: &str,
+            frame_index: usize,
+            safety_margin_mm: f64,
+        ) -> String {
+            let pose = MachinePose {
+                x,
+                y,
+                z,
+                w,
+                a_deg,
+                b_deg,
+                c_deg,
+                active_station,
+                op_id: op_id.to_string(),
+                frame_index,
+            };
+            let rep = self.inner.check_pose(&pose, safety_margin_mm);
+            serde_json::to_string(&rep).unwrap_or_else(|_| "{}".into())
+        }
+
+        #[pyo3(signature = (poses_json, safety_margin_mm=0.0))]
+        fn check_trajectory_json(
+            &self,
+            poses_json: &str,
+            safety_margin_mm: f64,
+        ) -> PyResult<String> {
+            let poses: Vec<MachinePose> = serde_json::from_str(poses_json)
+                .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("Invalid poses JSON: {e}")))?;
+            let rep = self.inner.check_trajectory_batch(&poses, safety_margin_mm);
+            Ok(serde_json::to_string(&rep).unwrap_or_else(|_| "{}".into()))
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        #[pyo3(signature = (x=0.0, y=0.0, z=0.0, w=0.0, a_deg=0.0, b_deg=0.0, c_deg=0.0, active_station=0))]
+        fn world_matrices_flat(
+            &self,
+            x: f64,
+            y: f64,
+            z: f64,
+            w: f64,
+            a_deg: f64,
+            b_deg: f64,
+            c_deg: f64,
+            active_station: usize,
+        ) -> Vec<f32> {
+            let pose = MachinePose {
+                x,
+                y,
+                z,
+                w,
+                a_deg,
+                b_deg,
+                c_deg,
+                active_station,
+                op_id: String::new(),
+                frame_index: 0,
+            };
+            self.inner.world_matrices_flat(&pose)
+        }
+    }
+
     #[pyfunction]
     #[pyo3(signature = (stock_vertices, stock_indices, part_vertices, tolerance_mm=0.05))]
     fn compute_mesh_deviation_json(
@@ -559,6 +674,7 @@ mod py_bindings {
         m.add_class::<PyMillDexelStock>()?;
         m.add_class::<PyVoxelIpwStock>()?;
         m.add_class::<PyTriangleBvh>()?;
+        m.add_class::<PyMachineCollisionTree>()?;
         m.add_function(wrap_pyfunction!(verify_gcode_fast, m)?)?;
         m.add_function(wrap_pyfunction!(compute_mesh_deviation_json, m)?)?;
         Ok(())

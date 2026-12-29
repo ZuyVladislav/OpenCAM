@@ -6,7 +6,14 @@
 #![allow(clippy::too_many_arguments, clippy::missing_safety_doc)]
 
 use crate::dexel::{LatheDexelStock, MeshData, MillDexelStock};
+use crate::machine_tree::{MachineCollisionTree, MachinePose};
 use crate::voxel_ipw::{ToolSweep5Axis, VoxelIpwStock};
+
+pub struct WasmMachineTreeHandle {
+    tree: MachineCollisionTree,
+    last_json: Vec<u8>,
+    last_matrices: Vec<f32>,
+}
 
 pub struct WasmLatheHandle {
     stock: LatheDexelStock,
@@ -489,6 +496,140 @@ pub unsafe extern "C" fn wasm_voxel_removed_percent(ptr: *const WasmVoxelHandle)
             ((h.stock.removed_volume_mm3.max(0.0) / init) * 100.0).clamp(0.0, 100.0)
         })
     }
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_alloc(len: usize) -> *mut u8 {
+    let mut buf = Vec::<u8>::with_capacity(len);
+    let ptr = buf.as_mut_ptr();
+    std::mem::forget(buf);
+    ptr
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wasm_dealloc(ptr: *mut u8, len: usize) {
+    if !ptr.is_null() && len > 0 {
+        unsafe {
+            let _ = Vec::from_raw_parts(ptr, 0, len);
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wasm_machine_tree_create(
+    spec_json_ptr: *const u8,
+    spec_json_len: usize,
+) -> *mut WasmMachineTreeHandle {
+    if spec_json_ptr.is_null() || spec_json_len == 0 {
+        return std::ptr::null_mut();
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(spec_json_ptr, spec_json_len) };
+    let Ok(json_str) = std::str::from_utf8(bytes) else {
+        return std::ptr::null_mut();
+    };
+    let Ok(tree) = MachineCollisionTree::from_json(json_str) else {
+        return std::ptr::null_mut();
+    };
+    Box::into_raw(Box::new(WasmMachineTreeHandle {
+        tree,
+        last_json: Vec::new(),
+        last_matrices: Vec::new(),
+    }))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wasm_machine_tree_free(ptr: *mut WasmMachineTreeHandle) {
+    if !ptr.is_null() {
+        unsafe {
+            drop(Box::from_raw(ptr));
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wasm_machine_tree_node_count(ptr: *const WasmMachineTreeHandle) -> u32 {
+    unsafe { ptr.as_ref().map_or(0, |h| h.tree.node_count() as u32) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wasm_machine_tree_check_pose(
+    ptr: *mut WasmMachineTreeHandle,
+    x: f64,
+    y: f64,
+    z: f64,
+    w: f64,
+    a_deg: f64,
+    b_deg: f64,
+    c_deg: f64,
+    active_station: u32,
+    safety_margin_mm: f64,
+) -> u32 {
+    if let Some(h) = unsafe { ptr.as_mut() } {
+        let pose = MachinePose {
+            x,
+            y,
+            z,
+            w,
+            a_deg,
+            b_deg,
+            c_deg,
+            active_station: active_station as usize,
+            op_id: String::new(),
+            frame_index: 0,
+        };
+        let rep = h.tree.check_pose(&pose, safety_margin_mm);
+        h.last_json = serde_json::to_vec(&rep).unwrap_or_default();
+        rep.collisions.len() as u32
+    } else {
+        0
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wasm_machine_tree_last_json_ptr(ptr: *const WasmMachineTreeHandle) -> *const u8 {
+    unsafe { ptr.as_ref().map_or(std::ptr::null(), |h| h.last_json.as_ptr()) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wasm_machine_tree_last_json_len(ptr: *const WasmMachineTreeHandle) -> u32 {
+    unsafe { ptr.as_ref().map_or(0, |h| h.last_json.len() as u32) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wasm_machine_tree_world_matrices(
+    ptr: *mut WasmMachineTreeHandle,
+    x: f64,
+    y: f64,
+    z: f64,
+    w: f64,
+    a_deg: f64,
+    b_deg: f64,
+    c_deg: f64,
+    active_station: u32,
+) -> u32 {
+    if let Some(h) = unsafe { ptr.as_mut() } {
+        let pose = MachinePose {
+            x,
+            y,
+            z,
+            w,
+            a_deg,
+            b_deg,
+            c_deg,
+            active_station: active_station as usize,
+            op_id: String::new(),
+            frame_index: 0,
+        };
+        h.last_matrices = h.tree.world_matrices_flat(&pose);
+        h.last_matrices.len() as u32
+    } else {
+        0
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wasm_machine_tree_matrices_ptr(ptr: *const WasmMachineTreeHandle) -> *const f32 {
+    unsafe { ptr.as_ref().map_or(std::ptr::null(), |h| h.last_matrices.as_ptr()) }
 }
 
 #[cfg(test)]
