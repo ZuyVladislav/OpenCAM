@@ -2306,6 +2306,7 @@ export function renderSimReport() {
     : "";
 
   const ganttHtml = _renderMultichannelGantt(state.ganttPayload || sim.multichannel_gantt);
+  const swissHtml = _renderSwissTypeCard(state);
   const feedOptHtml = _renderFeedOptCard(state.feedOptStats);
   const econHtml = _renderEconomicsCard(state.economicsPayload);
   const box = document.getElementById("simReportBox");
@@ -2320,6 +2321,7 @@ export function renderSimReport() {
     ${feedOptHtml}
     ${econHtml}
     ${ganttHtml}
+    ${swissHtml}
     ${rotaryHtml}
     ${devHtml}
     ${collHtml}
@@ -2371,6 +2373,176 @@ export function renderSimReport() {
       ev.stopPropagation();
       const tMid = Number(hitEl.dataset.tMid || 0);
       if (onJumpToGanttTimeFn) onJumpToGanttTimeFn(tMid, null);
+    });
+  });
+
+  _wireSwissTypeCardEvents(box, state);
+}
+
+function _renderSwissTypeCard(state) {
+  const isRu = currentLang() === "ru";
+  const cfg = state.swissConfig || {
+    machine_key: "citizen_l20_xii",
+    bar_diameter_mm: 16,
+    part_length_mm: 62,
+    guide_bushing_enabled: true,
+    channels_override: 3,
+    active_channel: "$1",
+  };
+  state.swissConfig = cfg;
+  const res = state.swissPayload || null;
+
+  let bodyHtml = `<div class="muted-note">${
+    isRu
+      ? "Нажмите «Рассчитать цикл», чтобы построить 2/3-канальный Гантт синхронизации (!L / M200 / WAITM) и УП $1/$2/$3."
+      : "Click Calculate to generate 2/3-channel synchronization Gantt (!L / M200 / WAITM) and $1/$2/$3 NC programs."
+  }</div>`;
+
+  if (res) {
+    const totalT = Math.max(Number(res.parallel_cycle_time_sec || 0), 0.1);
+    const chList = res.channels || [1, 2];
+    const segs = res.segments || [];
+    const barriers = res.sync_barriers || [];
+
+    const lanesHtml = chList.map((chNum) => {
+      const chSegs = segs.filter((s) => Number(s.channel) === Number(chNum));
+      const bars = chSegs.map((s) => {
+        const leftPct = Math.min(100, (Number(s.t_start) / totalT) * 100);
+        const widthPct = Math.max(1.2, ((Number(s.t_end) - Number(s.t_start)) / totalT) * 100);
+        const kindCls = s.kind === "parting" ? "gantt-sync" : s.kind === "bar_feed" ? "gantt-tool_change" : (s.kind === "pickoff" || s.kind === "back_work") ? "gantt-subspindle" : s.kind === "wait" ? "gantt-wait" : "gantt-cut";
+        const tip = `$${chNum} ${s.op_name} [${s.tool_station || ""}] ${Number(s.t_start).toFixed(1)}-${Number(s.t_end).toFixed(1)}с`;
+        return `<div class="gantt-seg ${kindCls}" style="left:${leftPct.toFixed(2)}%;width:${widthPct.toFixed(2)}%" title="${escAttr(tip)}"></div>`;
+      }).join("");
+      const bLines = barriers
+        .filter((b) => (b.channels || []).includes(chNum))
+        .map((b) => {
+          const xPct = Math.min(99.5, (Number(b.t_release) / totalT) * 100);
+          return `<div class="gantt-barrier" style="left:${xPct.toFixed(2)}%" title="${escAttr(b.code)}: ${escAttr(b.label)} @ ${Number(b.t_release).toFixed(1)}с"></div>`;
+        })
+        .join("");
+      return `
+        <div class="gantt-lane">
+          <div class="gantt-lane-lbl mono">$${chNum}</div>
+          <div class="gantt-track">${bars}${bLines}</div>
+        </div>`;
+    }).join("");
+
+    const utilLine = chList
+      .map((c) => `$${c}: ${Number((res.utilization_by_channel || {})[c] || 0).toFixed(0)}%`)
+      .join(" | ");
+    const activeCh = (res.channel_programs && res.channel_programs[cfg.active_channel]) ? cfg.active_channel : "$1";
+    const chTabs = chList
+      .map((c) => {
+        const key = `$${c}`;
+        const cls = key === activeCh ? "swiss-ch-tab active" : "swiss-ch-tab";
+        return `<button type="button" class="${cls}" data-swiss-ch="${key}">${key}</button>`;
+      })
+      .join("");
+    const previewCode = String((res.channel_programs || {})[activeCh] || "");
+    const verOk = res.verification && res.verification.valid;
+
+    bodyHtml = `
+      <div class="swiss-metrics mono">
+        <div>${isRu ? "Цикл" : "Cycle"}: <strong>${Number(res.parallel_cycle_time_sec).toFixed(1)} с</strong> (${isRu ? "послед." : "serial"} ${Number(res.serial_cycle_time_sec).toFixed(1)} с, <strong>${Number(res.speedup_ratio).toFixed(2)}×</strong>)</div>
+        <div>${utilLine} | ${isRu ? "Перехваты" : "Rechucks"}: <strong>${res.rechuck_count}</strong></div>
+        <div>${isRu ? "Синхронизация" : "Sync"}: <span class="${verOk ? "ok-tag" : "err-tag"}">${verOk ? (isRu ? "Баланс ОК" : "Balanced OK") : (isRu ? "Ошибка" : "Mismatch")}</span> (${barriers.length} ${isRu ? "барьеров" : "barriers"})</div>
+      </div>
+      <div class="swiss-lanes">${lanesHtml}</div>
+      <div class="gantt-axis mono">
+        <span>0 с</span>
+        <span>${(totalT * 0.5).toFixed(1)} с</span>
+        <span>${totalT.toFixed(1)} с</span>
+      </div>
+      <div class="gantt-legend mono">
+        <span><i class="gantt-dot gantt-cut"></i>${isRu ? "Резание" : "Cut"}</span>
+        <span><i class="gantt-dot gantt-subspindle"></i>${isRu ? "Противошп." : "Sub-Sp."}</span>
+        <span><i class="gantt-dot gantt-tool_change"></i>${isRu ? "Перехват" : "Rechuck"}</span>
+        <span><i class="gantt-dot gantt-sync"></i>${isRu ? "Отрезка" : "Parting"}</span>
+        <span><i class="gantt-dot gantt-wait"></i>${isRu ? "Ожидание" : "Wait"}</span>
+      </div>
+      <div class="swiss-code-bar">
+        <div class="swiss-ch-tabs">${chTabs}</div>
+        <span class="mono muted-note">${escAttr(res.dialect).toUpperCase()}</span>
+      </div>
+      <pre class="swiss-gcode-preview mono">${escAttr(previewCode.split("\n").slice(0, 26).join("\n"))}</pre>
+    `;
+  }
+
+  return `
+    <div id="swissTypeCard" class="stat-card gantt-card swiss-card">
+      <div class="gantt-hdr">
+        <strong>${isRu ? "Автомат продольного точения (Swiss-Type)" : "Swiss-Type Multi-Channel Lathe"}</strong>
+        <span class="pill mono">${res ? `${res.channels.length} ${isRu ? "кан." : "ch"}` : "2/3 кан."}</span>
+      </div>
+      <div class="swiss-controls">
+        <select id="swissPresetSelect" class="swiss-select" title="${isRu ? "Станок Swiss-Type" : "Swiss Machine"}">
+          <option value="citizen_l20_xii"${cfg.machine_key === "citizen_l20_xii" ? " selected" : ""}>Citizen Cincom L20-XII (3 кан., !L)</option>
+          <option value="citizen_l32_xii"${cfg.machine_key === "citizen_l32_xii" ? " selected" : ""}>Citizen Cincom L32-XII (3 кан., Ø32)</option>
+          <option value="star_sr20r_iv"${cfg.machine_key === "star_sr20r_iv" ? " selected" : ""}>Star SR-20R IV (2 кан., M200/!L)</option>
+          <option value="star_sr32j_iii"${cfg.machine_key === "star_sr32j_iii" ? " selected" : ""}>Star SR-32J III (2 кан., Ø32)</option>
+          <option value="tsugami_b0205"${cfg.machine_key === "tsugami_b0205" ? " selected" : ""}>Tsugami B0205-III (2 кан., M500)</option>
+          <option value="tsugami_ss327"${cfg.machine_key === "tsugami_ss327" ? " selected" : ""}>Tsugami SS327-5AX (3 кан., Ø32)</option>
+          <option value="sinumerik_swiss_3ch"${cfg.machine_key === "sinumerik_swiss_3ch" ? " selected" : ""}>Sinumerik 840D sl (3 кан., WAITM)</option>
+        </select>
+        <div class="swiss-row">
+          <label class="swiss-lbl">${isRu ? "Ø прутка" : "Bar Ø"} <input id="swissBarInput" type="number" min="3" max="42" step="1" value="${Number(cfg.bar_diameter_mm || 16)}" /></label>
+          <label class="swiss-lbl">${isRu ? "Длина" : "Length"} <input id="swissLenInput" type="number" min="8" max="240" step="2" value="${Number(cfg.part_length_mm || 62)}" /></label>
+          <label class="swiss-chk"><input id="swissGbCheck" type="checkbox"${cfg.guide_bushing_enabled !== false ? " checked" : ""} /> ${isRu ? "Втулка" : "Guide B."}</label>
+        </div>
+        <button id="btnRunSwissPlan" type="button" class="swiss-run-btn">${isRu ? "Рассчитать цикл и синхронизацию" : "Calculate Swiss Cycle & Sync"}</button>
+      </div>
+      ${bodyHtml}
+    </div>
+  `;
+}
+
+function _wireSwissTypeCardEvents(box, state) {
+  const runBtn = box.querySelector("#btnRunSwissPlan");
+  if (runBtn) {
+    runBtn.addEventListener("click", async () => {
+      const mKey = String(box.querySelector("#swissPresetSelect")?.value || "citizen_l20_xii");
+      const barD = Math.max(3, Number(box.querySelector("#swissBarInput")?.value || 16));
+      const partL = Math.max(8, Number(box.querySelector("#swissLenInput")?.value || 62));
+      const gbOn = Boolean(box.querySelector("#swissGbCheck")?.checked);
+      state.swissConfig = {
+        ...(state.swissConfig || {}),
+        machine_key: mKey,
+        bar_diameter_mm: barD,
+        part_length_mm: partL,
+        guide_bushing_enabled: gbOn,
+      };
+      runBtn.disabled = true;
+      try {
+        const resp = await fetch("/api/swiss/plan-and-post", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            machine_key: mKey,
+            part_spec: {
+              bar_diameter_mm: barD,
+              part_length_mm: partL,
+              guide_bushing_enabled: gbOn,
+              turned_steps: [
+                [Number((barD * 0.72).toFixed(1)), Number((partL * 0.38).toFixed(1))],
+                [Number((barD * 0.88).toFixed(1)), Number((partL * 0.42).toFixed(1))],
+              ],
+            },
+          }),
+        });
+        if (resp.ok) {
+          state.swissPayload = await resp.json();
+          renderSimReportPanel(state);
+        }
+      } finally {
+        runBtn.disabled = false;
+      }
+    });
+  }
+  box.querySelectorAll(".swiss-ch-tab").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (!state.swissConfig) state.swissConfig = {};
+      state.swissConfig.active_channel = btn.dataset.swissCh || "$1";
+      renderSimReportPanel(state);
     });
   });
 }

@@ -24,13 +24,17 @@ from opencam.batch import BatchReport, BatchVariantSpec, default_25_fitting_vari
 from opencam.cam import (
     NestingConfig,
     NestingResult,
+    SwissPartSpec,
+    SwissProgramResult,
     aggregate_feed_optimization_stats,
     build_auto_project,
     calculate_operation,
     calculate_project,
     calculate_setup,
+    list_swiss_presets,
     nest_setup_toolpath,
     optimize_operation_feedrates,
+    plan_and_post_swiss,
 )
 from opencam.compat import StcpInspectionReport, inspect_stcp, stcp_to_ocam_project
 from opencam.geometry import (
@@ -3751,4 +3755,32 @@ class OpenCAMService:
             lang=lang,
             paper=paper,
             cost_params=cost_params,
+        )
+
+    # ------------------------------------------------------------------
+    # Swiss-Type Multi-Channel Automatic Lathes (Citizen / Star / Tsugami)
+    # ------------------------------------------------------------------
+    def list_swiss_presets(self) -> list[dict[str, Any]]:
+        """List available Swiss-Type multi-channel machine presets (guide bushing + sub-spindle)."""
+        return list_swiss_presets()
+
+    def plan_and_post_swiss(
+        self,
+        part_spec: SwissPartSpec | dict[str, Any] | None = None,
+        *,
+        machine_key: str = "citizen_l20_xii",
+        dialect_override: Optional[str] = None,
+        channels_override: Optional[int] = None,
+    ) -> SwissProgramResult:
+        """Plan 2/3-channel Swiss-Type turning, synchronization Gantt, and multi-channel NC code."""
+        part = (
+            part_spec
+            if isinstance(part_spec, SwissPartSpec)
+            else SwissPartSpec.model_validate(part_spec or {})
+        )
+        return plan_and_post_swiss(
+            part,
+            machine_key=machine_key,
+            dialect_override=dialect_override,
+            channels_override=channels_override,
         )
