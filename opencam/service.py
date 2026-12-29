@@ -3962,3 +3962,96 @@ class OpenCAMService:
         if dial not in {"krl", "rapid", "fanuc_ls", "inform", "urscript"}:
             raise ValueError(f"Unsupported robot dialect '{dialect}'. Choose: krl, rapid, fanuc_ls, inform, urscript")
         return verify_robot_program(code, dial, secondary_files=secondary_files).model_dump()  # type: ignore[arg-type]
+
+    # ------------------------------------------------------------------
+    # Built-in Parametric 2D/3D CAD Modeler (OpenCASCADE)
+    # ------------------------------------------------------------------
+    def list_cad_presets(self) -> list[dict[str, Any]]:
+        """List built-in parametric 2D/3D CAD presets."""
+        from opencam.cad import list_cad_presets
+
+        return list_cad_presets()
+
+    def build_cad_model(self, document: dict[str, Any] | None = None, *, preset_key: Optional[str] = None) -> dict[str, Any]:
+        """Evaluate parametric 2D sketches and 3D OpenCASCADE feature tree into a solid mesh & metrics."""
+        from opencam.cad import CadDocument, build_cad_document, get_cad_presets
+
+        if preset_key and not document:
+            presets = get_cad_presets()
+            if preset_key not in presets:
+                raise KeyError(f"Unknown CAD preset '{preset_key}'. Available: {', '.join(sorted(presets))}")
+            doc = presets[preset_key]
+        else:
+            doc = CadDocument.model_validate(document or get_cad_presets()["flange_bracket"].model_dump())
+        return build_cad_document(doc).model_dump()
+
+    def export_cad_model(
+        self,
+        document: dict[str, Any] | None = None,
+        *,
+        preset_key: Optional[str] = None,
+        fmt: str = "step",
+    ) -> dict[str, Any]:
+        """Build parametric CAD document and export STEP, IGES, or STL content + file path."""
+        from opencam.cad import CadDocument, build_cad_shape, export_cad_shape, get_cad_presets
+
+        if preset_key and not document:
+            presets = get_cad_presets()
+            if preset_key not in presets:
+                raise KeyError(f"Unknown CAD preset '{preset_key}'")
+            doc = presets[preset_key]
+        else:
+            doc = CadDocument.model_validate(document or get_cad_presets()["flange_bracket"].model_dump())
+
+        shape, res = build_cad_shape(doc)
+        if shape is None or not res.valid:
+            raise ValueError(f"CAD build failed: {'; '.join(res.errors)}")
+        f_norm = fmt.strip().lower()
+        if f_norm not in {"step", "iges", "stl"}:
+            raise ValueError(f"Unsupported CAD export format '{fmt}'. Choose: step, iges, stl")
+        ext_map = {"step": ".step", "iges": ".iges", "stl": ".stl"}
+        out_path = self.workspace_dir / f"cad_{uuid.uuid4().hex[:8]}{ext_map[f_norm]}"
+        export_cad_shape(shape, out_path, fmt=f_norm)  # type: ignore[arg-type]
+        content = out_path.read_text(encoding="utf-8", errors="replace")
+        return {
+            "format": f_norm,
+            "filename": out_path.name,
+            "file_path": str(out_path),
+            "bytes": out_path.stat().st_size,
+            "content": content,
+            "build": res.model_dump(exclude={"mesh_vertices", "mesh_indices"}),
+        }
+
+    def cad_to_cam_project(
+        self,
+        document: dict[str, Any] | None = None,
+        *,
+        preset_key: Optional[str] = None,
+        machine_key: str = "auto",
+        postprocessor: Optional[str] = None,
+        material: str = "steel_45",
+        auto_calculate: bool = True,
+    ) -> dict[str, Any]:
+        """One-click CAD -> CAM bridge: build OpenCASCADE B-Rep, export STEP, import, AFR, plan & calculate."""
+        exp = self.export_cad_model(document, preset_key=preset_key, fmt="step")
+        imp = self.import_part(exp["file_path"])
+        planned = self.plan_operations(
+            imp.part_id,
+            machine_key=machine_key,
+            postprocessor=postprocessor,
+        )
+        if material and planned.project_id in self._projects:
+            for st in self._projects[planned.project_id].project.setups:
+                st.stock.material = material
+        calc_summary: Optional[dict[str, Any]] = None
+        if auto_calculate:
+            calc_summary = self.generate_toolpath(planned.project_id).model_dump()
+        return {
+            "part_id": imp.part_id,
+            "project_id": planned.project_id,
+            "step_file": exp["file_path"],
+            "cad_build": exp["build"],
+            "analysis": imp.analysis.model_dump(),
+            "project": planned.project.model_dump(),
+            "calculation": calc_summary,
+        }
