@@ -1303,6 +1303,51 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
         except (ValueError, TypeError, ValidationError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    @app.get("/api/cad/presets")
+    def api_cad_presets() -> list[dict[str, Any]]:
+        return svc.list_cad_presets()
+
+    @app.post("/api/cad/build")
+    def api_cad_build(req: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+        try:
+            doc = req.get("document") if isinstance(req.get("document"), dict) else (req if "features" in req else None)
+            return svc.build_cad_model(doc, preset_key=req.get("preset_key"))
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, TypeError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/cad/export")
+    def api_cad_export(req: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+        try:
+            doc = req.get("document") if isinstance(req.get("document"), dict) else (req if "features" in req else None)
+            return svc.export_cad_model(
+                doc,
+                preset_key=req.get("preset_key"),
+                fmt=str(req.get("format") or "step"),
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, TypeError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/cad/to-cam")
+    def api_cad_to_cam(req: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+        try:
+            doc = req.get("document") if isinstance(req.get("document"), dict) else (req if "features" in req else None)
+            return svc.cad_to_cam_project(
+                doc,
+                preset_key=req.get("preset_key"),
+                machine_key=str(req.get("machine_key") or "auto"),
+                postprocessor=req.get("postprocessor"),
+                material=str(req.get("material") or "steel_45"),
+                auto_calculate=bool(req.get("auto_calculate", True)),
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, TypeError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     @app.post("/api/batch")
     def api_batch(req: BatchRequest) -> dict[str, Any]:
         try:

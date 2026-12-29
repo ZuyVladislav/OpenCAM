@@ -123,6 +123,10 @@ REST_TO_MCP_MAP: dict[tuple[str, str], str] = {
     ("POST", "/api/robotics/check-collisions"): "cam_robotics_check_collisions",
     ("POST", "/api/robotics/plan-and-post"): "cam_robotics_plan_and_post",
     ("POST", "/api/robotics/verify-program"): "cam_robotics_verify_program",
+    ("GET", "/api/cad/presets"): "cam_cad_presets",
+    ("POST", "/api/cad/build"): "cam_cad_build",
+    ("POST", "/api/cad/export"): "cam_cad_export",
+    ("POST", "/api/cad/to-cam"): "cam_cad_to_cam",
     ("POST", "/api/batch"): "cam_batch_variants",
 }
 
@@ -1076,6 +1080,47 @@ def _tool_definitions() -> list[dict[str, Any]]:
                 required=["code", "dialect"],
             ),
         },
+        # --- Built-in Parametric 2D/3D CAD Modeler (OpenCASCADE) ---
+        {
+            "name": "cam_cad_presets",
+            "description": "List built-in parametric 2D/3D CAD modeler presets (flange bracket, revolved stepped shaft, pocketed housing, clamp fixture).",
+            "inputSchema": _schema(),
+        },
+        {
+            "name": "cam_cad_build",
+            "description": "Solve 2D parametric sketch constraints and evaluate 3D OpenCASCADE feature tree (Extrude, Cut, Revolve, Fillet, Chamfer, Hole, Boolean, Patterns) into B-Rep metrics and WebGL mesh.",
+            "inputSchema": _schema(
+                {
+                    "preset_key": {"type": "string"},
+                    "document": {"type": "object", "description": "CadDocument JSON with parameters, sketches, and 3D features"},
+                }
+            ),
+        },
+        {
+            "name": "cam_cad_export",
+            "description": "Build parametric CAD model and export to STEP, IGES, or STL.",
+            "inputSchema": _schema(
+                {
+                    "preset_key": {"type": "string"},
+                    "document": {"type": "object"},
+                    "format": {"type": "string", "enum": ["step", "iges", "stl"], "default": "step"},
+                }
+            ),
+        },
+        {
+            "name": "cam_cad_to_cam",
+            "description": "One-click CAD-to-CAM bridge: build OpenCASCADE B-Rep from parametric document, export STEP, import into OpenCAM, run AFR, plan operations, and calculate toolpaths.",
+            "inputSchema": _schema(
+                {
+                    "preset_key": {"type": "string"},
+                    "document": {"type": "object"},
+                    "machine_key": {"type": "string", "default": "auto"},
+                    "postprocessor": {"type": "string"},
+                    "material": {"type": "string", "default": "steel_45"},
+                    "auto_calculate": {"type": "boolean", "default": True},
+                }
+            ),
+        },
         # --- Batch & Legacy Inspection ---
         {
             "name": "cam_batch_variants",
@@ -1966,6 +2011,30 @@ class OpenCAMMCPServer:
                 self._req_str(args, "code"),
                 self._opt_str(args, "dialect", "krl"),
                 secondary_files=args.get("secondary_files"),
+            )
+
+        # --- Built-in Parametric 2D/3D CAD Modeler ---
+        if name == "cam_cad_presets":
+            return s.list_cad_presets()
+        if name == "cam_cad_build":
+            doc = args.get("document") if isinstance(args.get("document"), dict) else None
+            return s.build_cad_model(doc, preset_key=args.get("preset_key"))
+        if name == "cam_cad_export":
+            doc = args.get("document") if isinstance(args.get("document"), dict) else None
+            return s.export_cad_model(
+                doc,
+                preset_key=args.get("preset_key"),
+                fmt=self._opt_str(args, "format", "step"),
+            )
+        if name == "cam_cad_to_cam":
+            doc = args.get("document") if isinstance(args.get("document"), dict) else None
+            return s.cad_to_cam_project(
+                doc,
+                preset_key=args.get("preset_key"),
+                machine_key=self._opt_str(args, "machine_key", "auto"),
+                postprocessor=args.get("postprocessor"),
+                material=self._opt_str(args, "material", "steel_45"),
+                auto_calculate=self._opt_bool(args, "auto_calculate", True),
             )
 
         # --- Batch & Legacy Inspection ---
