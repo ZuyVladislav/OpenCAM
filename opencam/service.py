@@ -4055,3 +4055,20 @@ class OpenCAMService:
             "project": planned.project.model_dump(),
             "calculation": calc_summary,
         }
+
+    # ------------------------------------------------------------------
+    # Cutting Physics Engine (Kienzle / Tool Deflection / Altintas SLD / Constant Load)
+    # ------------------------------------------------------------------
+    def analyze_cutting_physics(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Compute Kienzle forces/power, cantilever tool deflection, and Altintas SLD stability lobes."""
+        from opencam.cam.cutting_physics import CuttingPhysicsSpec, analyze_cutting_physics
+
+        spec = CuttingPhysicsSpec.model_validate(payload or {})
+        return analyze_cutting_physics(spec).model_dump()
+
+    def optimize_cutting_load(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Run iMachining / VoluMill constant-load feedrate optimization across engagement segments."""
+        from opencam.cam.cutting_physics import LoadOptimizationSpec, optimize_feed_constant_load
+
+        req = LoadOptimizationSpec.model_validate(payload or {})
+        return optimize_feed_constant_load(req).model_dump()

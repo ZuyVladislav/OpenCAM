@@ -127,6 +127,8 @@ REST_TO_MCP_MAP: dict[tuple[str, str], str] = {
     ("POST", "/api/cad/build"): "cam_cad_build",
     ("POST", "/api/cad/export"): "cam_cad_export",
     ("POST", "/api/cad/to-cam"): "cam_cad_to_cam",
+    ("POST", "/api/physics/analyze"): "cam_physics_analyze",
+    ("POST", "/api/physics/optimize-load"): "cam_physics_optimize_load",
     ("POST", "/api/batch"): "cam_batch_variants",
 }
 
@@ -1121,6 +1123,46 @@ def _tool_definitions() -> list[dict[str, Any]]:
                 }
             ),
         },
+        # --- Cutting Physics (Kienzle / Tool Deflection / Altintas SLD / Constant-Load Feed) ---
+        {
+            "name": "cam_physics_analyze",
+            "description": "Compute Kienzle cutting forces (kc1.1/mc), spindle torque/power, cantilever tool deflection (F*L^3/3EI), and Altintas-Budak chatter Stability Lobe Diagram (SLD) with sweet-spot RPM.",
+            "inputSchema": _schema(
+                {
+                    "material_key": {"type": "string", "default": "steel_45"},
+                    "process_kind": {"type": "string", "enum": ["milling", "turning"], "default": "milling"},
+                    "milling_mode": {"type": "string", "enum": ["climb", "conventional"], "default": "climb"},
+                    "tool_diameter_mm": {"type": "number", "default": 12.0},
+                    "flutes": {"type": "integer", "default": 4},
+                    "overhang_mm": {"type": "number", "default": 45.0},
+                    "tool_material": {"type": "string", "enum": ["carbide", "hss", "cermet", "steel_shank"], "default": "carbide"},
+                    "ap_mm": {"type": "number", "default": 4.0},
+                    "ae_mm": {"type": "number", "default": 4.8},
+                    "vc_m_min": {"type": "number"},
+                    "rpm": {"type": "number"},
+                    "fz_mm": {"type": "number", "default": 0.06},
+                    "spindle_max_power_kw": {"type": "number", "default": 15.0},
+                    "spindle_max_torque_nm": {"type": "number", "default": 95.0},
+                    "spindle_max_rpm": {"type": "number", "default": 12000.0},
+                    "max_deflection_mm": {"type": "number", "default": 0.025},
+                }
+            ),
+        },
+        {
+            "name": "cam_physics_optimize_load",
+            "description": "Optimize per-segment feedrate for constant cutting load (iMachining/VoluMill style) enforcing Kienzle force, spindle power, torque, and tool-deflection ceilings.",
+            "inputSchema": _schema(
+                {
+                    "physics": {"type": "object"},
+                    "target_force_n": {"type": "number"},
+                    "max_power_load_pct": {"type": "number", "default": 80.0},
+                    "max_deflection_mm": {"type": "number"},
+                    "min_feed_scale": {"type": "number", "default": 0.35},
+                    "max_feed_scale": {"type": "number", "default": 2.2},
+                    "segments": {"type": "array", "items": {"type": "object"}},
+                }
+            ),
+        },
         # --- Batch & Legacy Inspection ---
         {
             "name": "cam_batch_variants",
@@ -2036,6 +2078,12 @@ class OpenCAMMCPServer:
                 material=self._opt_str(args, "material", "steel_45"),
                 auto_calculate=self._opt_bool(args, "auto_calculate", True),
             )
+
+        # --- Cutting Physics ---
+        if name == "cam_physics_analyze":
+            return s.analyze_cutting_physics(args)
+        if name == "cam_physics_optimize_load":
+            return s.optimize_cutting_load(args)
 
         # --- Batch & Legacy Inspection ---
         if name == "cam_batch_variants":
