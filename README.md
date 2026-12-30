@@ -28,11 +28,19 @@
 | **Full Programmatic & AI-Agent Parity** | **`100%` REST ↔ MCP parity** (`100 / 100` REST `/api/*` endpoints mapped to `101` MCP tools over `stdio` & Streamable HTTP) |
 | **Licensing & Packaging** | **`Apache-2.0`** (`0%` GPL/AGPL); Windows NSIS installer (`.exe`), portable bundle, Linux `.deb` / `AppImage`, and Python/Rust wheels |
 
+### Обзор на русском языке (`v0.8.17` — Инженерные возможности и стенды)
+
+**OpenCAM Studio `v0.8.17`** — открытая модульная CAM/CAD/Robotics-платформа (`Apache-2.0`, `0%` GPL/AGPL) для токарной, токарно-фрезерной (`C`/`Y`/`B`), 2.5D/3D/3+2/5-осевой фрезерной обработки, автоматов продольного точения (`Swiss-Type`), электроэрозии (`4X Wire EDM`), лазерной/плазменной резки, зубофрезерования (`Gear Skiving ГОСТ 13755`) и 6–8-осевой промышленной робототехники:
+- **Ядро CAD & Интероперабельность (OpenCASCADE):** встроенный параметрический 2D/3D CAD-моделлер с кнопкой «В CAM» одним кликом, **STEP Doctor** (`ShapeFix_Shape`, `Sewing`, восстановление 2D-контуров в 3D-тела), генератор **3-х проекций чертежа ЕСКД** (`HLRBRep_Algo`, автоматические размеры и `Ø`) в **SVG / AutoCAD DXF** и B-Rep распознавание элементов (**AFR `99.19%`** на 988 промышленных STEP).
+- **G-code Симулятор 9 стоек + Fanuc Macro B + 5X Rust `TriDexelStock`:** прямая кинематическая симуляция готовых `.nc` (`G41/G42` с miter-биссектрисой углов, `G43.4`/`G234`/`G169`/`TRAORI`/`M128` RTCP, `CYCLE800`, `PLANE SPATIAL`, дуги `G02/G03` `360°`, `G81–G85`, `M98/M99`), полный интерпретатор **Fanuc Macro B** (`#1..#531`, `#[expr]`, `ATAN[y]/[x]`, `IF/GOTO/THEN`, `WHILE/DO/END`, `G65`) и 3-направленный Rust/WASM **5X Tri-Dexel IPW** без слепых зон поднутрений с картой отклонений `±0.005 мм`.
+- **Цеховые технологии и физика резания:** **HSM Adaptive Clearing** (контроль угла охвата `≤ 45–60°` + связка с физикой Kienzle и отжимом фрезы), многоступенчатая **3D IPW Доработка** (`D20 → D10 → D4`, экономия воздуха до `96%`), диаграммы устойчивости к вибрациям **Altintas SLD**, циклы **щупов ЧПУ 5 систем** (`Renishaw`, `Sinumerik`, `Heidenhain`, `Blum`, `Балт-Систем` `G54–G59`) и **2D True-Shape Раскрой** (`NFP / Clipper2`, перемычки, КИМ %).
+- **Масштаб и автоматизация:** каталог **`910`** цифровых двойников станков (`106` брендов, включая **Балт-Систем**, **СТАН**, **16А20**, **ИР**), **`9 987 / 9 987 (100.00%)`** валидных STEP × 9 стоек = **`89 883`** проверенных УП (`0` коллизий, `0` зарезов `> 0.01 мм`), **`100%` паритет REST ↔ MCP (`100/100` ручек, `101` инструмент)**.
+
 ---
 
-## OpenCAM Studio UI v6 (`v0.8.16`)
+## OpenCAM Studio UI v6 (`v0.8.17`)
 
-Studio opens in a clean light CAD theme (`v0.8.16`, `285+` stable DOM contracts, `100%` RU/EN support) with zero neon or web clutter. Switch themes without losing the camera, active operation, or playback frame.
+Studio opens in a clean light CAD theme (`v0.8.17`, `308` stable DOM contracts, `100%` RU/EN support) with zero neon or web clutter. Switch themes without losing the camera, active operation, or playback frame.
 
 ### 1. Built-in Parametric 2D/3D CAD Modeler (OpenCASCADE -> 1-Click CAM)
 Sketch constrained 2D profiles, edit parametric dimensions (`W`, `L`, `H`, `PCD`, fillets/chamfers), toggle 3D features (`Extrude`, `Cut`, `Revolve`, `Hole`, `Pattern`, `Boolean`), export **STEP / IGES / STL**, or send directly to AFR & CAM in one click.
@@ -69,7 +77,7 @@ To reproduce core Studio views, set `OPENCAM_TEST_CHROME` to an installed Chrome
 
 ---
 
-## Current Pre-Release Scope (`v0.8.16`)
+## Current Pre-Release Scope (`v0.8.17`)
 
 See [PRODUCTION_MATRIX.md](PRODUCTION_MATRIX.md) for the complete verification matrix.
 
@@ -99,7 +107,7 @@ flowchart TD
     SIM --> SVC
     SVC --> CLI["CLI & Batch Pipeline<br/>opencam demo | process | backplot | nest | batch"]
     SVC --> WEB["FastAPI + Three.js 3D Studio UI v6<br/>Interactive WebGL & Tauri Desktop (.exe / .deb / AppImage)"]
-    SVC --> MCP["Built-in MCP Server (opencam-mcp)<br/>100% REST<->MCP Parity: 94/94 Routes, 95 Tools (stdio & HTTP)"]
+    SVC --> MCP["Built-in MCP Server (opencam-mcp)<br/>100% REST<->MCP Parity: 100/100 Routes, 101 Tools (stdio & HTTP)"]
 ```
 
 ---
@@ -257,10 +265,12 @@ opencam-mcp --transport http --host 127.0.0.1 --port 8761
 # POST http://127.0.0.1:8760/mcp
 ```
 
-#### Key MCP Tools (`95` Tools — `100%` Parity with All `94/94` REST `/api/*` Endpoints)
+#### Key MCP Tools (`101` Tools — `100%` Parity with All `100/100` REST `/api/*` Endpoints)
 | Tool | Description |
 |---|---|
-| `cam_cad_build` / `cam_cad_export` / `cam_cad_to_cam` | Build parametric 2D/3D OpenCASCADE CAD models, export STEP/IGES/STL, or push 1-click into CAM |
+| `cam_cad_build` / `cam_cad_export` / `cam_cad_to_cam` / `cam_step_doctor` / `cam_cad_projections_2d` | Build parametric 2D/3D OpenCASCADE CAD models, heal broken STEP B-Rep (`ShapeFix`/Sewing/Wireframe), export ESKD 3-view SVG/DXF drawings, or push 1-click into CAM |
+| `cam_simulate_gcode` / `cam_expand_macro_b` | Run direct 9-controller NC kinematic simulation (`G41/G42`, RTCP, `CYCLE800`, `PLANE SPATIAL`, `360°` arcs) with Fanuc Macro B (`#1..#531`, `#[expr]`, `WHILE/IF/G65`) & Rust 5X `TriDexelStock` (`±0.005 mm`) |
+| `cam_adaptive_clearing` / `cam_ipw_rest_machining` | Generate constant-engagement HSM Adaptive Clearing (`<= 45–60°` + Kienzle/deflection) and multistage `D20→D10→D4` 3D IPW Rest Machining |
 | `cam_import_step` / `cam_generate_reference_part` | Import STEP/STL/DXF geometry or generate benchmark STEP parts with `99.19%` B-Rep AFR analysis |
 | `cam_plan_operations` / `cam_generate_toolpath` | Create `.ocam.json` multi-setup plans and compute CLData toolpaths (turning, mill-turn, 2.5D/3D/3+2/5X) |
 | `cam_physics_analyze` / `cam_physics_optimize_load` | Compute Kienzle cutting forces/power, cantilever deflection `F*L^3/3EI`, Altintas SLD chatter lobes & constant-load feed |

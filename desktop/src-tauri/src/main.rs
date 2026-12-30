@@ -16,6 +16,12 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 fn wait_for_port(port: u16, attempts: usize) -> bool {
     for _ in 0..attempts {
         if TcpStream::connect(("127.0.0.1", port)).is_ok() {
@@ -62,6 +68,8 @@ fn spawn_backend(port: u16) -> Result<(Child, String), String> {
         cmd.args(["--host", "127.0.0.1", "--port", &port.to_string()])
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
+        #[cfg(target_os = "windows")]
+        cmd.creation_flags(CREATE_NO_WINDOW);
         let child = cmd
             .spawn()
             .map_err(|e| format!("Failed to spawn bundled sidecar '{}': {e}", sidecar.display()))?;
@@ -69,18 +77,21 @@ fn spawn_backend(port: u16) -> Result<(Child, String), String> {
     }
 
     let py = env::var("OPENCAM_PYTHON").unwrap_or_else(|_| "python".to_string());
-    let child = Command::new(&py)
-        .args([
-            "-m",
-            "opencam.cli",
-            "serve",
-            "--host",
-            "127.0.0.1",
-            "--port",
-            &port.to_string(),
-        ])
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
+    let mut cmd = Command::new(&py);
+    cmd.args([
+        "-m",
+        "opencam.cli",
+        "serve",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        &port.to_string(),
+    ])
+    .stdout(Stdio::inherit())
+    .stderr(Stdio::inherit());
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let child = cmd
         .spawn()
         .map_err(|e| format!("Could not spawn OpenCAM backend via '{py}': {e}"))?;
     Ok((child, format!("python-dev ({py})")))
@@ -102,11 +113,11 @@ fn http_request(port: u16, method: &str, path: &str, body: Option<&str>) -> Resu
     stream
         .write_all(req.as_bytes())
         .map_err(|e| format!("write failed: {e}"))?;
-    let mut resp = String::new();
+    let mut buf = Vec::new();
     stream
-        .read_to_string(&mut resp)
+        .read_to_end(&mut buf)
         .map_err(|e| format!("read failed: {e}"))?;
-    Ok(resp)
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 fn run_smoke_test() -> i32 {
@@ -155,6 +166,33 @@ fn run_smoke_test() -> i32 {
                 }
                 Err(e) => {
                     eprintln!("[SMOKE FAIL] /api/parts/generate error: {e}");
+                    exit_code = 1;
+                }
+            }
+        }
+        // Verify bundled WASM, YAML catalogs (910 machines + 8 robots), ezdxf R2010 2D DXF/SVG, and Macro B + Tri-Dexel
+        let extra_checks: [(&str, &str, Option<&str>, &str, &str); 5] = [
+            ("GET", "/static/wasm/opencam_sim.wasm", None, "200 OK", "Bundled Rust WASM binary"),
+            ("GET", "/api/machines/catalog?limit=3", None, "\"total\"", "910-Machine YAML catalog"),
+            ("GET", "/api/robotics/catalog", None, "\"krl\"", "Robotics YAML catalog"),
+            ("POST", "/api/cad/projections-2d", Some(r#"{"preset_key":"flange_bracket"}"#), "\"dxf_content\"", "OpenCASCADE HLR + ezdxf R2010 2D"),
+            ("POST", "/api/gcode/simulate", Some(r##"{"gcode":"#100=10\nG90 G17 G54\nG00 X0 Y0 Z10\nG01 X#100 Y0 Z-2 F400\nG01 Z2 F800\nM30","dialect":"fanuc","run_tri_dexel":true,"tri_dexel_resolution":[16,16,12]}"##), "\"tri_dexel_used\":true", "G-code Sim + Macro B + Rust Tri-Dexel"),
+        ];
+        for (method, path, payload, needle, label) in extra_checks {
+            if exit_code != 0 {
+                break;
+            }
+            match http_request(port, method, path, payload) {
+                Ok(resp) if resp.contains(needle) => {
+                    println!("[SMOKE] {method} {path} ({label}) -> OK");
+                }
+                Ok(resp) => {
+                    let preview: String = resp.chars().take(240).collect();
+                    eprintln!("[SMOKE FAIL] {label} ({path}) missing '{needle}': {preview}");
+                    exit_code = 1;
+                }
+                Err(e) => {
+                    eprintln!("[SMOKE FAIL] {label} ({path}) error: {e}");
                     exit_code = 1;
                 }
             }

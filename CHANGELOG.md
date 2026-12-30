@@ -22,9 +22,16 @@ While OpenCAM is in active pre-1.0 engineering development and shop-floor valida
 - **Studio UI v6 Panels & 100% REST<->MCP Parity (`100/100` routes, `101` MCP tools):**
   - Added 3 native RU Studio UI v6 cards in `#tab-sim` (**G-code Симулятор 9 стоек + Macro B + 5X Tri-Dexel**, **Adaptive Clearing + 3D IPW Доработка D20→D10→D4**, **STEP Doctor & 2D-чертёж DXF/SVG**) preserving all `238+` baseline DOM IDs.
 
+### Security, Packaging & Hardening
+- **CAD & Fanuc Macro B Security / DoS Hardening (`opencam/cad/sketch.py`, `opencam/simulation/gcode_simulator.py`):**
+  - Enforced AST complexity (`<= 64` nodes), expression length (`<= 512` chars), exponent ceiling (`|exp| <= 32`), negative-base fractional power & modulo-by-zero checks, `round(x, ndigits)` integer coercion, and finite output validation in `eval_param_expr` (zero `eval()`/`exec()`).
+  - Replaced per-frame step counting with a unified global execution budget across nested `M98`/`G65` calls in `expand_macro_b`, added indirect variable addressing (`#[expr]`) and canonical Fanuc 2-argument `ATAN[y]/[x]`, chordal `G02/G03` circular/helical interpolation across `G17/G18/G19` (including full `360°` `I/J` circles without `X/Y`), corner miter bisector compensation for `G41/G42`, WCS/comment sanitization in Probing & True-Shape Nesting, and `NaN`/inverted-bounds guards in Rust `TriDexelStock` (#158).
+- **Standalone Windows / Linux Bundle Readiness (`desktop/sidecar/build_sidecar.py`, `desktop/src-tauri/src/main.rs`, `.github/workflows/release.yml`):**
+  - Bundled `opencam/data/{machines,robots}` YAML catalogs with `sys._MEIPASS` resolvers, `ezdxf` DXF R2010 template data (`--collect-data ezdxf`), `shapely`/`scipy` native binaries, Linux `AppImage`/`.deb` `_internal` library paths, hidden-console sidecar spawning on Windows, WASM rebuild in Windows release workflow, and extended `opencam-desktop --smoke-test` covering WASM, 910-machine & robotics YAML catalogs, `ezdxf` 2D DXF/SVG projections, and Macro B + Rust `TriDexelStock` (#159).
+
 ### Verified
 - **Regression & AFR Gate (`0` regressions):** `hard988` `988/988 (100.00%)` + `web1000` `991/991 (100.00%)` (`17,811/17,811` NC programs PASS, `0` collisions, `0` gouges `> 0.01 mm`); B-Rep AFR on 988 STEP preserved at `99.09%–99.60%` (mean `99.19%`).
-- **Rust / WASM / PyO3 & Chrome `1440x900` UI v6 QA:** rebuilt `frontend/wasm/opencam_sim.wasm` (`cargo test 16/16`, `clippy` native+wasm32 `0` warnings) and PyO3 wheel (`v0.8.17`); `0` console/page errors, `0` overflow.
+- **Rust / WASM / PyO3 & Chrome `1440x900` UI v6 QA:** rebuilt `frontend/wasm/opencam_sim.wasm` (`cargo test 17/17`, `clippy` native+wasm32 `0` warnings) and PyO3 wheel (`v0.8.17`); `308` DOM IDs, `0` console/page errors, `0` overflow.
 
 ## [0.8.16] - 2026-12-30
 

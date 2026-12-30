@@ -15,6 +15,12 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 def build_sidecar(out_dir: Path, work_dir: Path) -> Path:
     sep = ";" if os.name == "nt" else ":"
     frontend_dir = ROOT / "frontend"
+    data_dir = ROOT / "opencam" / "data"
+    wasm_path = frontend_dir / "wasm" / "opencam_sim.wasm"
+    if not wasm_path.is_file():
+        raise FileNotFoundError(f"Missing compiled WASM simulation module: {wasm_path}")
+    if not (data_dir / "robots" / "catalog.yaml").is_file():
+        raise FileNotFoundError(f"Missing robot catalog YAML: {data_dir / 'robots' / 'catalog.yaml'}")
     entry = ROOT / "desktop" / "sidecar" / "entry.py"
 
     cmd = [
@@ -34,6 +40,8 @@ def build_sidecar(out_dir: Path, work_dir: Path) -> Path:
         str(work_dir),
         "--add-data",
         f"{frontend_dir}{sep}frontend",
+        "--add-data",
+        f"{data_dir}{sep}opencam/data",
         "--hidden-import",
         "uvicorn.logging",
         "--hidden-import",
@@ -46,8 +54,26 @@ def build_sidecar(out_dir: Path, work_dir: Path) -> Path:
         "uvicorn.lifespan.on",
         "--hidden-import",
         "opencam_sim",
+        "--hidden-import",
+        "opencam.cad.step_doctor",
+        "--hidden-import",
+        "opencam.cam.adaptive_rest",
+        "--hidden-import",
+        "opencam.cam.cutting_physics",
+        "--hidden-import",
+        "opencam.cam.probing",
+        "--hidden-import",
+        "opencam.cam.true_shape_nesting",
+        "--hidden-import",
+        "opencam.robotics",
+        "--hidden-import",
+        "opencam.simulation.gcode_simulator",
         "--collect-all",
         "opencam",
+        "--collect-data",
+        "ezdxf",
+        "--collect-submodules",
+        "ezdxf",
         "--collect-submodules",
         "OCP",
         "--collect-binaries",
@@ -55,11 +81,18 @@ def build_sidecar(out_dir: Path, work_dir: Path) -> Path:
         "--collect-binaries",
         "pyclipr",
         "--collect-binaries",
+        "shapely",
+        "--collect-binaries",
+        "scipy",
+        "--collect-binaries",
         "opencamlib",
         str(entry),
     ]
     print("Running PyInstaller sidecar build...")
-    subprocess.run(cmd, check=True, cwd=str(ROOT))
+    run_kwargs = {"check": True, "cwd": str(ROOT)}
+    if os.name == "nt":
+        run_kwargs["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
+    subprocess.run(cmd, **run_kwargs)
     return out_dir / "opencam-server"
 
 

@@ -19,6 +19,7 @@ mkdir -p "$STAGE/usr/share/mime/packages"
 
 cp -a "$BUNDLE_DIR/." "$STAGE/opt/$PKG_NAME/"
 chmod +x "$STAGE/opt/$PKG_NAME/opencam-desktop" || true
+chmod +x "$STAGE/opt/$PKG_NAME/opencam-server/opencam-server" || true
 
 ln -s "/opt/$PKG_NAME/opencam-desktop" "$STAGE/usr/bin/opencam-studio"
 
