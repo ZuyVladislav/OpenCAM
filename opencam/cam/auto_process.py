@@ -1419,8 +1419,22 @@ def _build_3axis_mill_project(
     program_base: int,
 ) -> ProjectSpec:
     tools = default_mill_tool_library()
-    w = round(max(40.0, analysis.max_outer_diameter * 0.78), 1)
-    d = round(max(35.0, w * 0.8), 1)
+    has_xy_bbox = (analysis.max_x - analysis.min_x) > 0.5 and (analysis.max_y - analysis.min_y) > 0.5
+    if has_xy_bbox:
+        x_lo = round(float(analysis.min_x), 3)
+        x_hi = round(float(analysis.max_x), 3)
+        y_lo = round(float(analysis.min_y), 3)
+        y_hi = round(float(analysis.max_y), 3)
+        w = round(max(1.0, x_hi - x_lo), 3)
+        d = round(max(1.0, y_hi - y_lo), 3)
+        cx = round(0.5 * (x_lo + x_hi), 3)
+        cy = round(0.5 * (y_lo + y_hi), 3)
+    else:
+        w = round(max(40.0, analysis.max_outer_diameter * 0.78), 1)
+        d = round(max(35.0, w * 0.8), 1)
+        cx, cy = 0.0, 0.0
+        x_lo, x_hi = round(-w / 2.0, 3), round(w / 2.0, 3)
+        y_lo, y_hi = round(-d / 2.0, 3), round(d / 2.0, 3)
     z_top = round(analysis.max_z, 3)
     h = round(max(2.0, analysis.total_length), 1)
     z_stock_bot = round(z_top - h, 3)
@@ -1479,7 +1493,7 @@ def _build_3axis_mill_project(
             kind=OperationKind.MILL_2D_CONTOUR,
             tool_id=contour_tool_id,
             params={
-                "contour": [(-w / 2, -d / 2), (w / 2, -d / 2), (w / 2, d / 2), (-w / 2, d / 2)],
+                "contour": [(x_lo, y_lo), (x_hi, y_lo), (x_hi, y_hi), (x_lo, y_hi)],
                 "side": "outside",
                 "z_top": z_top,
                 "z_bottom": contour_z_bot,
@@ -1493,7 +1507,12 @@ def _build_3axis_mill_project(
             kind=OperationKind.MILL_2D_POCKET,
             tool_id=pocket_tool_id,
             params={
-                "boundary": [(-w * 0.32, -d * 0.28), (w * 0.32, -d * 0.28), (w * 0.32, d * 0.28), (-w * 0.32, d * 0.28)],
+                "boundary": [
+                    (round(cx - w * 0.32, 3), round(cy - d * 0.28, 3)),
+                    (round(cx + w * 0.32, 3), round(cy - d * 0.28, 3)),
+                    (round(cx + w * 0.32, 3), round(cy + d * 0.28, 3)),
+                    (round(cx - w * 0.32, 3), round(cy + d * 0.28, 3)),
+                ],
                 "z_top": z_top,
                 "z_bottom": pocket_z_bot,
                 "z_step": pocket_z_step,

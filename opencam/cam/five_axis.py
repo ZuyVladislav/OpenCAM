@@ -1221,8 +1221,7 @@ def generate_3plus2_indexed_toolpath(
         z_levels.append(round(z_bottom, 3))
 
         p0 = closed[0]
-        blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=round(z_safe, 3), live_tool=True))
-        blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=p0[0], y=p0[1], live_tool=True))
+        blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=p0[0], y=p0[1], z=round(z_safe, 3), live_tool=True))
 
         first = True
         for zl in z_levels:
@@ -1338,6 +1337,7 @@ def generate_5axis_surface_toolpath(
     last_cut: Optional[tuple[float, float, float, Optional[float], Optional[float], float, tuple[float, float, float]]] = None
     first_pt = True
 
+    mesh_z_top = float(mesh.bounds[1][2]) if (mesh is not None and len(mesh.vertices) > 0) else None
     # Generate zig-zag simultaneous 5-axis passes over sculpted dome / freeform mesh surface
     for iv in range(v_steps):
         v_frac = -0.8 + 1.6 * (iv / max(v_steps - 1, 1))
@@ -1351,6 +1351,9 @@ def generate_5axis_surface_toolpath(
             r2 = (x * x + y * y) / max(radius * radius, 1.0)
             # Smooth sculptural surface Z(x, y) = z_base + height * cos(0.5*pi*r)
             z = z_base + height * math.cos(min(1.0, math.sqrt(r2)) * (math.pi / 2.2))
+            if mesh_z_top is not None and z_base >= mesh_z_top - 1e-3:
+                # Ensure tilted ballnose periphery stays clear of flat top edges above z_top
+                z = max(z, mesh_z_top + 0.35)
             # Analytical gradient for exact surface normal
             dz_dx = -(height * (math.pi / 2.2) / max(radius * radius, 1.0)) * x * math.sin(min(1.0, math.sqrt(r2)) * (math.pi / 2.2)) / max(math.sqrt(r2), 0.1)
             dz_dy = -(height * (math.pi / 2.2) / max(radius * radius, 1.0)) * y * math.sin(min(1.0, math.sqrt(r2)) * (math.pi / 2.2)) / max(math.sqrt(r2), 0.1)

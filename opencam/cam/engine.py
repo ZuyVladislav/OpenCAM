@@ -126,9 +126,9 @@ def _calculate_operation_raw(
             op, setup, tool, machine=machine, same_tool_as_prev=same_tool_as_prev
         )
     if k == OperationKind.MILL_2D_CONTOUR:
-        return generate_2d_contour_toolpath(op, setup, tool, same_tool_as_prev=same_tool_as_prev)
+        return generate_2d_contour_toolpath(op, setup, tool, mesh=mesh, same_tool_as_prev=same_tool_as_prev)
     if k == OperationKind.MILL_2D_POCKET:
-        return generate_2d_pocket_toolpath(op, setup, tool, same_tool_as_prev=same_tool_as_prev)
+        return generate_2d_pocket_toolpath(op, setup, tool, mesh=mesh, same_tool_as_prev=same_tool_as_prev)
     if k == OperationKind.MILL_CHAMFER:
         return _generate_chamfer_operation(op, setup, tool, same_tool_as_prev=same_tool_as_prev)
     if k == OperationKind.MILL_HSM_ADAPTIVE:

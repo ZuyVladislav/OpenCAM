@@ -503,10 +503,51 @@ def generate_engraving_toolpath(
     return tp
 
 
+def _subdivide_2d_polyline(
+    pts: list[tuple[float, float]],
+    max_step_mm: float = 1.5,
+    max_total_points: int = 240,
+) -> list[tuple[float, float]]:
+    """Subdivide long 2D polyline edges with an adaptive step capped for large gantry parts."""
+    if len(pts) < 2:
+        return list(pts)
+    perim = sum(math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]) for i in range(len(pts) - 1))
+    step = max(float(max_step_mm), perim / max(float(max_total_points), 20.0), 0.25)
+    out: list[tuple[float, float]] = [pts[0]]
+    for i in range(len(pts) - 1):
+        x0, y0 = pts[i]
+        x1, y1 = pts[i + 1]
+        d = math.hypot(x1 - x0, y1 - y0)
+        if d > step:
+            n_seg = int(math.ceil(d / step))
+            for k in range(1, n_seg):
+                t = k / float(n_seg)
+                out.append((x0 + t * (x1 - x0), y0 + t * (y1 - y0)))
+        out.append((x1, y1))
+    return out
+
+
+def _eval_2d_poly_cl_heights(
+    pts: list[tuple[float, float]],
+    surf: Any,
+    cutter: Any,
+    z_floor: float,
+) -> list[float]:
+    """Evaluate 3D CL heights along a 2D polyline once for all Z levels."""
+    bdc = ocl.BatchDropCutter()
+    bdc.setSTL(surf)
+    bdc.setCutter(cutter)
+    for x, y in pts:
+        bdc.appendPoint(ocl.CLPoint(float(x), float(y), float(z_floor)))
+    bdc.run()
+    return [float(pt.z) for pt in bdc.getCLPoints()]
+
+
 def generate_2d_contour_toolpath(
     op: OperationSpec,
     setup: SetupSpec,
     tool: ToolSpec,
+    mesh: Optional[trimesh.Trimesh] = None,
     same_tool_as_prev: bool = False,
 ) -> OperationToolpath:
     """2.5D contour milling with Clipper2 tool-radius compensation (outside / inside / on-line)."""
@@ -520,41 +561,120 @@ def generate_2d_contour_toolpath(
 
     delta = 0.0
     if side == "outside":
-        delta = tool.diameter / 2.0
+        delta = tool.diameter / 2.0 + 0.02
     elif side == "inside":
-        delta = -tool.diameter / 2.0
+        delta = -(tool.diameter / 2.0)
 
     paths = _clipper_offset_polygon(contour, delta) if abs(delta) > 1e-4 else [contour + [contour[0]]]
     cond = op.cutting or compute_cutting_conditions(tool, setup.stock.material, tool.diameter)
     blocks = _milling_header_blocks(op, tool, cond, is_polar=False, same_tool_as_prev=same_tool_as_prev)
 
     z_passes = _z_levels(z_top, z_bottom, z_step)
+    # Fast geometric bypass: if outer contour path lies completely outside mesh XY bbox + tool radius,
+    # zero gouging is geometrically guaranteed without building an OCL BatchDropCutter.
+    need_mesh_guard = False
+    if mesh is not None and HAS_OCL and len(mesh.vertices) > 0:
+        bmin_m, bmax_m = mesh.bounds
+        tr_pad = float(tool.diameter) * 0.5 + 0.01
+        for poly in paths:
+            for px, py in poly:
+                if (bmin_m[0] - tr_pad < px < bmax_m[0] + tr_pad) and (bmin_m[1] - tr_pad < py < bmax_m[1] + tr_pad):
+                    need_mesh_guard = True
+                    break
+            if need_mesh_guard:
+                break
+    surf = _mesh_to_ocl_surf(mesh) if need_mesh_guard else None
+    guard_cutter = (
+        ocl.CylCutter(float(tool.diameter) + 0.12, float(tool.overall_length))
+        if surf is not None
+        else None
+    )
     first = True
     for poly in paths:
-        p0 = poly[0]
-        blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=p0[0], y=p0[1], z=z_safe, live_tool=True))
-        for zl in z_passes:
-            blocks.append(
-                ToolpathBlock(
-                    motion=MotionType.LINEAR,
-                    z=zl,
-                    feed=cond.plunge_feed_per_min,
-                    live_tool=True,
-                    coolant=CoolantMode.FLOOD if first else None,
-                )
-            )
-            for idx, (px, py) in enumerate(poly[1:]):
+        if surf is not None and guard_cutter is not None:
+            dense_poly = _subdivide_2d_polyline(poly, max_step_mm=2.0, max_total_points=96)
+            z_floor_all = min(z_passes) if z_passes else z_bottom
+            cl_z = _eval_2d_poly_cl_heights(dense_poly, surf, guard_cutter, z_floor_all)
+            if max(cl_z) + 0.05 <= z_floor_all:
+                p0 = poly[0]
+                blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=p0[0], y=p0[1], z=z_safe, live_tool=True))
+                for zl in z_passes:
+                    blocks.append(
+                        ToolpathBlock(
+                            motion=MotionType.LINEAR,
+                            z=zl,
+                            feed=cond.plunge_feed_per_min,
+                            live_tool=True,
+                            coolant=CoolantMode.FLOOD if first else None,
+                        )
+                    )
+                    for idx, (px, py) in enumerate(poly[1:]):
+                        blocks.append(
+                            ToolpathBlock(
+                                motion=MotionType.LINEAR,
+                                x=px,
+                                y=py,
+                                feed=cond.feed_per_min if idx == 0 else None,
+                                live_tool=True,
+                            )
+                        )
+                    first = False
+                blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=z_safe, live_tool=True))
+                continue
+            for zl in z_passes:
+                raw_pts = [(float(dense_poly[k][0]), float(dense_poly[k][1]), max(float(zl), cl_z[k] + 0.05)) for k in range(len(dense_poly))]
+                safe_pts = _refine_cl_path_gouge_free(raw_pts, surf, guard_cutter, zl, margin_mm=0.05, max_iters=1, skip_initial_clamp=True)
+                if not safe_pts:
+                    continue
+                p0 = safe_pts[0]
+                blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=round(p0[0], 3), y=round(p0[1], 3), z=round(z_safe, 3), live_tool=True))
                 blocks.append(
                     ToolpathBlock(
                         motion=MotionType.LINEAR,
-                        x=px,
-                        y=py,
-                        feed=cond.feed_per_min if idx == 0 else None,
+                        z=round(p0[2], 3),
+                        feed=cond.plunge_feed_per_min,
                         live_tool=True,
+                        coolant=CoolantMode.FLOOD if first else None,
                     )
                 )
-            first = False
-        blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=z_safe, live_tool=True))
+                for idx, (px, py, pz) in enumerate(safe_pts[1:]):
+                    blocks.append(
+                        ToolpathBlock(
+                            motion=MotionType.LINEAR,
+                            x=round(px, 3),
+                            y=round(py, 3),
+                            z=round(pz, 3),
+                            feed=cond.feed_per_min if idx == 0 else None,
+                            live_tool=True,
+                        )
+                    )
+                first = False
+                blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=round(z_safe, 3), live_tool=True))
+        else:
+            p0 = poly[0]
+            blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=p0[0], y=p0[1], z=z_safe, live_tool=True))
+            for zl in z_passes:
+                blocks.append(
+                    ToolpathBlock(
+                        motion=MotionType.LINEAR,
+                        z=zl,
+                        feed=cond.plunge_feed_per_min,
+                        live_tool=True,
+                        coolant=CoolantMode.FLOOD if first else None,
+                    )
+                )
+                for idx, (px, py) in enumerate(poly[1:]):
+                    blocks.append(
+                        ToolpathBlock(
+                            motion=MotionType.LINEAR,
+                            x=px,
+                            y=py,
+                            feed=cond.feed_per_min if idx == 0 else None,
+                            live_tool=True,
+                        )
+                    )
+                first = False
+            blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=z_safe, live_tool=True))
 
     tp = OperationToolpath(
         operation_id=op.id,
@@ -575,9 +695,10 @@ def generate_2d_pocket_toolpath(
     op: OperationSpec,
     setup: SetupSpec,
     tool: ToolSpec,
+    mesh: Optional[trimesh.Trimesh] = None,
     same_tool_as_prev: bool = False,
 ) -> OperationToolpath:
-    """2.5D concentric pocket clearing using Clipper2 inward offsetting."""
+    """2.5D concentric pocket clearing using Clipper2 inward offsetting (3D B-Rep gouge-guarded when mesh is supplied)."""
     params = op.params
     boundary = [(float(p[0]), float(p[1])) for p in params.get("boundary", [(-32, -23), (32, -23), (32, 23), (-32, 23)])]
     stepover = float(params.get("stepover", round(tool.diameter * 0.65, 3)))
@@ -601,34 +722,97 @@ def generate_2d_pocket_toolpath(
     cond = op.cutting or compute_cutting_conditions(tool, setup.stock.material, tool.diameter)
     blocks = _milling_header_blocks(op, tool, cond, is_polar=False, same_tool_as_prev=same_tool_as_prev)
     z_passes = _z_levels(z_top, z_bottom, z_step)
+    surf = _mesh_to_ocl_surf(mesh) if (mesh is not None and HAS_OCL) else None
+    guard_cutter = (
+        ocl.CylCutter(float(tool.diameter) + 0.12, float(tool.overall_length))
+        if surf is not None
+        else None
+    )
 
     first = True
+    cached_rings: list[tuple[list[tuple[float, float]], list[float]]] = []
+    if surf is not None and guard_cutter is not None and rings:
+        z_floor_all = min(z_passes) if z_passes else z_bottom
+        dense_rings = [_subdivide_2d_polyline(ring, max_step_mm=2.0, max_total_points=64) for ring in rings]
+        # Single BatchDropCutter call across all rings (avoids rebuilding OCL KD-tree per ring!)
+        bdc_all = ocl.BatchDropCutter()
+        bdc_all.setSTL(surf)
+        bdc_all.setCutter(guard_cutter)
+        for dr in dense_rings:
+            for x, y in dr:
+                bdc_all.appendPoint(ocl.CLPoint(float(x), float(y), float(z_floor_all)))
+        bdc_all.run()
+        all_cl = bdc_all.getCLPoints()
+        offset = 0
+        for dr in dense_rings:
+            n_dr = len(dr)
+            cached_rings.append((dr, [float(all_cl[offset + k].z) for k in range(n_dr)]))
+            offset += n_dr
+
     for zl in z_passes:
-        for ring in rings:
-            p0 = ring[0]
-            blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=z_safe, live_tool=True))
-            blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=p0[0], y=p0[1], live_tool=True))
-            blocks.append(
-                ToolpathBlock(
-                    motion=MotionType.LINEAR,
-                    z=zl,
-                    feed=cond.plunge_feed_per_min,
-                    live_tool=True,
-                    coolant=CoolantMode.FLOOD if first else None,
-                )
-            )
-            for idx, (px, py) in enumerate(ring[1:]):
+        for r_idx, ring in enumerate(rings):
+            if surf is not None and guard_cutter is not None:
+                dense_ring, cl_z = cached_rings[r_idx]
+                if min(cl_z) + 0.05 >= z_top - 0.05:
+                    continue
+                if max(cl_z) + 0.05 <= zl:
+                    safe_pts = [(float(px), float(py), float(zl)) for px, py in ring]
+                else:
+                    raw_pts = [(float(dense_ring[k][0]), float(dense_ring[k][1]), max(float(zl), cl_z[k] + 0.05)) for k in range(len(dense_ring))]
+                    safe_pts = _refine_cl_path_gouge_free(raw_pts, surf, guard_cutter, zl, margin_mm=0.05, max_iters=1, skip_initial_clamp=True)
+                # Skip passes completely blocked by solid part geometry (no real cavity below z_top)
+                if not safe_pts or min(pt[2] for pt in safe_pts) >= z_top - 0.05:
+                    continue
+                p0 = safe_pts[0]
+                blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=round(z_safe, 3), live_tool=True))
+                blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=round(p0[0], 3), y=round(p0[1], 3), live_tool=True))
                 blocks.append(
                     ToolpathBlock(
                         motion=MotionType.LINEAR,
-                        x=px,
-                        y=py,
-                        feed=cond.feed_per_min if idx == 0 else None,
+                        z=round(p0[2], 3),
+                        feed=cond.plunge_feed_per_min,
                         live_tool=True,
+                        coolant=CoolantMode.FLOOD if first else None,
                     )
                 )
-            first = False
-            blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=z_safe, live_tool=True))
+                for idx, (px, py, pz) in enumerate(safe_pts[1:]):
+                    blocks.append(
+                        ToolpathBlock(
+                            motion=MotionType.LINEAR,
+                            x=round(px, 3),
+                            y=round(py, 3),
+                            z=round(pz, 3),
+                            feed=cond.feed_per_min if idx == 0 else None,
+                            live_tool=True,
+                        )
+                    )
+                first = False
+                blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=round(z_safe, 3), live_tool=True))
+            else:
+                p0 = ring[0]
+                blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=z_safe, live_tool=True))
+                blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=p0[0], y=p0[1], live_tool=True))
+                blocks.append(
+                    ToolpathBlock(
+                        motion=MotionType.LINEAR,
+                        z=zl,
+                        feed=cond.plunge_feed_per_min,
+                        live_tool=True,
+                        coolant=CoolantMode.FLOOD if first else None,
+                    )
+                )
+                for idx, (px, py) in enumerate(ring[1:]):
+                    blocks.append(
+                        ToolpathBlock(
+                            motion=MotionType.LINEAR,
+                            x=px,
+                            y=py,
+                            feed=cond.feed_per_min if idx == 0 else None,
+                            live_tool=True,
+                        )
+                    )
+                first = False
+                blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=z_safe, live_tool=True))
 
     tp = OperationToolpath(
         operation_id=op.id,
@@ -645,8 +829,15 @@ def generate_2d_pocket_toolpath(
     return tp
 
 
+_OCL_SURF_CACHE: dict[tuple[int, int, int], Any] = {}
+
+
 def _mesh_to_ocl_surf(mesh: trimesh.Trimesh) -> Any:
-    """Convert a Trimesh triangle soup into an OpenCAMLib STLSurf."""
+    """Convert a Trimesh triangle soup into an OpenCAMLib STLSurf (cached per mesh instance)."""
+    key = (id(mesh), len(mesh.vertices), len(mesh.faces))
+    cached = _OCL_SURF_CACHE.get(key)
+    if cached is not None:
+        return cached
     surf = ocl.STLSurf()
     verts = mesh.vertices
     for f in mesh.faces:
@@ -654,6 +845,9 @@ def _mesh_to_ocl_surf(mesh: trimesh.Trimesh) -> Any:
         p2 = ocl.Point(float(verts[f[1]][0]), float(verts[f[1]][1]), float(verts[f[1]][2]))
         p3 = ocl.Point(float(verts[f[2]][0]), float(verts[f[2]][1]), float(verts[f[2]][2]))
         surf.addTriangle(ocl.Triangle(p1, p2, p3))
+    if len(_OCL_SURF_CACHE) >= 4:
+        _OCL_SURF_CACHE.clear()
+    _OCL_SURF_CACHE[key] = surf
     return surf
 
 
@@ -665,6 +859,119 @@ def _build_ocl_cutter(tool: ToolSpec) -> Any:
     return ocl.CylCutter(float(tool.diameter), float(tool.overall_length))
 
 
+def _refine_cl_path_gouge_free(
+    raw_pts: list[tuple[float, float, float]],
+    surf: Any,
+    cutter: Any,
+    z_floor: float,
+    *,
+    margin_mm: float = 0.008,
+    max_chord_gouge_mm: float = 0.004,
+    max_iters: int = 2,
+    skip_initial_clamp: bool = False,
+) -> list[tuple[float, float, float]]:
+    """Verify every vertex and linear segment against 3D STL via OpenCAMLib BatchDropCutter.
+
+    Eliminates diagonal wall/shoulder gouging on steep vertical steps and stepover transitions
+    by checking steep segments in a single batch and inserting safe vertical/horizontal corner
+    bridges on vertical walls.
+    """
+    if not raw_pts:
+        return []
+    if skip_initial_clamp:
+        pts: list[tuple[float, float, float]] = list(raw_pts)
+    else:
+        # 1. Clamp every initial vertex to >= z_cl(x, y) + margin_mm
+        bdc0 = ocl.BatchDropCutter()
+        bdc0.setSTL(surf)
+        bdc0.setCutter(cutter)
+        for x, y, _ in raw_pts:
+            bdc0.appendPoint(ocl.CLPoint(float(x), float(y), float(z_floor)))
+        bdc0.run()
+        cl0 = bdc0.getCLPoints()
+        pts = [
+            (raw_pts[i][0], raw_pts[i][1], max(raw_pts[i][2], float(cl0[i].z) + margin_mm))
+            for i in range(len(raw_pts))
+        ]
+    if len(pts) < 2:
+        return pts
+
+    # 2. Fast optional midpoint refinement for steep Z jumps or raster stepover transitions
+    for _ in range(max_iters):
+        check_indices: list[int] = []
+        mids: list[tuple[float, float, float]] = []
+        for i in range(len(pts) - 1):
+            x0, y0, z0 = pts[i]
+            x1, y1, z1 = pts[i + 1]
+            dxy = math.hypot(x1 - x0, y1 - y0)
+            if dxy < 0.08:
+                continue
+            if abs(z1 - z0) > 0.02 or (abs(y1 - y0) > 1e-3 and abs(x1 - x0) < 1e-3):
+                check_indices.append(i)
+                mids.append((0.5 * (x0 + x1), 0.5 * (y0 + y1), 0.5 * (z0 + z1)))
+        if not mids:
+            break
+        bdc = ocl.BatchDropCutter()
+        bdc.setSTL(surf)
+        bdc.setCutter(cutter)
+        for mx, my, _ in mids:
+            bdc.appendPoint(ocl.CLPoint(mx, my, float(z_floor)))
+        bdc.run()
+        cl_m = bdc.getCLPoints()
+        inserts: dict[int, tuple[float, float, float]] = {}
+        for k, seg_idx in enumerate(check_indices):
+            z_req = float(cl_m[k].z) + margin_mm
+            if z_req > mids[k][2] + max_chord_gouge_mm:
+                inserts[seg_idx] = (mids[k][0], mids[k][1], z_req)
+        if not inserts:
+            break
+        new_pts: list[tuple[float, float, float]] = []
+        for i, pt in enumerate(pts):
+            new_pts.append(pt)
+            if i in inserts:
+                new_pts.append(inserts[i])
+        pts = new_pts
+
+    # 3. Single-batch corner-bridge pass (0.25/0.5/0.75) for 90-degree vertical walls
+    final_pts: list[tuple[float, float, float]] = [pts[0]]
+    check_segs: list[tuple[int, float, float, float]] = []
+    for i in range(len(pts) - 1):
+        x0, y0, z0 = pts[i]
+        x1, y1, z1 = pts[i + 1]
+        if (abs(z1 - z0) > 0.015 or (abs(y1 - y0) > 1e-3 and abs(x1 - x0) < 1e-3)) and math.hypot(x1 - x0, y1 - y0) > 1e-4:
+            for frac in (0.25, 0.5, 0.75):
+                check_segs.append(
+                    (i, x0 + frac * (x1 - x0), y0 + frac * (y1 - y0), z0 + frac * (z1 - z0))
+                )
+    bridge_z: dict[int, float] = {}
+    if check_segs:
+        bdc_f = ocl.BatchDropCutter()
+        bdc_f.setSTL(surf)
+        bdc_f.setCutter(cutter)
+        for _, mx, my, _ in check_segs:
+            bdc_f.appendPoint(ocl.CLPoint(mx, my, float(z_floor)))
+        bdc_f.run()
+        cl_f = bdc_f.getCLPoints()
+        for k, (seg_idx, _, _, zm) in enumerate(check_segs):
+            z_req = float(cl_f[k].z) + margin_mm
+            if z_req > zm + max_chord_gouge_mm:
+                prev_b = bridge_z.get(seg_idx, max(pts[seg_idx][2], pts[seg_idx + 1][2]))
+                bridge_z[seg_idx] = max(prev_b, z_req)
+    for i in range(len(pts) - 1):
+        x0, y0, z0 = pts[i]
+        x1, y1, z1 = pts[i + 1]
+        if i in bridge_z:
+            zb = bridge_z[i]
+            if z1 > z0:
+                final_pts.append((x0, y0, zb))
+                if zb > z1 + 1e-4:
+                    final_pts.append((x1, y1, zb))
+            else:
+                final_pts.append((x1, y1, zb))
+        final_pts.append((x1, y1, z1))
+    return final_pts
+
+
 def generate_3d_dropcutter_toolpath(
     op: OperationSpec,
     setup: SetupSpec,
@@ -672,7 +979,7 @@ def generate_3d_dropcutter_toolpath(
     mesh: Optional[trimesh.Trimesh] = None,
     same_tool_as_prev: bool = False,
 ) -> OperationToolpath:
-    """3D surface raster finishing powered directly by OpenCAMLib PathDropCutter."""
+    """3D surface raster finishing powered directly by OpenCAMLib PathDropCutter (gouge-free verified)."""
     if not HAS_OCL:
         raise RuntimeError("opencamlib is required for 3D DropCutter operations. Install: pip install opencamlib")
     if mesh is None:
@@ -689,11 +996,16 @@ def generate_3d_dropcutter_toolpath(
     z_floor = float(params.get("z_floor", max(zmin, float(setup.wcs.origin_z))))
 
     surf = _mesh_to_ocl_surf(mesh)
-    cutter = _build_ocl_cutter(tool)
+    guard_d = float(tool.diameter) + (0.20 if tool.category.value == "ballmill" else 0.14)
+    guard_cutter = (
+        ocl.BallCutter(guard_d, float(tool.overall_length))
+        if tool.category.value == "ballmill"
+        else ocl.CylCutter(guard_d, float(tool.overall_length))
+    )
 
     pdc = ocl.PathDropCutter()
     pdc.setSTL(surf)
-    pdc.setCutter(cutter)
+    pdc.setCutter(guard_cutter)
     pdc.setZ(z_floor)
     pdc.setSampling(sampling)
 
@@ -715,25 +1027,34 @@ def generate_3d_dropcutter_toolpath(
     blocks = _milling_header_blocks(op, tool, cond, is_polar=False, same_tool_as_prev=same_tool_as_prev)
 
     if cl_points:
-        p0 = cl_points[0]
-        p0_z = max(z_floor, float(p0.z))
-        blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=round(p0.x, 3), y=round(p0.y, 3), z=round(z_safe, 3), live_tool=True))
+        raw_cl = [(float(pt.x), float(pt.y), max(z_floor, float(pt.z) + 0.05)) for pt in cl_points]
+        safe_cl = _refine_cl_path_gouge_free(
+            raw_cl,
+            surf,
+            guard_cutter,
+            z_floor,
+            margin_mm=0.05,
+            max_iters=1,
+            skip_initial_clamp=True,
+        )
+        p0 = safe_cl[0]
+        blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=round(p0[0], 3), y=round(p0[1], 3), z=round(z_safe, 3), live_tool=True))
         blocks.append(
             ToolpathBlock(
                 motion=MotionType.LINEAR,
-                z=round(p0_z, 3),
+                z=round(p0[2], 3),
                 feed=cond.plunge_feed_per_min,
                 live_tool=True,
                 coolant=CoolantMode.FLOOD,
             )
         )
-        for idx, pt in enumerate(cl_points[1:]):
+        for idx, (px, py, pz) in enumerate(safe_cl[1:]):
             blocks.append(
                 ToolpathBlock(
                     motion=MotionType.LINEAR,
-                    x=round(pt.x, 3),
-                    y=round(pt.y, 3),
-                    z=round(max(z_floor, float(pt.z)), 3),
+                    x=round(px, 3),
+                    y=round(py, 3),
+                    z=round(pz, 3),
                     feed=cond.feed_per_min if idx == 0 else None,
                     live_tool=True,
                 )
