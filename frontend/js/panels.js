@@ -2312,6 +2312,9 @@ export function renderSimReport() {
     : "";
 
   const ganttHtml = _renderMultichannelGantt(state.ganttPayload || sim.multichannel_gantt);
+  const physicsHtml = _renderCuttingPhysicsCard(state);
+  const probingHtml = _renderProbingCard(state);
+  const trueShapeHtml = _renderTrueShapeNestingCard(state);
   const cadHtml = _renderCadModelerCard(state);
   const swissHtml = _renderSwissTypeCard(state);
   const specialHtml = _renderSpecialStrategiesCard(state);
@@ -2327,6 +2330,9 @@ export function renderSimReport() {
       <div><strong>${pt("finalPart")}:</strong> ${(sim.final_volume_mm3 / 1000).toFixed(2)} см³</div>
       <div><strong>${pt("simFrames")}:</strong> ${frames.length}</div>
     </div>
+    ${physicsHtml}
+    ${probingHtml}
+    ${trueShapeHtml}
     ${feedOptHtml}
     ${econHtml}
     ${ganttHtml}
@@ -2388,6 +2394,9 @@ export function renderSimReport() {
     });
   });
 
+  _wireCuttingPhysicsCardEvents(box, state);
+  _wireProbingCardEvents(box, state);
+  _wireTrueShapeNestingCardEvents(box, state);
   _wireCadModelerCardEvents(box, state);
   _wireSwissTypeCardEvents(box, state);
   _wireSpecialStrategiesCardEvents(box, state);
@@ -3207,5 +3216,534 @@ function _wireCadModelerCardEvents(box, state) {
         renderSimReport(state);
       }
     });
+  });
+}
+
+// -----------------------------------------------------------------------------
+// Cutting Physics (Kienzle / Deflection / Altintas SLD / Constant-Load Feed)
+// -----------------------------------------------------------------------------
+function _renderCuttingPhysicsCard(state) {
+  const isRu = getLang() !== "en";
+  const cfg = state.physicsConfig || {
+    material_key: "steel_45",
+    tool_diameter_mm: 12,
+    flutes: 4,
+    overhang_mm: 40,
+    ap_mm: 3.5,
+    ae_mm: 4.8,
+    fz_mm: 0.06,
+    rpm: 4200,
+  };
+  state.physicsConfig = cfg;
+  const rep = state.physicsReport || null;
+  const loadOpt = state.physicsLoadOpt || null;
+
+  const gostMaterials = [
+    ["steel_45", "Сталь 45 (ГОСТ 1050)"],
+    ["steel_40x", "40Х (ГОСТ 4543)"],
+    ["stainless_12x18h10t", "12Х18Н10Т (ГОСТ 5632)"],
+    ["steel_30xgsa", "30ХГСА (ГОСТ 4543)"],
+    ["aluminum_d16t", "Д16Т (ГОСТ 4784)"],
+    ["aluminum_amg6", "АМг6 (ГОСТ 4784)"],
+    ["titanium_vt6", "ВТ6 Титан (ГОСТ 19807)"],
+    ["cast_iron_sch20", "СЧ20 Чугун (ГОСТ 1412)"],
+    ["bronze_braj9", "БрАЖ9-4 Бронза"],
+    ["brass_ls59", "ЛС59-1 Латунь"],
+  ];
+  const matOptions = gostMaterials
+    .map(([k, lbl]) => `<option value="${k}" ${cfg.material_key === k ? "selected" : ""}>${escAttr(lbl)}</option>`)
+    .join("");
+
+  let resultHtml = `<div class="muted-note">${
+    isRu
+      ? "Нажмите «Рассчитать физику и SLD» для расчёта сил Kienzle, мощности шпинделя, отжима фрезы и диаграммы устойчивости Altintas."
+      : "Click Analyze Physics & SLD for Kienzle forces, spindle power, tool deflection, and Altintas stability lobes."
+  }</div>`;
+
+  if (rep && rep.kienzle && rep.deflection && rep.sld) {
+    const k = rep.kienzle;
+    const d = rep.deflection;
+    const s = rep.sld;
+    const statusMap = {
+      stable: ["ok-tag", isRu ? "Устойчиво" : "Stable"],
+      borderline: ["warn-tag", isRu ? "Погранично" : "Borderline"],
+      chatter_risk: ["err-tag", isRu ? "Риск вибрации" : "Chatter Risk"],
+    };
+    const [stCls, stLbl] = statusMap[s.status] || ["ok-tag", s.status];
+
+    // Build Altintas SLD SVG curve
+    const curve = s.lobe_curve || [];
+    let sldSvg = "";
+    if (curve.length >= 2) {
+      const W = 310;
+      const H = 122;
+      const padL = 34;
+      const padR = 10;
+      const padT = 10;
+      const padB = 22;
+      const minRpm = curve[0].rpm;
+      const maxRpm = curve[curve.length - 1].rpm;
+      const maxAp = Math.max(s.current_ap_mm * 1.35, ...curve.map((p) => p.a_lim_mm), 1.0);
+      const sx = (rpm) => padL + ((rpm - minRpm) / Math.max(1, maxRpm - minRpm)) * (W - padL - padR);
+      const sy = (ap) => H - padB - (Math.min(ap, maxAp) / maxAp) * (H - padT - padB);
+      const linePts = curve.map((p) => `${sx(p.rpm).toFixed(1)},${sy(p.a_lim_mm).toFixed(1)}`).join(" ");
+      const chatterPoly = `${sx(minRpm).toFixed(1)},${padT} ${linePts} ${sx(maxRpm).toFixed(1)},${padT}`;
+      const curX = sx(s.current_rpm).toFixed(1);
+      const curY = sy(s.current_ap_mm).toFixed(1);
+      const swX = sx(s.sweet_spot_rpm).toFixed(1);
+      const swY = sy(s.sweet_spot_ap_mm).toFixed(1);
+
+      sldSvg = `
+        <div class="v46-chart-wrap">
+          <div class="v46-chart-title">${isRu ? "Диаграмма устойчивости Altintas SLD (ap от n, об/мин)" : "Altintas SLD Stability Lobes (ap vs RPM)"}</div>
+          <svg class="v46-svg" viewBox="0 0 ${W} ${H}" width="100%" height="${H}" role="img" aria-label="Altintas SLD">
+            <rect x="${padL}" y="${padT}" width="${W - padL - padR}" height="${H - padT - padB}" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+            <polygon points="${chatterPoly}" fill="rgba(220,38,38,0.12)"/>
+            <polyline points="${linePts}" fill="none" stroke="#1d4ed8" stroke-width="1.8"/>
+            <line x1="${padL}" y1="${sy(s.a_lim_min_mm).toFixed(1)}" x2="${W - padR}" y2="${sy(s.a_lim_min_mm).toFixed(1)}" stroke="#059669" stroke-dasharray="3,3" stroke-width="1"/>
+            <circle cx="${swX}" cy="${swY}" r="4" fill="#059669" stroke="#ffffff" stroke-width="1.2"/>
+            <circle cx="${curX}" cy="${curY}" r="4.5" fill="${s.status === "chatter_risk" ? "#dc2626" : "#0f172a"}" stroke="#ffffff" stroke-width="1.2"/>
+            <text x="${padL + 3}" y="${padT + 10}" font-size="8.2" fill="#b91c1c">${isRu ? "Зона вибраций" : "Chatter"}</text>
+            <text x="${W - padR - 4}" y="${padT + 10}" font-size="8.2" text-anchor="end" fill="#047857">a_min=${s.a_lim_min_mm.toFixed(2)} мм</text>
+            <text x="${padL}" y="${H - 6}" font-size="8.5" fill="#475569">${Math.round(minRpm)}</text>
+            <text x="${W - padR - 28}" y="${H - 6}" font-size="8.5" fill="#475569">${Math.round(maxRpm)} об/м</text>
+            <text x="3" y="${padT + 8}" font-size="8.5" fill="#475569">${maxAp.toFixed(1)}</text>
+            <text x="3" y="${H - padB}" font-size="8.5" fill="#475569">0 мм</text>
+          </svg>
+        </div>
+      `;
+    }
+
+    resultHtml = `
+      <div class="v46-kpi-grid">
+        <div class="v46-kpi"><span>${isRu ? "Сила F_res" : "Force F_res"}</span><strong>${k.f_resultant_peak_n.toFixed(0)} Н</strong></div>
+        <div class="v46-kpi"><span>${isRu ? "Мощность" : "Spindle Power"}</span><strong>${k.spindle_power_kw.toFixed(2)} кВт (${k.spindle_power_load_pct.toFixed(0)}%)</strong></div>
+        <div class="v46-kpi"><span>${isRu ? "Момент M" : "Torque"}</span><strong>${k.torque_nm.toFixed(1)} Н·м</strong></div>
+        <div class="v46-kpi"><span>${isRu ? "Отжим δ" : "Deflection"}</span><strong class="${d.within_tolerance ? "ok-tag" : "err-tag"}">${d.deflection_mm.toFixed(4)} мм</strong></div>
+      </div>
+      <div class="v46-meta-row">
+        <span><strong>SLD:</strong> <span class="${stCls}">${stLbl}</span> (${s.chatter_margin.toFixed(2)}x)</span>
+        <span><strong>Sweet-Spot:</strong> ${Math.round(s.sweet_spot_rpm)} об/мин (ap ≤ ${s.sweet_spot_ap_mm.toFixed(2)} мм)</span>
+      </div>
+      ${sldSvg}
+      ${
+        rep.warnings && rep.warnings.length
+          ? `<div class="v46-warn-box">${rep.warnings.map((w) => `<div>• ${escAttr(w)}</div>`).join("")}</div>`
+          : `<div class="v46-ok-box">${escAttr((rep.recommendations || [])[0] || "")}</div>`
+      }
+    `;
+  }
+
+  let optHtml = "";
+  if (loadOpt && loadOpt.segments && loadOpt.segments.length) {
+    const segs = loadOpt.segments;
+    const W = 310;
+    const H = 92;
+    const padL = 28;
+    const padR = 8;
+    const padT = 10;
+    const padB = 18;
+    const maxF = Math.max(loadOpt.base_peak_force_n, loadOpt.opt_peak_force_n, 100);
+    const barW = Math.max(6, (W - padL - padR) / segs.length - 3);
+    const sy = (f) => H - padB - (f / maxF) * (H - padT - padB);
+    const bars = segs
+      .map((sg, idx) => {
+        const x = padL + idx * ((W - padL - padR) / segs.length) + 1;
+        const yB = sy(sg.base_force_n);
+        const yO = sy(sg.opt_force_n);
+        const hB = Math.max(1, H - padB - yB);
+        const hO = Math.max(1, H - padB - yO);
+        return `<rect x="${x.toFixed(1)}" y="${yB.toFixed(1)}" width="${(barW * 0.48).toFixed(1)}" height="${hB.toFixed(1)}" fill="#94a3b8"/>` +
+          `<rect x="${(x + barW * 0.5).toFixed(1)}" y="${yO.toFixed(1)}" width="${(barW * 0.48).toFixed(1)}" height="${hO.toFixed(1)}" fill="#2563eb"/>`;
+      })
+      .join("");
+    optHtml = `
+      <div class="v46-chart-wrap">
+        <div class="v46-chart-title">${isRu ? "iMachining / Постоянная нагрузка (До / После)" : "Constant-Load Feed Optimization (Before / After)"}</div>
+        <div class="v46-meta-row">
+          <span>${isRu ? "Пик силы" : "Peak F"}: <strong>${loadOpt.base_peak_force_n.toFixed(0)} → ${loadOpt.opt_peak_force_n.toFixed(0)} Н</strong> (${loadOpt.peak_force_reduction_pct >= 0 ? "-" : "+"}${Math.abs(loadOpt.peak_force_reduction_pct).toFixed(1)}%)</span>
+          <span>${isRu ? "Цикл" : "Cycle"}: <strong>${loadOpt.cycle_time_saved_pct >= 0 ? "-" : "+"}${Math.abs(loadOpt.cycle_time_saved_pct).toFixed(1)}%</strong></span>
+        </div>
+        <svg class="v46-svg" viewBox="0 0 ${W} ${H}" width="100%" height="${H}" role="img" aria-label="Load optimization">
+          <rect x="${padL}" y="${padT}" width="${W - padL - padR}" height="${H - padT - padB}" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+          ${bars}
+          <text x="2" y="${padT + 8}" font-size="8" fill="#475569">${Math.round(maxF)}</text>
+          <text x="2" y="${H - padB}" font-size="8" fill="#475569">0 Н</text>
+          <text x="${padL}" y="${H - 4}" font-size="8" fill="#64748b">Серый: базовая подача | Синий: оптимизированная</text>
+        </svg>
+      </div>
+    `;
+  }
+
+  return `
+    <div id="cuttingPhysicsCard" class="stat-card v46-card">
+      <div class="v46-card-head">
+        <strong>${isRu ? "Физика резания (Kienzle / Altintas SLD)" : "Cutting Physics (Kienzle / Altintas SLD)"}</strong>
+        <span class="v46-badge">ГОСТ + SLD</span>
+      </div>
+      <div class="v46-form-grid">
+        <label class="v46-fld v46-span2">
+          <span>${isRu ? "Материал (ГОСТ)" : "Material"}</span>
+          <select id="physMaterialSelect">${matOptions}</select>
+        </label>
+        <label class="v46-fld"><span>Ø, мм</span><input id="physToolD" type="number" step="0.5" min="1" max="125" value="${cfg.tool_diameter_mm}"/></label>
+        <label class="v46-fld"><span>Вылет L, мм</span><input id="physOverhang" type="number" step="1" min="10" max="250" value="${cfg.overhang_mm}"/></label>
+        <label class="v46-fld"><span>Глубина ap</span><input id="physAp" type="number" step="0.5" min="0.2" max="50" value="${cfg.ap_mm}"/></label>
+        <label class="v46-fld"><span>Ширина ae</span><input id="physAe" type="number" step="0.5" min="0.2" max="100" value="${cfg.ae_mm}"/></label>
+        <label class="v46-fld"><span>Подача fz</span><input id="physFz" type="number" step="0.01" min="0.01" max="0.5" value="${cfg.fz_mm}"/></label>
+        <label class="v46-fld"><span>Обороты n</span><input id="physRpm" type="number" step="100" min="200" max="30000" value="${cfg.rpm}"/></label>
+      </div>
+      <div class="v46-btn-row">
+        <button id="btnPhysAnalyze" type="button" class="mini-btn pb-btn-primary">${isRu ? "Рассчитать Kienzle и SLD" : "Analyze Kienzle & SLD"}</button>
+        <button id="btnPhysOptimize" type="button" class="mini-btn">${isRu ? "Оптимизация нагрузки" : "Optimize Load"}</button>
+      </div>
+      <div id="physResultBox">${resultHtml}${optHtml}</div>
+    </div>
+  `;
+}
+
+function _wireCuttingPhysicsCardEvents(box, state) {
+  const readCfg = () => ({
+    material_key: String(box.querySelector("#physMaterialSelect")?.value || "steel_45"),
+    tool_diameter_mm: Number(box.querySelector("#physToolD")?.value || 12),
+    flutes: 4,
+    overhang_mm: Number(box.querySelector("#physOverhang")?.value || 40),
+    ap_mm: Number(box.querySelector("#physAp")?.value || 3.5),
+    ae_mm: Number(box.querySelector("#physAe")?.value || 4.8),
+    fz_mm: Number(box.querySelector("#physFz")?.value || 0.06),
+    rpm: Number(box.querySelector("#physRpm")?.value || 4200),
+  });
+
+  box.querySelector("#btnPhysAnalyze")?.addEventListener("click", async (ev) => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    try {
+      const cfg = readCfg();
+      state.physicsConfig = cfg;
+      const resp = await fetch("/api/physics/analyze", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(cfg),
+      });
+      if (resp.ok) {
+        state.physicsReport = await resp.json();
+        renderSimReport(state);
+      }
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  box.querySelector("#btnPhysOptimize")?.addEventListener("click", async (ev) => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    try {
+      const cfg = readCfg();
+      state.physicsConfig = cfg;
+      const [r1, r2] = await Promise.all([
+        fetch("/api/physics/analyze", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(cfg),
+        }),
+        fetch("/api/physics/optimize-load", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ physics: cfg }),
+        }),
+      ]);
+      if (r1.ok) state.physicsReport = await r1.json();
+      if (r2.ok) state.physicsLoadOpt = await r2.json();
+      renderSimReport(state);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+}
+
+// -----------------------------------------------------------------------------
+// CNC Touch Probing (Renishaw / Sinumerik / Heidenhain / Blum / Balt-System)
+// -----------------------------------------------------------------------------
+function _renderProbingCard(state) {
+  const isRu = getLang() !== "en";
+  const cfg = state.probingConfig || {
+    system: "renishaw",
+    target_wcs: "G54",
+    cycle_preset: "z_and_bore",
+    feature_diameter_mm: 30,
+  };
+  state.probingConfig = cfg;
+  const res = state.probingResult || null;
+
+  const sysOpts = [
+    ["renishaw", "Renishaw (G65 P9810..P9833)"],
+    ["sinumerik", "Sinumerik (CYCLE977/978/998)"],
+    ["heidenhain", "Heidenhain (TCH PROBE)"],
+    ["blum", "Blum (G65 P9700..P9725)"],
+    ["baltsystem", "Балт-Систем NC-210/310 (G31)"],
+  ]
+    .map(([k, lbl]) => `<option value="${k}" ${cfg.system === k ? "selected" : ""}>${escAttr(lbl)}</option>`)
+    .join("");
+
+  const wcsOpts = ["G54", "G55", "G56", "G57", "G58", "G59"]
+    .map((w) => `<option value="${w}" ${cfg.target_wcs === w ? "selected" : ""}>${w}</option>`)
+    .join("");
+
+  const cycOpts = [
+    ["z_and_bore", "Торец Z0 + Центр отверстия"],
+    ["z_and_pocket", "Торец Z0 + Карман XY"],
+    ["boss", "Наружная бобышка"],
+    ["corner_xy", "Угол заготовки XY"],
+    ["angle_align", "Выравнивание угла детали"],
+  ]
+    .map(([k, lbl]) => `<option value="${k}" ${cfg.cycle_preset === k ? "selected" : ""}>${escAttr(lbl)}</option>`)
+    .join("");
+
+  let bodyHtml = `<div class="muted-note">${
+    isRu
+      ? "Генерация циклов измерительного щупа с автоматической записью привязки G54–G59 и проверкой безопасности M05."
+      : "Generate touch-probe WCS G54-G59 alignment cycles with spindle-stop safety verification."
+  }</div>`;
+
+  if (res && res.verification) {
+    const v = res.verification;
+    const previewLines = String(res.gcode || "").split("\n").slice(0, 14).join("\n");
+    bodyHtml = `
+      <div class="v46-meta-row">
+        <span><strong>${isRu ? "Верификация" : "Verify"}:</strong> <span class="${v.valid ? "ok-tag" : "err-tag"}">${v.valid ? "PASS (M05 OK)" : "FAIL"}</span></span>
+        <span><strong>${res.target_wcs}</strong> | ${v.cycles_detected} ${isRu ? "цикл." : "cyc."} | ~${res.estimated_time_sec} с</span>
+      </div>
+      <pre class="v46-code mono">${escAttr(previewLines)}</pre>
+    `;
+  }
+
+  return `
+    <div id="probingCard" class="stat-card v46-card">
+      <div class="v46-card-head">
+        <strong>${isRu ? "Щупы ЧПУ (Автопривязка G54–G59)" : "CNC Touch Probing (G54-G59)"}</strong>
+        <span class="v46-badge">5 систем</span>
+      </div>
+      <div class="v46-form-grid">
+        <label class="v46-fld v46-span2">
+          <span>${isRu ? "Система щупа / стойка" : "Probe System"}</span>
+          <select id="probeSystemSelect">${sysOpts}</select>
+        </label>
+        <label class="v46-fld">
+          <span>${isRu ? "Ноль WCS" : "Target WCS"}</span>
+          <select id="probeWcsSelect">${wcsOpts}</select>
+        </label>
+        <label class="v46-fld">
+          <span>${isRu ? "Ø элемента, мм" : "Feature Ø"}</span>
+          <input id="probeDiamInput" type="number" min="4" max="400" step="1" value="${cfg.feature_diameter_mm}"/>
+        </label>
+        <label class="v46-fld v46-span2">
+          <span>${isRu ? "Набор циклов обмера" : "Probing Cycles"}</span>
+          <select id="probeCycleSelect">${cycOpts}</select>
+        </label>
+      </div>
+      <div class="v46-btn-row">
+        <button id="btnProbeGenerate" type="button" class="mini-btn pb-btn-primary">${isRu ? "Сгенерировать УП щупа" : "Generate Probe NC"}</button>
+      </div>
+      <div id="probeResultBox">${bodyHtml}</div>
+    </div>
+  `;
+}
+
+function _wireProbingCardEvents(box, state) {
+  box.querySelector("#btnProbeGenerate")?.addEventListener("click", async (ev) => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    try {
+      const system = String(box.querySelector("#probeSystemSelect")?.value || "renishaw");
+      const target_wcs = String(box.querySelector("#probeWcsSelect")?.value || "G54");
+      const cycle_preset = String(box.querySelector("#probeCycleSelect")?.value || "z_and_bore");
+      const diam = Number(box.querySelector("#probeDiamInput")?.value || 30);
+      state.probingConfig = { system, target_wcs, cycle_preset, feature_diameter_mm: diam };
+
+      let operations = [
+        { cycle: "z_surface", label: "Торец Z0", nominal_z_mm: 0.0 },
+        { cycle: "bore", label: "Отверстие", feature_diameter_mm: diam, measure_depth_z_mm: -6.0 },
+      ];
+      if (cycle_preset === "z_and_pocket") {
+        operations = [
+          { cycle: "z_surface", label: "Торец Z0", nominal_z_mm: 0.0 },
+          { cycle: "pocket", label: "Карман XY", feature_width_x_mm: Math.max(20, diam * 1.5), feature_width_y_mm: diam },
+        ];
+      } else if (cycle_preset === "boss") {
+        operations = [{ cycle: "boss", label: "Бобышка", feature_diameter_mm: diam, measure_depth_z_mm: -5.0 }];
+      } else if (cycle_preset === "corner_xy") {
+        operations = [
+          { cycle: "z_surface", label: "Торец Z0", nominal_z_mm: 0.0 },
+          { cycle: "corner_xy", label: "Угол XY", nominal_x_mm: 0.0, nominal_y_mm: 0.0 },
+        ];
+      } else if (cycle_preset === "angle_align") {
+        operations = [{ cycle: "angle_align", label: "Разворот", angle_span_mm: 70.0, nominal_angle_deg: 0.0 }];
+      }
+
+      const resp = await fetch("/api/probing/generate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ system, target_wcs, operations }),
+      });
+      if (resp.ok) {
+        state.probingResult = await resp.json();
+        renderSimReport(state);
+      }
+    } finally {
+      btn.disabled = false;
+    }
+  });
+}
+
+// -----------------------------------------------------------------------------
+// 2D True-Shape Polygonal Nesting (NFP / Clipper2)
+// -----------------------------------------------------------------------------
+function _renderTrueShapeNestingCard(state) {
+  const isRu = getLang() !== "en";
+  const cfg = state.trueShapeConfig || {
+    preset_key: "l_brackets",
+    process_kind: "laser",
+    sheet_width_mm: 360,
+    sheet_height_mm: 220,
+    part_gap_mm: 4,
+    tabs_per_part: 2,
+  };
+  state.trueShapeConfig = cfg;
+  const res = state.trueShapeResult || null;
+
+  const presetOpts = [
+    ["l_brackets", "L-кронштейны (8 шт., 0°/180°)"],
+    ["gussets_mix", "Микс: L-кронштейны + косынки + Т-пластины"],
+    ["flanges_plate", "Фланцы + косынки (10 шт.)"],
+  ]
+    .map(([k, lbl]) => `<option value="${k}" ${cfg.preset_key === k ? "selected" : ""}>${escAttr(lbl)}</option>`)
+    .join("");
+
+  const procOpts = [
+    ["laser", "Лазерная резка (kerf + pierce)"],
+    ["plasma", "Плазменная резка"],
+    ["milling", "Фрезерный раскрой (Z-перемычки)"],
+  ]
+    .map(([k, lbl]) => `<option value="${k}" ${cfg.process_kind === k ? "selected" : ""}>${escAttr(lbl)}</option>`)
+    .join("");
+
+  let bodyHtml = `<div class="muted-note">${
+    isRu
+      ? "Многоугольный 2D раскрой (NFP / Clipper2) с поворотами, микроперемычками, расчётом КИМ % и пакетной УП."
+      : "2D True-Shape polygonal nesting (NFP/Clipper2) with rotations, micro-tabs, utilization %, and batch NC."
+  }</div>`;
+
+  if (res && res.placements) {
+    const sw = res.sheet_width_mm;
+    const sh = res.sheet_height_mm;
+    const svgW = 310;
+    const svgH = Math.max(120, Math.min(185, Math.round((svgW * sh) / Math.max(1, sw))));
+    const pad = 8;
+    const scale = Math.min((svgW - 2 * pad) / sw, (svgH - 2 * pad) / sh);
+    const ox = (svgW - sw * scale) * 0.5;
+    const oy = (svgH - sh * scale) * 0.5;
+    const tx = (x) => ox + x * scale;
+    const ty = (y) => svgH - oy - y * scale;
+
+    const palette = ["#dbeafe", "#dcfce7", "#fef3c7", "#e0e7ff", "#fae8ff", "#cffafe"];
+    const strokes = ["#1d4ed8", "#15803d", "#b45309", "#4338ca", "#a21caf", "#0e7490"];
+
+    const polysSvg = res.placements
+      .map((pl, idx) => {
+        const fill = palette[idx % palette.length];
+        const stroke = strokes[idx % strokes.length];
+        const ptsArr = pl.polygon || [];
+        const pts = ptsArr.map(([x, y]) => `${tx(x).toFixed(1)},${ty(y).toFixed(1)}`).join(" ");
+        // Place label near the vertex-average centroid (inside L-bracket corner rather than empty cutout)
+        const nPts = Math.max(1, ptsArr.length);
+        const avgX = ptsArr.reduce((acc, p) => acc + p[0], 0) / nPts;
+        const avgY = ptsArr.reduce((acc, p) => acc + p[1], 0) / nPts;
+        const cx = tx(avgX);
+        const cy = ty(avgY);
+        const tabsSvg = (pl.tabs || [])
+          .map((tb) => `<circle cx="${tx(tb.x_mm).toFixed(1)}" cy="${ty(tb.y_mm).toFixed(1)}" r="2.2" fill="#ea580c" stroke="#fff" stroke-width="0.6"/>`)
+          .join("");
+        return `<polygon points="${pts}" fill="${fill}" stroke="${stroke}" stroke-width="1.1"/>` +
+          tabsSvg +
+          `<text x="${cx.toFixed(1)}" y="${cy.toFixed(1)}" font-size="6.8" text-anchor="middle" fill="#0f172a">${escAttr(pl.part_id)} ${Math.round(pl.rotation_deg)}°</text>`;
+      })
+      .join("");
+
+    const ncPreview = String(res.gcode || "").split("\n").slice(0, 10).join("\n");
+    bodyHtml = `
+      <div class="v46-kpi-grid">
+        <div class="v46-kpi"><span>${isRu ? "КИМ (габарит)" : "BBox KIM"}</span><strong class="ok-tag">${res.bounding_utilization_pct.toFixed(1)}%</strong></div>
+        <div class="v46-kpi"><span>${isRu ? "КИМ (лист)" : "Sheet KIM"}</span><strong>${res.utilization_pct.toFixed(1)}%</strong></div>
+        <div class="v46-kpi"><span>${isRu ? "Уложено" : "Placed"}</span><strong>${res.placed_parts} / ${res.requested_parts}</strong></div>
+        <div class="v46-kpi"><span>${isRu ? "Пересечения" : "Overlaps"}</span><strong class="${res.overlap_count === 0 ? "ok-tag" : "err-tag"}">${res.overlap_count}</strong></div>
+      </div>
+      <div class="v46-meta-row">
+        <span><strong>Перемычек:</strong> ${res.total_tabs} | <strong>ISO-6983:</strong> <span class="${res.iso_verification?.valid ? "ok-tag" : "err-tag"}">${res.iso_verification?.valid ? "PASS" : "FAIL"}</span></span>
+        <span>${res.gcode_lines} стр. | ~${res.estimated_cycle_time_sec.toFixed(0)} с</span>
+      </div>
+      <div class="v46-chart-wrap">
+        <svg class="v46-svg" viewBox="0 0 ${svgW} ${svgH}" width="100%" height="${svgH}" role="img" aria-label="2D True-Shape Nesting Sheet">
+          <rect x="${ox.toFixed(1)}" y="${oy.toFixed(1)}" width="${(sw * scale).toFixed(1)}" height="${(sh * scale).toFixed(1)}" fill="#f8fafc" stroke="#475569" stroke-width="1.3"/>
+          ${polysSvg}
+        </svg>
+      </div>
+      <pre class="v46-code mono">${escAttr(ncPreview)}</pre>
+    `;
+  }
+
+  return `
+    <div id="trueShapeNestingCard" class="stat-card v46-card">
+      <div class="v46-card-head">
+        <strong>${isRu ? "2D True-Shape Раскрой (NFP / Clipper2)" : "2D True-Shape Nesting (NFP / Clipper2)"}</strong>
+        <span class="v46-badge">КИМ + Tabs</span>
+      </div>
+      <div class="v46-form-grid">
+        <label class="v46-fld v46-span2">
+          <span>${isRu ? "Набор 2D-контуров" : "Part Set"}</span>
+          <select id="tsNestPreset">${presetOpts}</select>
+        </label>
+        <label class="v46-fld v46-span2">
+          <span>${isRu ? "Технология раскроя" : "Process"}</span>
+          <select id="tsNestProcess">${procOpts}</select>
+        </label>
+        <label class="v46-fld"><span>Лист X, мм</span><input id="tsNestW" type="number" min="100" max="3000" step="10" value="${cfg.sheet_width_mm}"/></label>
+        <label class="v46-fld"><span>Лист Y, мм</span><input id="tsNestH" type="number" min="100" max="2000" step="10" value="${cfg.sheet_height_mm}"/></label>
+        <label class="v46-fld"><span>Зазор, мм</span><input id="tsNestGap" type="number" min="1" max="50" step="0.5" value="${cfg.part_gap_mm}"/></label>
+        <label class="v46-fld"><span>Перемычки</span><input id="tsNestTabs" type="number" min="0" max="6" step="1" value="${cfg.tabs_per_part}"/></label>
+      </div>
+      <div class="v46-btn-row">
+        <button id="btnTsNestRun" type="button" class="mini-btn pb-btn-primary">${isRu ? "Выполнить 2D раскрой" : "Run True-Shape Nesting"}</button>
+      </div>
+      <div id="tsNestResultBox">${bodyHtml}</div>
+    </div>
+  `;
+}
+
+function _wireTrueShapeNestingCardEvents(box, state) {
+  box.querySelector("#btnTsNestRun")?.addEventListener("click", async (ev) => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    try {
+      const cfg = {
+        preset_key: String(box.querySelector("#tsNestPreset")?.value || "l_brackets"),
+        process_kind: String(box.querySelector("#tsNestProcess")?.value || "laser"),
+        sheet_width_mm: Number(box.querySelector("#tsNestW")?.value || 360),
+        sheet_height_mm: Number(box.querySelector("#tsNestH")?.value || 220),
+        part_gap_mm: Number(box.querySelector("#tsNestGap")?.value || 4),
+        tabs_per_part: Number(box.querySelector("#tsNestTabs")?.value || 2),
+      };
+      state.trueShapeConfig = cfg;
+      const resp = await fetch("/api/nesting/true-shape", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(cfg),
+      });
+      if (resp.ok) {
+        state.trueShapeResult = await resp.json();
+        renderSimReport(state);
+      }
+    } finally {
+      btn.disabled = false;
+    }
   });
 }

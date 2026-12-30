@@ -2231,3 +2231,133 @@ input[type="range"]::-moz-range-thumb { width: 7px; height: 14px; border: 0; bor
   font-size: 10.5px;
   color: var(--muted);
 }
+
+/* Milestone 46: Cutting Physics (Kienzle / Altintas SLD), Probing & 2D True-Shape Nesting */
+.v46-card {
+  margin-top: 8px;
+}
+.v46-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+.v46-badge {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: var(--bg-subtle, #eef2f6);
+  border: 1px solid var(--border);
+  color: var(--muted);
+}
+.v46-form-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 5px 6px;
+  margin-bottom: 6px;
+}
+.v46-fld {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 10px;
+  color: var(--muted);
+  min-width: 0;
+}
+.v46-fld input,
+.v46-fld select {
+  width: 100%;
+  font-size: 11px;
+  padding: 3px 5px;
+  box-sizing: border-box;
+}
+.v46-span2 {
+  grid-column: span 2;
+}
+.v46-btn-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-bottom: 6px;
+}
+.v46-kpi-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 5px;
+  margin-bottom: 6px;
+}
+.v46-kpi {
+  padding: 4px 6px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg-subtle, #f8fafc);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.v46-kpi span {
+  font-size: 9.5px;
+  color: var(--muted);
+}
+.v46-kpi strong {
+  font-size: 11.5px;
+  color: var(--text);
+}
+.v46-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px 8px;
+  font-size: 10.5px;
+  margin-bottom: 5px;
+}
+.v46-chart-wrap {
+  margin-top: 5px;
+  margin-bottom: 5px;
+}
+.v46-chart-title {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--muted);
+  margin-bottom: 3px;
+}
+.v46-svg {
+  display: block;
+  width: 100%;
+  border-radius: 4px;
+  background: #ffffff;
+}
+.v46-warn-box {
+  font-size: 10.5px;
+  color: #b91c1c;
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  border-radius: 4px;
+  padding: 5px 6px;
+}
+.v46-ok-box {
+  font-size: 10.5px;
+  color: #047857;
+  background: #ecfdf5;
+  border: 1px solid #a7f3d0;
+  border-radius: 4px;
+  padding: 5px 6px;
+}
+.v46-code {
+  margin: 5px 0 0;
+  padding: 6px;
+  font-size: 10px;
+  line-height: 1.35;
+  max-height: 135px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg-subtle, #f8fafc);
+  white-space: pre;
+}
+.warn-tag {
+  color: #b45309;
+  font-weight: 600;
+}

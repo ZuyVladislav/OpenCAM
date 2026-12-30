@@ -5,6 +5,25 @@ All notable changes to **OpenCAM Studio** are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 While OpenCAM is in active pre-1.0 engineering development and shop-floor validation, releases follow the `0.x.y` series.
 
+## [0.8.16] - 2026-12-30
+
+### Added
+- **Cutting Physics Engine (`opencam/cam/cutting_physics.py`) & GOST Material Aliases (`opencam/models/materials.py`):**
+  - **Kienzle Cutting Force, Spindle Torque & Power (`compute_kienzle_forces`):** `kc = kc1.1 * hm^(-mc)` with rake-angle & wear corrections, tangential/radial/axial/resultant forces (N), torque (N*m), cutting & spindle power (kW), load %, and MRR across all 10+ GOST grades (`45`, `40Х`, `12Х18Н10Т`, `30ХГСА`, `Д16Т`, `АМг6`, `ВТ6`, `СЧ20`, `БрАЖ9-4`, `ЛС59-1`) (#151).
+  - **Cantilever Tool Deflection (`compute_tool_deflection`):** `delta = F_xy * L^3 / (3 * E * I)` for carbide/HSS/cermet/steel tools with core-diameter ratio, bending stress, safety factor, and tolerance verification (#151).
+  - **Altintas-Budak Stability Lobe Diagram (`compute_altintas_sld`):** analytical regenerative chatter lobes `a_lim(n)`, unconditional stability floor, chatter margin, and vibration-free `sweet_spot_rpm` recommendation (#151).
+  - **Constant-Load Feed Optimization (`optimize_feed_constant_load`):** iMachining/VoluMill-style adaptive per-segment feedrate balancing chip thinning against cutting-force, spindle-power, torque, and tool-deflection ceilings (#151).
+- **CNC Touch-Probe Inspection & WCS Auto-Alignment (`opencam/cam/probing.py`):**
+  - **5 Industrial Probing Systems:** **Renishaw** (`G65 P9810..P9833`), **Siemens Sinumerik** (`CYCLE977/978/979/998`), **Heidenhain** (`TCH PROBE 400..419`), **Blum** (`G65 P9700..P9725`), and **Balt-System NC-210/310/400** (`G31 + UIO` `G54–G59`) with 8 probing cycles (`z_surface`, `x_edge`, `y_edge`, `boss`, `bore`, `pocket`, `corner_xy`, `angle_align`) and an independent safety verifier (`M05` lock, balanced probe on/off, WCS target update) (#152).
+- **2D True-Shape Polygonal Nesting (`opencam/cam/true_shape_nesting.py`):**
+  - **NFP / Clipper2 (`pyclipr`) Engine:** true polygonal clearance offsetting, NFP-guided multi-angle rotation interlocking, Bottom-Left compaction, exact zero-overlap audit (`pyclipr` + `shapely`), sheet/bounding KIM %, automatic micro-tab (`tabs`) placement, and ISO-6983 verified batch laser/plasma/milling NC generation (#152).
+- **Studio UI v6 Panels & 100% REST<->MCP Parity (`94/94` routes, `95` MCP tools):**
+  - Added native RU Studio UI v6 cards in `#tab-sim` for **Cutting Physics (Kienzle + Altintas SLD SVG + iMachining load chart)**, **CNC Probing (`G54–G59` + live NC preview)**, and **2D True-Shape Nesting (interactive SVG sheet with rotated polygons, micro-tabs, KIM % & batch NC)** while preserving all `238+` baseline DOM IDs (`285` active DOM IDs).
+
+### Verified
+- **Live NC Verification (`20/20` OpenCAM `.nc` programs):** `20/20` parsed, calculated & simulated cleanly (`0` syntax/axis/rapid/holder/machine collisions; cycle time within `0.21%–1.1%` of reference; `20/20` independent ISO-6983 & backplot PASS).
+- **Headless Chrome `1440x900` UI v6 QA:** `285` DOM IDs, `0` console/page errors, `0` horizontal overflow, verified SLD/load SVG charts, probing PASS badge, and 8/8 interlocked L-brackets with 16 micro-tabs; rebuilt `frontend/wasm/opencam_sim.wasm` and PyO3 wheel (`v0.8.16`).
+
 ## [0.8.15] - 2026-12-30
 
 ### Improved
