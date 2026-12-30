@@ -32,7 +32,7 @@
         </svg>
         <div class="brand-text">
           <span class="brand-title">OpenCAM Studio</span>
-          <span class="brand-sub mono" id="engineStatus">v0.8.15</span>
+          <span class="brand-sub mono" id="engineStatus">v0.8.16</span>
         </div>
         <nav class="mode-tabs" id="modeTabs" aria-label="Режимы работы">
           <button type="button" class="mode-tab" data-mode="model" data-i18n="mode_model">Модель</button>
@@ -615,6 +615,9 @@
               <li>PUT  /api/projects/{id}/feed-optimization</li>
               <li>GET  /api/projects/{id}/economics?batch_size=100&amp;machine_hourly_rate=65&amp;currency=RUB</li>
               <li>POST /api/projects/{id}/nest</li>
+              <li>POST /api/physics/analyze &amp; /api/physics/optimize-load</li>
+              <li>GET  /api/probing/systems &amp; POST /api/probing/generate</li>
+              <li>POST /api/nesting/true-shape</li>
               <li>GET/POST/DELETE /api/libraries/templates</li>
               <li>POST /api/projects/{id}/apply-template/{template_id}</li>
               <li>GET  /api/projects/{id}/setup-sheet?lang=ru|en&amp;paper=a4_portrait|a4_landscape</li>
