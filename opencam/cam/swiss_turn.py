@@ -18,7 +18,39 @@ from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field
 
+from opencam.postprocessors.base import sanitize_comment
+
 SwissDialect = Literal["citizen", "star", "tsugami", "sinumerik"]
+
+_RU_ASCII_MAP: dict[str, str] = {
+    "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e",
+    "ж": "zh", "з": "z", "и": "i", "й": "y", "к": "k", "л": "l", "м": "m",
+    "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u",
+    "ф": "f", "х": "kh", "ц": "ts", "ч": "ch", "ш": "sh", "щ": "shch",
+    "ъ": "", "ы": "y", "ь": "", "э": "e", "ю": "yu", "я": "ya",
+}
+
+
+def _ascii_gcode_comment(text: str) -> str:
+    """Convert any Russian/Unicode label to strict ISO-6983 ASCII G-code comment."""
+    out: list[str] = []
+    for ch in text:
+        low = ch.lower()
+        if low in _RU_ASCII_MAP:
+            rep = _RU_ASCII_MAP[low]
+            out.append(rep.upper() if ch.isupper() else rep)
+        elif 32 <= ord(ch) < 127:
+            out.append(ch)
+        elif ch in {"×", "·"}:
+            out.append("x")
+        elif ch == "Ø":
+            out.append("D")
+        elif ch == "°":
+            out.append("deg")
+        else:
+            out.append(" ")
+    cleaned = sanitize_comment("".join(out)).upper()
+    return " ".join(cleaned.split()) or "SYNC"
 
 
 class SwissMachinePreset(BaseModel):
@@ -312,8 +344,8 @@ def _format_sync_label_short(dialect: SwissDialect, sync_id: int, channels: list
 def _channel_header(dialect: SwissDialect, ch: int, part: SwissPartSpec, preset: SwissMachinePreset) -> list[str]:
     if dialect == "sinumerik":
         return [
-            f"; --- CHANNEL {ch} ({preset.name}) ---",
-            f"N10 ; SWISS-TYPE PART: {part.name} (BAR D{part.bar_diameter_mm:.1f} L{part.part_length_mm:.1f})",
+            f"; --- CHANNEL {ch} ({_ascii_gcode_comment(preset.name)}) ---",
+            f"N10 ; SWISS-TYPE PART: {_ascii_gcode_comment(part.name)} (BAR D{part.bar_diameter_mm:.1f} L{part.part_length_mm:.1f})",
             "N20 G71 G18 G40 G90 G95",
         ]
     return [
@@ -438,7 +470,8 @@ def plan_and_post_swiss(
                 wait_ch[c] = round(wait_ch[c] + w, 2)
             t_ch[c] = t_rel
             sync_line = _format_sync_code(dialect, sync_id, involved_sorted, c)
-            code_ch[c].append(f"{sync_line} ({label})" if dialect != "sinumerik" else f"{sync_line} ; {label}")
+            ascii_lbl = _ascii_gcode_comment(label)
+            code_ch[c].append(f"{sync_line} ({ascii_lbl})" if dialect != "sinumerik" else f"{sync_line} ; {ascii_lbl}")
             sync_emitted_by_ch[c].append(sync_id)
 
         barriers.append(

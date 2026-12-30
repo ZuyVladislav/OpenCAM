@@ -215,6 +215,10 @@ class PartAnalysis(BaseModel):
     spindle_axis: str = "Z"
     total_length: float
     max_outer_diameter: float
+    min_x: float = 0.0
+    max_x: float = 0.0
+    min_y: float = 0.0
+    max_y: float = 0.0
     min_z: float
     max_z: float
     volume_mm3: float
@@ -2866,6 +2870,10 @@ def analyze_part(loaded: LoadedPart) -> PartAnalysis:
         spindle_axis="Z",
         total_length=total_len,
         max_outer_diameter=max_od,
+        min_x=round(float(loaded.bbox_min[0]), 3),
+        max_x=round(float(loaded.bbox_max[0]), 3),
+        min_y=round(float(loaded.bbox_min[1]), 3),
+        max_y=round(float(loaded.bbox_max[1]), 3),
         min_z=round(z_min, 3),
         max_z=round(z_max, 3),
         volume_mm3=loaded.volume_mm3,
