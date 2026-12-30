@@ -4918,6 +4918,17 @@ function _renderShopfloor3dEditCard(state) {
           <button id="btnSfTransferIpw" type="button" class="swiss-run-btn" style="flex:1">${isRu ? "Перенести 3D IPW (G54→G55)" : "Transfer IPW"}</button>
         </div>
         ${ipwHtml}
+
+        <div class="cad-section-lbl" style="margin-top:6px">${isRu ? "4. Обрезка траектории и заглушки отверстий" : "4. Path Trim & Hole Caps"}</div>
+        <div class="swiss-row">
+          <input id="sfTrimIndices" type="text" class="swiss-select mono" style="flex:1" value="${escAttr(cfg.trim_indices || "")}" placeholder="${isRu ? "Кадры: 2-6, 12" : "Blocks: 2-6, 12"}" />
+          <button id="btnSfTrimPath" type="button" class="swiss-run-btn">${isRu ? "Обрезать участок" : "Trim"}</button>
+        </div>
+        <div class="swiss-row">
+          <button id="btnSfCapHoles" type="button" class="swiss-ch-tab" style="flex:1">${isRu ? "Заглушки отверстий (3D)" : "Cap Holes (3D)"}</button>
+        </div>
+        ${state.shopfloorTrimStatus ? `<div id="shopfloorTrimStatus" class="mono ok-tag" style="font-size:10px;margin-top:2px">${escAttr(state.shopfloorTrimStatus)}</div>` : ""}
+        ${state.shopfloorHoleCapStatus ? `<div id="shopfloorHoleCapStatus" class="mono ok-tag" style="font-size:10px;margin-top:2px">${escAttr(state.shopfloorHoleCapStatus)}</div>` : ""}
       </div>
     </div>
   `;
@@ -4941,6 +4952,7 @@ function _wireShopfloor3dEditCardEvents(box, state) {
     renderShopfloorEditOverlay3D({
       entryPoint: [Number(cfg.entry_x), Number(cfg.entry_y), Number(cfg.entry_z)],
       keepOutZones: state.shopfloorKeepOutZones || [],
+      holeCaps: state.shopfloorHoleCaps || [],
       dragEnabled: Boolean(cfg.drag_enabled),
       onEntryDragged: async ([nx, ny, nz]) => {
         cfg.entry_x = nx;
@@ -5069,6 +5081,86 @@ function _wireShopfloor3dEditCardEvents(box, state) {
       });
       if (resp.ok) {
         state.shopfloorIpwTransfer = await resp.json();
+        renderSimReport(state);
+      }
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  card.querySelector("#btnSfTrimPath")?.addEventListener("click", async (ev) => {
+    const { pid, sid, opId } = getContextIds();
+    if (!pid || !opId) return;
+    const raw = String(card.querySelector("#sfTrimIndices")?.value || "").trim();
+    state.shopfloorEditCfg.trim_indices = raw;
+    const indices = [];
+    for (const part of raw.split(",")) {
+      const tok = part.trim();
+      if (!tok) continue;
+      if (tok.includes("-")) {
+        const [aStr, bStr] = tok.split("-");
+        const a = parseInt(aStr, 10);
+        const b = parseInt(bStr, 10);
+        if (Number.isFinite(a) && Number.isFinite(b) && b >= a) {
+          for (let i = a; i <= Math.min(b, a + 5000); i++) indices.push(i);
+        }
+      } else {
+        const n = parseInt(tok, 10);
+        if (Number.isFinite(n)) indices.push(n);
+      }
+    }
+    const picked = state.pickedGeometry || {};
+    const face_indices = picked.kind === "face" && Number.isFinite(picked.index) ? [Number(picked.index)] : [];
+    const edge_indices = picked.kind === "edge" && Number.isFinite(picked.index) ? [Number(picked.index)] : [];
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    try {
+      const resp = await fetch(
+        `/api/projects/${encodeURIComponent(pid)}/setups/${encodeURIComponent(sid)}/operations/${encodeURIComponent(opId)}/trim-segments`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            mode: "indices",
+            block_indices: indices,
+            face_indices,
+            edge_indices,
+            reconnect_rapid: true,
+          }),
+        }
+      );
+      if (resp.ok) {
+        const data = await resp.json();
+        state.shopfloorTrimStatus = `Удалено кадров: ${data.removed_blocks}, мостиков: ${data.retract_bridges_inserted}, длина: ${Number(data.cutting_length_after_mm).toFixed(1)} мм`;
+        renderSimReport(state);
+      } else {
+        state.shopfloorTrimStatus = "Ошибка обрезки траектории";
+        renderSimReport(state);
+      }
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  card.querySelector("#btnSfCapHoles")?.addEventListener("click", async (ev) => {
+    const { pid } = getContextIds();
+    if (!pid) return;
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    try {
+      const resp = await fetch("/api/cad/hole-cap", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ project_id: pid, cap_thickness_mm: 0.5, export_capped_step: true }),
+      });
+      if (resp.ok) {
+        const data = await resp.json();
+        state.shopfloorHoleCaps = data.caps || [];
+        state.shopfloorHoleCapStatus = `Отверстий: ${data.holes_detected}, заглушек: ${data.holes_capped}`;
+        syncOverlay();
+        renderSimReport(state);
+      } else {
+        state.shopfloorHoleCapStatus = "Добавьте STEP-модель для постановки заглушек";
         renderSimReport(state);
       }
     } finally {

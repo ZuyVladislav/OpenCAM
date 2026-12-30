@@ -4476,3 +4476,146 @@ class OpenCAMService:
         )
         sess.project.metadata["ipw_transfer_g54_g55"] = result
         return {"project_id": project_id, "setup_count": len(sess.project.setups), **result}
+
+    def apply_hole_caps(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Detect internal cylindrical holes in a STEP file and create technological caps for 3D milling."""
+        from opencam.cad.step_doctor import detect_and_cap_holes_step
+
+        data = payload or {}
+        step_path_raw = str(data.get("step_path") or "").strip()
+        if not step_path_raw:
+            project_id = str(data.get("project_id") or "").strip()
+            if project_id and project_id in self._projects:
+                step_path_raw = str(getattr(self._projects[project_id].project, "step_path", "") or "")
+        if not step_path_raw:
+            raise ValueError("Provide step_path or a project_id with an attached STEP model.")
+
+        step_p = Path(step_path_raw)
+        if not step_p.is_absolute():
+            step_p = (self.workspace_dir / step_p).resolve()
+        if not step_p.exists():
+            raise FileNotFoundError(f"STEP file not found: {step_p.name}")
+
+        out_p: Optional[Path] = None
+        if data.get("export_capped_step", True):
+            out_dir = self.workspace_dir / "hole_caps"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            out_p = out_dir / f"{step_p.stem}_capped.step"
+
+        res = detect_and_cap_holes_step(
+            step_p,
+            output_path=out_p,
+            min_hole_diameter_mm=float(data.get("min_hole_diameter_mm", 1.0)),
+            max_hole_diameter_mm=float(data.get("max_hole_diameter_mm", 80.0)),
+            cap_thickness_mm=float(data.get("cap_thickness_mm", 0.5)),
+            axis_filter=str(data.get("axis_filter", "all")),  # type: ignore[arg-type]
+            recess_mm=float(data.get("recess_mm", 0.02)),
+        )
+        return res.model_dump()
+
+    def run_5axis_tilt_rewind(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Run 5-axis collision-free auto-tilt and A/B/C rotary-limit rewind & retract on an operation."""
+        from opencam.cam.five_axis import (
+            ToolAxisOptimizationConfig,
+            auto_tilt_and_rewind_5axis,
+        )
+        from opencam.models.machines import get_machine_profile
+
+        data = payload or {}
+        project_id = str(data.get("project_id") or "").strip()
+        if project_id not in self._projects:
+            raise KeyError(f"Unknown project_id '{project_id}'")
+        sess = self._projects[project_id]
+        setup_id = str(data.get("setup_id") or (sess.project.setups[0].id if sess.project.setups else ""))
+        setup = next((s for s in sess.project.setups if s.id == setup_id), None)
+        if setup is None:
+            raise KeyError(f"Unknown setup_id '{setup_id}'")
+        if setup.id not in sess.toolpaths:
+            self.generate_toolpath(project_id, setup_id=setup.id)
+        stp = sess.toolpaths[setup.id]
+        op_id = str(data.get("operation_id") or (stp.operations[0].operation_id if stp.operations else ""))
+        op_idx = next((i for i, o in enumerate(stp.operations) if o.operation_id == op_id), None)
+        if op_idx is None:
+            raise KeyError(f"Unknown operation_id '{op_id}'")
+        op_tp = stp.operations[op_idx]
+        tool = next((t for t in sess.project.tools if t.number == op_tp.tool_number), sess.project.tools[0])
+        machine = get_machine_profile(sess.project.machine_key)
+
+        cfg = ToolAxisOptimizationConfig(
+            max_tilt_change_deg=float(data.get("max_tilt_change_deg", 60.0)),
+            max_step_deg=float(data.get("max_step_deg", 12.0)),
+            safety_margin_mm=float(data.get("safety_margin_mm", 0.75)),
+            enable_rewind_retract=bool(data.get("enable_rewind_retract", True)),
+            rewind_retract_distance_mm=float(data.get("rewind_retract_distance_mm", 15.0)),
+            rewind_clearance_z_mm=float(data.get("rewind_clearance_z_mm", 10.0)),
+            max_rotary_jump_deg=float(data.get("max_rotary_jump_deg", 90.0)),
+        )
+        opt_tp, rep = auto_tilt_and_rewind_5axis(op_tp, setup, tool, machine, config=cfg)
+        stp.operations[op_idx] = opt_tp
+        return {
+            "project_id": project_id,
+            "setup_id": setup.id,
+            "operation_id": op_id,
+            "blocks_after": len(opt_tp.blocks),
+            "report": rep.model_dump(),
+        }
+
+    def check_boring_bar(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Validate boring bar shank clearance, retract space, and L/D chatter ratio inside a bore."""
+        from opencam.cam.turning import check_boring_bar_clearance
+        from opencam.models.tools import ToolCategory, ToolSpec
+
+        data = payload or {}
+        tool = ToolSpec(
+            id=str(data.get("tool_id") or "boring_bar_check"),
+            number=int(data.get("tool_number", 1)),
+            offset=int(data.get("tool_offset", 1)),
+            name=str(data.get("tool_name") or "Расточной резец"),
+            category=ToolCategory.BORING,
+            diameter=float(data.get("tool_diameter_mm", 12.0)),
+            flute_length=float(data.get("overhang_mm", 35.0)),
+        )
+        return check_boring_bar_clearance(
+            tool,
+            min_bore_diameter_mm=float(data.get("min_bore_diameter_mm", 18.0)),
+            bore_depth_mm=float(data.get("bore_depth_mm", 25.0)),
+            shank_diameter_mm=float(data["shank_diameter_mm"]) if data.get("shank_diameter_mm") is not None else None,
+            overhang_mm=float(data["overhang_mm"]) if data.get("overhang_mm") is not None else None,
+            min_radial_clearance_mm=float(data.get("min_radial_clearance_mm", 0.75)),
+            max_ld_ratio=float(data.get("max_ld_ratio", 5.0)),
+            retract_radial_mm=float(data.get("retract_radial_mm", 0.5)),
+        )
+
+    def trim_operation_toolpath_segments(
+        self,
+        project_id: str,
+        setup_id: str,
+        op_id: str,
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Manually trim/remove selected toolpath segments from an operation with safe rapid reconnects."""
+        from opencam.cam.shopfloor_edit import ToolpathTrimSpec, trim_toolpath_segments
+
+        if project_id not in self._projects:
+            raise KeyError(f"Unknown project_id '{project_id}'")
+        sess = self._projects[project_id]
+        setup = next((s for s in sess.project.setups if s.id == setup_id), None)
+        if setup is None:
+            raise KeyError(f"Unknown setup_id '{setup_id}'")
+        if setup.id not in sess.toolpaths:
+            self.generate_toolpath(project_id, setup_id=setup.id)
+        stp = sess.toolpaths[setup.id]
+        op_idx = next((i for i, o in enumerate(stp.operations) if o.operation_id == op_id), None)
+        if op_idx is None:
+            raise KeyError(f"Unknown operation_id '{op_id}'")
+
+        spec = ToolpathTrimSpec.model_validate(payload or {})
+        fallback_z = max(35.0, float(setup.stock.height) + 15.0)
+        trimmed, stats = trim_toolpath_segments(stp.operations[op_idx], spec, fallback_safe_z=fallback_z)
+        stp.operations[op_idx] = trimmed
+        return {
+            "project_id": project_id,
+            "setup_id": setup_id,
+            "operation_id": op_id,
+            **stats,
+        }

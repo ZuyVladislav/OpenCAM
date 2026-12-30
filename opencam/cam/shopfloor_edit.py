@@ -6,7 +6,7 @@ import math
 import re
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from opencam.models.cldata import MotionType, OperationToolpath, SetupToolpath, ToolpathBlock
 from opencam.models.project import ProjectSpec, SetupSpec
@@ -747,6 +747,158 @@ def compute_ipw_transfer_g54_to_g55(
     }
 
 
+class ToolpathTrimSpec(BaseModel):
+    """Manual toolpath segment trimming specification (by block indices or 3D bounding box)."""
+
+    mode: Literal["indices", "box", "contour_plane"] = "indices"
+    block_indices: list[int] = Field(default_factory=list, max_length=20000)
+    box_min: Optional[tuple[float, float, float]] = None
+    box_max: Optional[tuple[float, float, float]] = None
+    face_indices: list[int] = Field(default_factory=list, max_length=5000)
+    edge_indices: list[int] = Field(default_factory=list, max_length=5000)
+    safe_retract_z: Optional[float] = Field(default=None, ge=-1000.0, le=5000.0)
+    reconnect_rapid: bool = True
+
+    @field_validator("box_min", "box_max")
+    @classmethod
+    def _validate_box_tuple(
+        cls, v: Optional[tuple[float, float, float]]
+    ) -> Optional[tuple[float, float, float]]:
+        if v is None:
+            return None
+        return (
+            _validate_coord(v[0], "box.x"),
+            _validate_coord(v[1], "box.y"),
+            _validate_coord(v[2], "box.z"),
+        )
+
+    @field_validator("safe_retract_z")
+    @classmethod
+    def _validate_retract_z(cls, v: Optional[float]) -> Optional[float]:
+        if v is None:
+            return None
+        return _validate_coord(v, "safe_retract_z")
+
+
+def trim_toolpath_segments(
+    op_tp: OperationToolpath,
+    spec: ToolpathTrimSpec,
+    *,
+    fallback_safe_z: float = 35.0,
+) -> tuple[OperationToolpath, dict[str, Any]]:
+    """Remove selected cutting segments from an OperationToolpath with safe rapid reconnect bridges.
+
+    Preserves modal header/state blocks (TOOL_CHANGE, SPINDLE, COOLANT, WCS, RTCP_ON/OFF).
+    """
+    before_len = round(float(op_tp.cutting_length_mm), 3)
+    before_blocks = len(op_tp.blocks)
+    if before_blocks == 0:
+        return op_tp.model_copy(deep=True), {
+            "removed_blocks": 0,
+            "retract_bridges_inserted": 0,
+            "remaining_blocks": 0,
+            "cutting_length_before_mm": before_len,
+            "cutting_length_after_mm": before_len,
+            "face_indices": list(spec.face_indices),
+            "edge_indices": list(spec.edge_indices),
+        }
+
+    trim_set = {int(i) for i in spec.block_indices if 0 <= int(i) < before_blocks}
+    use_box = spec.mode == "box" and spec.box_min is not None and spec.box_max is not None
+    if use_box:
+        bx0 = min(spec.box_min[0], spec.box_max[0])  # type: ignore[index]
+        bx1 = max(spec.box_min[0], spec.box_max[0])  # type: ignore[index]
+        by0 = min(spec.box_min[1], spec.box_max[1])  # type: ignore[index]
+        by1 = max(spec.box_min[1], spec.box_max[1])  # type: ignore[index]
+        bz0 = min(spec.box_min[2], spec.box_max[2])  # type: ignore[index]
+        bz1 = max(spec.box_min[2], spec.box_max[2])  # type: ignore[index]
+    else:
+        bx0 = bx1 = by0 = by1 = bz0 = bz1 = 0.0
+
+    max_z_seen = max((float(b.z) for b in op_tp.blocks if b.z is not None), default=0.0)
+    safe_z = float(spec.safe_retract_z) if spec.safe_retract_z is not None else max(fallback_safe_z, max_z_seen + 10.0)
+
+    motion_types = {MotionType.LINEAR, MotionType.ARC_CW, MotionType.ARC_CCW, MotionType.RAPID}
+    cut_types = {MotionType.LINEAR, MotionType.ARC_CW, MotionType.ARC_CCW}
+
+    new_blocks: list[ToolpathBlock] = []
+    removed = 0
+    bridges = 0
+    gap_open = False
+    px, py, pz = 0.0, 0.0, safe_z
+    last_feed: Optional[float] = None
+
+    for idx, b in enumerate(op_tp.blocks):
+        if b.feed is not None and b.feed > 0:
+            last_feed = float(b.feed)
+
+        nx = px if b.x is None else float(b.x)
+        ny = py if b.y is None else float(b.y)
+        nz = pz if b.z is None else float(b.z)
+
+        drop = False
+        if b.motion in cut_types:
+            if spec.mode == "indices" and idx in trim_set:
+                drop = True
+            elif use_box:
+                mid_x = 0.5 * (px + nx)
+                mid_y = 0.5 * (py + ny)
+                mid_z = 0.5 * (pz + nz)
+                in_pt = bx0 <= nx <= bx1 and by0 <= ny <= by1 and bz0 <= nz <= bz1
+                in_mid = bx0 <= mid_x <= bx1 and by0 <= mid_y <= by1 and bz0 <= mid_z <= bz1
+                if in_pt or in_mid:
+                    drop = True
+            elif spec.mode == "contour_plane" and idx in trim_set:
+                drop = True
+        elif b.motion == MotionType.RAPID and spec.mode == "indices" and idx in trim_set:
+            drop = True
+
+        if drop:
+            removed += 1
+            gap_open = True
+            px, py, pz = nx, ny, nz
+            continue
+
+        if gap_open and spec.reconnect_rapid and b.motion in cut_types:
+            new_blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=round(safe_z, 3), comment="TRIM RETRACT"))
+            new_blocks.append(
+                ToolpathBlock(motion=MotionType.RAPID, x=round(nx, 3), y=round(ny, 3), z=round(safe_z, 3))
+            )
+            bridges += 1
+            gap_open = False
+            b_copy = b.model_copy(
+                update={
+                    "x": round(nx, 3),
+                    "y": round(ny, 3),
+                    "z": round(nz, 3),
+                    "feed": b.feed if b.feed is not None else last_feed,
+                    "comment": b.comment or "TRIM RECONNECT",
+                }
+            )
+            new_blocks.append(b_copy)
+        else:
+            if b.motion in motion_types:
+                gap_open = False
+            new_blocks.append(b)
+
+        px, py, pz = nx, ny, nz
+
+    updated = op_tp.model_copy(update={"blocks": new_blocks})
+    updated.recompute_metrics()
+    after_len = round(float(updated.cutting_length_mm), 3)
+
+    return updated, {
+        "removed_blocks": removed,
+        "retract_bridges_inserted": bridges,
+        "remaining_blocks": len(updated.blocks),
+        "cutting_length_before_mm": before_len,
+        "cutting_length_after_mm": after_len,
+        "safe_retract_z_mm": round(safe_z, 3),
+        "face_indices": list(spec.face_indices),
+        "edge_indices": list(spec.edge_indices),
+    }
+
+
 __all__ = [
     "EntryPointEditSpec",
     "FlipAxisKind",
@@ -756,8 +908,10 @@ __all__ = [
     "KeepOutAvoidanceReport",
     "KeepOutZoneSpec",
     "LeadInMode",
+    "ToolpathTrimSpec",
     "apply_entry_point_to_operation",
     "apply_keep_out_zones_to_toolpath",
     "apply_shopfloor_overrides_to_project",
     "compute_ipw_transfer_g54_to_g55",
+    "trim_toolpath_segments",
 ]

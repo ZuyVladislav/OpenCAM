@@ -1572,6 +1572,45 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
         except (ValueError, TypeError, ValidationError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    @app.post("/api/cad/hole-cap")
+    def api_cad_hole_cap(req: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+        try:
+            return svc.apply_hole_caps(req)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, TypeError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/cam/5axis-tilt-rewind")
+    def api_5axis_tilt_rewind(req: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+        try:
+            return svc.run_5axis_tilt_rewind(req)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, TypeError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/cam/boring-bar-check")
+    def api_boring_bar_check(req: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+        try:
+            return svc.check_boring_bar(req)
+        except (ValueError, TypeError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/projects/{project_id}/setups/{setup_id}/operations/{op_id}/trim-segments")
+    def api_trim_toolpath_segments(
+        project_id: str,
+        setup_id: str,
+        op_id: str,
+        req: dict[str, Any] = Body(default_factory=dict),
+    ) -> dict[str, Any]:
+        try:
+            return svc.trim_operation_toolpath_segments(project_id, setup_id, op_id, req)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, TypeError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     @app.post("/api/batch")
     def api_batch(req: BatchRequest) -> dict[str, Any]:
         try:

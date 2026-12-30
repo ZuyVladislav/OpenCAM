@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from enum import Enum
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -86,6 +86,9 @@ class CycleRoughTurnData(BaseModel):
     allowance_x: float = 0.4
     allowance_z: float = 0.15
     feed: float = 0.22
+    cycle_type: Literal["type1", "type2"] = "type1"
+    has_undercut_pocket: bool = False
+    pocket_count: int = 0
     profile_points: list[tuple[float, float]] = Field(default_factory=list, description="List of (radius_mm, z_mm)")
 
 

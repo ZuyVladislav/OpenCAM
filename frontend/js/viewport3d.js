@@ -3316,6 +3316,7 @@ function _ensureShopfloorEditGroup() {
 export function renderShopfloorEditOverlay3D({
   entryPoint = null,
   keepOutZones = [],
+  holeCaps = [],
   dragEnabled = false,
   onEntryDragged = null,
 } = {}) {
@@ -3445,10 +3446,40 @@ export function renderShopfloorEditOverlay3D({
     });
   }
 
+  // 3) Semi-transparent technological hole caps for 3D milling preview
+  if (Array.isArray(holeCaps) && holeCaps.length > 0) {
+    for (const cap of holeCaps) {
+      const r = Math.max(0.5, Number(cap.diameter_mm || 6) * 0.5);
+      const h = Math.max(0.25, Number(cap.cap_thickness_mm || 0.5));
+      const geo = new THREE.CylinderGeometry(r, r, h, 24);
+      const mat = new THREE.MeshStandardMaterial({
+        color: 0x0ea5e9,
+        transparent: true,
+        opacity: 0.55,
+        roughness: 0.35,
+        metalness: 0.15,
+      });
+      const mesh = new THREE.Mesh(geo, mat);
+      const cx = Number(cap.center?.[0] || 0);
+      const cy = Number(cap.center?.[1] || 0);
+      const cz = Number(cap.center?.[2] || 0);
+      const ax = new THREE.Vector3(
+        Number(cap.axis?.[0] ?? 0),
+        Number(cap.axis?.[1] ?? 0),
+        Number(cap.axis?.[2] ?? 1)
+      ).normalize();
+      mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), ax);
+      mesh.position.set(cx - ax.x * h * 0.5, cy - ax.y * h * 0.5, cz - ax.z * h * 0.5);
+      mesh.userData = { holeCapId: cap.hole_id || "" };
+      _grpShopfloorEdit.add(mesh);
+    }
+  }
+
   window.__opencamShopfloor3DState = {
     dragEnabled: _entryDragEnabled,
     entryPoint: entryPoint ? entryPoint.map(Number) : null,
     keepOutCount: (keepOutZones || []).filter((z) => z.enabled !== false).length,
+    holeCapCount: Array.isArray(holeCaps) ? holeCaps.length : 0,
   };
 }
 
@@ -3457,5 +3488,5 @@ export function clearShopfloorEditOverlay3D() {
   _entryDragging = false;
   _entryMarkerMesh = null;
   if (_grpShopfloorEdit) clearGroup(_grpShopfloorEdit);
-  window.__opencamShopfloor3DState = { dragEnabled: false, entryPoint: null, keepOutCount: 0 };
+  window.__opencamShopfloor3DState = { dragEnabled: false, entryPoint: null, keepOutCount: 0, holeCapCount: 0 };
 }

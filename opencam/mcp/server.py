@@ -139,6 +139,10 @@ REST_TO_MCP_MAP: dict[tuple[str, str], str] = {
     ("POST", "/api/projects/{project_id}/setups/{setup_id}/keep-out-zones"): "cam_upsert_keep_out_zone",
     ("DELETE", "/api/projects/{project_id}/setups/{setup_id}/keep-out-zones/{zone_id}"): "cam_delete_keep_out_zone",
     ("POST", "/api/projects/{project_id}/ipw-transfer"): "cam_transfer_ipw_g54_g55",
+    ("POST", "/api/cad/hole-cap"): "cam_hole_cap",
+    ("POST", "/api/cam/5axis-tilt-rewind"): "cam_5axis_tilt_rewind",
+    ("POST", "/api/cam/boring-bar-check"): "cam_boring_bar_check",
+    ("POST", "/api/projects/{project_id}/setups/{setup_id}/operations/{op_id}/trim-segments"): "cam_trim_toolpath_segments",
     ("GET", "/api/robotics/catalog"): "cam_robotics_catalog",
     ("POST", "/api/robotics/kinematics/solve"): "cam_robotics_solve_kinematics",
     ("POST", "/api/robotics/reachability"): "cam_robotics_reachability",
@@ -1394,6 +1398,75 @@ def _tool_definitions() -> list[dict[str, Any]]:
             ),
         },
         {
+            "name": "cam_hole_cap",
+            "description": "Detect internal cylindrical holes in a STEP solid and add thin technological caps to prevent 3D milling plunge.",
+            "inputSchema": _schema(
+                {
+                    "step_path": {"type": "string"},
+                    "project_id": {"type": "string"},
+                    "min_hole_diameter_mm": {"type": "number", "default": 1.0},
+                    "max_hole_diameter_mm": {"type": "number", "default": 80.0},
+                    "cap_thickness_mm": {"type": "number", "default": 0.5},
+                    "axis_filter": {"type": "string", "enum": ["all", "z_only"], "default": "all"},
+                    "export_capped_step": {"type": "boolean", "default": True},
+                }
+            ),
+        },
+        {
+            "name": "cam_5axis_tilt_rewind",
+            "description": "Run collision-free 5-axis tool-axis auto-tilt and A/B/C rotary-limit rewind & retract on a project operation.",
+            "inputSchema": _schema(
+                {
+                    "project_id": {"type": "string"},
+                    "setup_id": {"type": "string"},
+                    "operation_id": {"type": "string"},
+                    "max_tilt_change_deg": {"type": "number", "default": 60.0},
+                    "max_step_deg": {"type": "number", "default": 12.0},
+                    "safety_margin_mm": {"type": "number", "default": 0.75},
+                    "enable_rewind_retract": {"type": "boolean", "default": True},
+                    "rewind_retract_distance_mm": {"type": "number", "default": 15.0},
+                    "max_rotary_jump_deg": {"type": "number", "default": 90.0},
+                },
+                ["project_id"],
+            ),
+        },
+        {
+            "name": "cam_boring_bar_check",
+            "description": "Check boring bar shank clearance, radial retract space, and L/D chatter ratio inside an internal bore.",
+            "inputSchema": _schema(
+                {
+                    "min_bore_diameter_mm": {"type": "number"},
+                    "bore_depth_mm": {"type": "number"},
+                    "shank_diameter_mm": {"type": "number"},
+                    "overhang_mm": {"type": "number"},
+                    "tool_diameter_mm": {"type": "number", "default": 12.0},
+                    "min_radial_clearance_mm": {"type": "number", "default": 0.75},
+                    "max_ld_ratio": {"type": "number", "default": 5.0},
+                },
+                ["min_bore_diameter_mm", "bore_depth_mm"],
+            ),
+        },
+        {
+            "name": "cam_trim_toolpath_segments",
+            "description": "Manually trim/remove selected toolpath segments (by block indices or 3D bounding box) with safe rapid reconnect bridges.",
+            "inputSchema": _schema(
+                {
+                    "project_id": {"type": "string"},
+                    "setup_id": {"type": "string"},
+                    "operation_id": {"type": "string"},
+                    "mode": {"type": "string", "enum": ["indices", "box", "contour_plane"], "default": "indices"},
+                    "block_indices": {"type": "array", "items": {"type": "integer"}},
+                    "box_min": {"type": "array", "items": {"type": "number"}},
+                    "box_max": {"type": "array", "items": {"type": "number"}},
+                    "face_indices": {"type": "array", "items": {"type": "integer"}},
+                    "edge_indices": {"type": "array", "items": {"type": "integer"}},
+                    "safe_retract_z": {"type": "number"},
+                    "reconnect_rapid": {"type": "boolean", "default": True},
+                },
+                ["project_id", "setup_id", "operation_id"],
+            ),
+        },
+        {
             "name": "cam_iso1832_recommend",
             "description": "Auto-select optimal ISO-1832 insert, 3D holder (BT40/HSK-A63/VDI40/CAPTO C6), and GOST cutting parameters via Kienzle force/deflection physics.",
             "inputSchema": _schema(
@@ -2546,6 +2619,19 @@ class OpenCAMMCPServer:
                 count=self._opt_int(args, "count", 5),
                 render_snapshots=self._opt_bool(args, "render_snapshots", True),
             ).model_dump()
+        if name == "cam_hole_cap":
+            return s.apply_hole_caps(args)
+        if name == "cam_5axis_tilt_rewind":
+            return s.run_5axis_tilt_rewind(args)
+        if name == "cam_boring_bar_check":
+            return s.check_boring_bar(args)
+        if name == "cam_trim_toolpath_segments":
+            return s.trim_operation_toolpath_segments(
+                self._req_str(args, "project_id"),
+                self._req_str(args, "setup_id"),
+                self._req_str(args, "operation_id"),
+                args,
+            )
         if name == "cam_inspect_stcp":
             return s.inspect_stcp_file(self._req_str(args, "file_path")).model_dump()
 

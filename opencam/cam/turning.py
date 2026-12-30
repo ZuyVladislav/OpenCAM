@@ -60,6 +60,123 @@ def _monotonic_od_profile(profile: list[tuple[float, float]]) -> list[tuple[floa
     return mono
 
 
+def analyze_od_profile_monotonicity(profile: list[tuple[float, float]]) -> dict[str, Any]:
+    """Detect non-monotonic concave OD pockets requiring G71 Type II or Sinumerik CYCLE95."""
+    if len(profile) < 2:
+        return {
+            "is_monotonic": True,
+            "cycle_type": "type1",
+            "pocket_count": 0,
+            "concave_indices": [],
+        }
+    max_r = profile[0][0]
+    concave_indices: list[int] = []
+    in_pocket = False
+    pocket_count = 0
+    for idx in range(1, len(profile)):
+        r = profile[idx][0]
+        if r < max_r - 1e-3:
+            concave_indices.append(idx)
+            if not in_pocket:
+                pocket_count += 1
+                in_pocket = True
+        else:
+            max_r = max(max_r, r)
+            if in_pocket and r >= max_r - 1e-3:
+                in_pocket = False
+    is_mono = len(concave_indices) == 0
+    return {
+        "is_monotonic": is_mono,
+        "cycle_type": "type1" if is_mono else "type2",
+        "pocket_count": pocket_count,
+        "concave_indices": concave_indices,
+    }
+
+
+def check_boring_bar_clearance(
+    tool: ToolSpec,
+    min_bore_diameter_mm: float,
+    bore_depth_mm: float,
+    *,
+    shank_diameter_mm: Optional[float] = None,
+    overhang_mm: Optional[float] = None,
+    min_radial_clearance_mm: float = 0.75,
+    max_ld_ratio: float = 5.0,
+    retract_radial_mm: float = 0.5,
+) -> dict[str, Any]:
+    """Check boring bar shank clearance, radial retract space, and L/D chatter ratio inside a bore."""
+    d_bore = max(0.0, float(min_bore_diameter_mm))
+    depth = max(0.0, float(bore_depth_mm))
+
+    raw_shank = shank_diameter_mm
+    if raw_shank is None:
+        raw_shank = getattr(tool, "shank_diameter", None)
+    if raw_shank is None or float(raw_shank) <= 0.0:
+        d_tool = max(2.0, float(tool.diameter or 8.0))
+        d_shank = min(d_tool * 0.65, max(2.0, d_bore - 2.0)) if d_bore > 6.0 else d_tool * 0.6
+    else:
+        d_shank = float(raw_shank)
+
+    if overhang_mm is None or float(overhang_mm) <= 0.0:
+        raw_flute = float(getattr(tool, "flute_length", 0.0) or 0.0)
+        eff_overhang = max(depth + 5.0, raw_flute)
+    else:
+        eff_overhang = float(overhang_mm)
+
+    radial_clearance = round((d_bore - d_shank) * 0.5, 3)
+    retract_clearance = round(radial_clearance - max(0.0, float(retract_radial_mm)), 3)
+    ld_ratio = round(eff_overhang / max(d_shank, 0.1), 2)
+    min_required_bore = round(d_shank + 2.0 * float(min_radial_clearance_mm), 3)
+
+    collision = d_shank >= d_bore - 0.05 or radial_clearance < 0.0
+    insufficient_clearance = (not collision) and (radial_clearance < float(min_radial_clearance_mm))
+    retract_collision = (not collision) and (retract_clearance < 0.0)
+    chatter_warning = ld_ratio > float(max_ld_ratio) * 0.8
+    chatter_critical = ld_ratio > float(max_ld_ratio)
+
+    warnings: list[str] = []
+    if collision:
+        warnings.append(
+            f"BORING_BAR_COLLISION: shank D{d_shank:.2f} mm interferes with bore D{d_bore:.2f} mm."
+        )
+    elif insufficient_clearance:
+        warnings.append(
+            f"BORING_BAR_TIGHT_CLEARANCE: radial clearance {radial_clearance:.2f} mm < {min_radial_clearance_mm:.2f} mm "
+            f"(min required bore D{min_required_bore:.2f} mm)."
+        )
+    if retract_collision:
+        warnings.append(
+            f"BORING_BAR_RETRACT_INTERFERENCE: retract {retract_radial_mm:.2f} mm exceeds clearance {radial_clearance:.2f} mm."
+        )
+    if chatter_critical:
+        warnings.append(
+            f"BORING_BAR_EXCESSIVE_LD: L/D={ld_ratio:.2f} > {max_ld_ratio:.2f} "
+            f"(overhang {eff_overhang:.1f} mm / shank D{d_shank:.1f} mm)."
+        )
+    elif chatter_warning:
+        warnings.append(
+            f"BORING_BAR_CHATTER_RISK: L/D={ld_ratio:.2f} approaches limit {max_ld_ratio:.2f}; "
+            "consider carbide shank or reduced depth of cut."
+        )
+
+    return {
+        "safe": not (collision or insufficient_clearance or retract_collision),
+        "collision": collision or retract_collision,
+        "insufficient_clearance": insufficient_clearance,
+        "chatter_warning": chatter_warning,
+        "chatter_critical": chatter_critical,
+        "min_bore_diameter_mm": round(d_bore, 3),
+        "shank_diameter_mm": round(d_shank, 3),
+        "overhang_mm": round(eff_overhang, 3),
+        "bore_depth_mm": round(depth, 3),
+        "radial_clearance_mm": radial_clearance,
+        "retract_clearance_mm": retract_clearance,
+        "min_required_bore_mm": min_required_bore,
+        "ld_ratio": ld_ratio,
+        "warnings": warnings,
+    }
+
+
 def _pt_rz(item: Any) -> tuple[float, float]:
     if isinstance(item, dict):
         return float(item["r"]), float(item["z"])
@@ -501,8 +618,20 @@ def generate_od_rough_toolpath(
     blocks = _turning_header_blocks(op, tool, cond, same_tool_as_prev=same_tool_as_prev)
 
     if use_g71:
-        # Type I G71 requires a strictly monotonic non-decreasing R(z) profile clipped to z_min_limit
-        g71_profile = _monotonic_od_profile(base_profile)
+        allow_concave = bool(params.get("allow_concave_pockets", False) or params.get("g71_type") == "type2")
+        mono_info = analyze_od_profile_monotonicity(base_profile)
+        if allow_concave and not mono_info["is_monotonic"]:
+            # Type II G71 / Sinumerik CYCLE95 preserves concave pockets while _filter_no_plunge_profile guards undercuts
+            g71_profile = [(round(r, 3), round(z, 3)) for r, z in base_profile]
+            cycle_type = "type2"
+            has_pocket = True
+            pocket_count = int(mono_info["pocket_count"])
+        else:
+            # Type I G71 requires a strictly monotonic non-decreasing R(z) profile clipped to z_min_limit
+            g71_profile = _monotonic_od_profile(base_profile)
+            cycle_type = "type1"
+            has_pocket = False
+            pocket_count = 0
         blocks.append(
             ToolpathBlock(
                 motion=MotionType.RAPID,
@@ -520,6 +649,9 @@ def generate_od_rough_toolpath(
                     allowance_x=allow_r * 2.0,
                     allowance_z=allow_z,
                     feed=cond.feed_per_rev,
+                    cycle_type=cycle_type,
+                    has_undercut_pocket=has_pocket,
+                    pocket_count=pocket_count,
                     profile_points=g71_profile,
                 ),
             )
@@ -812,6 +944,24 @@ def generate_id_bore_toolpath(
     cone_z_end = float(params.get("cone_z_end", z_end))
     ap = float(params.get("depth_of_cut", 1.0))
 
+    bore_warnings: list[str] = []
+    if params.get("check_boring_bar_clearance", True):
+        min_bore_d = min(pilot_r * 2.0, target_r * 2.0, cone_bottom_r * 2.0)
+        bore_depth = abs(max(z_start - z_end, z_start - cone_z_end))
+        bb_rep = check_boring_bar_clearance(
+            tool,
+            min_bore_diameter_mm=min_bore_d,
+            bore_depth_mm=bore_depth,
+            shank_diameter_mm=params.get("boring_bar_shank_diameter_mm"),
+            overhang_mm=params.get("boring_bar_overhang_mm"),
+            min_radial_clearance_mm=float(params.get("min_radial_clearance_mm", 0.75)),
+            max_ld_ratio=float(params.get("max_ld_ratio", 5.0)),
+            retract_radial_mm=0.5,
+        )
+        bore_warnings.extend(bb_rep["warnings"])
+        if params.get("strict_boring_clearance", False) and bb_rep["collision"]:
+            raise ValueError("; ".join(bb_rep["warnings"]) or "Boring bar shank collision detected.")
+
     cond = op.cutting or compute_cutting_conditions(tool, setup.stock.material, target_r * 2.0)
     blocks = _turning_header_blocks(op, tool, cond, same_tool_as_prev=same_tool_as_prev)
 
@@ -866,6 +1016,7 @@ def generate_id_bore_toolpath(
         tool_offset=tool.offset,
         tool_comment=tool.comment or tool.name,
         blocks=blocks,
+        warnings=bore_warnings,
     )
     tp.recompute_metrics()
     return tp

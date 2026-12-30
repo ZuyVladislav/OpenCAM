@@ -355,6 +355,9 @@ class HaasPostProcessor(PostProcessor):
 
         if m == MotionType.ROUGH_CYCLE and b.rough_cycle:
             rc = b.rough_cycle
+            is_type2 = getattr(rc, "cycle_type", "type1") == "type2"
+            if is_type2:
+                ctx.lines.append(f"(G71 TYPE II - CONCAVE POCKETS: {int(getattr(rc, 'pocket_count', 1) or 1)})")
             ctx.lines.append(f"G71 U{fmt_num(rc.depth_of_cut)} R{fmt_num(rc.retract)}")
             ctx.lines.append(
                 f"G71 P100 Q200 U{fmt_num(rc.allowance_x)} W{fmt_num(rc.allowance_z)} F{fmt_num(rc.feed)}"
@@ -362,9 +365,13 @@ class HaasPostProcessor(PostProcessor):
             pts = rc.profile_points
             for idx, (pr, pz) in enumerate(pts):
                 if idx == 0:
-                    # Type I G71: N100 moves X only (no Z) to prevent Type II alarm 602/603
-                    ctx.lines.append(f"N100 G00 X{fmt_num(pr * diam_mult)}")
-                    ctx.lines.append(f"G01 Z{fmt_num(pz)}")
+                    if is_type2:
+                        # Type II G71: both X and Z on N100 enable non-monotonic concave pocket roughing
+                        ctx.lines.append(f"N100 G00 X{fmt_num(pr * diam_mult)} Z{fmt_num(pz)}")
+                    else:
+                        # Type I G71: N100 moves X only (no Z) to prevent Type II alarm 602/603
+                        ctx.lines.append(f"N100 G00 X{fmt_num(pr * diam_mult)}")
+                        ctx.lines.append(f"G01 Z{fmt_num(pz)}")
                 elif idx == len(pts) - 1:
                     ctx.lines.append(f"N200 G01 X{fmt_num(pr * diam_mult)} Z{fmt_num(pz)}")
                 else:
