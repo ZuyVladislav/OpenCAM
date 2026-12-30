@@ -123,6 +123,9 @@ REST_TO_MCP_MAP: dict[tuple[str, str], str] = {
     ("POST", "/api/cam/ipw-rest-machining"): "cam_ipw_rest_machining",
     ("POST", "/api/cad/step-doctor"): "cam_step_doctor",
     ("POST", "/api/cad/projections-2d"): "cam_cad_projections_2d",
+    ("POST", "/api/cimco/inspect"): "cam_cimco_inspect",
+    ("POST", "/api/cimco/import-file"): "cam_cimco_import_file",
+    ("POST", "/api/cimco/diff"): "cam_cimco_diff",
     ("GET", "/api/robotics/catalog"): "cam_robotics_catalog",
     ("POST", "/api/robotics/kinematics/solve"): "cam_robotics_solve_kinematics",
     ("POST", "/api/robotics/reachability"): "cam_robotics_reachability",
@@ -1320,6 +1323,51 @@ def _tool_definitions() -> list[dict[str, Any]]:
             ),
         },
         {
+            "name": "cam_cimco_inspect",
+            "description": "CIMCO Edit / VERICUT Light mode: backplot any external .nc/.tap/.mpf/.h across 9 controllers with bidirectional line<->3D-segment index, live telemetry (X/Y/Z/A/B/C, F, S, T, kW, Macro B #100..), and Rust 5X Tri-Dexel.",
+            "inputSchema": _schema(
+                {
+                    "gcode": {"type": "string"},
+                    "filename": {"type": "string", "default": "program.nc"},
+                    "dialect": {"type": "string", "default": "auto"},
+                    "material_key": {"type": "string", "default": "steel_45"},
+                    "tool_diameter_mm": {"type": "number", "default": 10.0},
+                    "run_tri_dexel": {"type": "boolean", "default": True},
+                },
+                required=["gcode"],
+            ),
+        },
+        {
+            "name": "cam_cimco_import_file",
+            "description": "Import and backplot an external .nc/.tap/.mpf/.h file from disk in CIMCO Light mode.",
+            "inputSchema": _schema(
+                {
+                    "file_path": {"type": "string"},
+                    "dialect": {"type": "string", "default": "auto"},
+                    "material_key": {"type": "string", "default": "steel_45"},
+                    "tool_diameter_mm": {"type": "number", "default": 10.0},
+                    "run_tri_dexel": {"type": "boolean", "default": True},
+                },
+                required=["file_path"],
+            ),
+        },
+        {
+            "name": "cam_cimco_diff",
+            "description": "Compare two NC programs (G-code Diff): unified line diff, cycle-time delta, cutting/rapid length delta, peak kW delta, and 3D spatial trajectory deviation.",
+            "inputSchema": _schema(
+                {
+                    "gcode_a": {"type": "string"},
+                    "gcode_b": {"type": "string"},
+                    "label_a": {"type": "string", "default": "Ревизия A"},
+                    "label_b": {"type": "string", "default": "Ревизия B"},
+                    "dialect_a": {"type": "string", "default": "auto"},
+                    "dialect_b": {"type": "string", "default": "auto"},
+                    "material_key": {"type": "string", "default": "steel_45"},
+                },
+                required=["gcode_a", "gcode_b"],
+            ),
+        },
+        {
             "name": "cam_inspect_stcp",
             "description": "Read-only inspection of .stcp container metadata (machine type and operations list).",
             "inputSchema": _schema({"file_path": {"type": "string"}}, required=["file_path"]),
@@ -2250,6 +2298,20 @@ class OpenCAMMCPServer:
             return s.run_step_doctor(args)
         if name == "cam_cad_projections_2d":
             return s.export_2d_projections(args)
+
+        # --- CIMCO Edit / VERICUT Light Mode ---
+        if name == "cam_cimco_inspect":
+            return s.cimco_inspect_nc(args)
+        if name == "cam_cimco_import_file":
+            return s.cimco_import_nc_file(
+                self._req_str(args, "file_path"),
+                dialect=self._opt_str(args, "dialect", "auto"),
+                material_key=self._opt_str(args, "material_key", "steel_45"),
+                tool_diameter_mm=self._opt_float(args, "tool_diameter_mm", 10.0),
+                run_tri_dexel=self._opt_bool(args, "run_tri_dexel", True),
+            )
+        if name == "cam_cimco_diff":
+            return s.cimco_diff_nc(args)
 
         # --- Batch & Legacy Inspection ---
         if name == "cam_batch_variants":

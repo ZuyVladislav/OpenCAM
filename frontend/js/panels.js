@@ -27,8 +27,10 @@ import { apiJson, state } from "./state.js";
 import {
   buildMachineTreeVisual,
   clearCadPreview3D,
+  clearCimcoToolpath3D,
   clearRoboticsCell3D,
   renderCadPreview3D,
+  renderCimcoToolpath3D,
   renderRoboticsCell3D,
 } from "./viewport3d.js";
 
@@ -2312,6 +2314,7 @@ export function renderSimReport() {
     : "";
 
   const ganttHtml = _renderMultichannelGantt(state.ganttPayload || sim.multichannel_gantt);
+  const cimcoLightHtml = _renderCimcoLightCard(state);
   const gcodeKinSimHtml = _renderGcodeKinSimCard(state);
   const adaptiveRestHtml = _renderAdaptiveRestCard(state);
   const stepDoctor2dHtml = _renderStepDoctor2dCard(state);
@@ -2333,6 +2336,7 @@ export function renderSimReport() {
       <div><strong>${pt("finalPart")}:</strong> ${(sim.final_volume_mm3 / 1000).toFixed(2)} см³</div>
       <div><strong>${pt("simFrames")}:</strong> ${frames.length}</div>
     </div>
+    ${cimcoLightHtml}
     ${gcodeKinSimHtml}
     ${adaptiveRestHtml}
     ${stepDoctor2dHtml}
@@ -2400,6 +2404,7 @@ export function renderSimReport() {
     });
   });
 
+  _wireCimcoLightCardEvents(box, state);
   _wireGcodeKinSimCardEvents(box, state);
   _wireAdaptiveRestCardEvents(box, state);
   _wireStepDoctor2dCardEvents(box, state);
@@ -4242,5 +4247,271 @@ function _wireStepDoctor2dCardEvents(box, state) {
   box.querySelector("#btnSdDlDxf")?.addEventListener("click", () => {
     const p = state.projections2dResult;
     if (p?.dxf_content) _dlText(p.dxf_content, `${p.part_name || "drawing"}_2d.dxf`, "application/dxf");
+  });
+}
+
+// -----------------------------------------------------------------------------
+// CIMCO Edit / VERICUT Light Mode (9-Controller Import, Step, Telemetry & Diff)
+// -----------------------------------------------------------------------------
+const _DEFAULT_CIMCO_NC_A = `%
+O5001 (CIMCO LIGHT - REV A)
+#100 = 0
+#101 = 22.0
+G90 G17 G54 G40 G49 G80
+T01 M06
+S3800 M03
+G00 X0.0 Y0.0 Z15.0
+G01 Z-3.0 F260.0
+G01 X55.0 Y0.0 F480.0
+G01 X55.0 Y35.0 F480.0
+G02 X35.0 Y55.0 I-20.0 J0.0 F420.0
+G01 X0.0 Y55.0 F480.0
+G01 X0.0 Y0.0 F480.0
+G00 Z15.0
+M30
+%`;
+
+const _DEFAULT_CIMCO_NC_B = `%
+O5001 (CIMCO LIGHT - REV B OPTIMIZED)
+#100 = 1
+#101 = 22.0
+G90 G17 G54 G40 G49 G80
+T01 M06
+S4200 M03
+G00 X0.0 Y0.0 Z15.0
+G01 Z-3.0 F320.0
+G01 X55.0 Y0.0 F760.0
+G01 X55.0 Y38.0 F760.0
+G02 X35.0 Y58.0 I-20.0 J0.0 F620.0
+G01 X0.0 Y58.0 F760.0
+G01 X0.0 Y0.0 F760.0
+G00 Z15.0
+M30
+%`;
+
+function _renderCimcoLightCard(state) {
+  const isRu = getLang() !== "en";
+  const cfg = state.cimcoConfig || {
+    dialect: "auto",
+    material_key: "steel_45",
+    filename: "external_part.nc",
+    gcode: _DEFAULT_CIMCO_NC_A,
+    gcode_b: _DEFAULT_CIMCO_NC_B,
+  };
+  state.cimcoConfig = cfg;
+  const res = state.cimcoResult || null;
+  const diffRes = state.cimcoDiffResult || null;
+  const activeIdx = Number(state.cimcoActiveSeg ?? 0);
+
+  const dialects = [
+    ["auto", "Авто (9 стоек)"],
+    ["fanuc", "Fanuc 0i/31i (.nc/.tap)"],
+    ["sinumerik", "Sinumerik 840D (.mpf)"],
+    ["heidenhain", "Heidenhain TNC 640 (.h)"],
+    ["baltsystem", "Балт-Систем NC-210/310"],
+    ["haas", "Haas NGC"],
+    ["mazak", "Mazak SmoothX (.eia)"],
+    ["okuma", "Okuma OSP-P300 (.min)"],
+    ["brother", "Brother Speedio"],
+    ["syntec", "Syntec 6MB"],
+  ];
+  const dialOpts = dialects
+    .map(([k, lbl]) => `<option value="${k}" ${cfg.dialect === k ? "selected" : ""}>${escAttr(lbl)}</option>`)
+    .join("");
+
+  let bodyHtml = `<div class="muted-note">${
+    isRu
+      ? "Импорт и 3D-бэкплот любого стороннего .nc/.tap/.mpf/.h (9 стоек), клик строка ↔ 3D-сегмент, Step Back/Forward, live-телеметрия (X/Y/Z/A/B/C, F, S, T, кВт, Macro B) и G-code Diff."
+      : "Import & 3D backplot any external .nc/.tap/.mpf/.h (9 controllers), bidirectional line<->3D click, Step Back/Forward, live telemetry (X/Y/Z/A/B/C, F, S, T, kW, Macro B) & G-code Diff."
+  }</div>`;
+
+  if (res && Array.isArray(res.segments) && res.segments.length > 0) {
+    const segIdx = Math.max(0, Math.min(res.segments.length - 1, activeIdx));
+    const seg = res.segments[segIdx];
+    const varsStr = Object.entries(seg.variables_snapshot || {})
+      .slice(0, 5)
+      .map(([k, v]) => `${k}=${Number(v).toFixed(1)}`)
+      .join(" ");
+
+    const linesHtml = (res.source_lines || [])
+      .slice(0, 40)
+      .map((lnTxt, idx) => {
+        const lnNo = idx + 1;
+        const isAct = lnNo === seg.source_line;
+        const hasSeg = Boolean(res.line_to_segments && res.line_to_segments[String(lnNo)]);
+        return `<div class="cimco-ln ${isAct ? "is-active" : ""}" data-cimco-line="${lnNo}" style="cursor:${hasSeg ? "pointer" : "default"};padding:1px 4px;border-radius:3px;background:${isAct ? "#dbeafe" : "transparent"};font-weight:${isAct ? "600" : "400"};white-space:nowrap;overflow:hidden;text-overflow:ellipsis"><span style="color:#64748b;margin-right:6px">${String(lnNo).padStart(2, "0")}</span>${escAttr(lnTxt)}</div>`;
+      })
+      .join("");
+
+    bodyHtml = `
+      <div class="v46-kpi-grid">
+        <div class="v46-kpi"><span>${isRu ? "Стойка / Статус" : "Ctrl / Status"}</span><strong class="${res.valid ? "ok-tag" : "err-tag"}">${escAttr(res.dialect.toUpperCase())} ${res.valid ? "PASS" : "ERR"}</strong></div>
+        <div class="v46-kpi"><span>${isRu ? "Цикл / Пик кВт" : "Cycle / Peak kW"}</span><strong>${Number(res.estimated_time_sec).toFixed(1)} с / ${Number(res.peak_power_kw).toFixed(2)} кВт</strong></div>
+        <div class="v46-kpi"><span>${isRu ? "Сегмент / Строка" : "Seg / Line"}</span><strong>${segIdx + 1}/${res.segment_count} (L${seg.source_line})</strong></div>
+        <div class="v46-kpi"><span>${isRu ? "Мощность / Инстр." : "Power / Tool"}</span><strong>${Number(seg.power_kw).toFixed(2)} кВт · T${String(seg.tool_number).padStart(2, "0")}</strong></div>
+      </div>
+      <div class="v46-meta-row mono" style="font-size:10px;display:block;line-height:1.45">
+        <div><strong>XYZ:</strong> ${seg.p1[0].toFixed(2)} / ${seg.p1[1].toFixed(2)} / ${seg.p1[2].toFixed(2)} | <strong>ABC:</strong> ${seg.a_deg.toFixed(1)}° / ${seg.b_deg.toFixed(1)}° / ${seg.c_deg.toFixed(1)}°</div>
+        <div><strong>F:</strong> ${seg.feed_mm_min.toFixed(0)} мм/мин | <strong>S:</strong> ${seg.rpm.toFixed(0)} об/мин | <strong>t:</strong> ${seg.cumulative_time_sec.toFixed(2)} с ${varsStr ? `| <strong>Macro:</strong> ${escAttr(varsStr)}` : ""}</div>
+      </div>
+      <div class="v46-btn-row" style="margin-top:4px">
+        <button id="btnCimcoStepBack" type="button" class="mini-btn" title="Шаг назад">◀ ${isRu ? "Шаг" : "Back"}</button>
+        <button id="btnCimcoStepFwd" type="button" class="mini-btn pb-btn-primary" title="Шаг вперёд">${isRu ? "Шаг" : "Next"} ▶</button>
+        <button id="btnCimcoExit3D" type="button" class="mini-btn">${isRu ? "В CAD-сцену" : "Exit 3D"}</button>
+      </div>
+      <div id="cimcoLinesBox" class="v46-code mono" style="max-height:112px;overflow-y:auto;margin-top:5px;padding:3px">${linesHtml}</div>
+    `;
+  }
+
+  let diffHtml = "";
+  if (diffRes) {
+    const dt = Number(diffRes.time_delta_sec || 0);
+    const dtSign = dt > 0 ? "+" : "";
+    const dtCls = dt <= 0 ? "ok-tag" : "warn-tag";
+    const diffPreview = String(diffRes.unified_diff || "Файлы идентичны").split("\n").slice(0, 10).join("\n");
+    diffHtml = `
+      <div class="v46-kpi-grid" style="margin-top:6px">
+        <div class="v46-kpi"><span>${isRu ? "Дельта времени" : "Time Delta"}</span><strong class="${dtCls}">${dtSign}${dt.toFixed(2)} с (${dtSign}${Number(diffRes.time_delta_pct).toFixed(1)}%)</strong></div>
+        <div class="v46-kpi"><span>${isRu ? "Макс. откл. 3D" : "Max 3D Dev"}</span><strong>${Number(diffRes.max_trajectory_deviation_mm).toFixed(2)} мм</strong></div>
+        <div class="v46-kpi"><span>${isRu ? "Дельта резания" : "Cut Delta"}</span><strong>${Number(diffRes.cutting_length_delta_mm).toFixed(1)} мм</strong></div>
+        <div class="v46-kpi"><span>${isRu ? "Строки (+/-/Δ)" : "Lines"}</span><strong>+${diffRes.lines_added}/-${diffRes.lines_removed}/Δ${diffRes.lines_changed}</strong></div>
+      </div>
+      <pre class="v46-code mono" style="max-height:84px;overflow:auto;margin-top:4px">${escAttr(diffPreview)}</pre>
+    `;
+  }
+
+  return `
+    <div id="cimcoLightCard" class="stat-card v46-card">
+      <div class="v46-card-head">
+        <strong>${isRu ? "CIMCO / VERICUT Light (Бэкплот & Diff)" : "CIMCO / VERICUT Light (Backplot & Diff)"}</strong>
+        <span class="v46-badge">9 стоек · 3D</span>
+      </div>
+      <div class="v46-form-grid">
+        <label class="v46-fld v46-span2">
+          <span>${isRu ? "Стойка ЧПУ" : "CNC Dialect"}</span>
+          <select id="cimcoDialect">${dialOpts}</select>
+        </label>
+      </div>
+      <input id="cimcoFileInput" type="file" accept=".nc,.tap,.mpf,.h,.eia,.min,.cnc,.txt" style="display:none"/>
+      <textarea id="cimcoCodeInput" class="v46-code mono" rows="4" style="width:100%;box-sizing:border-box;resize:vertical;margin-top:4px" spellcheck="false">${escAttr(cfg.gcode)}</textarea>
+      <div class="v46-btn-row">
+        <button id="btnCimcoUpload" type="button" class="mini-btn">${isRu ? "Открыть .nc/.mpf/.h" : "Open NC File"}</button>
+        <button id="btnCimcoInspect" type="button" class="mini-btn pb-btn-primary">${isRu ? "3D Бэкплот" : "3D Backplot"}</button>
+        <button id="btnCimcoDiff" type="button" class="mini-btn">${isRu ? "G-code Diff" : "G-code Diff"}</button>
+      </div>
+      <div id="cimcoResultBox">${bodyHtml}${diffHtml}</div>
+    </div>
+  `;
+}
+
+function _wireCimcoLightCardEvents(box, state) {
+  const selectSegment = (idx, focusCam = false) => {
+    const res = state.cimcoResult;
+    if (!res || !Array.isArray(res.segments) || !res.segments.length) return;
+    state.cimcoActiveSeg = Math.max(0, Math.min(res.segments.length - 1, idx));
+    renderCimcoToolpath3D(res, state.cimcoActiveSeg, focusCam, (pickedIdx) => selectSegment(pickedIdx, false));
+    renderSimReport(state);
+  };
+
+  box.querySelector("#btnCimcoUpload")?.addEventListener("click", () => {
+    box.querySelector("#cimcoFileInput")?.click();
+  });
+  box.querySelector("#cimcoFileInput")?.addEventListener("change", async (ev) => {
+    const file = ev.target?.files?.[0];
+    if (!file) return;
+    const dialect = String(box.querySelector("#cimcoDialect")?.value || "auto");
+    const fd = new FormData();
+    fd.append("file", file);
+    const resp = await fetch(`/api/cimco/import-file?dialect=${encodeURIComponent(dialect)}&run_tri_dexel=true`, {
+      method: "POST",
+      body: fd,
+    });
+    if (resp.ok) {
+      const data = await resp.json();
+      state.cimcoConfig.filename = data.filename;
+      state.cimcoConfig.gcode = (data.source_lines || []).join("\n");
+      state.cimcoResult = data;
+      state.cimcoActiveSeg = 0;
+      renderCimcoToolpath3D(data, 0, true, (pickedIdx) => selectSegment(pickedIdx, false));
+      renderSimReport(state);
+    }
+  });
+
+  box.querySelector("#btnCimcoInspect")?.addEventListener("click", async (ev) => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    try {
+      const dialect = String(box.querySelector("#cimcoDialect")?.value || "auto");
+      const gcode = String(box.querySelector("#cimcoCodeInput")?.value || _DEFAULT_CIMCO_NC_A);
+      state.cimcoConfig.dialect = dialect;
+      state.cimcoConfig.gcode = gcode;
+      const resp = await fetch("/api/cimco/inspect", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          gcode,
+          filename: state.cimcoConfig.filename || "external_part.nc",
+          dialect,
+          material_key: state.cimcoConfig.material_key || "steel_45",
+          run_tri_dexel: true,
+          tri_dexel_resolution: [24, 24, 16],
+        }),
+      });
+      if (resp.ok) {
+        const data = await resp.json();
+        state.cimcoResult = data;
+        state.cimcoActiveSeg = 0;
+        renderCimcoToolpath3D(data, 0, true, (pickedIdx) => selectSegment(pickedIdx, false));
+        renderSimReport(state);
+      }
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  box.querySelector("#btnCimcoDiff")?.addEventListener("click", async (ev) => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    try {
+      const gcodeA = String(box.querySelector("#cimcoCodeInput")?.value || _DEFAULT_CIMCO_NC_A);
+      const gcodeB = state.cimcoConfig.gcode_b || _DEFAULT_CIMCO_NC_B;
+      state.cimcoConfig.gcode = gcodeA;
+      const resp = await fetch("/api/cimco/diff", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          gcode_a: gcodeA,
+          gcode_b: gcodeB,
+          label_a: "Текущая УП",
+          label_b: "Оптимизированная УП",
+        }),
+      });
+      if (resp.ok) {
+        state.cimcoDiffResult = await resp.json();
+        renderSimReport(state);
+      }
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  box.querySelector("#btnCimcoStepBack")?.addEventListener("click", () => {
+    selectSegment(Number(state.cimcoActiveSeg || 0) - 1, false);
+  });
+  box.querySelector("#btnCimcoStepFwd")?.addEventListener("click", () => {
+    selectSegment(Number(state.cimcoActiveSeg || 0) + 1, false);
+  });
+  box.querySelector("#btnCimcoExit3D")?.addEventListener("click", () => {
+    clearCimcoToolpath3D();
+  });
+
+  box.querySelectorAll("[data-cimco-line]").forEach((el) => {
+    el.addEventListener("click", () => {
+      const ln = String(el.dataset.cimcoLine || "");
+      const segs = state.cimcoResult?.line_to_segments?.[ln];
+      if (Array.isArray(segs) && segs.length) {
+        selectSegment(segs[0], false);
+      }
+    });
   });
 }

@@ -3164,3 +3164,130 @@ export function renderCadPreview3D(buildRes, focusCamera = true) {
     controls.update();
   }
 }
+
+// =============================================================================
+// CIMCO Edit / VERICUT Light 3D Backplot + Bidirectional Segment Picking
+// =============================================================================
+
+let _cimcoPickHandler = null;
+let _cimcoPickListenerBound = false;
+
+export function clearCimcoToolpath3D() {
+  _cimcoPickHandler = null;
+  if (grpCadPreview) clearGroup(grpCadPreview);
+  _setCncSceneVisible(true);
+  window.__opencamCimco3DState = { active: false, segments: 0, activeIndex: -1 };
+  fitCameraToScene("iso");
+}
+
+export function renderCimcoToolpath3D(result, activeSegmentIdx = 0, focusCamera = true, onPickSegment = null) {
+  if (!grpCadPreview || !result || !Array.isArray(result.segments) || result.segments.length === 0) return;
+  clearGroup(grpCadPreview);
+  if (grpRobotics) clearGroup(grpRobotics);
+  _setCncSceneVisible(false);
+  _cimcoPickHandler = typeof onPickSegment === "function" ? onPickSegment : null;
+
+  const segs = result.segments;
+  const clamped = Math.max(0, Math.min(segs.length - 1, Math.floor(activeSegmentIdx)));
+
+  const matRapid = new THREE.LineDashedMaterial({ color: 0xdc2626, dashSize: 2.2, gapSize: 1.4, opacity: 0.72, transparent: true });
+  const matCut = new THREE.LineBasicMaterial({ color: 0x1d4ed8 });
+  const matArc = new THREE.LineBasicMaterial({ color: 0x0369a1 });
+  const matDrill = new THREE.LineBasicMaterial({ color: 0x15803d });
+  const matActive = new THREE.MeshBasicMaterial({ color: 0xe11d48 });
+
+  // Draw individual pickable segments (capped for responsiveness on huge programs)
+  const stride = segs.length > 2000 ? Math.ceil(segs.length / 2000) : 1;
+  for (let i = 0; i < segs.length; i += stride) {
+    const s = segs[i];
+    const p0 = new THREE.Vector3(s.p0[0], s.p0[1], s.p0[2]);
+    const p1 = new THREE.Vector3(s.p1[0], s.p1[1], s.p1[2]);
+    const g = new THREE.BufferGeometry().setFromPoints([p0, p1]);
+    const m = s.motion === "rapid" ? matRapid : (s.motion === "cycle_drill" ? matDrill : (s.motion.startsWith("arc") ? matArc : matCut));
+    const line = new THREE.Line(g, m);
+    if (s.motion === "rapid") line.computeLineDistances();
+    line.userData = { cimcoSegmentIndex: s.index };
+    grpCadPreview.add(line);
+  }
+
+  // Highlight active segment as crisp 3D cylinder + tilted tool-axis arrow
+  const act = segs[clamped];
+  const a0 = new THREE.Vector3(act.p0[0], act.p0[1], act.p0[2]);
+  const a1 = new THREE.Vector3(act.p1[0], act.p1[1], act.p1[2]);
+  const segVec = new THREE.Vector3().subVectors(a1, a0);
+  const segLen = segVec.length();
+  const b = result.bounds || { x_min: -20, x_max: 20, y_min: -20, y_max: 20, z_min: -10, z_max: 15 };
+  const diag = Math.max(30, Math.hypot((b.x_max - b.x_min) || 40, (b.y_max - b.y_min) || 40, (b.z_max - b.z_min) || 20));
+  const rTube = Math.max(0.45, Math.min(2.2, diag * 0.008));
+
+  if (segLen > 1e-4) {
+    const cyl = new THREE.Mesh(new THREE.CylinderGeometry(rTube, rTube, segLen, 10), matActive);
+    cyl.position.copy(a0).add(a1).multiplyScalar(0.5);
+    cyl.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), segVec.clone().normalize());
+    cyl.userData = { cimcoSegmentIndex: act.index };
+    grpCadPreview.add(cyl);
+  }
+
+  // Tool tip & tool-axis marker at active endpoint
+  const tipSphere = new THREE.Mesh(new THREE.SphereGeometry(rTube * 1.9, 14, 10), matActive);
+  tipSphere.position.copy(a1);
+  grpCadPreview.add(tipSphere);
+
+  const ax = act.tool_axis || [0, 0, 1];
+  const axDir = new THREE.Vector3(ax[0], ax[1], ax[2]).normalize();
+  const holderLen = Math.max(12, diag * 0.18);
+  const holder = new THREE.Mesh(
+    new THREE.CylinderGeometry(rTube * 1.5, rTube * 1.1, holderLen, 12),
+    new THREE.MeshStandardMaterial({ color: 0xf59e0b, metalness: 0.45, roughness: 0.32 })
+  );
+  holder.position.copy(a1).addScaledVector(axDir, holderLen * 0.5);
+  holder.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), axDir);
+  grpCadPreview.add(holder);
+
+  const axes = new THREE.AxesHelper(Math.max(14, diag * 0.22));
+  grpCadPreview.add(axes);
+
+  // Bind one-time click raycaster on renderer DOM element for 3D segment -> G-code line jump
+  if (!_cimcoPickListenerBound && renderer && renderer.domElement) {
+    _cimcoPickListenerBound = true;
+    renderer.domElement.addEventListener("click", (ev) => {
+      if (!_cimcoPickHandler || !camera || !grpCadPreview || !grpCadPreview.children.length) return;
+      const rect = renderer.domElement.getBoundingClientRect();
+      const ndc = new THREE.Vector2(
+        ((ev.clientX - rect.left) / rect.width) * 2 - 1,
+        -((ev.clientY - rect.top) / rect.height) * 2 + 1
+      );
+      const rc = new THREE.Raycaster();
+      rc.params.Line.threshold = Math.max(1.5, diag * 0.02);
+      rc.setFromCamera(ndc, camera);
+      const hits = rc.intersectObjects(grpCadPreview.children, false);
+      for (const h of hits) {
+        const idx = h.object?.userData?.cimcoSegmentIndex;
+        if (typeof idx === "number") {
+          _cimcoPickHandler(idx);
+          break;
+        }
+      }
+    });
+  }
+
+  window.__opencamCimco3DState = {
+    active: true,
+    filename: result.filename || "",
+    dialect: result.dialect || "",
+    segments: segs.length,
+    activeIndex: clamped,
+    sourceLine: act.source_line,
+  };
+
+  if (focusCamera && camera && controls) {
+    const cx = 0.5 * ((b.x_min ?? 0) + (b.x_max ?? 0));
+    const cy = 0.5 * ((b.y_min ?? 0) + (b.y_max ?? 0));
+    const cz = 0.5 * ((b.z_min ?? 0) + (b.z_max ?? 0));
+    camera.up.set(0, 0, 1);
+    controls.target.set(cx, cy, cz);
+    camera.position.set(cx + diag * 1.15, cy - diag * 1.25, cz + diag * 0.92);
+    camera.updateProjectionMatrix();
+    controls.update();
+  }
+}

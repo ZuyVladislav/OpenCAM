@@ -4181,3 +4181,45 @@ class OpenCAMService:
         src_path, pname = self._resolve_step_source_for_doctor(data)
         out_dir = self.workspace_dir / "drawings_2d"
         return export_2d_projections_dxf_svg(step_path=src_path, part_name=pname, output_dir=out_dir).model_dump()
+
+    # ------------------------------------------------------------------
+    # CIMCO Edit / VERICUT Light Mode (9-Controller Backplot, Telemetry & Diff)
+    # ------------------------------------------------------------------
+    def cimco_inspect_nc(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Inspect and 3D-backplot any external NC file (.nc/.tap/.mpf/.h) with live telemetry."""
+        from opencam.simulation.cimco_light import CimcoInspectSpec, inspect_external_nc
+
+        spec = CimcoInspectSpec.model_validate(payload or {})
+        return inspect_external_nc(spec).model_dump()
+
+    def cimco_import_nc_file(
+        self,
+        file_path: str | Path,
+        *,
+        dialect: str = "auto",
+        material_key: str = "steel_45",
+        tool_diameter_mm: float = 10.0,
+        run_tri_dexel: bool = True,
+    ) -> dict[str, Any]:
+        """Load an external .nc/.tap/.mpf/.h file from disk and run CIMCO Light inspection."""
+        p = Path(file_path)
+        if not p.is_file():
+            raise FileNotFoundError(f"NC file not found: {p}")
+        text = p.read_text(encoding="utf-8", errors="replace")
+        return self.cimco_inspect_nc(
+            {
+                "gcode": text,
+                "filename": p.name,
+                "dialect": dialect,
+                "material_key": material_key,
+                "tool_diameter_mm": tool_diameter_mm,
+                "run_tri_dexel": run_tri_dexel,
+            }
+        )
+
+    def cimco_diff_nc(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Compare two NC programs across text, cycle time, spindle power, and 3D trajectory deviation."""
+        from opencam.simulation.cimco_light import CimcoDiffSpec, diff_nc_programs
+
+        spec = CimcoDiffSpec.model_validate(payload or {})
+        return diff_nc_programs(spec).model_dump()
