@@ -74,6 +74,8 @@ def build_sidecar(out_dir: Path, work_dir: Path) -> Path:
         "opencam.simulation.cimco_light",
         "--hidden-import",
         "opencam.simulation.gcode_simulator",
+        "--hidden-import",
+        "opencam.tutorials.catalog",
         "--collect-all",
         "opencam",
         "--collect-data",

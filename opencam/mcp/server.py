@@ -131,6 +131,8 @@ REST_TO_MCP_MAP: dict[tuple[str, str], str] = {
     ("POST", "/api/tooling/iso1832/collision-check"): "cam_iso1832_collision_check",
     ("POST", "/api/tooling/iso1832/export"): "cam_iso1832_export",
     ("POST", "/api/tooling/iso1832/import"): "cam_iso1832_import",
+    ("GET", "/api/tutorials"): "cam_list_tutorials",
+    ("POST", "/api/tutorials/{tutorial_id}/run"): "cam_run_tutorial",
     ("GET", "/api/robotics/catalog"): "cam_robotics_catalog",
     ("POST", "/api/robotics/kinematics/solve"): "cam_robotics_solve_kinematics",
     ("POST", "/api/robotics/reachability"): "cam_robotics_reachability",
@@ -1435,6 +1437,20 @@ def _tool_definitions() -> list[dict[str, Any]]:
                 required=["content"],
             ),
         },
+        # --- 10 Built-in End-to-End Tutorial Projects ---
+        {
+            "name": "cam_list_tutorials",
+            "description": "List all 10 built-in end-to-end tutorial projects (Turning, Mill-Turn C-Axis, 3+2, 5X RTCP, Swiss-Type, Wire EDM, Robotics, CAD->CAM, HSM Adaptive+Rest, True-Shape Nesting).",
+            "inputSchema": _schema({"category": {"type": "string"}}),
+        },
+        {
+            "name": "cam_run_tutorial",
+            "description": "Execute any of the 10 built-in end-to-end tutorial projects from STEP/CAD through simulation to verified NC/Robot code.",
+            "inputSchema": _schema(
+                {"tutorial_id": {"type": "string", "description": "Tutorial ID (e.g. 't01_turning_shaft' .. 't10_true_shape_nesting')"}},
+                required=["tutorial_id"],
+            ),
+        },
         {
             "name": "cam_inspect_stcp",
             "description": "Read-only inspection of .stcp container metadata (machine type and operations list).",
@@ -2397,6 +2413,12 @@ class OpenCAMMCPServer:
             return s.export_iso1832_toolset(args)
         if name == "cam_iso1832_import":
             return s.import_iso1832_toolset(args)
+
+        # --- 10 Built-in End-to-End Tutorial Projects ---
+        if name == "cam_list_tutorials":
+            return s.list_tutorials(category=args.get("category"))
+        if name == "cam_run_tutorial":
+            return s.run_tutorial(self._req_str(args, "tutorial_id"))
 
         # --- Batch & Legacy Inspection ---
         if name == "cam_batch_variants":

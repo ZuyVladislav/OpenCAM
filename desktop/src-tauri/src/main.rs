@@ -170,11 +170,13 @@ fn run_smoke_test() -> i32 {
                 }
             }
         }
-        // Verify bundled WASM, YAML catalogs (910 machines + 8 robots), ezdxf R2010 2D DXF/SVG, and Macro B + Tri-Dexel
-        let extra_checks: [(&str, &str, Option<&str>, &str, &str); 5] = [
+        // Verify bundled WASM, YAML catalogs (910 machines + 8 robots + ISO-1832 tooling), 10 E2E tutorials, ezdxf R2010 2D DXF/SVG, and Macro B + Tri-Dexel
+        let extra_checks: [(&str, &str, Option<&str>, &str, &str); 7] = [
             ("GET", "/static/wasm/opencam_sim.wasm", None, "200 OK", "Bundled Rust WASM binary"),
             ("GET", "/api/machines/catalog?limit=3", None, "\"total\"", "910-Machine YAML catalog"),
             ("GET", "/api/robotics/catalog", None, "\"krl\"", "Robotics YAML catalog"),
+            ("GET", "/api/tooling/iso1832/catalog", None, "\"CNMG\"", "ISO-1832 & 3D Holders YAML catalog"),
+            ("GET", "/api/tutorials", None, "\"count\":10", "10 End-to-End Tutorials gallery"),
             ("POST", "/api/cad/projections-2d", Some(r#"{"preset_key":"flange_bracket"}"#), "\"dxf_content\"", "OpenCASCADE HLR + ezdxf R2010 2D"),
             ("POST", "/api/gcode/simulate", Some(r##"{"gcode":"#100=10\nG90 G17 G54\nG00 X0 Y0 Z10\nG01 X#100 Y0 Z-2 F400\nG01 Z2 F800\nM30","dialect":"fanuc","run_tri_dexel":true,"tri_dexel_resolution":[16,16,12]}"##), "\"tri_dexel_used\":true", "G-code Sim + Macro B + Rust Tri-Dexel"),
         ];
@@ -257,7 +259,7 @@ fn main() {
     }
 
     if args.len() >= 2 && (args[1] == "--version" || args[1] == "-V") {
-        println!("OpenCAM Studio Desktop v0.8.17 (Apache-2.0)");
+        println!("OpenCAM Studio Desktop v0.9.0 (Apache-2.0)");
         return;
     }
 
@@ -272,7 +274,7 @@ fn main() {
     };
     let url = format!("http://127.0.0.1:{port}");
 
-    println!("Starting OpenCAM Studio Desktop v0.8.17 on {url} ...");
+    println!("Starting OpenCAM Studio Desktop v0.9.0 on {url} ...");
     let mut server_child = if !wait_for_port(port, 1) {
         match spawn_backend(port) {
             Ok((child, mode)) => {

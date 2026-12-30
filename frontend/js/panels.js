@@ -2316,6 +2316,7 @@ export function renderSimReport() {
   const ganttHtml = _renderMultichannelGantt(state.ganttPayload || sim.multichannel_gantt);
   const cimcoLightHtml = _renderCimcoLightCard(state);
   const iso1832Html = _renderIso1832ToolingCard(state);
+  const tutorialsHtml = _renderTutorialsGalleryCard(state);
   const gcodeKinSimHtml = _renderGcodeKinSimCard(state);
   const adaptiveRestHtml = _renderAdaptiveRestCard(state);
   const stepDoctor2dHtml = _renderStepDoctor2dCard(state);
@@ -2339,6 +2340,7 @@ export function renderSimReport() {
     </div>
     ${cimcoLightHtml}
     ${iso1832Html}
+    ${tutorialsHtml}
     ${gcodeKinSimHtml}
     ${adaptiveRestHtml}
     ${stepDoctor2dHtml}
@@ -2408,6 +2410,7 @@ export function renderSimReport() {
 
   _wireCimcoLightCardEvents(box, state);
   _wireIso1832ToolingCardEvents(box, state);
+  _wireTutorialsGalleryCardEvents(box, state);
   _wireGcodeKinSimCardEvents(box, state);
   _wireAdaptiveRestCardEvents(box, state);
   _wireStepDoctor2dCardEvents(box, state);
@@ -4713,4 +4716,100 @@ function _wireIso1832ToolingCardEvents(box, state) {
 
   box.querySelector("#btnIso1832ExportJson")?.addEventListener("click", () => runExport("tools_json"));
   box.querySelector("#btnIso1832ExportCsv")?.addEventListener("click", () => runExport("csv"));
+}
+
+// =============================================================================
+// 10 Built-in End-to-End Tutorial Projects Gallery (UI v6)
+// =============================================================================
+
+const _TUTORIAL_GALLERY_LIST = [
+  { id: "t01_turning_shaft", num: 1, title: "Токарный вал (G71/G76)", tag: "Токарка" },
+  { id: "t02_millturn_c_axis", num: 2, title: "Штуцер C-ось (G112)", tag: "C-ось" },
+  { id: "t03_mill_3plus2_indexed", num: 3, title: "3+2 Корпус (DMU 50)", tag: "3+2" },
+  { id: "t04_five_axis_rtcp_impeller", num: 4, title: "5X Импеллер (RTCP)", tag: "5-ось" },
+  { id: "t05_swiss_type_3ch", num: 5, title: "Swiss-Type 3 канала", tag: "Swiss" },
+  { id: "t06_wire_edm_4axis", num: 6, title: "4X Wire EDM XYUV", tag: "Эрозия" },
+  { id: "t07_robotics_6x_kuka", num: 7, title: "Робот KUKA KR 60-3", tag: "Робот" },
+  { id: "t08_cad_to_cam_1click", num: 8, title: "CAD → CAM + 2D DXF", tag: "CAD" },
+  { id: "t09_adaptive_kienzle_ipw_rest", num: 9, title: "Adaptive + IPW Rest", tag: "HSM" },
+  { id: "t10_true_shape_nesting", num: 10, title: "2D True-Shape Раскрой", tag: "Раскрой" },
+];
+
+function _renderTutorialsGalleryCard(state) {
+  const isRu = getLang() !== "en";
+  const activeId = state.activeTutorialId || "t01_turning_shaft";
+  const runRes = state.tutorialRunResult || null;
+
+  const gridHtml = _TUTORIAL_GALLERY_LIST.map((item) => {
+    const isAct = item.id === activeId;
+    const pillStyle = isAct
+      ? "font-size:9px;background:rgba(255,255,255,0.22);color:#fff;border-color:rgba(255,255,255,0.35)"
+      : "font-size:9px";
+    return `
+      <button type="button" class="swiss-ch-tab${isAct ? " active" : ""}" data-tutorial-id="${escAttr(item.id)}" style="text-align:left;padding:4px 6px;font-size:11px;display:flex;justify-content:space-between;gap:4px">
+        <span><strong>${item.num}.</strong> ${escAttr(item.title)}</span>
+        <span class="pill mono" style="${pillStyle}">${escAttr(item.tag)}</span>
+      </button>`;
+  }).join("");
+
+  let resHtml = `<div class="muted-note" style="margin-top:4px">${
+    isRu
+      ? "Выберите любой из 10 сквозных проектов-туториалов и нажмите «Запустить проект», чтобы пройти путь от STEP/CAD до готовой УП."
+      : "Pick any of the 10 end-to-end tutorial projects and click Run to execute STEP/CAD -> verified NC."
+  }</div>`;
+
+  if (runRes && runRes.tutorial) {
+    resHtml = `
+      <div id="tutorialRunOutput" class="swiss-metrics mono" style="margin-top:5px">
+        <div><strong>#${runRes.tutorial.number} ${escAttr(runRes.tutorial.title_ru)}</strong> · <span class="ok-tag">${escAttr(runRes.status.toUpperCase())}</span> (${runRes.elapsed_sec} с)</div>
+        <div>${escAttr(runRes.summary_ru)}</div>
+        <div>Операций: <strong>${runRes.operation_count}</strong> | Коллизий: <strong class="${runRes.collision_count === 0 ? "ok-tag" : "err-tag"}">${runRes.collision_count}</strong> | Строк УП: <strong>${runRes.gcode_lines}</strong></div>
+        <pre class="mono" style="max-height:84px;overflow:auto;margin:4px 0 0;padding:4px;background:rgba(15,23,42,0.04);border-radius:4px;font-size:10px">${escAttr(runRes.gcode_preview || "")}</pre>
+      </div>
+    `;
+  }
+
+  return `
+    <div id="tutorialsGalleryCard" class="stat-card gantt-card swiss-card">
+      <div class="gantt-hdr">
+        <strong>${isRu ? "Галерея 10 сквозных проектов-туториалов (от STEP/CAD до УП)" : "10 End-to-End Tutorial Projects"}</strong>
+        <span class="pill mono">10 E2E</span>
+      </div>
+      <div id="tutorialsGrid" style="display:grid;grid-template-columns:1fr 1fr;gap:4px;margin-top:5px">
+        ${gridHtml}
+      </div>
+      <div class="swiss-row" style="margin-top:5px">
+        <button id="btnRunTutorial" type="button" class="swiss-run-btn" style="flex:1">${isRu ? "Запустить выбранный туториал" : "Run Selected Tutorial"}</button>
+      </div>
+      ${resHtml}
+    </div>
+  `;
+}
+
+function _wireTutorialsGalleryCardEvents(box, state) {
+  const runBtn = box.querySelector("#btnRunTutorial");
+  if (!runBtn) return;
+
+  box.querySelectorAll("[data-tutorial-id]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.activeTutorialId = btn.dataset.tutorialId || "t01_turning_shaft";
+      renderSimReport(state);
+    });
+  });
+
+  runBtn.addEventListener("click", async () => {
+    const tid = state.activeTutorialId || "t01_turning_shaft";
+    runBtn.disabled = true;
+    try {
+      const resp = await fetch(`/api/tutorials/${encodeURIComponent(tid)}/run`, {
+        method: "POST",
+      });
+      if (resp.ok) {
+        state.tutorialRunResult = await resp.json();
+        renderSimReport(state);
+      }
+    } finally {
+      runBtn.disabled = false;
+    }
+  });
 }

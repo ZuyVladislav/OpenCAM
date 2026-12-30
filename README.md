@@ -4,43 +4,44 @@
 
 [![CI](https://github.com/ZuyVladislav/OpenCAM/actions/workflows/ci.yml/badge.svg)](https://github.com/ZuyVladislav/OpenCAM/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/ZuyVladislav/OpenCAM)](https://github.com/ZuyVladislav/OpenCAM/releases)
-[![Status](https://img.shields.io/badge/Pre--Release-v0.8.17-blue.svg)](PRODUCTION_MATRIX.md)
+[![Status](https://img.shields.io/badge/Release_Candidate-v0.9.0-blue.svg)](PRODUCTION_MATRIX.md)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](pyproject.toml)
 [![Rust](https://img.shields.io/badge/Rust-opencam--sim-DEA584.svg)](crates/opencam-sim/Cargo.toml)
 [![MCP](https://img.shields.io/badge/MCP-stdio%20%26%20HTTP-10b981.svg)](opencam/mcp/server.py)
 
-**OpenCAM** is a modular open-source CNC CAM & Robotics platform (`Apache-2.0`, `0%` GPL/AGPL) combining **OpenCASCADE** (built-in parametric 2D/3D CAD, **STEP Doctor B-Rep Healing**, **ESKD 2D DXF/SVG Projections**, and B-Rep AFR), **OpenCAMLib**, **Clipper2**, a native **Rust + WebAssembly 3D Dexel / 5X Tri-Dexel / Volumetric SDF IPW / Full Machine Collision Tree BVH engine (`opencam-sim`)**, **G-Code-Driven 9-Controller Kinematic Simulator + Fanuc Macro B**, **HSM Adaptive Clearing (≤45° + Kienzle) & Multistage 3D IPW Rest Machining**, **Cutting Physics (Kienzle / Deflection / Altintas SLD / Constant-Load Feed)**, **5-System CNC Probing (`G54–G59`)**, **2D True-Shape Polygonal Nesting**, **Swiss-Type Multi-Channel Turning**, **Industrial 6–8X Robotics CAM**, a **910-Machine Parametric Digital Twin Catalog**, **9 Clean-Room CNC Postprocessors**, an **Independent ISO-6983/RS-274D Parser & 3D Backplotter**, a **Three.js 3D Studio UI v6**, and **100% REST ↔ MCP parity (`100/100` routes, `101` MCP tools)**.
+**OpenCAM** is a modular open-source CNC CAM & Robotics platform (`Apache-2.0`, `0%` GPL/AGPL) combining **OpenCASCADE** (built-in parametric 2D/3D CAD, **STEP Doctor B-Rep Healing**, **ESKD 2D DXF/SVG Projections**, and B-Rep AFR), **OpenCAMLib**, **Clipper2**, a native **Rust + WebAssembly 3D Dexel / 5X Tri-Dexel / Volumetric SDF IPW / Full Machine Collision Tree BVH engine (`opencam-sim`)**, **CIMCO Edit / VERICUT Light Mode (External `.nc/.tap/.mpf/.h` 3D Backplot + Live Telemetry + G-code Diff)**, **ISO-1832 Insert & 3D Holder Catalog (`BT40/HSK-A63/VDI40/CAPTO C6` bound to Rust `MachineCollisionTree`)**, **10 Built-in End-to-End Tutorial Projects**, **G-Code-Driven 9-Controller Kinematic Simulator + Fanuc Macro B**, **HSM Adaptive Clearing (≤45° + Kienzle) & Multistage 3D IPW Rest Machining**, **Cutting Physics (Kienzle / Deflection / Altintas SLD / Constant-Load Feed)**, **5-System CNC Probing (`G54–G59`)**, **2D True-Shape Polygonal Nesting**, **Swiss-Type Multi-Channel Turning**, **Industrial 6–8X Robotics CAM**, a **910-Machine Parametric Digital Twin Catalog**, **9 Clean-Room CNC Postprocessors**, an **Independent ISO-6983/RS-274D Parser & 3D Backplotter**, a **Three.js 3D Studio UI v6**, and **100% REST ↔ MCP parity (`110/110` routes, `111` MCP tools)**.
 
 ---
 
-## At a Glance (`v0.8.17` — Engineering Benchmarks & Highlights)
+## At a Glance (`v0.9.0` Pre-1.0 Release Candidate — Benchmarks & Highlights)
 
-> **For GitHub / Hacker News / Reddit readers:** OpenCAM is an end-to-end **Apache-2.0** alternative for turning, C-axis mill-turn, 2.5D/3D/3+2/5-axis milling, Swiss-type lathes, wire EDM, laser/plasma, gear skiving, and 6–8-axis industrial robotics — with zero vendor lock-in, native Rust/WASM 5X Tri-Dexel material removal, G-code-driven 9-controller + Fanuc Macro B simulation, STEP Doctor + 2D DXF/SVG drafting, and full programmatic control via CLI, REST API, and Model Context Protocol (MCP).
+> **For GitHub / Hacker News / Reddit readers:** OpenCAM is an end-to-end **Apache-2.0** alternative for turning, C-axis mill-turn, 2.5D/3D/3+2/5-axis milling, Swiss-type lathes, wire EDM, laser/plasma, gear skiving, and 6–8-axis industrial robotics — featuring a built-in **CIMCO/VERICUT Light** 3D NC backplotter & diff engine, **ISO-1832** insert + 3D holder (`BT40`/`HSK-A63`/`VDI40`/`CAPTO C6`) collision verification in Rust, **10 built-in end-to-end tutorial projects**, native Rust/WASM 5X Tri-Dexel material removal, STEP Doctor + 2D DXF/SVG drafting, and 100% programmatic control via CLI, REST API, and Model Context Protocol (MCP).
 
-| Metric / Capability | Verified `v0.8.17` Result |
+| Metric / Capability | Verified `v0.9.0` Result |
 |---|---|
 | **10,000-STEP × 9-Controller Mega-Benchmark** | **`9,987 / 9,987`** valid STEP models **`100.00% PASS`** (**`89,883 / 89,883`** NC programs verified by independent ISO-6983 parser + shopfloor audit, **`0`** collisions, **`0`** gouges `> 0.01 mm`) |
 | **OpenCASCADE B-Rep AFR Parity (988 Industrial STEP)** | **`99.19%`** mean accuracy across all 5/5 feature classes (`Holes 99.60%`, `Chamfers 99.09%`, `Fillets 99.09%`, `Pockets 99.09%`, `Bosses 99.09%`) |
 | **Look-Ahead / S-Curve Cycle-Time Accuracy (146 STEP)** | **`0.10%`** median error (`146/146 <= 0.5%`, max `0.26%`) |
-| **Live NC Verification (`20/20` Generated `.nc` Programs)** | **`20 / 20`** parsed, calculated & simulated cleanly (`0` controller syntax errors, `0` machine/holder/rapid/travel collisions, cycle-time delta `0.21%–1.19%`, `20/20` independent ISO-6983 & backplot PASS) |
-| **Modular Parametric Machine Digital Twin Catalog** | **`910`** CNC machines across **`106`** brands (`< 100 KB` YAML + `< 1 ms` 3D generator + custom STEP machine assembly import + Rust `MachineCollisionTree`) |
-| **Full Programmatic & AI-Agent Parity** | **`100%` REST ↔ MCP parity** (`100 / 100` REST `/api/*` endpoints mapped to `101` MCP tools over `stdio` & Streamable HTTP) |
+| **CIMCO / VERICUT Light + Live NC Verification** | Import & 3D-backplot any external `.nc/.tap/.mpf/.h` (all 9 controllers + Fanuc Macro B `#100..`, live `XYZ/ABC/F/S/T/kW` telemetry, Step Forward/Back, G-code Diff); `20/20` live controller simulations PASS |
+| **ISO-1832 Tooling & 3D Holders (`BT40/HSK/VDI/CAPTO`)** | Parametric YAML catalog (`CNMG/WNMG/DCMT/VNMG/APMT/SPMT/CCMT` + `BT40/HSK-A63/VDI40/CAPTO C6`), GOST auto-selection via Kienzle physics, Rust `MachineCollisionTree` binding, `.tools.json`/`.csv` I/O |
+| **10 End-to-End Tutorial Projects & 910 Machine Twins** | **`10 / 10`** runnable E2E projects (Turning, C-Axis, 3+2, 5X RTCP, Swiss-Type, Wire EDM, Robotics, CAD→CAM, Adaptive+Rest, Nesting) + **`910`** CNC machine digital twins across `106` brands |
+| **Full Programmatic & AI-Agent Parity** | **`100%` REST ↔ MCP parity** (`110 / 110` REST `/api/*` endpoints mapped to `111` MCP tools over `stdio` & Streamable HTTP) |
 | **Licensing & Packaging** | **`Apache-2.0`** (`0%` GPL/AGPL); Windows NSIS installer (`.exe`), portable bundle, Linux `.deb` / `AppImage`, and Python/Rust wheels |
 
-### Обзор на русском языке (`v0.8.17` — Инженерные возможности и стенды)
+### Обзор на русском языке (`v0.9.0` Pre-1.0 Release Candidate — Инженерные возможности и стенды)
 
-**OpenCAM Studio `v0.8.17`** — открытая модульная CAM/CAD/Robotics-платформа (`Apache-2.0`, `0%` GPL/AGPL) для токарной, токарно-фрезерной (`C`/`Y`/`B`), 2.5D/3D/3+2/5-осевой фрезерной обработки, автоматов продольного точения (`Swiss-Type`), электроэрозии (`4X Wire EDM`), лазерной/плазменной резки, зубофрезерования (`Gear Skiving ГОСТ 13755`) и 6–8-осевой промышленной робототехники:
-- **Ядро CAD & Интероперабельность (OpenCASCADE):** встроенный параметрический 2D/3D CAD-моделлер с кнопкой «В CAM» одним кликом, **STEP Doctor** (`ShapeFix_Shape`, `Sewing`, восстановление 2D-контуров в 3D-тела), генератор **3-х проекций чертежа ЕСКД** (`HLRBRep_Algo`, автоматические размеры и `Ø`) в **SVG / AutoCAD DXF** и B-Rep распознавание элементов (**AFR `99.19%`** на 988 промышленных STEP).
-- **G-code Симулятор 9 стоек + Fanuc Macro B + 5X Rust `TriDexelStock`:** прямая кинематическая симуляция готовых `.nc` (`G41/G42` с miter-биссектрисой углов, `G43.4`/`G234`/`G169`/`TRAORI`/`M128` RTCP, `CYCLE800`, `PLANE SPATIAL`, дуги `G02/G03` `360°`, `G81–G85`, `M98/M99`), полный интерпретатор **Fanuc Macro B** (`#1..#531`, `#[expr]`, `ATAN[y]/[x]`, `IF/GOTO/THEN`, `WHILE/DO/END`, `G65`) и 3-направленный Rust/WASM **5X Tri-Dexel IPW** без слепых зон поднутрений с картой отклонений `±0.005 мм`.
-- **Цеховые технологии и физика резания:** **HSM Adaptive Clearing** (контроль угла охвата `≤ 45–60°` + связка с физикой Kienzle и отжимом фрезы), многоступенчатая **3D IPW Доработка** (`D20 → D10 → D4`, экономия воздуха до `96%`), диаграммы устойчивости к вибрациям **Altintas SLD**, циклы **щупов ЧПУ 5 систем** (`Renishaw`, `Sinumerik`, `Heidenhain`, `Blum`, `Балт-Систем` `G54–G59`) и **2D True-Shape Раскрой** (`NFP / Clipper2`, перемычки, КИМ %).
-- **Масштаб и автоматизация:** каталог **`910`** цифровых двойников станков (`106` брендов, включая **Балт-Систем**, **СТАН**, **16А20**, **ИР**), **`9 987 / 9 987 (100.00%)`** валидных STEP × 9 стоек = **`89 883`** проверенных УП (`0` коллизий, `0` зарезов `> 0.01 мм`), **`100%` паритет REST ↔ MCP (`100/100` ручек, `101` инструмент)**.
+**OpenCAM Studio `v0.9.0` (Pre-1.0 Release Candidate)** — открытая модульная CAM/CAD/Robotics-платформа (`Apache-2.0`, `0%` GPL/AGPL) для токарной, токарно-фрезерной (`C`/`Y`/`B`), 2.5D/3D/3+2/5-осевой фрезерной обработки, автоматов продольного точения (`Swiss-Type`), электроэрозии (`4X Wire EDM`), лазерной/плазменной резки, зубофрезерования (`Gear Skiving ГОСТ 13755`) и 6–8-осевой промышленной робототехники:
+- **Режим CIMCO Edit / VERICUT Light (`v0.9.0`):** импорт и 3D-бэкплот любых сторонних `.nc/.tap/.mpf/.h` для всех 9 стоек ЧПУ (Fanuc, Sinumerik, Heidenhain, Балт-Систем, Haas, Mazak, Okuma и др.), двусторонняя связка клик по строке ↔ 3D-сегмент, Step Forward/Back, live-телеметрия (`X/Y/Z/A/B/C`, `F`, `S`, `T`, мощность кВт по Kienzle, переменные `Macro B #100..`) и **G-code Diff** (дельта времени, длин, мощности и 3D-отклонений).
+- **Каталог пластин ISO-1832 и 3D-державок (`v0.9.0`):** параметрический YAML-каталог пластин (`CNMG`, `WNMG`, `DCMT`, `VNMG`, `APMT`, `SPMT`, `CCMT`, резьбовые/канавочные) и многоступенчатых 3D-державок (`BT40`, `HSK-A63`, `VDI40`, `CAPTO C6`), привязанных напрямую к **Rust `MachineCollisionTree`**, автоподбор под ГОСТ-материалы с физикой Kienzle и экспорт/импорт `.tools.json`/`.csv`.
+- **Галерея 10 сквозных проектов-туториалов (`v0.9.0`):** 10 готовых запускаемых в 1 клик кейсов от STEP/CAD до проверенной УП (токарка, C-ось, 3+2, 5X импеллер RTCP, Swiss-Type 3 канала, 4X Wire EDM, робот KUKA KR 60-3, CAD→CAM + DXF/SVG, HSM Adaptive + 3D IPW Доработка `D20→D10→D4`, 2D True-Shape Раскрой).
+- **Ядро CAD, симуляция и масштаб:** встроенный 2D/3D CAD (OpenCASCADE), **STEP Doctor**, **3-видовые чертежи ЕСКД DXF/SVG**, B-Rep **AFR `99.19%`**, 5X Rust/WASM **`TriDexelStock` (`±0.005 мм`)**, физика **Kienzle/Altintas SLD**, **щупы ЧПУ 5 систем**, **`910`** цифровых двойников станков, **`9 987 / 9 987 (100.00%)`** валидных STEP × 9 стоек = **`89 883`** УП (`0` коллизий/зарезов) и **`100%` паритет REST ↔ MCP (`110/110` ручек, `111` инструментов)**.
 
 ---
 
-## OpenCAM Studio UI v6 (`v0.8.17`)
+## OpenCAM Studio UI v6 (`v0.9.0`)
 
-Studio opens in a clean light CAD theme (`v0.8.17`, `308` stable DOM contracts, `100%` RU/EN support) with zero neon or web clutter. Switch themes without losing the camera, active operation, or playback frame.
+Studio opens in a clean light CAD theme (`v0.9.0`, `320+` stable DOM contracts, `100%` RU/EN support) with zero neon or web clutter. Switch themes without losing the camera, active operation, or playback frame.
 
 ### 1. Built-in Parametric 2D/3D CAD Modeler (OpenCASCADE -> 1-Click CAM)
 Sketch constrained 2D profiles, edit parametric dimensions (`W`, `L`, `H`, `PCD`, fillets/chamfers), toggle 3D features (`Extrude`, `Cut`, `Revolve`, `Hole`, `Pattern`, `Boolean`), export **STEP / IGES / STL**, or send directly to AFR & CAM in one click.
@@ -77,7 +78,7 @@ To reproduce core Studio views, set `OPENCAM_TEST_CHROME` to an installed Chrome
 
 ---
 
-## Current Pre-Release Scope (`v0.8.17`)
+## Current Pre-Release Scope (`v0.9.0`)
 
 See [PRODUCTION_MATRIX.md](PRODUCTION_MATRIX.md) for the complete verification matrix.
 

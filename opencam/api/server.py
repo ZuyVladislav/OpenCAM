@@ -1506,6 +1506,19 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
         except (ValueError, TypeError, ValidationError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    @app.get("/api/tutorials")
+    def api_list_tutorials(category: Optional[str] = Query(default=None)) -> dict[str, Any]:
+        return svc.list_tutorials(category=category)
+
+    @app.post("/api/tutorials/{tutorial_id}/run")
+    def api_run_tutorial(tutorial_id: str) -> dict[str, Any]:
+        try:
+            return svc.run_tutorial(tutorial_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, TypeError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     @app.post("/api/batch")
     def api_batch(req: BatchRequest) -> dict[str, Any]:
         try:

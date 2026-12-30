@@ -5,6 +5,25 @@ All notable changes to **OpenCAM Studio** are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 While OpenCAM is in active pre-1.0 engineering development and shop-floor validation, releases follow the `0.x.y` series.
 
+## [0.9.0] - 2026-12-30 (Pre-1.0 Release Candidate)
+
+### Added
+- **CIMCO Edit / VERICUT Light Mode (`opencam/simulation/cimco_light.py`, `frontend/js/viewport3d.js`, `frontend/js/panels.js`):**
+  - Import & 3D-backplot any external `.nc`, `.tap`, `.mpf`, `.h`, `.eia`, `.min` NC file across all 9 CNC controllers (`fanuc`, `haas`, `sinumerik`, `heidenhain`, `mazak`, `okuma`, `brother`, `syntec`, `baltsystem`) with ISO-6983 verification and Rust 5X `TriDexelStock` checks (#160).
+  - Bidirectional `G-code line <-> 3D toolpath segment` synchronization (including Three.js raycast clicking on 3D toolpath segments), Step Forward/Back navigation, 3D active tool-axis holder indicator, and live telemetry (`X/Y/Z/A/B/C`, `F`, `S`, `T`, Kienzle spindle `kW`, and Fanuc Macro B `#100..` variable snapshot) (#160).
+  - **G-code Diff (`POST /api/cimco/diff`, `cam_cimco_diff`):** unified line-by-line diff plus cycle-time delta, cutting/rapid length delta, peak spindle power delta, and 3D spatial trajectory deviation (#160).
+- **Parametric ISO-1832 Insert & 3D Holder Catalog (`opencam/data/tooling/iso1832_catalog.yaml`, `opencam/models/iso1832_tooling.py`):**
+  - Parametric YAML catalog of 13 ISO-1832 indexable carbide inserts (`CNMG`, `WNMG`, `DCMT`, `VNMG`, `CCMT`, `APMT`, `SPMT`, `MGMN`, `16ER`) and 12 multi-step 3D holders (`BT40`, `HSK-A63`, `VDI40`, `CAPTO C6`) with `sys._MEIPASS` PyInstaller bundling (#161).
+  - ISO-1832 designation decoder, automatic insert/holder/regime selection across GOST materials via Kienzle force & deflection physics, exact 3D holder step binding to native Rust `MachineCollisionTree` collision verification, and portable `.tools.json` / `.csv` export/import (#161).
+- **10 Built-in End-to-End Tutorial Projects (`opencam/tutorials/catalog.py`) & UI v6 Gallery:**
+  - 10 runnable end-to-end projects from STEP/CAD through simulation to verified NC/Robot code: Turning Shaft (`G71/G76`), Mill-Turn C-Axis Fitting (`G112`), 3+2 Indexed Housing (`DMU 50`), 5X Continuous Impeller (`RTCP`), Swiss-Type 3-Channel (`!L`/`WAITM`), 4X Wire EDM (`XYUV`), Robotics KUKA KR 60-3 (`KRL`), CAD→CAM 1-Click + ESKD 2D DXF/SVG, HSM Adaptive + 3D IPW Rest (`D20→D10→D4`), and 2D True-Shape Nesting.
+  - Native RU gallery `#tutorialsGalleryCard` in Studio UI v6 alongside `#cimcoLightCard` and `#iso1832ToolingCard`, preserving `100%` REST<->MCP parity (`110/110` routes, `111` MCP tools).
+
+### Verified
+- **Standalone Desktop Smoke Test (9/9 PASS):** `opencam-desktop.exe --smoke-test` verifies `/api/health`, OpenCASCADE STEP generation, bundled WASM, 910-machine & robotics & ISO-1832 YAML catalogs, 10 E2E tutorials gallery, `ezdxf` R2010 2D DXF/SVG, and Macro B + Rust `TriDexelStock`.
+- **Regression & AFR Gate (`0` regressions):** `hard988` `988/988 (100.00%)` + `web1000` `991/991 (100.00%)` (`17,811/17,811` NC programs PASS, `0` collisions/gouges); B-Rep AFR on 988 STEP preserved at `99.09%–99.60%` (mean `99.19%`).
+- **Rust / WASM / PyO3 & Chrome `1440x900` UI v6 QA:** rebuilt `frontend/wasm/opencam_sim.wasm` (`cargo test 17/17`, `clippy` native+wasm32+desktop `0` warnings) and PyO3 wheel (`v0.9.0`); `0` console/page errors, `0` overflow.
+
 ## [0.8.17] - 2026-12-30
 
 ### Added
