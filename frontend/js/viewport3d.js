@@ -2947,8 +2947,10 @@ function _addRobotCylinderBetween(group, p0, p1, r0, r1, mat) {
 
 export function clearRoboticsCell3D() {
   if (grpRobotics) clearGroup(grpRobotics);
+  if (grpCadPreview) clearGroup(grpCadPreview);
   _setCncSceneVisible(true);
   window.__opencamRobotics3DState = { active: false, robotKey: "", frameIdx: 0, waypointCount: 0, reachCells: 0 };
+  window.__opencamCadPreviewState = { active: false, faces: 0, volumeMm3: 0 };
   fitCameraToScene("iso");
 }
 
@@ -2956,6 +2958,8 @@ export function renderRoboticsCell3D(payload, frameIdx = 0, options = {}) {
   if (!grpRobotics || !payload || !payload.trajectory || !payload.trajectory.waypoints?.length) return;
   const { showReachability = true, focusCamera = false } = options;
   clearGroup(grpRobotics);
+  if (grpCadPreview) clearGroup(grpCadPreview);
+  window.__opencamCadPreviewState = { active: false, faces: 0, volumeMm3: 0 };
   _setCncSceneVisible(false);
 
   const wps = payload.trajectory.waypoints;

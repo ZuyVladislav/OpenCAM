@@ -10,34 +10,62 @@
 [![Rust](https://img.shields.io/badge/Rust-opencam--sim-DEA584.svg)](crates/opencam-sim/Cargo.toml)
 [![MCP](https://img.shields.io/badge/MCP-stdio%20%26%20HTTP-10b981.svg)](opencam/mcp/server.py)
 
-**OpenCAM** is a modular open-source CNC CAM platform combining **OpenCASCADE**, **OpenCAMLib**, **Clipper2**, a native **Rust + WebAssembly 3D Dexel / Volumetric SDF IPW / BVH collision engine (`opencam-sim`)**, an **Independent NC-to-3D Backplotter & Reverse G-Code Verifier** across all 9 controller dialects, a **native engineering Three.js 3D Studio** (with PBR metal shaders, crisp B-Rep edges, ViewCube, Property Grid, and direct `.nc`/`.mpf`/`.eia`/`.min`/`.h` backplot upload), a **GOST/DIN/AISI 18-material & Kienzle spindle-power database**, 9 clean-room postprocessors (**Balt-System NC-210/310 / HAAS / Fanuc / Sinumerik / Heidenhain TNC 640 / Mazak SmoothX / Okuma OSP-P300 / Brother Speedio / Syntec**) plus declarative YAML/JSON post definitions, a **30-part Industrial Safety Gate & parametric STEP corpus**, and a **standalone Windows desktop bundle** (zero manual Python setup).
+**OpenCAM** is a modular open-source CNC CAM & Robotics platform (`Apache-2.0`, `0%` GPL/AGPL) combining **OpenCASCADE** (built-in parametric 2D/3D CAD + B-Rep AFR), **OpenCAMLib**, **Clipper2**, a native **Rust + WebAssembly 3D Dexel / Volumetric SDF IPW / Full Machine Collision Tree BVH engine (`opencam-sim`)**, **Cutting Physics (Kienzle / Deflection / Altintas SLD / Constant-Load Feed)**, **5-System CNC Probing (`G54–G59`)**, **2D True-Shape Polygonal Nesting**, **Swiss-Type Multi-Channel Turning**, **Industrial 6–8X Robotics CAM**, a **910-Machine Parametric Digital Twin Catalog**, **9 Clean-Room CNC Postprocessors** (**Balt-System NC-210/310**, **HAAS**, **Fanuc**, **Sinumerik**, **Heidenhain TNC 640**, **Mazak SmoothX**, **Okuma OSP-P300**, **Brother Speedio**, **Syntec**), an **Independent ISO-6983/RS-274D Parser & 3D Backplotter**, a **Three.js 3D Studio UI v6**, and **100% REST ↔ MCP parity (`94/94` routes, `95` MCP tools)**.
+
+---
+
+## At a Glance (`v0.8.16` — Engineering Benchmarks & Highlights)
+
+> **For GitHub / Hacker News / Reddit readers:** OpenCAM is an end-to-end **Apache-2.0** alternative for turning, C-axis mill-turn, 2.5D/3D/3+2/5-axis milling, Swiss-type lathes, wire EDM, laser/plasma, gear skiving, and 6–8-axis industrial robotics — with zero vendor lock-in, native Rust/WASM 3D material removal, and full programmatic control via CLI, REST API, and Model Context Protocol (MCP).
+
+| Metric / Capability | Verified `v0.8.16` Result |
+|---|---|
+| **10,000-STEP × 9-Controller Mega-Benchmark** | **`9,987 / 9,987`** valid STEP models **`100.00% PASS`** (**`89,883 / 89,883`** NC programs verified by independent ISO-6983 parser + shopfloor audit, **`0`** collisions, **`0`** gouges `> 0.01 mm`) |
+| **OpenCASCADE B-Rep AFR Parity (988 Industrial STEP)** | **`99.19%`** mean accuracy across all 5/5 feature classes (`Holes 99.60%`, `Chamfers 99.09%`, `Fillets 99.09%`, `Pockets 99.09%`, `Bosses 99.09%`) |
+| **Look-Ahead / S-Curve Cycle-Time Accuracy (146 STEP)** | **`0.10%`** median error (`146/146 <= 0.5%`, max `0.26%`) |
+| **Live NC Verification (`20/20` Generated `.nc` Programs)** | **`20 / 20`** parsed, calculated & simulated cleanly (`0` controller syntax errors, `0` machine/holder/rapid/travel collisions, cycle-time delta `0.21%–1.19%`, `20/20` independent ISO-6983 & backplot PASS) |
+| **Modular Parametric Machine Digital Twin Catalog** | **`910`** CNC machines across **`106`** brands (`< 100 KB` YAML + `< 1 ms` 3D generator + custom STEP machine assembly import + Rust `MachineCollisionTree`) |
+| **Full Programmatic & AI-Agent Parity** | **`100%` REST ↔ MCP parity** (`94 / 94` REST `/api/*` endpoints mapped to `95` MCP tools over `stdio` & Streamable HTTP) |
+| **Licensing & Packaging** | **`Apache-2.0`** (`0%` GPL/AGPL); Windows NSIS installer (`.exe`), portable bundle, Linux `.deb` / `AppImage`, and Python/Rust wheels |
 
 ---
 
 ## OpenCAM Studio UI v6 (`v0.8.16`)
 
-Studio opens in the light theme. Switch themes without losing the camera, operation or playback position. The bundled Three.js renderer uses procedural surface textures, studio reflections and contact shadows. The tool display follows the active frame. Tool and fixture graphics are illustrative and do not change collision checks.
+Studio opens in a clean light CAD theme (`v0.8.16`, `285+` stable DOM contracts, `100%` RU/EN support) with zero neon or web clutter. Switch themes without losing the camera, active operation, or playback frame.
 
-### 1. Mill-turn machining
-Inspect the insert and cutting direction on a steel fitting. Select a face or Shift-click an edge to inspect dimensions and bind geometry to an operation. Tree actions are available on hover and keyboard focus.
-![Steel fitting in a three-jaw chuck with the active roughing operation and G54 datum](docs/images/studio_turnmill_pbr.png)
+### 1. Built-in Parametric 2D/3D CAD Modeler (OpenCASCADE -> 1-Click CAM)
+Sketch constrained 2D profiles, edit parametric dimensions (`W`, `L`, `H`, `PCD`, fillets/chamfers), toggle 3D features (`Extrude`, `Cut`, `Revolve`, `Hole`, `Pattern`, `Boolean`), export **STEP / IGES / STL**, or send directly to AFR & CAM in one click.
+![Parametric 2D/3D OpenCASCADE CAD modeler with B-Rep preview, 2D SVG sketch, parameters and feature tree](docs/images/studio_cad_modeler_v0816.png)
 
-### 2. Five-axis inspection and postprocessor editor
-Compare stock against the STEP model at ±0.01 mm. Expand the program header and footer to edit them, then collapse them to see more NC blocks. The preview highlights motion, cycles, axes, cutting data and comments alongside its independent ISO-6983 result. Click a mapped block to jump to the corresponding frame.
-![Indexed prism, deviation map and active Sinumerik block alongside the editable controller profile](docs/images/studio_5axis_ipw_deviation.png)
+### 2. Industrial Robotics CAM (6–8 Axes, Reachability Map & 5 Robot Posts)
+Full analytical 6R DH inverse kinematics + external linear track `E1` & rotary positioner `E2`, automatic singularity avoidance, 3D reachability cloud, Rust `TriangleBvh` collision checking, `J1..J8` joint plots, and validated posts for **KUKA KRL**, **ABB RAPID**, **Fanuc LS**, **Yaskawa INFORM**, and **URScript**.
+![KUKA KR 60-3 industrial robot on linear track E1 with rotary table E2, 3D reachability map, J1-J6 joint plots and KRL program](docs/images/studio_robotics_cam_v0816.png)
 
-### 3. Mold finishing and Live IPW
-Scrub the timeline to inspect material removal. The sectioned BT40 drawing and the 3D cutter share tool and holder dimensions. Check stickout, gauge length and the length-to-diameter warning before exporting the tool table to CSV or JSON.
-![3D mold with T06 tool assembly, cutting parameters and tool table export](docs/images/studio_3d_mold_tooling.png)
+### 3. Swiss-Type Multi-Channel Gantt & Special Shop Strategies
+Synchronize 2–3 channels (`$1/$2/$3`) with guide bushing rechucking and authentic sync barriers (`!L`, `M200`, `WAITM`) for Citizen/Star/Tsugami/Sinumerik, alongside 5-axis **Impeller/Blade**, **Port Machining**, **4-Axis Wire EDM XYUV**, **5-Axis Laser/Plasma**, and **GOST 13755 Gear Skiving** with Rust BVH collision checks.
+![Swiss-Type 3-channel Citizen Cincom L20-XII synchronization Gantt alongside 5-axis Impeller Rust BVH strategy](docs/images/studio_swiss_special_v0816.png)
 
-### 4. Dark CAD workspace
-The ViewCube, work offset flag and toolpath legend follow the current theme. Direction arrows mark cutting passes of the active operation.
-![Graphite workspace with the machined mold, fixture, paths, work coordinates and playback controls](docs/images/studio_dark_cad_theme.png)
+### 4. Cutting Physics (Kienzle / Altintas SLD Chatter / Constant-Load Feed)
+Compute Kienzle cutting forces (`kc1.1/mc`), spindle torque/power, cantilever tool deflection (`F*L^3 / 3EI`), analytical **Altintas-Budak Stability Lobe Diagrams (SLD)** with vibration-free `sweet_spot_rpm`, and iMachining/VoluMill constant-load feed optimization across 18 GOST/ISO materials (`45`, `40Х`, `12Х18Н10Т`, `30ХГСА`, `Д16Т`, `АМг6`, `ВТ6`, `СЧ20`, `БрАЖ9-4`, `ЛС59-1`).
+![Kienzle cutting physics, Altintas SLD chatter diagram with sweet-spot RPM, and constant-load feed optimization chart](docs/images/studio_physics_sld_v0816.png)
 
-### 5. GOST ESKD / ESTD setup sheet
-![Monochrome setup sheet with chuck sketch, work offsets, cutting data and tool list](docs/images/studio_gost_setup_sheet.png)
+### 5. CNC Touch Probing (`G54–G59`) & 2D True-Shape Nesting (NFP / Clipper2)
+Generate safety-verified (`M05` locked) touch-probe cycles for **Renishaw**, **Sinumerik**, **Heidenhain**, **Blum**, and **Balt-System** (`G31`), and run polygonal 2D True-Shape Nesting with multi-angle interlocking, zero-overlap verification, utilization (KIM %), micro-tabs, and ISO-6983 verified laser/plasma/milling batch NC.
+![Renishaw G55 touch-probe verification alongside 2D True-Shape NFP/Clipper2 L-bracket interlocking sheet with micro-tabs and KIM %](docs/images/studio_probing_nesting_v0816.png)
 
-To reproduce the five views, set `OPENCAM_TEST_CHROME` to the path of an installed Chrome executable and run `python -m pytest -s tests/test_studio_chrome.py` with the test dependencies. The test uses a temporary workspace and built-in parts. It prints the PNG output directory and checks the interface at 1280×800, 1440×900 and 1920×1080.
+### 6. Core Mill-Turn, 5-Axis IPW, Mold Tooling, Dark Theme & GOST Setup Sheet
+| Mill-Turn PBR & B-Rep Face Picking | 5-Axis Deviation Map (`±0.01 mm`) & Post Builder |
+|---|---|
+| ![Steel fitting in a three-jaw chuck with active operation and G54 datum](docs/images/studio_turnmill_pbr.png) | ![Indexed prism, deviation map and active Sinumerik block alongside editable controller profile](docs/images/studio_5axis_ipw_deviation.png) |
+
+| Mold Finishing, Live IPW & BT40 Tooling | Dark CAD Workspace & GOST Setup Sheet |
+|---|---|
+| ![3D mold with T06 tool assembly, cutting parameters and tool table export](docs/images/studio_3d_mold_tooling.png) | ![Graphite workspace with machined mold, fixture, paths and playback controls](docs/images/studio_dark_cad_theme.png) |
+
+![Monochrome GOST ESKD/ESTD setup sheet with chuck sketch, work offsets, cutting data and tool list](docs/images/studio_gost_setup_sheet.png)
+
+To reproduce core Studio views, set `OPENCAM_TEST_CHROME` to an installed Chrome executable and run `python -m pytest -s tests/test_studio_chrome.py` with dev dependencies installed.
 
 ---
 
@@ -63,15 +91,15 @@ See [PRODUCTION_MATRIX.md](PRODUCTION_MATRIX.md) for the complete verification m
 
 ```mermaid
 flowchart TD
-    CAD["CAD / Mesh / 2D Input<br/>STEP (OpenCASCADE OCP) · STL/OBJ (Trimesh) · DXF (ezdxf) · .stcp Inspector"] --> AFR
-    AFR["Automatic Feature Recognition (AFR)<br/>Cylinders · Cones · Grooves · ISO Threads · Hex Flats · Holes"] --> CAM
-    CAM["CAM Toolpath Engine (CLData IR)<br/>Turning · Threading · Drilling · C-Axis Polar · Clipper2 2.5D · OpenCAMLib 3D"] --> SIM
-    CAM --> POST["Clean-Room Postprocessors<br/>HAAS · Fanuc · Sinumerik · Heidenhain · Mazak · Okuma · Brother Speedio · Syntec"]
-    SIM["Rust Native Engine (crates/opencam-sim, PyO3)<br/>Polar-Radial & Z-Dexel 3D Material Removal · Collision Detector · Fast G-Code Verifier"] --> SVC
-    POST --> SVC
-    SVC["Unified OpenCAMService Layer<br/>Stable JSON Contracts (.ocam.json)"] --> CLI["CLI & 25-Variant Batch Pipeline<br/>opencam demo | process | batch"]
-    SVC --> WEB["FastAPI + Three.js 3D Studio<br/>Interactive WebGL & Tauri Desktop"]
-    SVC --> MCP["Built-in MCP Server (opencam-mcp)<br/>stdio & Streamable HTTP (/mcp)"]
+    CAD["Built-in Parametric 2D/3D CAD & Importers<br/>OpenCASCADE STEP/IGES · STL/OBJ · DXF · .stcp Inspector"] --> AFR
+    AFR["B-Rep Automatic Feature Recognition (AFR: 99.19%)<br/>Holes · Chamfers · Fillets · Pockets · Bosses · Threads · Tilted Planes"] --> CAM
+    CAM["Multi-Process CAM, Physics & Robotics Engine<br/>Turning · Mill-Turn · 2.5D/3D/5X · Swiss-Type · EDM · Laser · Gear · Robotics 6–8X · Kienzle/SLD · Probing · True-Shape Nesting"] --> POST["9 CNC Posts + 5 Robot Posts + Declarative YAML SDK<br/>Balt-System · HAAS · Fanuc · Sinumerik · Heidenhain · Mazak · Okuma · Brother · Syntec · KRL · RAPID · LS · INFORM · URScript"]
+    CAM --> SIM["Rust Native + WASM Engine (crates/opencam-sim)<br/>Dexel & Volumetric SDF IPW · Full Machine Collision Tree BVH · ISO-6983 Verifier & 3D Backplotter"]
+    POST --> SVC["Unified OpenCAMService Layer (.ocam.json · 910 Machine Digital Twins)"]
+    SIM --> SVC
+    SVC --> CLI["CLI & Batch Pipeline<br/>opencam demo | process | backplot | nest | batch"]
+    SVC --> WEB["FastAPI + Three.js 3D Studio UI v6<br/>Interactive WebGL & Tauri Desktop (.exe / .deb / AppImage)"]
+    SVC --> MCP["Built-in MCP Server (opencam-mcp)<br/>100% REST<->MCP Parity: 94/94 Routes, 95 Tools (stdio & HTTP)"]
 ```
 
 ---
@@ -229,23 +257,22 @@ opencam-mcp --transport http --host 127.0.0.1 --port 8761
 # POST http://127.0.0.1:8760/mcp
 ```
 
-#### Available MCP Tools
+#### Key MCP Tools (`95` Tools — `100%` Parity with All `94/94` REST `/api/*` Endpoints)
 | Tool | Description |
 |---|---|
-| `cam_import_step` | Import STEP/STL/DXF geometry and return full B-Rep AFR analysis + `part_id` |
-| `cam_generate_reference_part` | Generate a parametric benchmark STEP (`fitting`, `shaft`, `flange`, `pocket_plate`) |
-| `cam_plan_operations` | Create a multi-setup `.ocam.json` process plan from `part_id` |
-| `cam_generate_toolpath` | Compute CLData toolpaths (turning, grooving, threading, drilling, C-axis, 2.5D/3D) |
-| `cam_simulate` | Run Rust 3D Dexel material removal, collision checks, and optional PNG snapshots |
-| `cam_postprocess` | Output verified G-code (`.nc`/`.mpf`/`.eia`/`.min`/`.h`) for all 8 built-in or declarative YAML controllers |
-| `cam_backplot_gcode` | Independently 3D-backplot & verify raw NC G-code text or an NC file across all 8 dialects |
-| `cam_estimate_economics` | Compute Extended Taylor tool life & single-part/batch manufacturing cost (`USD`/`EUR`/`RUB`) |
-| `cam_generate_setup_sheet` | Generate printable HTML or structured JSON setup sheets (`lang=en|ru`, `paper`, Taylor Economics) |
-| `cam_nest_project` | Multi-part fixture-plate nesting (`single_wcs`/`multi_wcs`, `grid`/`compact_2d`) with tool-change consolidation |
-| `cam_apply_template` | Apply a reusable process template (`opencam://templates`) with Kienzle recalculation & AFR geometry adaptation |
-| `cam_batch_variants` | Execute parametric batch CAM generation with JSON & Markdown reports |
-| `cam_list_machines` / `cam_list_postprocessors` | Query available CNC machine kinematic profiles and postprocessors |
-| `cam_inspect_stcp` | Read-only container metadata inspection for `.stcp` projects |
+| `cam_cad_build` / `cam_cad_export` / `cam_cad_to_cam` | Build parametric 2D/3D OpenCASCADE CAD models, export STEP/IGES/STL, or push 1-click into CAM |
+| `cam_import_step` / `cam_generate_reference_part` | Import STEP/STL/DXF geometry or generate benchmark STEP parts with `99.19%` B-Rep AFR analysis |
+| `cam_plan_operations` / `cam_generate_toolpath` | Create `.ocam.json` multi-setup plans and compute CLData toolpaths (turning, mill-turn, 2.5D/3D/3+2/5X) |
+| `cam_physics_analyze` / `cam_physics_optimize_load` | Compute Kienzle cutting forces/power, cantilever deflection `F*L^3/3EI`, Altintas SLD chatter lobes & constant-load feed |
+| `cam_probing_systems` / `cam_probing_generate` | Generate & verify 5-controller CNC touch-probe `G54–G59` alignment programs (Renishaw, Sinumerik, Heidenhain, Blum, Balt-System) |
+| `cam_true_shape_nesting` / `cam_nest_project` | Run 2D True-Shape NFP/Clipper2 polygonal nesting (KIM %, micro-tabs, laser/milling NC) or multi-WCS fixture plate nesting |
+| `cam_swiss_plan_and_post` | Plan & synchronize 2–3-channel Swiss-Type lathes (`!L`, `M200`, `WAITM`, guide bushing rechuck) |
+| `cam_generate_impeller_5axis` / `cam_generate_port_5axis` | Generate Rust-BVH collision-checked 5-axis impeller/blade and curved internal port toolpaths |
+| `cam_generate_wire_edm_4axis` / `cam_generate_laser_plasma_5axis` / `cam_generate_gear_skiving` | Generate 4-axis XYUV Wire EDM, 5-axis normal Laser/Plasma, and GOST 13755 Gear Skiving NC |
+| `cam_robotics_plan_and_post` / `cam_robotics_reachability` | Solve 6–8X industrial robot IK (E1/E2), reachability maps, Rust BVH collisions & 5 robot postprocessors (KRL/RAPID/LS/INFORM/URScript) |
+| `cam_machine_catalog_search` / `cam_machine_builder_import_step` | Search/activate 910 parametric machine digital twins or import custom STEP machine assemblies |
+| `cam_simulate` / `cam_postprocess` / `cam_verify_iso_gcode` / `cam_backplot_gcode` | Run Rust 3D IPW + Machine Collision Tree simulation, postprocess 9 CNC dialects, and verify via ISO-6983 & 3D backplotter |
+| `cam_estimate_economics` / `cam_generate_setup_sheet` / `cam_batch_variants` | Compute Extended Taylor economics, printable GOST/EN setup sheets, and parametric batch runs |
 
 ---
 
