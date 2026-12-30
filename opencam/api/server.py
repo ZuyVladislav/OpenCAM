@@ -1362,6 +1362,24 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
         except (ValueError, TypeError, ValidationError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    @app.get("/api/probing/systems")
+    def api_probing_systems() -> list[dict[str, Any]]:
+        return svc.list_probing_systems()
+
+    @app.post("/api/probing/generate")
+    def api_probing_generate(req: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+        try:
+            return svc.generate_probing_program(req)
+        except (ValueError, TypeError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/nesting/true-shape")
+    def api_nesting_true_shape(req: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+        try:
+            return svc.run_true_shape_nesting(req)
+        except (ValueError, TypeError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     @app.post("/api/batch")
     def api_batch(req: BatchRequest) -> dict[str, Any]:
         try:
