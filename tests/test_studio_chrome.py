@@ -145,7 +145,7 @@ class Studio:
             if (r.left < canvas.left || r.right > canvas.right || r.bottom > canvas.bottom) problems.push(el.className);
           }
           if (canvas.width < 460 || canvas.height < 440) problems.push("canvas");
-          if (engineStatus.textContent !== "v0.8.16") problems.push("version");
+          if (engineStatus.textContent !== "v0.8.17") problems.push("version");
           if (document.querySelectorAll("[id]").length !== new Set([...document.querySelectorAll("[id]")].map(e=>e.id)).size)
             problems.push("duplicate id");
           return problems;
@@ -349,7 +349,7 @@ def exercise(ui, url, folder):
         && n('cycle')===3 && n('feed')===2 && n('mode')===2;
     })""")
     ui.call("Page.navigate", url=f"{url}api/projects/{fitting}/setup-sheet?format=html&lang=ru&paper=a4_landscape&currency=RUB&setup_id=setup_1")
-    ui.ready("document.querySelector('.page .print-bar') && document.body.innerText.includes('v0.8.16')")
+    ui.ready("document.querySelector('.page .print-bar') && document.body.innerText.includes('v0.8.17')")
     assert ui.js("document.body.scrollHeight<=900 && ![...document.querySelectorAll('td,th,table')].some(e=>e.scrollWidth>e.clientWidth+1)")
     ui.capture("gost_setup_sheet", folder)
     ui.call("Emulation.setEmulatedMedia", media="print")

@@ -5,6 +5,27 @@ All notable changes to **OpenCAM Studio** are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 While OpenCAM is in active pre-1.0 engineering development and shop-floor validation, releases follow the `0.x.y` series.
 
+## [0.8.17] - 2026-12-30
+
+### Added
+- **G-Code-Driven 9-Controller Kinematic Simulator & Fanuc Macro B (`opencam/simulation/gcode_simulator.py`):**
+  - Direct NC execution & kinematic frame reconstruction across all 9 CNC controllers (`fanuc`, `haas`, `sinumerik`, `heidenhain`, `mazak`, `okuma`, `brother`, `syntec`, `baltsystem`): cutter radius compensation `G41/G42/G40`, 5-axis RTCP/TCPM (`G43.4`, `G234`, `G169`, `TRAORI`/`TRAFOOF`, `M128`/`M129`/`FUNCTION TCPM`), 3+2 tilted working planes (`G68.2`/`G69`, `CYCLE800`, `PLANE SPATIAL`/`PLANE RESET`), canned drilling/tapping cycles (`G81–G85`, `CYCLE81–84`, `CYCL DEF 200/207`), and `M98/M99` subprograms (#155).
+  - Full safe recursive-descent **Fanuc Macro B** preprocessor (`#1..#33`, `#100..#199`, `#500..#531`, `SIN/COS/TAN/SQRT/ABS/ROUND/FIX/FUP/LN/EXP`, `IF [cond] GOTO/THEN`, nested `WHILE [cond] DO..END`, parametric `G65 Pxxxx`) (#155).
+- **Rust / WASM / PyO3 3-Direction 5X Tri-Dexel IPW (`crates/opencam-sim/src/tri_dexel.rs`):**
+  - Multi-interval orthogonal X/Y/Z dexel stock (`TriDexelStock`) eliminating 2.5D Z-heightfield undercut blind spots for 5-axis side slots, T-slots, overhangs, and robotics cells, with `RAPID_IN_STOCK` detection and `±0.005 mm` normal-aligned Gouge/Rest deviation mapping (#155).
+- **HSM Adaptive Clearing (Kienzle) & Multistage 3D IPW Rest Machining (`opencam/cam/adaptive_rest.py`):**
+  - Constant-engagement trochoidal/adaptive pocket clearing enforcing `max_engagement_deg <= 45–60°` with automatic concave corner-peeling loops and closed-loop coupling to Kienzle cutting physics (`kc1.1/mc`, spindle power, and cantilever tool deflection) (#156).
+  - Progressive multi-tool **3D IPW Rest Machining** (`D20 -> D10 -> D4`) backed by live Rust `TriDexelStock` IPW carry-over between tools, eliminating `> 55%` air-cutting over cleared interior zones with ISO-6983 verified G-code (#156).
+- **STEP Doctor (OpenCASCADE B-Rep Healing) & ESKD 2D Projections Exporter (`opencam/cad/step_doctor.py`):**
+  - Automated B-Rep diagnostics and multi-stage healing (`ShapeFix_Shape`, adaptive `BRepBuilderAPI_Sewing`, `MakeSolid`/`ShapeFix_Solid`, STEP ASCII NaN/EOF recovery, and 2D planar wireframe-to-solid recovery — healing `5/5` recoverable broken/wireframe parts from the 10k STEP benchmark into valid closed 3D solids) (#156).
+  - ESKD 1st-angle 3-view orthographic engineering drawings (`HLRBRep_Algo` visible + hidden dashed lines + automatic overall & cylindrical `Ø` dimensions) exported to crisp SVG and layered AutoCAD R2010 DXF (`VISIBLE`, `HIDDEN`, `DIMENSIONS`, `FRAME`) (#156).
+- **Studio UI v6 Panels & 100% REST<->MCP Parity (`100/100` routes, `101` MCP tools):**
+  - Added 3 native RU Studio UI v6 cards in `#tab-sim` (**G-code Симулятор 9 стоек + Macro B + 5X Tri-Dexel**, **Adaptive Clearing + 3D IPW Доработка D20→D10→D4**, **STEP Doctor & 2D-чертёж DXF/SVG**) preserving all `238+` baseline DOM IDs.
+
+### Verified
+- **Regression & AFR Gate (`0` regressions):** `hard988` `988/988 (100.00%)` + `web1000` `991/991 (100.00%)` (`17,811/17,811` NC programs PASS, `0` collisions, `0` gouges `> 0.01 mm`); B-Rep AFR on 988 STEP preserved at `99.09%–99.60%` (mean `99.19%`).
+- **Rust / WASM / PyO3 & Chrome `1440x900` UI v6 QA:** rebuilt `frontend/wasm/opencam_sim.wasm` (`cargo test 16/16`, `clippy` native+wasm32 `0` warnings) and PyO3 wheel (`v0.8.17`); `0` console/page errors, `0` overflow.
+
 ## [0.8.16] - 2026-12-30
 
 ### Added

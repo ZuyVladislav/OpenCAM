@@ -2312,6 +2312,9 @@ export function renderSimReport() {
     : "";
 
   const ganttHtml = _renderMultichannelGantt(state.ganttPayload || sim.multichannel_gantt);
+  const gcodeKinSimHtml = _renderGcodeKinSimCard(state);
+  const adaptiveRestHtml = _renderAdaptiveRestCard(state);
+  const stepDoctor2dHtml = _renderStepDoctor2dCard(state);
   const physicsHtml = _renderCuttingPhysicsCard(state);
   const probingHtml = _renderProbingCard(state);
   const trueShapeHtml = _renderTrueShapeNestingCard(state);
@@ -2330,6 +2333,9 @@ export function renderSimReport() {
       <div><strong>${pt("finalPart")}:</strong> ${(sim.final_volume_mm3 / 1000).toFixed(2)} см³</div>
       <div><strong>${pt("simFrames")}:</strong> ${frames.length}</div>
     </div>
+    ${gcodeKinSimHtml}
+    ${adaptiveRestHtml}
+    ${stepDoctor2dHtml}
     ${physicsHtml}
     ${probingHtml}
     ${trueShapeHtml}
@@ -2394,6 +2400,9 @@ export function renderSimReport() {
     });
   });
 
+  _wireGcodeKinSimCardEvents(box, state);
+  _wireAdaptiveRestCardEvents(box, state);
+  _wireStepDoctor2dCardEvents(box, state);
   _wireCuttingPhysicsCardEvents(box, state);
   _wireProbingCardEvents(box, state);
   _wireTrueShapeNestingCardEvents(box, state);
@@ -3745,5 +3754,493 @@ function _wireTrueShapeNestingCardEvents(box, state) {
     } finally {
       btn.disabled = false;
     }
+  });
+}
+
+// -----------------------------------------------------------------------------
+// G-Code-Driven 9-Controller Kinematic Simulator + Fanuc Macro B + 5X Tri-Dexel
+// -----------------------------------------------------------------------------
+const _DEFAULT_MACRO_B_SAMPLE = `O4801 (MACRO B + 5X RTCP)
+#100 = 0
+#101 = 16.0
+#102 = 4
+G90 G17 G54 G40 G49 G80
+G43.4 H1
+WHILE [#100 LT #102] DO1
+  #110 = [#101 * COS[#100 * 90.0]]
+  #111 = [#101 * SIN[#100 * 90.0]]
+  G00 X#110 Y#111 Z12.0 A15.0 C[#100 * 90.0]
+  G01 Z-3.5 F380.0
+  G01 Z2.0 F900.0
+  G00 Z12.0
+  #100 = [#100 + 1]
+END1
+G49
+M30`;
+
+function _renderGcodeKinSimCard(state) {
+  const isRu = getLang() !== "en";
+  const cfg = state.gcodeKinSimConfig || {
+    dialect: "fanuc",
+    tool_diameter_mm: 10,
+    gcode: _DEFAULT_MACRO_B_SAMPLE,
+  };
+  state.gcodeKinSimConfig = cfg;
+  const res = state.gcodeKinSimResult || null;
+  const exp = state.gcodeMacroExpandResult || null;
+
+  const dialects = [
+    ["fanuc", "Fanuc 0i/31i (Macro B / G43.4)"],
+    ["haas", "Haas NGC (G234 TCPC)"],
+    ["sinumerik", "Siemens Sinumerik (TRAORI / CYCLE800)"],
+    ["heidenhain", "Heidenhain TNC 640 (M128 / PLANE SPATIAL)"],
+    ["baltsystem", "Балт-Систем NC-210/310"],
+    ["mazak", "Mazak SmoothX"],
+    ["okuma", "Okuma OSP-P300 (G169)"],
+    ["brother", "Brother Speedio"],
+    ["syntec", "Syntec 6MB"],
+  ];
+  const dialOpts = dialects
+    .map(([k, lbl]) => `<option value="${k}" ${cfg.dialect === k ? "selected" : ""}>${escAttr(lbl)}</option>`)
+    .join("");
+
+  let bodyHtml = `<div class="muted-note">${
+    isRu
+      ? "Прямая кинематическая симуляция УП (.nc) для 9 стоек: Macro B (#100..#531, WHILE/IF/G65), G41/G42, RTCP, CYCLE800, PLANE SPATIAL и 5X Rust Tri-Dexel IPW (±0.005 мм)."
+      : "Direct NC-driven simulation across 9 controllers: Macro B (#100..#531, WHILE/IF/G65), G41/G42, RTCP, CYCLE800, PLANE SPATIAL & 5X Rust Tri-Dexel IPW (±0.005 mm)."
+  }</div>`;
+
+  if (res) {
+    const td = res.tri_dexel_summary || {};
+    const varsEntries = Object.entries(res.final_variables || {}).slice(0, 6);
+    const varsLine = varsEntries.length
+      ? varsEntries.map(([k, v]) => `${k}=${Number(v).toFixed(2)}`).join(" | ")
+      : "—";
+    bodyHtml = `
+      <div class="v46-kpi-grid">
+        <div class="v46-kpi"><span>${isRu ? "Статус УП" : "NC Status"}</span><strong class="${res.valid ? "ok-tag" : "err-tag"}">${res.valid ? "PASS" : "CHECK"}</strong></div>
+        <div class="v46-kpi"><span>${isRu ? "Кадры / Цикл" : "Frames / Time"}</span><strong>${res.frame_count} / ${Number(res.estimated_time_sec || 0).toFixed(1)} с</strong></div>
+        <div class="v46-kpi"><span>${isRu ? "5X Tri-Dexel съём" : "5X Tri-Dexel"}</span><strong>${Number(td.removal_percent || 0).toFixed(1)}%</strong></div>
+        <div class="v46-kpi"><span>${isRu ? "Поднутрения / Коллиз." : "Undercut / Coll."}</span><strong class="${(res.collisions || []).length === 0 ? "ok-tag" : "err-tag"}">${Number(td.undercut_rays_count || 0)} / ${(res.collisions || []).length}</strong></div>
+      </div>
+      <div class="v46-meta-row">
+        <span><strong>RTCP:</strong> ${escAttr((res.rtcp_modes_detected || []).join(", ") || "—")} | <strong>Macro циклы:</strong> ${Number(res.loop_iterations || 0)}</span>
+      </div>
+      <div class="v46-meta-row mono" style="font-size:10px">
+        <span><strong>${isRu ? "Переменные" : "Vars"}:</strong> ${escAttr(varsLine)}</span>
+      </div>
+    `;
+  } else if (exp) {
+    const preview = String(exp.expanded_gcode || "").split("\n").slice(0, 10).join("\n");
+    bodyHtml = `
+      <div class="v46-meta-row">
+        <span><strong>Macro B:</strong> <span class="${exp.valid ? "ok-tag" : "err-tag"}">${exp.valid ? "PASS" : "ERR"}</span> | ${isRu ? "Итераций" : "Loops"}: ${exp.loop_iterations} | ${isRu ? "Блоков" : "Blocks"}: ${(exp.expanded_lines || []).length}</span>
+      </div>
+      <pre class="v46-code mono">${escAttr(preview)}</pre>
+    `;
+  }
+
+  return `
+    <div id="gcodeKinSimCard" class="stat-card v46-card">
+      <div class="v46-card-head">
+        <strong>${isRu ? "G-code Симулятор (9 стоек) + Macro B + 5X Tri-Dexel" : "G-Code Simulator (9 Controls) + Macro B + 5X Tri-Dexel"}</strong>
+        <span class="v46-badge">Rust 5X IPW</span>
+      </div>
+      <div class="v46-form-grid">
+        <label class="v46-fld v46-span2">
+          <span>${isRu ? "Стойка ЧПУ" : "CNC Controller"}</span>
+          <select id="gksDialect">${dialOpts}</select>
+        </label>
+        <label class="v46-fld v46-span2">
+          <span>${isRu ? "Диаметр фрезы, мм" : "Tool Diameter, mm"}</span>
+          <input id="gksToolDiam" type="number" min="1" max="100" step="1" value="${cfg.tool_diameter_mm}"/>
+        </label>
+      </div>
+      <textarea id="gksCode" class="v46-code mono" rows="5" style="width:100%;box-sizing:border-box;resize:vertical;margin-top:6px" spellcheck="false">${escAttr(cfg.gcode)}</textarea>
+      <div class="v46-btn-row">
+        <button id="btnGksSimRun" type="button" class="mini-btn pb-btn-primary">${isRu ? "Симулировать .nc (Tri-Dexel)" : "Simulate NC (Tri-Dexel)"}</button>
+        <button id="btnGksMacroExpand" type="button" class="mini-btn">${isRu ? "Развернуть Macro B" : "Expand Macro B"}</button>
+      </div>
+      <div id="gksResultBox">${bodyHtml}</div>
+    </div>
+  `;
+}
+
+function _wireGcodeKinSimCardEvents(box, state) {
+  const readCfg = () => ({
+    dialect: String(box.querySelector("#gksDialect")?.value || "fanuc"),
+    tool_diameter_mm: Number(box.querySelector("#gksToolDiam")?.value || 10),
+    gcode: String(box.querySelector("#gksCode")?.value || _DEFAULT_MACRO_B_SAMPLE),
+  });
+  box.querySelector("#btnGksSimRun")?.addEventListener("click", async (ev) => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    try {
+      const cfg = readCfg();
+      state.gcodeKinSimConfig = cfg;
+      const resp = await fetch("/api/gcode/simulate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...cfg, run_tri_dexel: true, tri_dexel_resolution: [28, 28, 18] }),
+      });
+      if (resp.ok) {
+        state.gcodeKinSimResult = await resp.json();
+        state.gcodeMacroExpandResult = null;
+        renderSimReport(state);
+      }
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  box.querySelector("#btnGksMacroExpand")?.addEventListener("click", async (ev) => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    try {
+      const cfg = readCfg();
+      state.gcodeKinSimConfig = cfg;
+      const resp = await fetch("/api/gcode/macro-expand", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ gcode: cfg.gcode }),
+      });
+      if (resp.ok) {
+        state.gcodeMacroExpandResult = await resp.json();
+        state.gcodeKinSimResult = null;
+        renderSimReport(state);
+      }
+    } finally {
+      btn.disabled = false;
+    }
+  });
+}
+
+// -----------------------------------------------------------------------------
+// HSM Adaptive Clearing (<=45° + Kienzle) & Multistage 3D IPW Rest (D20->D10->D4)
+// -----------------------------------------------------------------------------
+function _renderAdaptiveRestCard(state) {
+  const isRu = getLang() !== "en";
+  const cfg = state.adaptiveRestConfig || {
+    material_key: "steel_45",
+    max_engagement_deg: 45,
+    tool_diameter_mm: 12,
+    rest_tools: "20, 10, 4",
+  };
+  state.adaptiveRestConfig = cfg;
+  const adRes = state.adaptiveResult || null;
+  const restRes = state.ipwRestResult || null;
+
+  const mats = [
+    ["steel_45", "Сталь 45 (ГОСТ 1050)"],
+    ["steel_40x", "40Х (ГОСТ 4543)"],
+    ["al_d16t", "Д16Т (ГОСТ 4784)"],
+    ["ti_vt6", "ВТ6 Титан (ГОСТ 19807)"],
+  ];
+  const matOpts = mats
+    .map(([k, lbl]) => `<option value="${k}" ${cfg.material_key === k ? "selected" : ""}>${escAttr(lbl)}</option>`)
+    .join("");
+
+  let bodyHtml = `<div class="muted-note">${
+    isRu
+      ? "Трохоидальная выборка с жёстким контролем угла охвата (≤45–60°) и связкой с Kienzle + многоступенчатая IPW-доработка D20→D10→D4 без резания воздуха."
+      : "Constant-engagement trochoidal Adaptive Clearing (<=45-60 deg) coupled with Kienzle + multistage 3D IPW Rest Machining (D20->D10->D4)."
+  }</div>`;
+
+  if (restRes && restRes.stages) {
+    const outline = restRes.pocket_outline || [];
+    const allPts = outline.length ? outline : [[0, 0], [90, 0], [90, 68], [0, 68]];
+    const minX = Math.min(...allPts.map((p) => p[0]));
+    const maxX = Math.max(...allPts.map((p) => p[0]));
+    const minY = Math.min(...allPts.map((p) => p[1]));
+    const maxY = Math.max(...allPts.map((p) => p[1]));
+    const svgW = 310;
+    const svgH = 148;
+    const pad = 10;
+    const sc = Math.min((svgW - 2 * pad) / Math.max(1, maxX - minX), (svgH - 2 * pad) / Math.max(1, maxY - minY));
+    const ox = (svgW - (maxX - minX) * sc) * 0.5;
+    const oy = (svgH - (maxY - minY) * sc) * 0.5;
+    const tx = (x) => ox + (x - minX) * sc;
+    const ty = (y) => svgH - oy - (y - minY) * sc;
+
+    const stageColors = ["#2563eb", "#059669", "#ea580c", "#7c3aed"];
+    const outlineStr = allPts.map(([x, y]) => `${tx(x).toFixed(1)},${ty(y).toFixed(1)}`).join(" ");
+    const pathsSvg = restRes.stages
+      .map((st, sIdx) => {
+        const col = stageColors[sIdx % stageColors.length];
+        return (st.toolpath_polylines || [])
+          .slice(0, 20)
+          .map((pl) => {
+            const pts = pl.map(([x, y]) => `${tx(x).toFixed(1)},${ty(y).toFixed(1)}`).join(" ");
+            return `<polyline points="${pts}" fill="none" stroke="${col}" stroke-width="${sIdx === 0 ? 1.1 : 1.5}" opacity="0.88"/>`;
+          })
+          .join("");
+      })
+      .join("");
+
+    const stageRows = restRes.stages
+      .map(
+        (st) =>
+          `<div><strong>T${st.tool_number} Ø${st.tool_diameter_mm}:</strong> ${
+            st.is_rest_stage ? `экономия воздуха <span class="ok-tag">${st.air_cut_eliminated_pct.toFixed(1)}%</span>` : "черновая"
+          } | путь ${st.cutting_length_mm.toFixed(0)} мм | IPW ${st.tridexel_removed_pct.toFixed(1)}%</div>`
+      )
+      .join("");
+
+    bodyHtml = `
+      <div class="v46-kpi-grid">
+        <div class="v46-kpi"><span>${isRu ? "Экономия воздуха" : "Air-Cut Saved"}</span><strong class="ok-tag">${restRes.total_air_cut_eliminated_pct.toFixed(1)}%</strong></div>
+        <div class="v46-kpi"><span>${isRu ? "Остаток матер." : "Unmachined"}</span><strong>${restRes.final_unmachined_pct.toFixed(2)}%</strong></div>
+        <div class="v46-kpi"><span>${isRu ? "3D Tri-Dexel" : "Tri-Dexel"}</span><strong>${restRes.tridexel_final_removed_pct.toFixed(1)}%</strong></div>
+        <div class="v46-kpi"><span>ISO-6983</span><strong class="${restRes.iso_valid ? "ok-tag" : "err-tag"}">${restRes.iso_valid ? "PASS" : "FAIL"}</strong></div>
+      </div>
+      <div class="v46-chart-wrap">
+        <svg class="v46-svg" viewBox="0 0 ${svgW} ${svgH}" width="100%" height="${svgH}" role="img" aria-label="Multistage IPW Rest">
+          <polygon points="${outlineStr}" fill="#f8fafc" stroke="#334155" stroke-width="1.3"/>
+          ${pathsSvg}
+        </svg>
+      </div>
+      <div class="v46-meta-row mono" style="display:block;font-size:10px">${stageRows}</div>
+    `;
+  } else if (adRes) {
+    bodyHtml = `
+      <div class="v46-kpi-grid">
+        <div class="v46-kpi"><span>${isRu ? "Макс. охват" : "Max Engage"}</span><strong class="ok-tag">${adRes.max_engagement_deg_actual.toFixed(1)}° / ${adRes.target_engagement_deg}°</strong></div>
+        <div class="v46-kpi"><span>${isRu ? "Пик Kienzle" : "Peak Force"}</span><strong>${adRes.peak_force_n.toFixed(0)} Н (${adRes.peak_power_kw.toFixed(2)} кВт)</strong></div>
+        <div class="v46-kpi"><span>${isRu ? "Отжим δ" : "Deflection"}</span><strong class="${adRes.deflection_ok ? "ok-tag" : "err-tag"}">${adRes.peak_deflection_mm.toFixed(4)} мм</strong></div>
+        <div class="v46-kpi"><span>${isRu ? "Трох. петель" : "Troch. Loops"}</span><strong>${adRes.trochoidal_loops_count} | ISO ${adRes.iso_valid ? "PASS" : "FAIL"}</strong></div>
+      </div>
+      <div class="v46-meta-row">
+        <span><strong>ae:</strong> ${adRes.nominal_ae_mm} мм | <strong>F:</strong> ${adRes.min_feed_mm_min.toFixed(0)}–${adRes.max_feed_mm_min.toFixed(0)} мм/мин | <strong>MRR:</strong> ${adRes.mrr_cm3_min} см³/мин</span>
+      </div>
+    `;
+  }
+
+  return `
+    <div id="adaptiveRestCard" class="stat-card v46-card">
+      <div class="v46-card-head">
+        <strong>${isRu ? "Adaptive Clearing (Kienzle) & 3D IPW Доработка" : "Adaptive Clearing (Kienzle) & 3D IPW Rest"}</strong>
+        <span class="v46-badge">≤45° / D20→D4</span>
+      </div>
+      <div class="v46-form-grid">
+        <label class="v46-fld v46-span2">
+          <span>${isRu ? "Материал (ГОСТ)" : "Material"}</span>
+          <select id="arMaterial">${matOpts}</select>
+        </label>
+        <label class="v46-fld"><span>Угол охвата, °</span><input id="arMaxEng" type="number" min="15" max="60" step="5" value="${cfg.max_engagement_deg}"/></label>
+        <label class="v46-fld"><span>Фреза Ø, мм</span><input id="arToolDiam" type="number" min="2" max="40" step="1" value="${cfg.tool_diameter_mm}"/></label>
+        <label class="v46-fld v46-span2"><span>Цепочка IPW-фрез (мм)</span><input id="arRestTools" type="text" value="${escAttr(cfg.rest_tools)}"/></label>
+      </div>
+      <div class="v46-btn-row">
+        <button id="btnArRunAdaptive" type="button" class="mini-btn pb-btn-primary">${isRu ? "Адаптивная выборка" : "Adaptive Clearing"}</button>
+        <button id="btnArRunRest" type="button" class="mini-btn">${isRu ? "IPW Доработка (D20→D10→D4)" : "IPW Rest (D20->D10->D4)"}</button>
+      </div>
+      <div id="arResultBox">${bodyHtml}</div>
+    </div>
+  `;
+}
+
+function _wireAdaptiveRestCardEvents(box, state) {
+  const readCfg = () => ({
+    material_key: String(box.querySelector("#arMaterial")?.value || "steel_45"),
+    max_engagement_deg: Number(box.querySelector("#arMaxEng")?.value || 45),
+    tool_diameter_mm: Number(box.querySelector("#arToolDiam")?.value || 12),
+    rest_tools: String(box.querySelector("#arRestTools")?.value || "20, 10, 4"),
+  });
+  box.querySelector("#btnArRunAdaptive")?.addEventListener("click", async (ev) => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    try {
+      const cfg = readCfg();
+      state.adaptiveRestConfig = cfg;
+      const resp = await fetch("/api/cam/adaptive-clearing", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          material_key: cfg.material_key,
+          max_engagement_deg: cfg.max_engagement_deg,
+          tool_diameter_mm: cfg.tool_diameter_mm,
+        }),
+      });
+      if (resp.ok) {
+        state.adaptiveResult = await resp.json();
+        state.ipwRestResult = null;
+        renderSimReport(state);
+      }
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  box.querySelector("#btnArRunRest")?.addEventListener("click", async (ev) => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    try {
+      const cfg = readCfg();
+      state.adaptiveRestConfig = cfg;
+      const diams = cfg.rest_tools
+        .split(/[,\s;]+/)
+        .map((x) => Number(x))
+        .filter((x) => Number.isFinite(x) && x > 0.5);
+      const resp = await fetch("/api/cam/ipw-rest-machining", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          material_key: cfg.material_key,
+          tool_diameters_mm: diams.length >= 2 ? diams : [20, 10, 4],
+          use_rust_tridexel: true,
+          tridexel_resolution: [36, 36, 12],
+        }),
+      });
+      if (resp.ok) {
+        state.ipwRestResult = await resp.json();
+        state.adaptiveResult = null;
+        renderSimReport(state);
+      }
+    } finally {
+      btn.disabled = false;
+    }
+  });
+}
+
+// -----------------------------------------------------------------------------
+// STEP Doctor (OpenCASCADE Healing) & ESKD 2D Projections Exporter (DXF / SVG)
+// -----------------------------------------------------------------------------
+function _renderStepDoctor2dCard(state) {
+  const isRu = getLang() !== "en";
+  const cfg = state.stepDoctorConfig || { preset_key: "flange_bracket" };
+  state.stepDoctorConfig = cfg;
+  const docRes = state.stepDoctorResult || null;
+  const projRes = state.projections2dResult || null;
+
+  const presets = [
+    ["flange_bracket", "Фланец-кронштейн (отверстия + бобышка)"],
+    ["revolved_shaft", "Ступенчатый вал вращения"],
+    ["pocketed_housing", "Корпус с карманом и фасками"],
+    ["clamp_fixture", "Прижим оснастки"],
+  ];
+  const presetOpts = presets
+    .map(([k, lbl]) => `<option value="${k}" ${cfg.preset_key === k ? "selected" : ""}>${escAttr(lbl)}</option>`)
+    .join("");
+
+  let bodyHtml = `<div class="muted-note">${
+    isRu
+      ? "Диагностика и лечение B-Rep (ShapeFix_Shape, Sewing, Wireframe→Solid) и автоматическая генерация 3-х ортогональных проекций ЕСКД с размерами в SVG и DXF."
+      : "OpenCASCADE B-Rep healing (ShapeFix_Shape, Sewing, Wireframe->Solid) and ESKD 3-view 2D engineering projections with dimensions in SVG & DXF."
+  }</div>`;
+
+  if (docRes) {
+    const b = docRes.before || {};
+    const a = docRes.after || {};
+    const stCls = docRes.status === "healthy" || docRes.status === "healed" ? "ok-tag" : "warn-tag";
+    bodyHtml = `
+      <div class="v46-kpi-grid">
+        <div class="v46-kpi"><span>${isRu ? "Статус B-Rep" : "B-Rep Status"}</span><strong class="${stCls}">${escAttr(String(docRes.status).toUpperCase())}</strong></div>
+        <div class="v46-kpi"><span>${isRu ? "Тела / Грани" : "Solids / Faces"}</span><strong>${a.solids || 0} / ${a.faces || 0}</strong></div>
+        <div class="v46-kpi"><span>${isRu ? "Своб. рёбра" : "Free Edges"}</span><strong class="${(a.free_edges || 0) === 0 ? "ok-tag" : "err-tag"}">${b.free_edges || 0} → ${a.free_edges || 0}</strong></div>
+        <div class="v46-kpi"><span>${isRu ? "Объём" : "Volume"}</span><strong>${(Number(a.volume_mm3 || 0) / 1000).toFixed(2)} см³</strong></div>
+      </div>
+      <div class="v46-meta-row mono" style="font-size:10px">
+        <span><strong>Операции:</strong> ${escAttr((docRes.actions_applied || []).join(", ") || "—")}</span>
+      </div>
+    `;
+  }
+
+  if (projRes && projRes.svg_content) {
+    const diams = (projRes.detected_diameters_mm || []).slice(0, 4).map((d) => `Ø${d}`).join(", ") || "—";
+    const fitSvg = String(projRes.svg_content).replace(
+      "<svg ",
+      '<svg style="width:100%;height:auto;display:block" '
+    );
+    bodyHtml += `
+      <div class="v46-kpi-grid" style="margin-top:6px">
+        <div class="v46-kpi"><span>${isRu ? "Видимые / Скрытые" : "Vis / Hid"}</span><strong>${projRes.total_visible_curves} / ${projRes.total_hidden_curves}</strong></div>
+        <div class="v46-kpi"><span>${isRu ? "Размеры / Ø" : "Dims / Ø"}</span><strong>${projRes.dimensions_count} (${escAttr(diams)})</strong></div>
+      </div>
+      <div class="v46-chart-wrap" style="background:#fff;padding:4px;overflow:hidden">${fitSvg}</div>
+      <div class="v46-btn-row" style="margin-top:4px">
+        <button id="btnSdDlSvg" type="button" class="mini-btn">${isRu ? "Скачать SVG" : "Download SVG"}</button>
+        <button id="btnSdDlDxf" type="button" class="mini-btn">${isRu ? "Скачать DXF (ЕСКД)" : "Download DXF"}</button>
+      </div>
+    `;
+  }
+
+  return `
+    <div id="stepDoctor2dCard" class="stat-card v46-card">
+      <div class="v46-card-head">
+        <strong>${isRu ? "STEP Doctor & 2D-чертёж (DXF / SVG)" : "STEP Doctor & 2D Drawing (DXF / SVG)"}</strong>
+        <span class="v46-badge">OCP HLR + DXF</span>
+      </div>
+      <div class="v46-form-grid">
+        <label class="v46-fld v46-span2">
+          <span>${isRu ? "Деталь / CAD-модель" : "Part / CAD Model"}</span>
+          <select id="sdPreset">${presetOpts}</select>
+        </label>
+      </div>
+      <div class="v46-btn-row">
+        <button id="btnSdHeal" type="button" class="mini-btn pb-btn-primary">${isRu ? "Диагностика и лечение STEP" : "STEP Doctor Heal"}</button>
+        <button id="btnSdProj2d" type="button" class="mini-btn">${isRu ? "2D-проекции (DXF/SVG)" : "2D Projections (DXF/SVG)"}</button>
+      </div>
+      <div id="sdResultBox">${bodyHtml}</div>
+    </div>
+  `;
+}
+
+function _wireStepDoctor2dCardEvents(box, state) {
+  const _payload = () => {
+    const preset_key = String(box.querySelector("#sdPreset")?.value || "flange_bracket");
+    state.stepDoctorConfig = { preset_key };
+    if (state.partId && preset_key === "__current__") {
+      return { part_id: state.partId };
+    }
+    return { preset_key };
+  };
+  box.querySelector("#btnSdHeal")?.addEventListener("click", async (ev) => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    try {
+      const resp = await fetch("/api/cad/step-doctor", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(_payload()),
+      });
+      if (resp.ok) {
+        state.stepDoctorResult = await resp.json();
+        renderSimReport(state);
+      }
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  box.querySelector("#btnSdProj2d")?.addEventListener("click", async (ev) => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    try {
+      const resp = await fetch("/api/cad/projections-2d", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(_payload()),
+      });
+      if (resp.ok) {
+        state.projections2dResult = await resp.json();
+        renderSimReport(state);
+      }
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  const _dlText = (text, fname, mime) => {
+    const blob = new Blob([text], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = fname;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+  box.querySelector("#btnSdDlSvg")?.addEventListener("click", () => {
+    const p = state.projections2dResult;
+    if (p?.svg_content) _dlText(p.svg_content, `${p.part_name || "drawing"}_2d.svg`, "image/svg+xml");
+  });
+  box.querySelector("#btnSdDlDxf")?.addEventListener("click", () => {
+    const p = state.projections2dResult;
+    if (p?.dxf_content) _dlText(p.dxf_content, `${p.part_name || "drawing"}_2d.dxf`, "application/dxf");
   });
 }
