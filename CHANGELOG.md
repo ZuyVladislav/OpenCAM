@@ -18,11 +18,14 @@ While OpenCAM is in active pre-1.0 engineering development and shop-floor valida
 - **2D True-Shape Polygonal Nesting (`opencam/cam/true_shape_nesting.py`):**
   - **NFP / Clipper2 (`pyclipr`) Engine:** true polygonal clearance offsetting, NFP-guided multi-angle rotation interlocking, Bottom-Left compaction, exact zero-overlap audit (`pyclipr` + `shapely`), sheet/bounding KIM %, automatic micro-tab (`tabs`) placement, and ISO-6983 verified batch laser/plasma/milling NC generation (#152).
 - **Studio UI v6 Panels & 100% REST<->MCP Parity (`94/94` routes, `95` MCP tools):**
-  - Added native RU Studio UI v6 cards in `#tab-sim` for **Cutting Physics (Kienzle + Altintas SLD SVG + iMachining load chart)**, **CNC Probing (`G54–G59` + live NC preview)**, and **2D True-Shape Nesting (interactive SVG sheet with rotated polygons, micro-tabs, KIM % & batch NC)** while preserving all `238+` baseline DOM IDs (`285` active DOM IDs).
+  - Added native RU Studio UI v6 cards in `#tab-sim` for **Cutting Physics (Kienzle + Altintas SLD SVG + iMachining load chart)**, **CNC Probing (`G54–G59` + live NC preview)**, and **2D True-Shape Nesting (interactive SVG sheet with rotated polygons, micro-tabs, KIM % & batch NC)** while preserving all `238+` baseline DOM IDs (`285` active DOM IDs) (#153).
+  - Fixed mutual 3D scene cleanup between `grpCadPreview` and `grpRobotics` in `frontend/js/viewport3d.js` when switching directly from CAD preview to Robotics 6-8X cell view.
+  - Refreshed `README.md` showcase (`v0.8.16`) with 5 new `1440x900` screenshots in `docs/images/` (Parametric 2D/3D CAD Modeler, Industrial Robotics 6-8X, Swiss-Type 3-Channel Gantt + 5X Impeller, Cutting Physics Kienzle/Altintas SLD, and CNC Probing + 2D True-Shape Nesting) plus an international At-a-Glance benchmark overview.
 
 ### Verified
-- **Live NC Verification (`20/20` OpenCAM `.nc` programs):** `20/20` parsed, calculated & simulated cleanly (`0` syntax/axis/rapid/holder/machine collisions; cycle time within `0.21%–1.1%` of reference; `20/20` independent ISO-6983 & backplot PASS).
-- **Headless Chrome `1440x900` UI v6 QA:** `285` DOM IDs, `0` console/page errors, `0` horizontal overflow, verified SLD/load SVG charts, probing PASS badge, and 8/8 interlocked L-brackets with 16 micro-tabs; rebuilt `frontend/wasm/opencam_sim.wasm` and PyO3 wheel (`v0.8.16`).
+- **Live NC Verification (`20/20` OpenCAM `.nc` programs):** `20/20` parsed, calculated & simulated cleanly (`0` syntax/axis/rapid/holder/machine collisions; cycle time within `0.21%–1.19%` of reference; `20/20` independent ISO-6983 & backplot PASS).
+- **Regression & AFR Gate (`0` regressions):** `hard988` `988/988 (100.00%)` + `web1000` `991/991 (100.00%)` (`17,811/17,811` NC programs PASS, `0` collisions, `0` gouges `> 0.01 mm`); B-Rep AFR on 988 STEP preserved at `99.09%–99.60%` (mean `99.19%`).
+- **Headless Chrome `1440x900` UI v6 QA:** `294` DOM IDs, `0` console/page errors, `0` horizontal overflow across all 5 new showcase views; rebuilt `frontend/wasm/opencam_sim.wasm` (`cargo test 13/13`, `clippy` native+wasm32 `0` warnings) and PyO3 wheel (`v0.8.16`).
 
 ## [0.8.15] - 2026-12-30
 
