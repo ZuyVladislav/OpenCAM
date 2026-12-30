@@ -119,6 +119,10 @@ REST_TO_MCP_MAP: dict[tuple[str, str], str] = {
     ("POST", "/api/cam/wire-edm-4axis"): "cam_generate_wire_edm_4axis",
     ("POST", "/api/cam/laser-plasma-5axis"): "cam_generate_laser_plasma_5axis",
     ("POST", "/api/cam/gear-skiving"): "cam_generate_gear_skiving",
+    ("POST", "/api/cam/adaptive-clearing"): "cam_adaptive_clearing",
+    ("POST", "/api/cam/ipw-rest-machining"): "cam_ipw_rest_machining",
+    ("POST", "/api/cad/step-doctor"): "cam_step_doctor",
+    ("POST", "/api/cad/projections-2d"): "cam_cad_projections_2d",
     ("GET", "/api/robotics/catalog"): "cam_robotics_catalog",
     ("POST", "/api/robotics/kinematics/solve"): "cam_robotics_solve_kinematics",
     ("POST", "/api/robotics/reachability"): "cam_robotics_reachability",
@@ -1259,6 +1263,63 @@ def _tool_definitions() -> list[dict[str, Any]]:
             ),
         },
         {
+            "name": "cam_adaptive_clearing",
+            "description": "Generate HSM trochoidal/adaptive pocket clearing with engagement angle <= 45-60 deg and Kienzle cutting-physics coupling.",
+            "inputSchema": _schema(
+                {
+                    "pocket_width_mm": {"type": "number", "default": 80.0},
+                    "pocket_height_mm": {"type": "number", "default": 56.0},
+                    "pocket_polygon": {"type": "array"},
+                    "tool_diameter_mm": {"type": "number", "default": 12.0},
+                    "max_engagement_deg": {"type": "number", "default": 45.0},
+                    "material_key": {"type": "string", "default": "steel_45"},
+                    "z_bottom_mm": {"type": "number", "default": -12.0},
+                    "stepdown_mm": {"type": "number", "default": 6.0},
+                    "dialect": {"type": "string", "default": "fanuc"},
+                }
+            ),
+        },
+        {
+            "name": "cam_ipw_rest_machining",
+            "description": "Generate progressive multi-tool 3D IPW rest machining (e.g. D20 -> D10 -> D4) with Rust Tri-Dexel IPW carry-over and zero air-cutting.",
+            "inputSchema": _schema(
+                {
+                    "tool_diameters_mm": {"type": "array", "items": {"type": "number"}},
+                    "pocket_polygon": {"type": "array"},
+                    "material_key": {"type": "string", "default": "steel_45"},
+                    "z_bottom_mm": {"type": "number", "default": -10.0},
+                    "stepdown_mm": {"type": "number", "default": 5.0},
+                    "dialect": {"type": "string", "default": "fanuc"},
+                    "use_rust_tridexel": {"type": "boolean", "default": True},
+                }
+            ),
+        },
+        {
+            "name": "cam_step_doctor",
+            "description": "Diagnose and heal broken STEP B-Rep geometry using OpenCASCADE ShapeFix_Shape and adaptive BRepBuilderAPI_Sewing.",
+            "inputSchema": _schema(
+                {
+                    "file_path": {"type": "string"},
+                    "part_id": {"type": "string"},
+                    "step_content": {"type": "string"},
+                    "preset_key": {"type": "string"},
+                    "unify_same_domain": {"type": "boolean", "default": False},
+                }
+            ),
+        },
+        {
+            "name": "cam_cad_projections_2d",
+            "description": "Generate ESKD 3-view 2D orthographic engineering projections with automatic dimensions in SVG and DXF.",
+            "inputSchema": _schema(
+                {
+                    "file_path": {"type": "string"},
+                    "part_id": {"type": "string"},
+                    "preset_key": {"type": "string"},
+                    "part_name": {"type": "string"},
+                }
+            ),
+        },
+        {
             "name": "cam_inspect_stcp",
             "description": "Read-only inspection of .stcp container metadata (machine type and operations list).",
             "inputSchema": _schema({"file_path": {"type": "string"}}, required=["file_path"]),
@@ -2179,6 +2240,16 @@ class OpenCAMMCPServer:
             return s.expand_gcode_macro_b(args)
         if name == "cam_simulate_gcode":
             return s.simulate_gcode_kinematic(args)
+
+        # --- HSM Adaptive Clearing, Multistage IPW Rest, STEP Doctor & 2D Projections ---
+        if name == "cam_adaptive_clearing":
+            return s.generate_adaptive_clearing(args)
+        if name == "cam_ipw_rest_machining":
+            return s.generate_multistage_ipw_rest(args)
+        if name == "cam_step_doctor":
+            return s.run_step_doctor(args)
+        if name == "cam_cad_projections_2d":
+            return s.export_2d_projections(args)
 
         # --- Batch & Legacy Inspection ---
         if name == "cam_batch_variants":

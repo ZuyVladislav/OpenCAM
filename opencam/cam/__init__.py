@@ -1,3 +1,14 @@
+from .adaptive_rest import (
+    AdaptiveClearingResult,
+    AdaptiveClearingSpec,
+    AdaptiveDialect,
+    AdaptiveSegmentTelemetry,
+    IpwRestStageResult,
+    MultistageIpwRestResult,
+    MultistageIpwRestSpec,
+    generate_adaptive_clearing_kienzle,
+    generate_multistage_ipw_rest,
+)
 from .auto_process import build_auto_project
 from .cutting_physics import (
     AltintasSldPoint,
@@ -263,6 +274,15 @@ __all__ = [
     "compute_tool_deflection",
     "detect_concave_pencil_chains",
     "fit_arcs_to_blocks",
+    "generate_adaptive_clearing_kienzle",
+    "generate_multistage_ipw_rest",
+    "AdaptiveClearingResult",
+    "AdaptiveClearingSpec",
+    "AdaptiveDialect",
+    "AdaptiveSegmentTelemetry",
+    "IpwRestStageResult",
+    "MultistageIpwRestResult",
+    "MultistageIpwRestSpec",
     "generate_3d_constant_scallop_toolpath",
     "generate_3d_deburr_chamfer_toolpath",
     "generate_3d_pencil_toolpath",

@@ -28,6 +28,16 @@ from .sketch import (
     plane_normal_3d,
     solve_sketch_constraints,
 )
+from .step_doctor import (
+    ProjectionDimension,
+    Projections2DResult,
+    ProjectionViewData,
+    StepDoctorResult,
+    StepHealthMetrics,
+    StepHealthStatus,
+    diagnose_and_heal_step,
+    export_2d_projections_dxf_svg,
+)
 
 __all__ = [
     "CadBuildResult",
@@ -54,4 +64,12 @@ __all__ = [
     "list_cad_presets",
     "plane_normal_3d",
     "solve_sketch_constraints",
+    "ProjectionDimension",
+    "Projections2DResult",
+    "ProjectionViewData",
+    "StepDoctorResult",
+    "StepHealthMetrics",
+    "StepHealthStatus",
+    "diagnose_and_heal_step",
+    "export_2d_projections_dxf_svg",
 ]
