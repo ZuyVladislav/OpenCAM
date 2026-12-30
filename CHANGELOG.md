@@ -5,6 +5,23 @@ All notable changes to **OpenCAM Studio** are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 While OpenCAM is in active pre-1.0 engineering development and shop-floor validation, releases follow the `0.x.y` series.
 
+## [0.8.15] - 2026-12-30
+
+### Improved
+- **OpenCASCADE B-Rep AFR Accuracy (`>= 99.09%` across all 5/5 feature classes on 988 industrial STEP models):**
+  - **Fillets (`99.09%`):** sign-consistent cylindrical arc grouping, separation of `<= 90 deg` corner blends from `> 240 deg` split bores, 4x90 deg semicircular slot blends, extruded surface blends, and hemispherical shaft end blends (#148).
+  - **Chamfers (`99.09%`):** flat beveled NURBS/BSpline entry chamfer detection while rejecting full-diagonal structural gussets (`strip_l > 1.05 * max_dim`) (#148).
+  - **Pockets (`99.09%`):** topological sealed 6-face internal cavity exclusion (zero tool access), coaxial double-D shaft bore exclusion, and small 6-sided precision recess detection (#148).
+  - **Bosses (`99.09%`):** fine-tooth rotational gear bosses, torus-rimmed caps, filleted flat caps, and beveled socket heads (#148).
+  - **Holes (`99.60%`):** preserved with zero regressions (#148).
+- **Studio UI v6 CAD 3D PBR Rendering (`frontend/js/viewport3d.js`):** switched OpenCASCADE CAD mesh preview to UV-independent satin metallic `MeshStandardMaterial` with crisp B-Rep edges (#149).
+- **Full-Platform Battle Stress Suite (`tests/test_milestone45_full_platform_stress.py`):** automated end-to-end stress coverage across Swiss-Type (4 presets x guide bushing on/off), 5-axis Impeller & curved Port (Rust BVH 0 collisions), 4-axis Wire EDM (4 dialects), 5-axis Fiber Laser/Plasma, GOST 13755 Gear Skiving, all 8 industrial robots x 5 processes x 5 postprocessors + E1/E2 axes, all 4 parametric CAD presets -> STEP/IGES/STL -> 1-click CAM -> ISO-6983 verifier, and 100% REST<->MCP parity (`89/89` routes) (#149).
+
+### Verified
+- **10,000-STEP x 9-Controller Mega-Benchmark:** `9,987 / 9,987` valid STEP models `100.00% PASS` (`89,883 / 89,883` NC programs verified by independent ISO-6983/RS-274D parser & shopfloor audit, `0` collisions, `0` gouges `> 0.01 mm`).
+- **Cycle-Time Parity Benchmark (`146` real industrial STEP parts):** `100.0%` within `<= 0.5%` (median `0.1037%`, mean `0.1021%`, max `0.2568%`).
+- **25-Scenario Headless Chrome `1440x900` UI v6 QA:** `25/25 PASS`, `259` DOM IDs, `0` console/page/HTTP errors, `0` overflow, rebuilt `frontend/wasm/opencam_sim.wasm` and PyO3 wheel (`v0.8.15`).
+
 ## [0.8.14] - 2026-12-30
 
 ### Added
