@@ -4293,3 +4293,19 @@ class OpenCAMService:
         if fmt not in {"auto", "tools_json", "csv"}:
             raise ValueError(f"Unsupported import format '{fmt}'. Expected 'auto', 'tools_json', or 'csv'.")
         return import_iso1832_toolset(content, fmt=fmt)
+
+    # ------------------------------------------------------------------
+    # 10 Built-in End-to-End Tutorial Projects
+    # ------------------------------------------------------------------
+    def list_tutorials(self, *, category: Optional[str] = None) -> dict[str, Any]:
+        """List all 10 built-in end-to-end OpenCAM tutorial projects."""
+        from opencam.tutorials.catalog import list_tutorials
+
+        items = list_tutorials(category=category)
+        return {"count": len(items), "tutorials": items}
+
+    def run_tutorial(self, tutorial_id: str) -> dict[str, Any]:
+        """Run one of the 10 built-in end-to-end tutorial projects through the live pipeline."""
+        from opencam.tutorials.catalog import run_tutorial
+
+        return run_tutorial(self, tutorial_id).model_dump()

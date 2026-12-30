@@ -1,6 +1,6 @@
-# OpenCAM v0.8.17 — Production vs Experimental Capability Matrix
+# OpenCAM v0.9.0 — Production vs Experimental Capability Matrix
 
-OpenCAM explicitly separates **Verified Core (`v0.8.17` Pre-1.0 Engineering Series)** capabilities (verified by the `10,000-STEP x 9-Controller` Mega-Benchmark `9,987/9,987 = 100.00% PASS` / `89,883` NC programs, `99.19%` B-Rep AFR parity on 988 industrial STEP models, `20/20` live NC controller simulations, the 30-part Industrial Safety Gate, the 20-part 5-axis STEP Safety Gate with fixtures/clamps/trunnion BVH, zero-collision Rust Dexel/Tri-Dexel/Voxel/MachineCollisionTree checks, and `100/100` REST<->MCP parity) from **Experimental / Preview** modules (clearly badged `[EXP]` in Studio UI).
+OpenCAM explicitly separates **Verified Core (`v0.9.0` Pre-1.0 Release Candidate)** capabilities (verified by the `10,000-STEP x 9-Controller` Mega-Benchmark `9,987/9,987 = 100.00% PASS` / `89,883` NC programs, `99.19%` B-Rep AFR parity on 988 industrial STEP models, `20/20` live NC controller simulations, CIMCO/VERICUT Light external NC backplot & diff, ISO-1832 + 3D Holder Rust `MachineCollisionTree` checks, `10/10` end-to-end tutorial projects, the 30-part Industrial Safety Gate, the 20-part 5-axis STEP Safety Gate with fixtures/clamps/trunnion BVH, zero-collision Rust Dexel/Tri-Dexel/Voxel/MachineCollisionTree checks, and `110/110` REST<->MCP parity) from **Experimental / Preview** modules (clearly badged `[EXP]` in Studio UI).
 
 > **Shop-Floor Safety Rule:** Regardless of CAM software vendor, always run generated NC programs through a controller-certified simulator (SinuTrain, Fanuc NCGuide, HAAS NGC, CIMCO) and a single-block dry run before cutting metal on a new machine setup.
 
