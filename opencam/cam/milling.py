@@ -543,6 +543,41 @@ def _eval_2d_poly_cl_heights(
     return [float(pt.z) for pt in bdc.getCLPoints()]
 
 
+def _has_valid_mesh(mesh: Optional[trimesh.Trimesh]) -> bool:
+    if mesh is None or len(mesh.vertices) == 0 or len(mesh.faces) == 0:
+        return False
+    bounds = mesh.bounds
+    if bounds is None:
+        return False
+    return all(math.isfinite(float(v)) for row in bounds for v in row)
+
+
+def _seg2d_intersects_open_aabb(
+    p0: tuple[float, float],
+    p1: tuple[float, float],
+    x_lo: float,
+    y_lo: float,
+    x_hi: float,
+    y_hi: float,
+) -> bool:
+    tmin, tmax = 0.0, 1.0
+    for a0, a1, lo, hi in ((p0[0], p1[0], x_lo, x_hi), (p0[1], p1[1], y_lo, y_hi)):
+        d = a1 - a0
+        if abs(d) < 1e-9:
+            if a0 <= lo or a0 >= hi:
+                return False
+        else:
+            t1 = (lo - a0) / d
+            t2 = (hi - a0) / d
+            if t1 > t2:
+                t1, t2 = t2, t1
+            tmin = max(tmin, t1)
+            tmax = min(tmax, t2)
+            if tmin >= tmax:
+                return False
+    return True
+
+
 def generate_2d_contour_toolpath(
     op: OperationSpec,
     setup: SetupSpec,
@@ -570,17 +605,25 @@ def generate_2d_contour_toolpath(
     blocks = _milling_header_blocks(op, tool, cond, is_polar=False, same_tool_as_prev=same_tool_as_prev)
 
     z_passes = _z_levels(z_top, z_bottom, z_step)
-    # Fast geometric bypass: if outer contour path lies completely outside mesh XY bbox + tool radius,
+    # Fast geometric bypass: if outer contour edges lie completely outside mesh XY bbox + tool radius,
     # zero gouging is geometrically guaranteed without building an OCL BatchDropCutter.
     need_mesh_guard = False
-    if mesh is not None and HAS_OCL and len(mesh.vertices) > 0:
+    if HAS_OCL and _has_valid_mesh(mesh):
+        assert mesh is not None
         bmin_m, bmax_m = mesh.bounds
         tr_pad = float(tool.diameter) * 0.5 + 0.01
+        x_lo, y_lo = float(bmin_m[0]) - tr_pad, float(bmin_m[1]) - tr_pad
+        x_hi, y_hi = float(bmax_m[0]) + tr_pad, float(bmax_m[1]) + tr_pad
         for poly in paths:
             for px, py in poly:
-                if (bmin_m[0] - tr_pad < px < bmax_m[0] + tr_pad) and (bmin_m[1] - tr_pad < py < bmax_m[1] + tr_pad):
+                if (x_lo < px < x_hi) and (y_lo < py < y_hi):
                     need_mesh_guard = True
                     break
+            if not need_mesh_guard and len(poly) >= 2:
+                for seg_a, seg_b in zip(poly, poly[1:]):
+                    if _seg2d_intersects_open_aabb(seg_a, seg_b, x_lo, y_lo, x_hi, y_hi):
+                        need_mesh_guard = True
+                        break
             if need_mesh_guard:
                 break
     surf = _mesh_to_ocl_surf(mesh) if need_mesh_guard else None
@@ -722,7 +765,7 @@ def generate_2d_pocket_toolpath(
     cond = op.cutting or compute_cutting_conditions(tool, setup.stock.material, tool.diameter)
     blocks = _milling_header_blocks(op, tool, cond, is_polar=False, same_tool_as_prev=same_tool_as_prev)
     z_passes = _z_levels(z_top, z_bottom, z_step)
-    surf = _mesh_to_ocl_surf(mesh) if (mesh is not None and HAS_OCL) else None
+    surf = _mesh_to_ocl_surf(mesh) if (HAS_OCL and _has_valid_mesh(mesh)) else None
     guard_cutter = (
         ocl.CylCutter(float(tool.diameter) + 0.12, float(tool.overall_length))
         if surf is not None
@@ -770,6 +813,7 @@ def generate_2d_pocket_toolpath(
     for zl in z_passes:
         engaged_at_zl = False
         prev_ring_end: Optional[tuple[float, float]] = None
+        prev_ring_idx: Optional[int] = None
         for r_idx, ring in enumerate(rings):
             if surf is not None and guard_cutter is not None:
                 dense_ring, cl_z = cached_rings[r_idx]
@@ -785,7 +829,11 @@ def generate_2d_pocket_toolpath(
                 if not safe_pts or min(pt[2] for pt in safe_pts) >= z_top - 0.05:
                     continue
                 p0 = safe_pts[0]
-                link_clear = (r_idx not in link_max_cl_z) or (link_max_cl_z[r_idx] + 0.05 <= zl)
+                link_clear = (
+                    prev_ring_idx == r_idx - 1
+                    and (r_idx in link_max_cl_z)
+                    and (link_max_cl_z[r_idx] + 0.05 <= zl)
+                )
                 can_direct_step = (
                     engaged_at_zl
                     and is_flat_clear
@@ -834,14 +882,17 @@ def generate_2d_pocket_toolpath(
                 if is_flat_clear:
                     engaged_at_zl = True
                     prev_ring_end = (safe_pts[-1][0], safe_pts[-1][1])
+                    prev_ring_idx = r_idx
                 else:
                     blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=round(z_safe, 3), live_tool=True))
                     engaged_at_zl = False
                     prev_ring_end = None
+                    prev_ring_idx = None
             else:
                 p0 = ring[0]
                 can_direct_step = (
                     engaged_at_zl
+                    and prev_ring_idx == r_idx - 1
                     and prev_ring_end is not None
                     and math.hypot(p0[0] - prev_ring_end[0], p0[1] - prev_ring_end[1]) <= max(stepover * 2.2, tool.diameter * 1.5)
                 )
@@ -880,6 +931,7 @@ def generate_2d_pocket_toolpath(
                 first = False
                 engaged_at_zl = True
                 prev_ring_end = (ring[-1][0], ring[-1][1])
+                prev_ring_idx = r_idx
         if engaged_at_zl:
             blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=round(z_safe, 3), live_tool=True))
 

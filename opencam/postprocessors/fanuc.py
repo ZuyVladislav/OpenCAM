@@ -19,6 +19,7 @@ from .base import (
     PostProcessorConfig,
     apply_line_numbers,
     fmt_num,
+    has_active_g43,
     register_postprocessor,
     sanitize_comment,
     tilted_plane_euler_zxz,
@@ -225,7 +226,7 @@ class FanucPostProcessor(PostProcessor):
         if m == MotionType.RTCP_ON:
             if not ctx.rtcp_active:
                 toff = b.tool_offset or 1
-                if is_mill and any(ln.startswith("G43 H") for ln in reversed(ctx.lines[-6:])):
+                if is_mill and has_active_g43(ctx.lines):
                     ctx.lines.append("G49")
                 ctx.lines.append(f"G43.4 H{toff:02d}")
                 ctx.rtcp_active = True
@@ -246,6 +247,8 @@ class FanucPostProcessor(PostProcessor):
             ia, jb, kc = tilted_plane_euler_zxz(b.tool_axis, b.a, b.b, b.c, ctx.machine.five_axis_kinematics)
             if not is_mill:
                 ctx.lines.append("G17")
+            elif ctx.config.retract_mode == "G53":
+                ctx.lines.append("G53 G00 Z0.")
             else:
                 ctx.lines.append("G91 G28 Z0.")
                 ctx.lines.append("G90")

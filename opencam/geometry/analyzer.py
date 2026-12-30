@@ -260,11 +260,22 @@ def _extract_mesh_turning_profile(
     n_bins: int = 240,
 ) -> tuple[list[ProfilePoint], float]:
     """Compute the exact outer rotational envelope R(z) by intersecting all mesh edges with Z planes."""
+    if mesh is None or len(mesh.vertices) == 0:
+        return [], 0.0
     verts = np.asarray(mesh.vertices, dtype=np.float64)
-    r_verts = np.hypot(verts[:, 0], verts[:, 1])
+    finite_v = np.all(np.isfinite(verts), axis=1)
+    if not np.any(finite_v):
+        return [], 0.0
+    r_verts = np.hypot(verts[finite_v, 0], verts[finite_v, 1])
     max_r = float(np.max(r_verts)) if len(r_verts) else 0.0
+    if len(mesh.faces) == 0:
+        return [], round(max_r * 2.0, 3)
 
     edges = np.asarray(mesh.edges_unique, dtype=np.int64)
+    if len(edges) == 0:
+        return [], round(max_r * 2.0, 3)
+    valid_e = finite_v[edges[:, 0]] & finite_v[edges[:, 1]]
+    edges = edges[valid_e]
     if len(edges) == 0:
         return [], round(max_r * 2.0, 3)
 
@@ -318,8 +329,16 @@ def _extract_mesh_turning_profile(
 
 def _sample_mesh_radius_at_z(mesh: Any, z_query: float) -> float:
     """Intersect mesh edges with a single Z plane to obtain the outer radial envelope at z_query."""
+    if mesh is None or len(mesh.vertices) == 0 or len(mesh.faces) == 0:
+        return 0.0
     verts = np.asarray(mesh.vertices, dtype=np.float64)
+    finite_v = np.all(np.isfinite(verts), axis=1)
+    if not np.any(finite_v):
+        return 0.0
     edges = np.asarray(mesh.edges_unique, dtype=np.int64)
+    if len(edges) == 0:
+        return 0.0
+    edges = edges[finite_v[edges[:, 0]] & finite_v[edges[:, 1]]]
     if len(edges) == 0:
         return 0.0
     p0 = verts[edges[:, 0]]
@@ -2864,16 +2883,36 @@ def analyze_part(loaded: LoadedPart) -> PartAnalysis:
         inner_profile.append(ProfilePoint(z=h.z_start, radius=round(h.diameter / 2.0, 3)))
         inner_profile.append(ProfilePoint(z=h.z_end, radius=round(h.diameter / 2.0, 3)))
 
+    def _safe_xy_extents() -> tuple[float, float, float, float]:
+        fx0 = float(loaded.bbox_min[0]) if math.isfinite(float(loaded.bbox_min[0])) else 0.0
+        fx1 = float(loaded.bbox_max[0]) if math.isfinite(float(loaded.bbox_max[0])) else 0.0
+        fy0 = float(loaded.bbox_min[1]) if math.isfinite(float(loaded.bbox_min[1])) else 0.0
+        fy1 = float(loaded.bbox_max[1]) if math.isfinite(float(loaded.bbox_max[1])) else 0.0
+        fb_min_x, fb_max_x = min(fx0, fx1), max(fx0, fx1)
+        fb_min_y, fb_max_y = min(fy0, fy1), max(fy0, fy1)
+        m = loaded.mesh
+        if m is not None and len(m.vertices) > 0 and len(m.faces) > 0 and m.bounds is not None:
+            mx0, my0 = float(m.bounds[0][0]), float(m.bounds[0][1])
+            mx1, my1 = float(m.bounds[1][0]), float(m.bounds[1][1])
+            if all(math.isfinite(v) for v in (mx0, mx1, my0, my1)):
+                has_mesh_area = (mx1 - mx0) > 1e-6 and (my1 - my0) > 1e-6
+                has_fb_area = (fb_max_x - fb_min_x) > 1e-6 and (fb_max_y - fb_min_y) > 1e-6
+                if has_mesh_area or not has_fb_area:
+                    return (round(mx0, 3), round(mx1, 3), round(my0, 3), round(my1, 3))
+        return (round(fb_min_x, 3), round(fb_max_x, 3), round(fb_min_y, 3), round(fb_max_y, 3))
+
+    min_x_out, max_x_out, min_y_out, max_y_out = _safe_xy_extents()
+
     return PartAnalysis(
         part_name=loaded.path.stem,
         is_rotational=is_rotational,
         spindle_axis="Z",
         total_length=total_len,
         max_outer_diameter=max_od,
-        min_x=round(float(loaded.mesh.bounds[0][0] if (loaded.mesh is not None and len(loaded.mesh.vertices) > 0) else loaded.bbox_min[0]), 3),
-        max_x=round(float(loaded.mesh.bounds[1][0] if (loaded.mesh is not None and len(loaded.mesh.vertices) > 0) else loaded.bbox_max[0]), 3),
-        min_y=round(float(loaded.mesh.bounds[0][1] if (loaded.mesh is not None and len(loaded.mesh.vertices) > 0) else loaded.bbox_min[1]), 3),
-        max_y=round(float(loaded.mesh.bounds[1][1] if (loaded.mesh is not None and len(loaded.mesh.vertices) > 0) else loaded.bbox_max[1]), 3),
+        min_x=min_x_out,
+        max_x=max_x_out,
+        min_y=min_y_out,
+        max_y=max_y_out,
         min_z=round(z_min, 3),
         max_z=round(z_max, 3),
         volume_mm3=loaded.volume_mm3,

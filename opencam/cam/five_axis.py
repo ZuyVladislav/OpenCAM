@@ -1337,7 +1337,11 @@ def generate_5axis_surface_toolpath(
     last_cut: Optional[tuple[float, float, float, Optional[float], Optional[float], float, tuple[float, float, float]]] = None
     first_pt = True
 
-    mesh_z_top = float(mesh.bounds[1][2]) if (mesh is not None and len(mesh.vertices) > 0) else None
+    mesh_z_top: Optional[float] = None
+    if mesh is not None and len(mesh.vertices) > 0 and len(mesh.faces) > 0 and mesh.bounds is not None:
+        cand_zt = float(mesh.bounds[1][2])
+        if math.isfinite(cand_zt):
+            mesh_z_top = cand_zt
     ball_r = float(tool.diameter) * 0.5 if tool.category.value == "ballmill" else 0.0
     if mesh_z_top is not None and z_base >= mesh_z_top - 1e-3:
         z_safe = max(z_safe, mesh_z_top + ball_r + height + 15.0)

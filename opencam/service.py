@@ -4439,14 +4439,19 @@ class OpenCAMService:
         if project_id not in self._projects:
             raise KeyError(f"Unknown project_id '{project_id}'")
         sess = self._projects[project_id]
-        if not sess.toolpaths:
-            self.generate_toolpath(project_id)
+        if not sess.project.setups:
+            raise ValueError("Project has no setups for IPW transfer")
 
         spec = IpwTransferSpec.model_validate(payload or {})
         src_setup = next((s for s in sess.project.setups if s.id == spec.source_setup_id), None)
         if src_setup is None:
             src_setup = sess.project.setups[0]
             spec.source_setup_id = src_setup.id
+            if spec.target_setup_id == src_setup.id:
+                spec.target_setup_id = f"{src_setup.id}_flip"
+
+        if src_setup.id not in sess.toolpaths:
+            self.generate_toolpath(project_id, setup_id=src_setup.id)
 
         # Ensure target Setup 2 (G55) exists so flipped IPW carry-over is attached to a real setup
         tgt_setup = next((s for s in sess.project.setups if s.id == spec.target_setup_id), None)

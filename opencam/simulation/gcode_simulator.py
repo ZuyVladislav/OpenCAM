@@ -1056,8 +1056,11 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
                 tilted_modes.add("PLANE SPATIAL")
                 continue
             if "PLANE RESET" in up_no_n:
+                if tilted_active and tilted_basis is not None:
+                    x, y, z = _apply_plane_transform((x, y, z), tilted_origin, tilted_basis)
                 tilted_active = False
                 tilted_basis = None
+                tilted_origin = (0.0, 0.0, 0.0)
                 a_deg = b_deg = c_deg = 0.0
                 continue
             if "CYCL DEF 200" in up_no_n:
@@ -1136,13 +1139,19 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
                     except ValueError:
                         return default
                 return default
-            if len(raw_args) <= 2 or (len(raw_args) >= 10 and abs(_farg(7)) < 1e-6 and abs(_farg(8)) < 1e-6 and abs(_farg(9)) < 1e-6 and abs(_farg(4)) < 1e-6):
+            if len(raw_args) <= 2 or (
+                len(raw_args) >= 10
+                and all(abs(_farg(idx)) < 1e-6 for idx in (4, 5, 6, 7, 8, 9))
+            ):
+                if tilted_active and tilted_basis is not None:
+                    x, y, z = _apply_plane_transform((x, y, z), tilted_origin, tilted_basis)
                 tilted_active = False
                 tilted_basis = None
+                tilted_origin = (0.0, 0.0, 0.0)
                 a_deg = b_deg = c_deg = 0.0
             else:
                 tx, ty, tz = _farg(4), _farg(5), _farg(6)
-                rx, ry, rz = _farg(7), _farg(8), _farg(9)
+                rz, ry, rx = _farg(7), _farg(8), _farg(9)
                 tilted_active = True
                 tilted_origin = (tx, ty, tz)
                 tilted_basis = _euler_plane_basis(rx, ry, rz)
@@ -1179,21 +1188,7 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
         g_codes = [v for w, v in words if w == "G"]
         word_map = {w: v for w, v in words if w != "G"}
 
-        # G68.2 tilted working plane (Fanuc/Haas Z-X-Z Euler angles)
-        if any(abs(g - 68.2) < 0.05 for g in g_codes):
-            tilted_active = True
-            tilted_origin = (word_map.get("X", 0.0), word_map.get("Y", 0.0), word_map.get("Z", 0.0))
-            rx, ry, rz = word_map.get("I", 0.0), word_map.get("J", 0.0), word_map.get("K", 0.0)
-            tilted_basis = _euler_zxz_basis(rx, ry, rz)
-            a_deg, b_deg, c_deg = rx, ry, rz
-            tilted_modes.add("G68.2")
-            continue
-        if any(abs(g - 69.0) < 0.05 for g in g_codes):
-            tilted_active = False
-            tilted_basis = None
-            a_deg = b_deg = c_deg = 0.0
-
-        # RTCP / TCPM detection
+        # RTCP / TCPM & modal state detection (evaluated before G68.2 so 'G90 G68.2 ...' never leaves G91 sticky)
         for g in g_codes:
             if abs(g - 43.4) < 0.05:
                 rtcp_active = True
@@ -1242,6 +1237,23 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
                 active_cycle = f"G{int(round(g))}"
                 canned_cycles.add(active_cycle)
                 initial_z = z
+
+        # G68.2 tilted working plane (Fanuc/Haas Z-X-Z Euler angles)
+        if any(abs(g - 68.2) < 0.05 for g in g_codes):
+            tilted_active = True
+            tilted_origin = (word_map.get("X", 0.0), word_map.get("Y", 0.0), word_map.get("Z", 0.0))
+            rx, ry, rz = word_map.get("I", 0.0), word_map.get("J", 0.0), word_map.get("K", 0.0)
+            tilted_basis = _euler_zxz_basis(rx, ry, rz)
+            a_deg, b_deg, c_deg = rx, ry, rz
+            tilted_modes.add("G68.2")
+            continue
+        if any(abs(g - 69.0) < 0.05 for g in g_codes):
+            if tilted_active and tilted_basis is not None:
+                x, y, z = _apply_plane_transform((x, y, z), tilted_origin, tilted_basis)
+            tilted_active = False
+            tilted_basis = None
+            tilted_origin = (0.0, 0.0, 0.0)
+            a_deg = b_deg = c_deg = 0.0
 
         if "T" in word_map:
             t_raw = int(round(word_map["T"]))

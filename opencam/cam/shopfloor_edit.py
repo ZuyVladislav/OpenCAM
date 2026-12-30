@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import math
+import re
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from opencam.models.cldata import MotionType, OperationToolpath, SetupToolpath, ToolpathBlock
 from opencam.models.project import ProjectSpec, SetupSpec
@@ -22,9 +23,33 @@ LeadInMode = Literal["helical", "ramp", "arc", "direct"]
 KeepOutAvoidMode = Literal["lift_over", "detour_xy"]
 FlipAxisKind = Literal["X", "Y"]
 
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+_SAFE_WCS_RE = re.compile(r"^G(?:5[4-9]|54\.1\s*P\d{1,3}|154\s*P\d{1,2}|5\d{2}|15\s*H\d{1,2})$")
+_MAX_COORD_MM = 100_000.0
+
+
+def _validate_coord(val: float, label: str) -> float:
+    fval = float(val)
+    if not math.isfinite(fval) or abs(fval) > _MAX_COORD_MM:
+        raise ValueError(f"{label} must be a finite coordinate within ±{_MAX_COORD_MM:g} mm")
+    return fval
+
+
+def _validate_safe_id(raw: str, label: str) -> str:
+    s = raw.strip()
+    if not _SAFE_ID_RE.fullmatch(s) or ".." in s:
+        raise ValueError(f"Invalid {label} '{raw}': only [A-Za-z0-9_.-] without '..' is allowed")
+    return s
+
+
+def _clean_comment_token(text: str) -> str:
+    return "".join(ch for ch in text if ch not in "\r\n\x00()").strip() or "clamp"
+
 
 class EntryPointEditSpec(BaseModel):
     """Manual 3D entry point override for a single CAM operation."""
+
+    model_config = ConfigDict(allow_inf_nan=False)
 
     entry_x: float
     entry_y: float
@@ -32,9 +57,21 @@ class EntryPointEditSpec(BaseModel):
     lead_mode: LeadInMode = "helical"
     safe_z: Optional[float] = None
 
+    @model_validator(mode="after")
+    def _check_coords(self) -> EntryPointEditSpec:
+        self.entry_x = _validate_coord(self.entry_x, "entry_x")
+        self.entry_y = _validate_coord(self.entry_y, "entry_y")
+        if self.entry_z is not None:
+            self.entry_z = _validate_coord(self.entry_z, "entry_z")
+        if self.safe_z is not None:
+            self.safe_z = _validate_coord(self.safe_z, "safe_z")
+        return self
+
 
 class KeepOutZoneSpec(BaseModel):
     """3D forbidden volume (strap clamp, vise jaw, fixture bolt) for automatic toolpath avoidance."""
+
+    model_config = ConfigDict(allow_inf_nan=False)
 
     id: str = Field(default="clamp_1", min_length=1, max_length=64)
     name: str = Field(default="Прижим 1", min_length=1, max_length=120)
@@ -43,6 +80,22 @@ class KeepOutZoneSpec(BaseModel):
     clearance_mm: float = Field(default=3.0, ge=0.5, le=50.0)
     avoid_mode: KeepOutAvoidMode = "lift_over"
     enabled: bool = True
+
+    @model_validator(mode="after")
+    def _validate_and_normalize_box(self) -> KeepOutZoneSpec:
+        self.id = _validate_safe_id(self.id, "zone id")
+        if any(ch in self.name for ch in ("\r", "\n", "\x00")) or not self.name.strip():
+            raise ValueError("Keep-out zone name must not be blank or contain control characters")
+        self.name = self.name.strip()
+        for idx, axis_lbl in enumerate(("X", "Y", "Z")):
+            _validate_coord(self.bmin[idx], f"bmin[{axis_lbl}]")
+            _validate_coord(self.bmax[idx], f"bmax[{axis_lbl}]")
+        lo, hi = self.normalized_bounds(0.0)
+        if (hi[0] - lo[0]) < 1e-3 or (hi[1] - lo[1]) < 1e-3 or (hi[2] - lo[2]) < 1e-3:
+            raise ValueError("Keep-out zone must have non-zero X, Y, and Z dimensions (>= 0.001 mm)")
+        self.bmin = lo
+        self.bmax = hi
+        return self
 
     def normalized_bounds(self, pad: float = 0.0) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
         p = float(pad)
@@ -62,12 +115,30 @@ class KeepOutZoneSpec(BaseModel):
 class IpwTransferSpec(BaseModel):
     """Setup-to-setup real 3D IPW transfer (G54 -> G55 part flip)."""
 
+    model_config = ConfigDict(allow_inf_nan=False)
+
     source_setup_id: str = "setup_1"
     target_setup_id: str = "setup_2"
     flip_axis: FlipAxisKind = "X"
     source_wcs: str = "G54"
     target_wcs: str = "G55"
     resolution: tuple[int, int, int] = (28, 28, 20)
+
+    @model_validator(mode="after")
+    def _validate_wcs_and_setups(self) -> IpwTransferSpec:
+        self.source_setup_id = _validate_safe_id(self.source_setup_id, "source_setup_id")
+        self.target_setup_id = _validate_safe_id(self.target_setup_id, "target_setup_id")
+        if self.source_setup_id == self.target_setup_id:
+            raise ValueError("source_setup_id and target_setup_id must be distinct")
+        src_w = " ".join(self.source_wcs.strip().upper().split())
+        tgt_w = " ".join(self.target_wcs.strip().upper().split())
+        if not _SAFE_WCS_RE.fullmatch(src_w):
+            raise ValueError(f"Invalid CNC source_wcs '{self.source_wcs}'")
+        if not _SAFE_WCS_RE.fullmatch(tgt_w):
+            raise ValueError(f"Invalid CNC target_wcs '{self.target_wcs}'")
+        self.source_wcs = src_w
+        self.target_wcs = tgt_w
+        return self
 
 
 class KeepOutAvoidanceReport(BaseModel):
@@ -292,6 +363,57 @@ def apply_entry_point_to_operation(
     }
 
 
+def _block_motion_segments(
+    p0: tuple[float, float, float],
+    p1: tuple[float, float, float],
+    b: ToolpathBlock,
+) -> list[tuple[tuple[float, float, float], tuple[float, float, float]]]:
+    """Approximate XY G02/G03 arcs with dense chords so curved bulges cannot clip keep-out AABBs."""
+    if b.motion not in {MotionType.ARC_CW, MotionType.ARC_CCW}:
+        return [(p0, p1)]
+    x0, y0, z0 = p0
+    x1, y1, z1 = p1
+    cx: Optional[float] = None
+    cy: Optional[float] = None
+    if b.i is not None or b.j is not None:
+        cx = x0 + float(b.i or 0.0)
+        cy = y0 + float(b.j or 0.0)
+    elif b.r is not None and abs(float(b.r)) > 1e-6:
+        rv = float(b.r)
+        dx, dy = x1 - x0, y1 - y0
+        chord = math.hypot(dx, dy)
+        if 1e-6 < chord <= 2.0 * abs(rv) + 1e-4:
+            h = math.sqrt(max(0.0, rv * rv - 0.25 * chord * chord))
+            mx, my = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
+            nx, ny = -dy / chord, dx / chord
+            is_cw = b.motion == MotionType.ARC_CW
+            sign = -1.0 if ((is_cw and rv > 0) or (not is_cw and rv < 0)) else 1.0
+            cx, cy = mx + sign * h * nx, my + sign * h * ny
+    if cx is None or cy is None:
+        return [(p0, p1)]
+    r0 = math.hypot(x0 - cx, y0 - cy)
+    if r0 < 1e-6:
+        return [(p0, p1)]
+    a0 = math.atan2(y0 - cy, x0 - cx)
+    a1 = math.atan2(y1 - cy, x1 - cx)
+    if b.motion == MotionType.ARC_CW:
+        sweep = a1 - a0
+        if sweep >= -1e-6:
+            sweep -= 2.0 * math.pi
+    else:
+        sweep = a1 - a0
+        if sweep <= 1e-6:
+            sweep += 2.0 * math.pi
+    steps = max(4, int(math.ceil(abs(sweep) / (math.pi / 12.0))))
+    pts = [p0]
+    for k in range(1, steps):
+        t = k / float(steps)
+        ang = a0 + sweep * t
+        pts.append((cx + r0 * math.cos(ang), cy + r0 * math.sin(ang), z0 + (z1 - z0) * t))
+    pts.append(p1)
+    return list(zip(pts, pts[1:]))
+
+
 def apply_keep_out_zones_to_toolpath(
     stp: SetupToolpath,
     zones: list[KeepOutZoneSpec],
@@ -327,11 +449,12 @@ def apply_keep_out_zones_to_toolpath(
             nz = float(b.z) if b.z is not None else pz
             p0 = (px, py, pz)
             p1 = (nx, ny, nz)
+            sub_segs = _block_motion_segments(p0, p1, b)
 
             hit_zones = [
                 (z, lo, hi)
                 for (z, lo, hi) in expanded
-                if _segment_intersects_aabb(p0, p1, lo, hi) or _point_in_aabb(p1, lo, hi)
+                if any(_segment_intersects_aabb(sa, sb, lo, hi) for sa, sb in sub_segs) or _point_in_aabb(p1, lo, hi)
             ]
             if not hit_zones:
                 new_blocks.append(b)
@@ -340,11 +463,19 @@ def apply_keep_out_zones_to_toolpath(
 
             detected += 1
             rerouted += 1
-            # Ensure target endpoint is outside all keep-out zones
+            # Ensure target endpoint clears ALL active keep-out zones (including stacked clamps)
             safe_p1 = p1
-            for _, lo, hi in hit_zones:
-                safe_p1 = _push_point_outside_aabb(safe_p1, lo, hi, eps=1.0)
+            for _ in range(len(expanded) + 1):
+                moved = False
+                for _, lo, hi in expanded:
+                    cand = _push_point_outside_aabb(safe_p1, lo, hi, eps=1.0)
+                    if cand != safe_p1:
+                        safe_p1 = cand
+                        moved = True
+                if not moved:
+                    break
 
+            z_label = _clean_comment_token(hit_zones[0][0].name)
             prefer_xy = (
                 len(hit_zones) == 1
                 and hit_zones[0][0].avoid_mode == "detour_xy"
@@ -362,31 +493,37 @@ def apply_keep_out_zones_to_toolpath(
                     for _, lo, hi in expanded
                 )
                 if not other_hit:
+                    detour_motion = MotionType.LINEAR if b.motion != MotionType.RAPID else MotionType.RAPID
+                    detour_feed = b.feed if b.motion != MotionType.RAPID else None
                     for wx, wy, wz in detour_wps:
                         new_blocks.append(
                             ToolpathBlock(
-                                motion=MotionType.LINEAR if b.motion != MotionType.RAPID else MotionType.RAPID,
+                                motion=detour_motion,
                                 x=round(wx, 3),
                                 y=round(wy, 3),
                                 z=round(wz, 3),
-                                feed=b.feed,
-                                comment=f"Keep-out XY detour ({hit_zones[0][0].name})",
+                                feed=detour_feed,
+                                comment=f"Keep-out XY detour ({z_label})",
                             )
                         )
                     new_blocks.append(
-                        b.model_copy(
-                            update={
-                                "x": round(safe_p1[0], 3),
-                                "y": round(safe_p1[1], 3),
-                                "z": round(safe_p1[2], 3),
-                            }
+                        ToolpathBlock(
+                            motion=detour_motion,
+                            x=round(safe_p1[0], 3),
+                            y=round(safe_p1[1], 3),
+                            z=round(safe_p1[2], 3),
+                            feed=detour_feed,
                         )
                     )
                     px, py, pz = safe_p1
                     continue
 
-            # Guaranteed collision-free 3D lift-over clearance path above all clamps
-            z_over = round(max(lift_z, max(hi[2] for _, _, hi in hit_zones) + 5.0), 3)
+            # Guaranteed collision-free 3D lift-over clearance path above all clamps;
+            # ensure vertical plunge from z_over down to safe_p1 clears any higher overhanging clamp.
+            z_over = round(max(lift_z, max(hi[2] for _, _, hi in expanded) + 5.0), 3)
+            for _, lo, hi in expanded:
+                if lo[0] <= safe_p1[0] <= hi[0] and lo[1] <= safe_p1[1] <= hi[1] and safe_p1[2] <= hi[2]:
+                    safe_p1 = (safe_p1[0], safe_p1[1], round(hi[2] + 1.0, 3))
             max_detour_z = max(max_detour_z, z_over)
             new_blocks.append(
                 ToolpathBlock(
@@ -394,7 +531,7 @@ def apply_keep_out_zones_to_toolpath(
                     x=round(px, 3),
                     y=round(py, 3),
                     z=z_over,
-                    comment=f"Keep-out Z-lift over {hit_zones[0][0].name}",
+                    comment=f"Keep-out Z-lift over {z_label}",
                 )
             )
             new_blocks.append(
@@ -431,7 +568,12 @@ def apply_keep_out_zones_to_toolpath(
             nx = float(b.x) if b.x is not None else px
             ny = float(b.y) if b.y is not None else py
             nz = float(b.z) if b.z is not None else pz
-            if any(_segment_intersects_aabb((px, py, pz), (nx, ny, nz), lo, hi) for _, lo, hi in expanded):
+            segs = _block_motion_segments((px, py, pz), (nx, ny, nz), b)
+            if any(
+                _segment_intersects_aabb(sa, sb, lo, hi)
+                for sa, sb in segs
+                for _, lo, hi in expanded
+            ):
                 remaining += 1
             px, py, pz = nx, ny, nz
 
@@ -524,8 +666,14 @@ def compute_ipw_transfer_g54_to_g55(
         for op_tp in source_toolpath.operations:
             r_tool = max(1.5, float((tool_diameters_by_number or {}).get(op_tp.tool_number, 10.0)) / 2.0)
             px, py, pz = 0.0, 0.0, z_max + 20.0
+            prev_ax = [0.0, 0.0, 1.0]
             for b_idx, b in enumerate(op_tp.blocks):
+                if b.tool_axis is not None:
+                    cur_ax = [float(b.tool_axis[0]), float(b.tool_axis[1]), float(b.tool_axis[2])]
+                else:
+                    cur_ax = prev_ax
                 if b.motion not in {MotionType.RAPID, MotionType.LINEAR, MotionType.ARC_CW, MotionType.ARC_CCW}:
+                    prev_ax = cur_ax
                     continue
                 x1 = float(b.x) if b.x is not None else px
                 y1 = float(b.y) if b.y is not None else py
@@ -534,8 +682,8 @@ def compute_ipw_transfer_g54_to_g55(
                     stock.apply_5axis_sweep(
                         [px, py, pz],
                         [x1, y1, z1],
-                        [0.0, 0.0, 1.0],
-                        [0.0, 0.0, 1.0],
+                        prev_ax,
+                        cur_ax,
                         r_tool,
                         max(16.0, z_max - z_min),
                         False,
@@ -544,6 +692,7 @@ def compute_ipw_transfer_g54_to_g55(
                         b_idx,
                     )
                 px, py, pz = x1, y1, z1
+                prev_ax = cur_ax
         remaining_vol = float(stock.current_volume_mm3())
         removed_vol = float(stock.removed_volume_mm3())
     else:  # pragma: no cover
