@@ -1338,6 +1338,9 @@ def generate_5axis_surface_toolpath(
     first_pt = True
 
     mesh_z_top = float(mesh.bounds[1][2]) if (mesh is not None and len(mesh.vertices) > 0) else None
+    ball_r = float(tool.diameter) * 0.5 if tool.category.value == "ballmill" else 0.0
+    if mesh_z_top is not None and z_base >= mesh_z_top - 1e-3:
+        z_safe = max(z_safe, mesh_z_top + ball_r + height + 15.0)
     # Generate zig-zag simultaneous 5-axis passes over sculpted dome / freeform mesh surface
     for iv in range(v_steps):
         v_frac = -0.8 + 1.6 * (iv / max(v_steps - 1, 1))
@@ -1352,8 +1355,9 @@ def generate_5axis_surface_toolpath(
             # Smooth sculptural surface Z(x, y) = z_base + height * cos(0.5*pi*r)
             z = z_base + height * math.cos(min(1.0, math.sqrt(r2)) * (math.pi / 2.2))
             if mesh_z_top is not None and z_base >= mesh_z_top - 1e-3:
-                # Ensure tilted ballnose periphery stays clear of flat top edges above z_top
-                z = max(z, mesh_z_top + 0.35)
+                # Keep both tool tip and tilted ball-center/periphery clear of flat top faces
+                # across TCPC controllers (Fanuc G43.4 / Haas G234).
+                z = max(z, mesh_z_top + ball_r + 0.35)
             # Analytical gradient for exact surface normal
             dz_dx = -(height * (math.pi / 2.2) / max(radius * radius, 1.0)) * x * math.sin(min(1.0, math.sqrt(r2)) * (math.pi / 2.2)) / max(math.sqrt(r2), 0.1)
             dz_dy = -(height * (math.pi / 2.2) / max(radius * radius, 1.0)) * y * math.sin(min(1.0, math.sqrt(r2)) * (math.pi / 2.2)) / max(math.sqrt(r2), 0.1)

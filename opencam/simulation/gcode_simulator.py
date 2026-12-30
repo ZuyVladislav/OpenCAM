@@ -37,6 +37,20 @@ from opencam.simulation.engine import HAS_RUST_SIM, _rust_sim
 from opencam.simulation.kinematics import forward_tool_axis
 
 
+def _euler_zxz_basis(
+    i_deg: float, j_deg: float, k_deg: float
+) -> tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float]]:
+    """Compute orthonormal 3+2 tilted working-plane basis (X', Y', Z') from Fanuc/Haas G68.2 Z-X-Z Euler angles."""
+    ci, si = math.cos(math.radians(i_deg)), math.sin(math.radians(i_deg))
+    cj, sj = math.cos(math.radians(j_deg)), math.sin(math.radians(j_deg))
+    ck, sk = math.cos(math.radians(k_deg)), math.sin(math.radians(k_deg))
+    # R = Rz(I) * Rx(J) * Rz(K)
+    ux = (ci * ck - si * cj * sk, si * ck + ci * cj * sk, sj * sk)
+    uy = (-ci * sk - si * cj * ck, -si * sk + ci * cj * ck, sj * ck)
+    uz = (si * sj, -ci * sj, cj)
+    return (ux, uy, uz)
+
+
 def _euler_plane_basis(
     rx_deg: float, ry_deg: float, rz_deg: float
 ) -> tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float]]:
@@ -1165,12 +1179,12 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
         g_codes = [v for w, v in words if w == "G"]
         word_map = {w: v for w, v in words if w != "G"}
 
-        # G68.2 tilted working plane
+        # G68.2 tilted working plane (Fanuc/Haas Z-X-Z Euler angles)
         if any(abs(g - 68.2) < 0.05 for g in g_codes):
             tilted_active = True
             tilted_origin = (word_map.get("X", 0.0), word_map.get("Y", 0.0), word_map.get("Z", 0.0))
             rx, ry, rz = word_map.get("I", 0.0), word_map.get("J", 0.0), word_map.get("K", 0.0)
-            tilted_basis = _euler_plane_basis(rx, ry, rz)
+            tilted_basis = _euler_zxz_basis(rx, ry, rz)
             a_deg, b_deg, c_deg = rx, ry, rz
             tilted_modes.add("G68.2")
             continue

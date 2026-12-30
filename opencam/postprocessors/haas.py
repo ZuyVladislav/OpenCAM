@@ -237,6 +237,9 @@ class HaasPostProcessor(PostProcessor):
             ia, jb, kc = tilted_plane_euler_zxz(b.tool_axis, b.a, b.b, b.c, ctx.machine.five_axis_kinematics)
             if not is_mill:
                 ctx.lines.append("G17")
+            else:
+                ctx.lines.append("G91 G28 Z0.")
+                ctx.lines.append("G90")
             ctx.lines.append(
                 f"G68.2 X{fmt_num(ox)} Y{fmt_num(oy)} Z{fmt_num(oz)} I{fmt_num(ia)} J{fmt_num(jb)} K{fmt_num(kc)}"
             )

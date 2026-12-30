@@ -169,6 +169,7 @@ class SwissProgramResult(BaseModel):
     sync_barriers: list[SwissSyncBarrier]
     channel_programs: dict[str, str]
     combined_gcode: str
+    single_channel_iso_gcode: str = ""
     verification: SwissVerificationReport
 
 
@@ -471,7 +472,13 @@ def plan_and_post_swiss(
             t_ch[c] = t_rel
             sync_line = _format_sync_code(dialect, sync_id, involved_sorted, c)
             ascii_lbl = _ascii_gcode_comment(label)
-            code_ch[c].append(f"{sync_line} ({ascii_lbl})" if dialect != "sinumerik" else f"{sync_line} ; {ascii_lbl}")
+            if dialect == "sinumerik":
+                code_ch[c].append(f"{sync_line} ; {ascii_lbl}")
+            elif " (" in sync_line and sync_line.endswith(")"):
+                # Merge single-line ISO comment (avoid duplicate '(...)' tokens on Star/Tsugami)
+                code_ch[c].append(f"{sync_line[:-1]} - {ascii_lbl})")
+            else:
+                code_ch[c].append(f"{sync_line} ({ascii_lbl})")
             sync_emitted_by_ch[c].append(sync_id)
 
         barriers.append(
@@ -608,6 +615,8 @@ def plan_and_post_swiss(
         af = min(bar_d - 0.5, float(part.cross_flats_across_mm))
         fl = min(part_l, float(part.cross_flats_length_mm))
         mill_dur = 2.0 * (fl / (360.0 / 60.0) + 1.2) + 1.6
+        f_min_cmd = "G94" if dialect == "sinumerik" else "G98"
+        f_rev_cmd = "G95" if dialect == "sinumerik" else "G99"
         add_op(
             1,
             "ch1_live_flats",
@@ -619,10 +628,12 @@ def plan_and_post_swiss(
                 "T1100 (GANG LIVE ENDMILL)",
                 "M18 C0.0 (C-AXIS ON)",
                 f"M58 S{rpm_live} (LIVE TOOL ON)",
+                f"{f_min_cmd} (FEED MM/MIN FOR LIVE MILL)",
                 f"G00 X{af + 10.0:.2f} Y-10.0 Z{min(z_cursor, part_l * 0.45):.2f} C0.0",
                 f"G01 X{af:.2f} Y10.0 F360.",
                 "G00 C180.0",
                 f"G01 X{af:.2f} Y-10.0 F360.",
+                f"{f_rev_cmd} (RESTORE FEED MM/REV)",
                 "M60 (LIVE TOOL OFF)",
                 "M20 (C-AXIS OFF)",
             ],
@@ -632,6 +643,8 @@ def plan_and_post_swiss(
     if part.cross_hole_diameter_mm and part.cross_hole_diameter_mm > 0.3:
         hd = float(part.cross_hole_diameter_mm)
         cd_dur = (bar_d / (180.0 / 60.0)) + 1.8
+        f_min_cmd = "G94" if dialect == "sinumerik" else "G98"
+        f_rev_cmd = "G95" if dialect == "sinumerik" else "G99"
         add_op(
             1,
             "ch1_cross_drill",
@@ -643,9 +656,11 @@ def plan_and_post_swiss(
                 f"T1200 (LIVE CROSS DRILL D{hd:g})",
                 "M18 C90.0",
                 f"M58 S{min(rpm_live, 4000)}",
+                f"{f_min_cmd} (FEED MM/MIN FOR LIVE DRILL)",
                 f"G00 X{bar_d + 3.0:.2f} Z{part_l * 0.5:.2f}",
                 "G87 X-1.0 Q2.5 F160.",
                 "G80",
+                f"{f_rev_cmd} (RESTORE FEED MM/REV)",
                 "M60",
                 "M20",
             ],
@@ -840,6 +855,34 @@ def plan_and_post_swiss(
     channel_programs = {f"${c}": "\n".join(code_ch[c]) + "\n" for c in channels}
     combined = "\n".join(channel_programs[f"${c}"] for c in channels)
 
+    # Single-channel ISO-6983 ASCII export (CH1) for 1-channel interpreters & backplotters
+    iso_lines: list[str] = ["%", f"O{1100} ({preset.brand.upper()} SWISS 1CH ISO - D{bar_d:.1f} L{part_l:.1f})"]
+    for raw in code_ch[1]:
+        st = raw.strip()
+        if not st or st in {"%"} or st.startswith("$") or st.startswith("O1100"):
+            continue
+        if st.startswith("!") or st.startswith("WAITM(") or st.startswith("M2") and "(!L" in st or st.startswith("M5") and "(!L" in st:
+            iso_lines.append(f"({st.replace('(', '[').replace(')', ']')})")
+            continue
+        if st.startswith(("G810", "G811", "M72", "M73", "M58", "M60", "M18", "M20", "M07", "M06")):
+            iso_lines.append(f"({st.replace('(', '[').replace(')', ']')})")
+            continue
+        if st.startswith("G00 W"):
+            iso_lines.append(f"(RECHUCK {st})")
+            continue
+        if st.startswith("G87 "):
+            iso_lines.append(f"(LIVE CROSS DRILL {st})")
+            continue
+        if st.startswith(";"):
+            iso_lines.append(f"({st.lstrip('; ').replace('(', '[').replace(')', ']')})")
+            continue
+        if st.startswith("N20 G71 "):
+            iso_lines.append("G21 G18 G40 G99 G97")
+            continue
+        iso_lines.append(st)
+    iso_lines.append("%")
+    single_channel_iso = "\n".join(iso_lines) + "\n"
+
     # Independent verification of synchronization balance, spindle lock & guide bushing limits
     ver_errors: list[str] = []
     ver_warnings: list[str] = []
@@ -891,6 +934,7 @@ def plan_and_post_swiss(
         sync_barriers=barriers,
         channel_programs=channel_programs,
         combined_gcode=combined,
+        single_channel_iso_gcode=single_channel_iso,
         verification=verification,
     )
 
