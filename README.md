@@ -4,28 +4,28 @@
 
 [![CI](https://github.com/ZuyVladislav/OpenCAM/actions/workflows/ci.yml/badge.svg)](https://github.com/ZuyVladislav/OpenCAM/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/ZuyVladislav/OpenCAM)](https://github.com/ZuyVladislav/OpenCAM/releases)
-[![Status](https://img.shields.io/badge/Pre--Release-v0.8.16-blue.svg)](PRODUCTION_MATRIX.md)
+[![Status](https://img.shields.io/badge/Pre--Release-v0.8.17-blue.svg)](PRODUCTION_MATRIX.md)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](pyproject.toml)
 [![Rust](https://img.shields.io/badge/Rust-opencam--sim-DEA584.svg)](crates/opencam-sim/Cargo.toml)
 [![MCP](https://img.shields.io/badge/MCP-stdio%20%26%20HTTP-10b981.svg)](opencam/mcp/server.py)
 
-**OpenCAM** is a modular open-source CNC CAM & Robotics platform (`Apache-2.0`, `0%` GPL/AGPL) combining **OpenCASCADE** (built-in parametric 2D/3D CAD + B-Rep AFR), **OpenCAMLib**, **Clipper2**, a native **Rust + WebAssembly 3D Dexel / Volumetric SDF IPW / Full Machine Collision Tree BVH engine (`opencam-sim`)**, **Cutting Physics (Kienzle / Deflection / Altintas SLD / Constant-Load Feed)**, **5-System CNC Probing (`G54–G59`)**, **2D True-Shape Polygonal Nesting**, **Swiss-Type Multi-Channel Turning**, **Industrial 6–8X Robotics CAM**, a **910-Machine Parametric Digital Twin Catalog**, **9 Clean-Room CNC Postprocessors** (**Balt-System NC-210/310**, **HAAS**, **Fanuc**, **Sinumerik**, **Heidenhain TNC 640**, **Mazak SmoothX**, **Okuma OSP-P300**, **Brother Speedio**, **Syntec**), an **Independent ISO-6983/RS-274D Parser & 3D Backplotter**, a **Three.js 3D Studio UI v6**, and **100% REST ↔ MCP parity (`94/94` routes, `95` MCP tools)**.
+**OpenCAM** is a modular open-source CNC CAM & Robotics platform (`Apache-2.0`, `0%` GPL/AGPL) combining **OpenCASCADE** (built-in parametric 2D/3D CAD, **STEP Doctor B-Rep Healing**, **ESKD 2D DXF/SVG Projections**, and B-Rep AFR), **OpenCAMLib**, **Clipper2**, a native **Rust + WebAssembly 3D Dexel / 5X Tri-Dexel / Volumetric SDF IPW / Full Machine Collision Tree BVH engine (`opencam-sim`)**, **G-Code-Driven 9-Controller Kinematic Simulator + Fanuc Macro B**, **HSM Adaptive Clearing (≤45° + Kienzle) & Multistage 3D IPW Rest Machining**, **Cutting Physics (Kienzle / Deflection / Altintas SLD / Constant-Load Feed)**, **5-System CNC Probing (`G54–G59`)**, **2D True-Shape Polygonal Nesting**, **Swiss-Type Multi-Channel Turning**, **Industrial 6–8X Robotics CAM**, a **910-Machine Parametric Digital Twin Catalog**, **9 Clean-Room CNC Postprocessors**, an **Independent ISO-6983/RS-274D Parser & 3D Backplotter**, a **Three.js 3D Studio UI v6**, and **100% REST ↔ MCP parity (`100/100` routes, `101` MCP tools)**.
 
 ---
 
-## At a Glance (`v0.8.16` — Engineering Benchmarks & Highlights)
+## At a Glance (`v0.8.17` — Engineering Benchmarks & Highlights)
 
-> **For GitHub / Hacker News / Reddit readers:** OpenCAM is an end-to-end **Apache-2.0** alternative for turning, C-axis mill-turn, 2.5D/3D/3+2/5-axis milling, Swiss-type lathes, wire EDM, laser/plasma, gear skiving, and 6–8-axis industrial robotics — with zero vendor lock-in, native Rust/WASM 3D material removal, and full programmatic control via CLI, REST API, and Model Context Protocol (MCP).
+> **For GitHub / Hacker News / Reddit readers:** OpenCAM is an end-to-end **Apache-2.0** alternative for turning, C-axis mill-turn, 2.5D/3D/3+2/5-axis milling, Swiss-type lathes, wire EDM, laser/plasma, gear skiving, and 6–8-axis industrial robotics — with zero vendor lock-in, native Rust/WASM 5X Tri-Dexel material removal, G-code-driven 9-controller + Fanuc Macro B simulation, STEP Doctor + 2D DXF/SVG drafting, and full programmatic control via CLI, REST API, and Model Context Protocol (MCP).
 
-| Metric / Capability | Verified `v0.8.16` Result |
+| Metric / Capability | Verified `v0.8.17` Result |
 |---|---|
 | **10,000-STEP × 9-Controller Mega-Benchmark** | **`9,987 / 9,987`** valid STEP models **`100.00% PASS`** (**`89,883 / 89,883`** NC programs verified by independent ISO-6983 parser + shopfloor audit, **`0`** collisions, **`0`** gouges `> 0.01 mm`) |
 | **OpenCASCADE B-Rep AFR Parity (988 Industrial STEP)** | **`99.19%`** mean accuracy across all 5/5 feature classes (`Holes 99.60%`, `Chamfers 99.09%`, `Fillets 99.09%`, `Pockets 99.09%`, `Bosses 99.09%`) |
 | **Look-Ahead / S-Curve Cycle-Time Accuracy (146 STEP)** | **`0.10%`** median error (`146/146 <= 0.5%`, max `0.26%`) |
 | **Live NC Verification (`20/20` Generated `.nc` Programs)** | **`20 / 20`** parsed, calculated & simulated cleanly (`0` controller syntax errors, `0` machine/holder/rapid/travel collisions, cycle-time delta `0.21%–1.19%`, `20/20` independent ISO-6983 & backplot PASS) |
 | **Modular Parametric Machine Digital Twin Catalog** | **`910`** CNC machines across **`106`** brands (`< 100 KB` YAML + `< 1 ms` 3D generator + custom STEP machine assembly import + Rust `MachineCollisionTree`) |
-| **Full Programmatic & AI-Agent Parity** | **`100%` REST ↔ MCP parity** (`94 / 94` REST `/api/*` endpoints mapped to `95` MCP tools over `stdio` & Streamable HTTP) |
+| **Full Programmatic & AI-Agent Parity** | **`100%` REST ↔ MCP parity** (`100 / 100` REST `/api/*` endpoints mapped to `101` MCP tools over `stdio` & Streamable HTTP) |
 | **Licensing & Packaging** | **`Apache-2.0`** (`0%` GPL/AGPL); Windows NSIS installer (`.exe`), portable bundle, Linux `.deb` / `AppImage`, and Python/Rust wheels |
 
 ---
