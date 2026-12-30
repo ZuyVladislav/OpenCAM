@@ -98,6 +98,10 @@ class ToolAxisOptimizationConfig(BaseModel):
     check_fixture_collisions: bool = True
     check_spindle_head: bool = True
     enforce_axis_limits: bool = True
+    enable_rewind_retract: bool = True
+    rewind_retract_distance_mm: float = Field(default=15.0, ge=2.0, le=150.0)
+    rewind_clearance_z_mm: float = Field(default=10.0, ge=0.0, le=200.0)
+    max_rotary_jump_deg: float = Field(default=90.0, ge=15.0, le=350.0)
     swarf_gouge_guard: bool = False
     swarf_max_side_tilt_deg: float = Field(default=6.0, ge=0.0, le=45.0)
     swarf_max_gouge_mm: float = Field(default=0.05, ge=0.0, le=2.0)
@@ -111,6 +115,8 @@ class ToolAxisOptimizationReport(BaseModel):
     collision_fixes: int = 0
     limit_fixes: int = 0
     smoothed_blocks: int = 0
+    rewind_events: int = 0
+    rewind_blocks_inserted: int = 0
     swarf_gouge_guarded_blocks: int = 0
     max_swarf_side_deviation_deg: float = 0.0
     max_tilt_change_deg: float = 0.0
@@ -1056,8 +1062,379 @@ def optimize_5axis_tool_axes(
         report.warnings.append(msg)
         optimized.warnings.append(msg)
 
+    if cfg.enable_rewind_retract:
+        optimized, rw_events, rw_blocks = insert_5axis_rewind_retract_moves(
+            optimized,
+            machine,
+            retract_distance_mm=cfg.rewind_retract_distance_mm,
+            clearance_z_mm=cfg.rewind_clearance_z_mm,
+            max_axis_jump_deg=cfg.max_rotary_jump_deg,
+        )
+        report.rewind_events = rw_events
+        report.rewind_blocks_inserted = rw_blocks
+
     optimized.recompute_metrics()
     return optimized, report
+
+
+def check_tool_assembly_against_tridexel(
+    tip: tuple[float, float, float],
+    axis: tuple[float, float, float],
+    tool: ToolSpec,
+    tridexel_stock: Any,
+    *,
+    holder: Optional[HolderSpec] = None,
+    safety_margin_mm: float = 0.75,
+    axial_steps: int = 5,
+    radial_samples: int = 8,
+) -> tuple[bool, float]:
+    """Check tool holder / shank clearance against a Rust `TriDexelStock` IPW.
+
+    Samples concentric rings along the holder/collet envelope starting above the flute length.
+    Returns (has_collision, deepest_penetration_mm).
+    """
+    if tridexel_stock is None or not hasattr(tridexel_stock, "is_point_inside"):
+        return False, 0.0
+
+    ax = _normalize_vec3(axis)
+    # Build orthonormal basis (u, v) perpendicular to tool axis
+    ref = (1.0, 0.0, 0.0) if abs(ax[0]) < 0.85 else (0.0, 1.0, 0.0)
+    ux = ax[1] * ref[2] - ax[2] * ref[1]
+    uy = ax[2] * ref[0] - ax[0] * ref[2]
+    uz = ax[0] * ref[1] - ax[1] * ref[0]
+    u = _normalize_vec3((ux, uy, uz))
+    v = _normalize_vec3(
+        (
+            ax[1] * u[2] - ax[2] * u[1],
+            ax[2] * u[0] - ax[0] * u[2],
+            ax[0] * u[1] - ax[1] * u[0],
+        )
+    )
+
+    flute_len = max(4.0, float(tool.flute_length) if tool.flute_length > 0 else 20.0)
+    if holder is not None:
+        h_len = max(12.0, float(holder.gauge_length_mm))
+        h_r = 0.5 * max(float(holder.body_diameter_mm), float(holder.collet_diameter_mm)) + safety_margin_mm
+    else:
+        h_len = max(18.0, float(getattr(tool, "holder_length", 35.0) or 35.0))
+        h_r = max(10.0, float(getattr(tool, "holder_diameter", 26.0) or 26.0) * 0.5) + safety_margin_mm
+
+    n_ax = max(2, int(axial_steps))
+    n_rad = max(4, int(radial_samples))
+    hit = False
+    max_pen = 0.0
+
+    for si in range(n_ax):
+        d = flute_len + (h_len * (si + 0.5)) / n_ax
+        cx = tip[0] + d * ax[0]
+        cy = tip[1] + d * ax[1]
+        cz = tip[2] + d * ax[2]
+        if tridexel_stock.is_point_inside(cx, cy, cz):
+            hit = True
+            max_pen = max(max_pen, h_r)
+            continue
+        for ri in range(n_rad):
+            ang = (2.0 * math.pi * ri) / n_rad
+            ca, sa = math.cos(ang), math.sin(ang)
+            px = cx + h_r * (ca * u[0] + sa * v[0])
+            py = cy + h_r * (ca * u[1] + sa * v[1])
+            pz = cz + h_r * (ca * u[2] + sa * v[2])
+            if tridexel_stock.is_point_inside(px, py, pz):
+                hit = True
+                # Estimate radial penetration conservatively
+                max_pen = max(max_pen, safety_margin_mm + 0.5)
+    return hit, round(max_pen, 3)
+
+
+def _wrap_axis_into_limits(val: float, lim_min: float, lim_max: float) -> tuple[float, bool]:
+    """Wrap a rotary angle (deg) by +/-360 multiples into [lim_min, lim_max] if reachable."""
+    if lim_min - 1e-6 <= val <= lim_max + 1e-6:
+        return round(val, 3), False
+    best = val
+    best_dist = float("inf")
+    found = False
+    for k in range(-6, 7):
+        cand = val + 360.0 * k
+        if lim_min - 1e-6 <= cand <= lim_max + 1e-6:
+            d = abs(cand)
+            if d < best_dist:
+                best_dist = d
+                best = cand
+                found = True
+    if found:
+        return round(best, 3), True
+    return round(max(lim_min, min(lim_max, val)), 3), True
+
+
+def insert_5axis_rewind_retract_moves(
+    op_tp: OperationToolpath,
+    machine: MachineProfile,
+    *,
+    retract_distance_mm: float = 15.0,
+    clearance_z_mm: float = 10.0,
+    max_axis_jump_deg: float = 90.0,
+) -> tuple[OperationToolpath, int, int]:
+    """Detect A/B/C rotary-limit excursions or large flips and insert safe retract -> rewind -> return moves.
+
+    Returns (updated_toolpath, rewind_events_count, inserted_blocks_count).
+    """
+    if not op_tp.blocks:
+        return op_tp, 0, 0
+
+    lim = machine.axis_limits
+    c_min = -360.0 if not lim.c_continuous else min(-360.0, float(lim.a_min) - 360.0)
+    c_max = 360.0 if not lim.c_continuous else max(360.0, float(lim.a_max) + 360.0)
+    if not lim.c_continuous:
+        # Strict non-continuous C range: keep within [-360, +360] (or machine C limit if configured)
+        c_min = float(getattr(lim, "c_min", -360.0))
+        c_max = float(getattr(lim, "c_max", 360.0))
+
+    max_z_seen = max(
+        (float(b.z) for b in op_tp.blocks if b.z is not None),
+        default=25.0,
+    )
+    safe_z_floor = max_z_seen + max(0.0, float(clearance_z_mm))
+
+    out_blocks: list[ToolpathBlock] = []
+    rewind_events = 0
+    inserted_blocks = 0
+
+    px, py, pz = 0.0, 0.0, safe_z_floor
+    pa, pb, pc = 0.0, 0.0, 0.0
+    p_axis: tuple[float, float, float] = (0.0, 0.0, 1.0)
+    have_motion = False
+    cur_feed = 600.0
+
+    for b in op_tp.blocks:
+        if b.feed is not None and b.feed > 0:
+            cur_feed = float(b.feed)
+        if b.motion == MotionType.TOOL_CHANGE:
+            out_blocks.append(b)
+            have_motion = False
+            pa, pb, pc = 0.0, 0.0, 0.0
+            p_axis = (0.0, 0.0, 1.0)
+            continue
+        if b.motion not in {MotionType.RAPID, MotionType.LINEAR, MotionType.ARC_CW, MotionType.ARC_CCW}:
+            out_blocks.append(b)
+            continue
+
+        nx = px if b.x is None else float(b.x)
+        ny = py if b.y is None else float(b.y)
+        nz = pz if b.z is None else float(b.z)
+        na = pa if b.a is None else float(b.a)
+        nb = pb if b.b is None else float(b.b)
+        nc = pc if b.c is None else float(b.c)
+        n_axis = _normalize_vec3(b.tool_axis) if b.tool_axis is not None else p_axis
+
+        need_rewind = False
+        reason_parts: list[str] = []
+
+        if b.c is not None and not lim.c_continuous and (nc < c_min - 1e-3 or nc > c_max + 1e-3):
+            wrapped_c, _ = _wrap_axis_into_limits(nc, c_min, c_max)
+            nc = wrapped_c
+            need_rewind = True
+            reason_parts.append("C-limit")
+
+        if b.a is not None and (na < float(lim.a_min) - 1e-3 or na > float(lim.a_max) + 1e-3):
+            na = round(max(float(lim.a_min), min(float(lim.a_max), na)), 3)
+            need_rewind = True
+            reason_parts.append("A-limit")
+
+        if b.b is not None and (nb < float(lim.b_min) - 1e-3 or nb > float(lim.b_max) + 1e-3):
+            nb = round(max(float(lim.b_min), min(float(lim.b_max), nb)), 3)
+            need_rewind = True
+            reason_parts.append("B-limit")
+
+        if have_motion and b.motion == MotionType.LINEAR:
+            dc = abs(nc - pc) if b.c is not None else 0.0
+            da = abs(na - pa) if b.a is not None else 0.0
+            db = abs(nb - pb) if b.b is not None else 0.0
+            if max(dc, da, db) > float(max_axis_jump_deg):
+                need_rewind = True
+                reason_parts.append(f"jump={round(max(dc, da, db), 1)}deg")
+
+        if need_rewind and have_motion:
+            # 1) Retract safely along previous tool axis vector
+            rx = px + float(retract_distance_mm) * p_axis[0]
+            ry = py + float(retract_distance_mm) * p_axis[1]
+            rz = max(safe_z_floor, pz + float(retract_distance_mm) * p_axis[2])
+            # 2) Approach position along new tool axis vector
+            ax_x = nx + float(retract_distance_mm) * n_axis[0]
+            ax_y = ny + float(retract_distance_mm) * n_axis[1]
+            ax_z = max(safe_z_floor, nz + float(retract_distance_mm) * n_axis[2])
+
+            tag = ",".join(reason_parts) or "rewind"
+            out_blocks.append(
+                ToolpathBlock(
+                    motion=MotionType.RAPID,
+                    x=round(rx, 3),
+                    y=round(ry, 3),
+                    z=round(rz, 3),
+                    a=round(pa, 3) if b.a is not None else None,
+                    b=round(pb, 3) if b.b is not None else None,
+                    c=round(pc, 3) if b.c is not None else None,
+                    tool_axis=p_axis if b.tool_axis is not None else None,
+                    comment=f"5X REWIND RETRACT ({tag})",
+                )
+            )
+            out_blocks.append(
+                ToolpathBlock(
+                    motion=MotionType.RAPID,
+                    x=round(ax_x, 3),
+                    y=round(ax_y, 3),
+                    z=round(ax_z, 3),
+                    a=round(na, 3) if b.a is not None else None,
+                    b=round(nb, 3) if b.b is not None else None,
+                    c=round(nc, 3) if b.c is not None else None,
+                    tool_axis=n_axis if b.tool_axis is not None else None,
+                    comment=f"5X REWIND ROTATE ({tag})",
+                )
+            )
+            rewind_events += 1
+            inserted_blocks += 2
+
+            b_new = b.model_copy(
+                update={
+                    "a": round(na, 3) if b.a is not None else None,
+                    "b": round(nb, 3) if b.b is not None else None,
+                    "c": round(nc, 3) if b.c is not None else None,
+                    "feed": b.feed if b.feed is not None else cur_feed,
+                    "comment": b.comment or "5X REWIND RETURN",
+                }
+            )
+            out_blocks.append(b_new)
+        else:
+            if need_rewind:
+                b = b.model_copy(
+                    update={
+                        "a": round(na, 3) if b.a is not None else None,
+                        "b": round(nb, 3) if b.b is not None else None,
+                        "c": round(nc, 3) if b.c is not None else None,
+                    }
+                )
+            out_blocks.append(b)
+
+        px, py, pz = nx, ny, nz
+        pa, pb, pc = na, nb, nc
+        p_axis = n_axis
+        have_motion = True
+
+    updated = op_tp.model_copy(update={"blocks": out_blocks})
+    if rewind_events > 0:
+        updated.recompute_metrics()
+    return updated, rewind_events, inserted_blocks
+
+
+def auto_tilt_and_rewind_5axis(
+    op_tp: OperationToolpath,
+    setup: SetupSpec,
+    tool: ToolSpec,
+    machine: MachineProfile,
+    *,
+    part_mesh: Optional[tuple[list[float], list[int]] | trimesh.Trimesh] = None,
+    tridexel_stock: Any = None,
+    holder: Optional[HolderSpec] = None,
+    config: Optional[ToolAxisOptimizationConfig] = None,
+) -> tuple[OperationToolpath, ToolAxisOptimizationReport]:
+    """Unified 5X collision-free auto-tilt (BVH / MachineCollisionTree / TriDexelStock) + A/B/C rewind & retract."""
+    cfg = config or ToolAxisOptimizationConfig()
+    # First run standard BVH + MachineCollisionTree tilt optimization (with rewind disabled until after TriDexel pass)
+    first_cfg = cfg.model_copy(update={"enable_rewind_retract": False})
+    opt_tp, report = optimize_5axis_tool_axes(
+        op_tp,
+        setup,
+        tool,
+        machine,
+        part_mesh=part_mesh,
+        holder=holder,
+        config=first_cfg,
+    )
+
+    # Optional secondary clearance pass directly against a Rust TriDexelStock IPW (undercut-aware)
+    if tridexel_stock is not None and hasattr(tridexel_stock, "is_point_inside"):
+        tridexel_fixes = 0
+        prev_a, prev_b, prev_c = 0.0, 0.0, 0.0
+        px, py, pz = 0.0, 0.0, 50.0
+        tilt_candidates = (8.0, 16.0, 24.0, 32.0, 42.0)
+        az_steps = 8
+
+        for blk in opt_tp.blocks:
+            if blk.motion not in {MotionType.LINEAR, MotionType.RAPID}:
+                continue
+            px = px if blk.x is None else float(blk.x)
+            py = py if blk.y is None else float(blk.y)
+            pz = pz if blk.z is None else float(blk.z)
+            if blk.tool_axis is None:
+                continue
+            base_ax = _normalize_vec3(blk.tool_axis)
+            hit, _ = check_tool_assembly_against_tridexel(
+                (px, py, pz),
+                base_ax,
+                tool,
+                tridexel_stock,
+                holder=holder,
+                safety_margin_mm=cfg.safety_margin_mm,
+            )
+            if hit:
+                best_ax: Optional[tuple[float, float, float]] = None
+                for tilt_d in tilt_candidates:
+                    if tilt_d > cfg.max_tilt_change_deg:
+                        break
+                    for ai in range(az_steps):
+                        az = math.radians((360.0 * ai) / az_steps)
+                        tr = math.radians(tilt_d)
+                        cand_ax = _normalize_vec3(
+                            (
+                                base_ax[0] + math.sin(tr) * math.cos(az),
+                                base_ax[1] + math.sin(tr) * math.sin(az),
+                                base_ax[2] + (math.cos(tr) - 1.0),
+                            )
+                        )
+                        af, bf, cf, ok_lim = solve_5axis_ik_within_limits(
+                            cand_ax, machine, prev_a, prev_b, prev_c
+                        )
+                        if cfg.enforce_axis_limits and not ok_lim:
+                            continue
+                        c_hit, _ = check_tool_assembly_against_tridexel(
+                            (px, py, pz),
+                            cand_ax,
+                            tool,
+                            tridexel_stock,
+                            holder=holder,
+                            safety_margin_mm=cfg.safety_margin_mm,
+                        )
+                        if not c_hit:
+                            best_ax = cand_ax
+                            blk.tool_axis = (round(cand_ax[0], 6), round(cand_ax[1], 6), round(cand_ax[2], 6))
+                            blk.a, blk.b, blk.c = af, bf, cf
+                            tridexel_fixes += 1
+                            break
+                    if best_ax is not None:
+                        break
+            if blk.a is not None:
+                prev_a = float(blk.a)
+            if blk.b is not None:
+                prev_b = float(blk.b)
+            if blk.c is not None:
+                prev_c = float(blk.c)
+
+        if tridexel_fixes > 0:
+            report.collision_fixes += tridexel_fixes
+            report.blocks_adjusted += tridexel_fixes
+
+    if cfg.enable_rewind_retract:
+        opt_tp, rw_events, rw_blocks = insert_5axis_rewind_retract_moves(
+            opt_tp,
+            machine,
+            retract_distance_mm=cfg.rewind_retract_distance_mm,
+            clearance_z_mm=cfg.rewind_clearance_z_mm,
+            max_axis_jump_deg=cfg.max_rotary_jump_deg,
+        )
+        report.rewind_events = rw_events
+        report.rewind_blocks_inserted = rw_blocks
+
+    opt_tp.recompute_metrics()
+    return opt_tp, report
 
 
 def _apply_lead_tilt(

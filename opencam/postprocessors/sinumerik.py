@@ -374,6 +374,25 @@ class SinumerikPostProcessor(PostProcessor):
         if m == MotionType.ROUGH_CYCLE and b.rough_cycle:
             rc = b.rough_cycle
             pts = rc.profile_points
+            if getattr(rc, "cycle_type", "type1") == "type2" and pts:
+                # Sinumerik 840D native CYCLE95 for non-monotonic concave OD pockets (no undercut plunge)
+                sub_name = "CONTOUR_OD_1"
+                allow_r = rc.allowance_x / 2.0
+                allow_z = rc.allowance_z
+                ctx.lines.append(
+                    f"; CYCLE95 concave pocket roughing (pockets={int(getattr(rc, 'pocket_count', 1) or 1)})"
+                )
+                ctx.lines.append(
+                    f'CYCLE95("{sub_name}",{fmt_num(rc.depth_of_cut)},{fmt_num(allow_r)},'
+                    f"{fmt_num(allow_z)},{fmt_num(rc.allowance_x / 2.0)},{fmt_num(rc.feed)},"
+                    f"{fmt_num(rc.feed)},{fmt_num(rc.feed * 0.6)},1,0.5,0.5,0.0)"
+                )
+                ctx.lines.append(f"; --- Contour profile {sub_name} ---")
+                for idx, (pr, pz) in enumerate(pts):
+                    tag = "G0" if idx == 0 else "G1"
+                    ctx.lines.append(f"{tag} X{fmt_num(pr * diam_mult)} Z{fmt_num(pz)}")
+                ctx.reset_motion_modals()
+                return
             ctx.lines.append(f"; Rough turning passes ap={fmt_num(rc.depth_of_cut)} F={fmt_num(rc.feed)}")
             if pts:
                 allow_r = rc.allowance_x / 2.0

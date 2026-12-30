@@ -1098,3 +1098,249 @@ def export_2d_projections_dxf_svg(
         svg_path=svg_path_str,
         dxf_path=dxf_path_str,
     )
+
+
+class HoleCapSpec(BaseModel):
+    """Technological cap closing an internal cylindrical hole for 3D surface milling."""
+
+    hole_id: str
+    center: tuple[float, float, float]
+    axis: tuple[float, float, float] = (0.0, 0.0, 1.0)
+    diameter_mm: float
+    depth_mm: float
+    kind: Literal["through", "blind"] = "through"
+    cap_thickness_mm: float = 0.5
+    z_top: float = 0.0
+
+
+class HoleCapResult(BaseModel):
+    """Result of automatic hole detection and technological capping."""
+
+    source_path: str
+    capped_path: Optional[str] = None
+    holes_detected: int = 0
+    holes_capped: int = 0
+    caps: list[HoleCapSpec] = Field(default_factory=list)
+    notes: list[str] = Field(default_factory=list)
+
+
+def detect_and_cap_holes_step(
+    step_path: str | Path,
+    *,
+    output_path: Optional[str | Path] = None,
+    min_hole_diameter_mm: float = 1.0,
+    max_hole_diameter_mm: float = 80.0,
+    cap_thickness_mm: float = 0.5,
+    axis_filter: Literal["all", "z_only"] = "all",
+    recess_mm: float = 0.02,
+) -> HoleCapResult:
+    """Detect internal cylindrical holes in a STEP solid and add thin technological caps.
+
+    Prevents 3D ball-nose / DropCutter passes from plunging into through/blind holes.
+    Uses OpenCASCADE B-Rep face inspection and writes a compound STEP when `output_path` is provided.
+    """
+    import math
+
+    src = Path(step_path)
+    if not src.exists():
+        raise FileNotFoundError(f"STEP file not found: {src}")
+
+    from OCP.Bnd import Bnd_Box
+    from OCP.BRep import BRep_Builder
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.BRepBndLib import BRepBndLib
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeCylinder
+    from OCP.GeomAbs import GeomAbs_Cylinder
+    from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt
+    from OCP.IFSelect import IFSelect_RetDone
+    from OCP.STEPControl import STEPControl_AsIs, STEPControl_Writer
+    from OCP.TopAbs import TopAbs_FACE, TopAbs_REVERSED
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopoDS import TopoDS_Compound
+
+    shape = _read_step_shape(src)
+    global_box = Bnd_Box()
+    BRepBndLib.Add_s(shape, global_box)
+    gx0, gy0, gz0, gx1, gy1, gz1 = _bbox_minmax(global_box)
+    part_z_span = max(0.0, gz1 - gz0)
+
+    grouped: list[dict[str, Any]] = []
+    exp = TopExp_Explorer(shape, TopAbs_FACE)
+    while exp.More():
+        face = _topods_cast("Face", exp.Current())
+        exp.Next()
+        try:
+            surf = BRepAdaptor_Surface(face)
+            if surf.GetType() != GeomAbs_Cylinder:
+                continue
+            cyl = surf.Cylinder()
+            radius = float(cyl.Radius())
+            diam = 2.0 * radius
+            if diam < float(min_hole_diameter_mm) or diam > float(max_hole_diameter_mm):
+                continue
+            # Internal cylindrical holes typically have REVERSED orientation relative to outward cylinder normal
+            if face.Orientation() != TopAbs_REVERSED:
+                continue
+            ax = cyl.Axis()
+            loc = ax.Location()
+            d_vec = ax.Direction()
+            dx, dy, dz = float(d_vec.X()), float(d_vec.Y()), float(d_vec.Z())
+            if dz < 0.0:
+                dx, dy, dz = -dx, -dy, -dz
+            if axis_filter == "z_only" and abs(dz) < 0.96:
+                continue
+            fb = Bnd_Box()
+            BRepBndLib.Add_s(face, fb)
+            fx0, fy0, fz0, fx1, fy1, fz1 = _bbox_minmax(fb)
+            # Filter out small partial fillets whose axial span is tiny compared to radius
+            depth_span = max(
+                abs((fx1 - fx0) * dx + (fy1 - fy0) * dy + (fz1 - fz0) * dz),
+                abs(fz1 - fz0) if abs(dz) > 0.7 else 0.0,
+            )
+            if depth_span < max(0.3, 0.25 * radius):
+                continue
+            cx = float(loc.X())
+            cy = float(loc.Y())
+            cz = 0.5 * (fz0 + fz1)
+            # Project onto plane perpendicular to axis to group coaxial split half-cylinders
+            matched = None
+            for g in grouped:
+                adot = abs(g["axis"][0] * dx + g["axis"][1] * dy + g["axis"][2] * dz)
+                if adot < 0.98:
+                    continue
+                if abs(g["diam"] - diam) > 0.25:
+                    continue
+                vx, vy, vz = cx - g["loc"][0], cy - g["loc"][1], cz - g["loc"][2]
+                proj = vx * dx + vy * dy + vz * dz
+                perp = math.sqrt(max(0.0, vx * vx + vy * vy + vz * vz - proj * proj))
+                if perp < 0.35:
+                    matched = g
+                    break
+            if matched is not None:
+                matched["z_min"] = min(matched["z_min"], fz0)
+                matched["z_max"] = max(matched["z_max"], fz1)
+                matched["bmin"] = (min(matched["bmin"][0], fx0), min(matched["bmin"][1], fy0), min(matched["bmin"][2], fz0))
+                matched["bmax"] = (max(matched["bmax"][0], fx1), max(matched["bmax"][1], fy1), max(matched["bmax"][2], fz1))
+                matched["faces"] += 1
+            else:
+                grouped.append(
+                    {
+                        "loc": (cx, cy, cz),
+                        "axis": (dx, dy, dz),
+                        "diam": diam,
+                        "radius": radius,
+                        "z_min": fz0,
+                        "z_max": fz1,
+                        "bmin": (fx0, fy0, fz0),
+                        "bmax": (fx1, fy1, fz1),
+                        "faces": 1,
+                    }
+                )
+        except Exception:
+            continue
+
+    caps: list[HoleCapSpec] = []
+    cap_shapes: list[Any] = []
+    cap_t = max(0.05, float(cap_thickness_mm))
+    rec = max(0.0, float(recess_mm))
+    notes: list[str] = []
+
+    for idx, g in enumerate(grouped, 1):
+        ax = g["axis"]
+        bmin, bmax = g["bmin"], g["bmax"]
+        depth = max(
+            0.5,
+            math.sqrt((bmax[0] - bmin[0]) ** 2 + (bmax[1] - bmin[1]) ** 2 + (bmax[2] - bmin[2]) ** 2)
+            if abs(ax[2]) < 0.7
+            else (g["z_max"] - g["z_min"]),
+        )
+        is_through = abs(ax[2]) > 0.9 and part_z_span > 0.1 and (g["z_max"] - g["z_min"]) >= part_z_span - 0.6
+        kind: Literal["through", "blind"] = "through" if is_through else "blind"
+        z_top = float(g["z_max"])
+        # Compute cap top center along cylinder axis
+        if abs(ax[2]) >= 0.7:
+            t_param = (z_top - g["loc"][2]) / max(ax[2], 1e-6)
+            top_x = g["loc"][0] + t_param * ax[0]
+            top_y = g["loc"][1] + t_param * ax[1]
+            top_z = z_top - rec
+        else:
+            top_x = 0.5 * (bmin[0] + bmax[0])
+            top_y = 0.5 * (bmin[1] + bmax[1])
+            top_z = 0.5 * (bmin[2] + bmax[2])
+
+        base_x = top_x - cap_t * ax[0]
+        base_y = top_y - cap_t * ax[1]
+        base_z = top_z - cap_t * ax[2]
+
+        cap_ax2 = gp_Ax2(gp_Pnt(base_x, base_y, base_z), gp_Dir(ax[0], ax[1], ax[2]))
+        cap_solid = BRepPrimAPI_MakeCylinder(cap_ax2, float(g["radius"]), cap_t).Shape()
+        cap_shapes.append(cap_solid)
+
+        caps.append(
+            HoleCapSpec(
+                hole_id=f"hole_cap_{idx}",
+                center=(round(top_x, 3), round(top_y, 3), round(top_z, 3)),
+                axis=(round(ax[0], 5), round(ax[1], 5), round(ax[2], 5)),
+                diameter_mm=round(float(g["diam"]), 3),
+                depth_mm=round(float(depth), 3),
+                kind=kind,
+                cap_thickness_mm=round(cap_t, 3),
+                z_top=round(top_z, 3),
+            )
+        )
+
+    capped_path_str: Optional[str] = None
+    if output_path is not None and cap_shapes:
+        builder = BRep_Builder()
+        comp = TopoDS_Compound()
+        builder.MakeCompound(comp)
+        builder.Add(comp, shape)
+        for cs in cap_shapes:
+            builder.Add(comp, cs)
+        out_p = Path(output_path)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        writer = STEPControl_Writer()
+        writer.Transfer(comp, STEPControl_AsIs)
+        status = writer.Write(str(out_p))
+        if status == IFSelect_RetDone:
+            capped_path_str = str(out_p)
+            notes.append(f"Exported capped STEP with {len(cap_shapes)} hole cap(s) to {out_p.name}.")
+        else:
+            notes.append("STEPControl_Writer returned non-OK status while exporting capped STEP.")
+    elif not caps:
+        notes.append("No internal cylindrical holes matching diameter/axis filter were detected.")
+
+    return HoleCapResult(
+        source_path=str(src),
+        capped_path=capped_path_str,
+        holes_detected=len(grouped),
+        holes_capped=len(caps),
+        caps=caps,
+        notes=notes,
+    )
+
+
+def apply_hole_caps_to_mesh(mesh: Any, caps: list[HoleCapSpec], *, sections: int = 24) -> Any:
+    """Overlay thin cylindrical cap discs onto a `trimesh.Trimesh` for gouge-free 3D DropCutter milling."""
+    import numpy as np
+    import trimesh
+
+    if not caps:
+        return mesh
+    parts = [mesh]
+    for cap in caps:
+        r = max(0.25, float(cap.diameter_mm) * 0.5)
+        h = max(0.05, float(cap.cap_thickness_mm))
+        cyl = trimesh.creation.cylinder(radius=r, height=h, sections=max(12, int(sections)))
+        ax = np.asarray(cap.axis, dtype=np.float64)
+        norm = float(np.linalg.norm(ax))
+        if norm > 1e-9:
+            ax = ax / norm
+        else:
+            ax = np.array([0.0, 0.0, 1.0])
+        rot = trimesh.geometry.align_vectors([0.0, 0.0, 1.0], ax)
+        cyl.apply_transform(rot)
+        center = np.asarray(cap.center, dtype=np.float64) - 0.5 * h * ax
+        cyl.apply_translation(center)
+        parts.append(cyl)
+    return trimesh.util.concatenate(parts)
