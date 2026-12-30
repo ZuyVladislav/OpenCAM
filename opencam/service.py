@@ -4119,3 +4119,65 @@ class OpenCAMService:
 
         spec = GCodeSimSpec.model_validate(payload or {})
         return simulate_gcode_kinematic(spec).model_dump()
+
+    # ------------------------------------------------------------------
+    # HSM Adaptive Clearing (Kienzle) & Multistage 3D IPW Rest Machining
+    # ------------------------------------------------------------------
+    def generate_adaptive_clearing(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Generate constant-engagement Adaptive Clearing (<=45-60 deg) coupled with Kienzle physics."""
+        from opencam.cam.adaptive_rest import (
+            AdaptiveClearingSpec,
+            generate_adaptive_clearing_kienzle,
+        )
+
+        spec = AdaptiveClearingSpec.model_validate(payload or {})
+        return generate_adaptive_clearing_kienzle(spec).model_dump()
+
+    def generate_multistage_ipw_rest(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Generate progressive multi-tool IPW rest machining (D20->D10->D4) with Rust Tri-Dexel IPW."""
+        from opencam.cam.adaptive_rest import MultistageIpwRestSpec, generate_multistage_ipw_rest
+
+        spec = MultistageIpwRestSpec.model_validate(payload or {})
+        return generate_multistage_ipw_rest(spec).model_dump()
+
+    # ------------------------------------------------------------------
+    # STEP Doctor (OpenCASCADE B-Rep Healing) & 2D Projections (DXF / SVG)
+    # ------------------------------------------------------------------
+    def _resolve_step_source_for_doctor(self, data: dict[str, Any]) -> tuple[Path, str]:
+        """Resolve a STEP file path from file_path, part_id, raw step_content, or CAD preset_key."""
+        if data.get("file_path"):
+            p = Path(str(data["file_path"]))
+            return p, str(data.get("part_name") or p.stem)
+        if data.get("part_id"):
+            pid = str(data["part_id"])
+            if pid not in self._parts:
+                raise KeyError(f"Unknown part_id '{pid}'")
+            ps = self._parts[pid]
+            return Path(ps.file_path), str(data.get("part_name") or Path(ps.file_path).stem)
+        if data.get("step_content"):
+            tmp_p = self.workspace_dir / f"step_doctor_in_{uuid.uuid4().hex[:8]}.step"
+            tmp_p.write_text(str(data["step_content"]), encoding="utf-8")
+            return tmp_p, str(data.get("part_name") or "uploaded_part")
+        # Default fallback: build a built-in CAD preset to STEP
+        preset_key = str(data.get("preset_key") or "flange_bracket")
+        exp = self.export_cad_model(None, preset_key=preset_key, fmt="step")
+        return Path(exp["file_path"]), str(data.get("part_name") or preset_key)
+
+    def run_step_doctor(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Diagnose and heal a STEP B-Rep model via OpenCASCADE ShapeFix_Shape & BRepBuilderAPI_Sewing."""
+        from opencam.cad.step_doctor import diagnose_and_heal_step
+
+        data = payload or {}
+        src_path, _ = self._resolve_step_source_for_doctor(data)
+        out_dir = self.workspace_dir / "step_doctor"
+        unify = bool(data.get("unify_same_domain", False))
+        return diagnose_and_heal_step(src_path, output_dir=out_dir, unify_same_domain=unify).model_dump()
+
+    def export_2d_projections(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Generate ESKD 3-view 2D engineering projections with dimensions in SVG and DXF."""
+        from opencam.cad.step_doctor import export_2d_projections_dxf_svg
+
+        data = payload or {}
+        src_path, pname = self._resolve_step_source_for_doctor(data)
+        out_dir = self.workspace_dir / "drawings_2d"
+        return export_2d_projections_dxf_svg(step_path=src_path, part_name=pname, output_dir=out_dir).model_dump()
