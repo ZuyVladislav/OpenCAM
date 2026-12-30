@@ -5,6 +5,25 @@ All notable changes to **OpenCAM Studio** are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 While OpenCAM is in active pre-1.0 engineering development and shop-floor validation, releases follow the `0.x.y` series.
 
+## [0.9.2] - 2026-12-30 (Pre-1.0 Release Candidate)
+
+### Fixed
+- **2.5D/3D Gouge Guard & Steep Vertical Drop L-Bridges (`opencam/cam/milling.py`):**
+  - `_refine_cl_path_gouge_free` now verifies all horizontal and diagonal moves (`dxy > 0.15 mm`) against the 3D STL mesh and inserts safe L-bridges on steep vertical drops (`|dz| > 0.4 mm`, `|dz|/dxy > 0.8`), eliminating `flange` 3D DropCutter rim gouging (`1.005 mm -> 0.000 mm` at `0.25 mm` dense sampling) (#166).
+  - `generate_2d_pocket_toolpath` now validates inter-ring direct `stepover` links and denser rings (`max_step_mm=1.0`, `max_total_points=96`) via a single batched `BatchDropCutter` pass, eliminating `flange` pocket transition gouging (`0.421 mm -> 0.000 mm`) (#166).
+- **5-Axis RTCP Clearance & 3+2 / Length-Compensation Safety (`opencam/cam/five_axis.py`, `fanuc.py`, `haas.py`, `brother.py`, `mazak.py`, `syntec.py`):**
+  - Guarantees both tool tip and tilted ball-center clear flat top faces (`mesh_z_top + ball_r + 0.35 mm`) on `G43.4` / `G234` simultaneous 5-axis paths when `z_base >= mesh_z_top` (#166).
+  - Emits explicit `G49` before `G43.4` when `G43` is active across Fanuc-family posts (`fanuc`, `brother`, `mazak`, `syntec`) and emits machine-Z retract (`G91 G28 Z0.` / `G90`) before milling `G68.2` + `G53.1` plane indexing on Fanuc and Haas (#166).
+- **Swiss-Type Live Tooling Feed Mode & 1-Channel ISO Export (`opencam/cam/swiss_turn.py`):**
+  - Switches feed mode to `G98` (`G94` on Sinumerik) around live cross-milling/cross-drilling and restores `G99` (`G95`) (#166).
+  - Merges adjacent Star/Tsugami sync comments into a single clean ISO-6983 comment (`M210 (!L10 - ...)`) and adds `single_channel_iso_gcode` export (#166).
+- **Simulator Z-X-Z Euler Basis & Exact Mesh XY Bounding Box (`opencam/simulation/gcode_simulator.py`, `opencam/geometry/analyzer.py`):**
+  - Fixes `G68.2` tilted working plane simulation to use the exact Z-X-Z Euler matrix (`Rz(I)*Rx(J)*Rz(K)`) (#166).
+  - Uses `loaded.mesh.bounds` for `PartAnalysis.min_x/max_x/min_y/max_y` so inflated OCC `Bnd_Box` extents cannot shift 2.5D contours off-part (fixes `S00031`) (#166).
+
+### Verified
+- **Regression, Backplot & Parity (`v0.9.2`):** `ruff` PASS; targeted & full `pytest` PASS (`tests/test_milestone52_oracle_residuals.py` covering all 5+5 residual oracle cases); `0 / 73,872` dense (`0.25 mm`) OCL gouges; `36/36` 9-controller CIMCO Light backplot PASS (`0` collisions, `0` ISO errors); `115/115` (`100%`) REST<->MCP parity; `hard988` `988/988` + `web1000` `991/991` (`17,811/17,811` NC programs PASS, `col_files=0`, `gouge_files=0`); `AFR 988` `99.19%` mean (`0` regressions).
+
 ## [0.9.1] - 2026-12-30 (Pre-1.0 Release Candidate)
 
 ### Added
