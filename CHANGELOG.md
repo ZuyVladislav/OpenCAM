@@ -5,6 +5,28 @@ All notable changes to **OpenCAM Studio** are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 While OpenCAM is in active pre-1.0 engineering development and shop-floor validation, releases follow the `0.x.y` series.
 
+## [0.9.1] - 2026-12-30 (Pre-1.0 Release Candidate)
+
+### Added
+- **Interactive Shop-Floor 3D Editing (`opencam/cam/shopfloor_edit.py`, `frontend/js/viewport3d.js`, `frontend/js/panels.js`):**
+  - 3D entry-point drag directly in the Three.js viewport (`helical` / `ramp` / `arc` / `direct`) with live recalculation of toolpath and G-code (#163).
+  - 3D clamp / vise keep-out zones (`KeepOutZoneSpec`) with 3D slab-intersection detection and automatic trajectory avoidance (`lift_over` / `detour_xy`, verified `remaining_violations == 0`) (#163).
+  - Real 3D IPW transfer between setups (`G54 -> G55` with 180° part flip around `X` or `Y`) powered by native Rust `TriDexelStock` (#163).
+  - Full `100%` REST<->MCP parity expanded to **`115/115` routes** (`116` MCP tools) and native RU UI v6 card `#shopfloor3dEditCard` (`336+` DOM contracts) (#163).
+
+### Fixed & Optimized
+- **3D B-Rep Gouge-Free 2.5D/3D Milling & Exact XY Bounding Box (`opencam/geometry/analyzer.py`, `opencam/cam/auto_process.py`, `opencam/cam/milling.py`, `opencam/cam/engine.py`):**
+  - Exposed exact `min_x`, `max_x`, `min_y`, `max_y` in `PartAnalysis` and replaced diameter-based approximations in 3-axis contour/pocket planning (#164).
+  - Added vectorized OpenCAMLib `BatchDropCutter` 3D gouge-guard (`_refine_cl_path_gouge_free`) with cached `STLSurf`, vertical-wall corner bridging, and fast geometric bypass for 2.5D contour, 2.5D pocket clearing, and 3D DropCutter (#164).
+  - Extended 3-axis outer contour depth to full accessible wall height (~85% of part height) and eliminated redundant `z_safe` retracts between clear concentric pocket rings via direct `stepover` transitions.
+- **3+2 / 5-Axis Safety & ISO-6983 ASCII Swiss-Type G-code (`opencam/cam/five_axis.py`, `opencam/cam/swiss_turn.py`):**
+  - Combined `G00 X Y Z` safe positioning immediately after `G68.2` + `G53.1` tilted working plane activation and top-edge clearance guard for simultaneous 5-axis finishing (#164).
+  - Transliterated all Swiss-Type multi-channel sync and header comments to strict ISO-6983 ASCII while preserving Russian UI Gantt labels (#164).
+
+### Verified
+- **Multi-Tool & Cross-Class 3D Verification:** `73` multi-tool milling/3+2/3D and special-class programs (`TurnMill + C-axis`, `5X Impeller/Port`, `Swiss-Type`, `4X Wire EDM`, `5X Laser/Nesting`, `Gear Skiving`, `Robotics KUKA/ABB/Fanuc`) plus 15-part 1-to-1 cycle-time & 3D STL accuracy comparison.
+- **Regression, Binaries & UI QA (`v0.9.1`):** rebuilt `opencam_sim.wasm`, PyO3 `opencam_sim 0.9.1`, and `opencam-desktop.exe v0.9.1` (`--smoke-test 9/9 PASS`); `cargo test 17/17`, `clippy` native+wasm32+desktop `0` warnings; `hard988` `988/988` + `web1000` `991/991` (`17,811/17,811` NC programs PASS, `0` collisions/gouges) and AFR `99.19%` (`0` regressions); Chrome `1440x900` UI v6 QA `0` errors.
+
 ## [0.9.0] - 2026-12-30 (Pre-1.0 Release Candidate)
 
 ### Added

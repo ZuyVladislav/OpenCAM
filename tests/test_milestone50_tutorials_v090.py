@@ -15,7 +15,7 @@ from opencam.tutorials import TUTORIAL_PROJECTS, list_tutorials, run_tutorial
 
 
 def test_version_is_v090_rc() -> None:
-    assert __version__ == "0.9.0"
+    assert __version__ == "0.9.1"
 
 
 def test_all_10_tutorials_catalog_metadata() -> None:

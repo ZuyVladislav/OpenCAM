@@ -1439,9 +1439,17 @@ def _build_3axis_mill_project(
     h = round(max(2.0, analysis.total_length), 1)
     z_stock_bot = round(z_top - h, 3)
     z_safe = round(z_top + 12.0, 3)
-    contour_depth = min(h * 0.5, 10.0) if max(w, d) <= 800.0 else min(h * 0.4, 24.0)
+    # Machine up to 80% of accessible outer wall height on standard-height parts (h <= 32 mm,
+    # strictly within D12 flute_length = 30 mm with >= 8 mm holder/vise clearance), while capping
+    # contour depth on tall parts (h > 32 mm) so the holder never collides with top edges.
+    if max(w, d) > 800.0:
+        contour_depth = min(h * 0.4, 24.0)
+    elif h <= 32.0:
+        contour_depth = min(h * 0.80, 22.0)
+    else:
+        contour_depth = min(h * 0.5, 10.0)
     contour_z_bot = round(max(z_stock_bot + 0.1, z_top - contour_depth), 3)
-    contour_z_step = round(max(0.5, contour_depth / (2.0 if max(w, d) <= 800.0 else 3.0)), 3)
+    contour_z_step = round(max(0.5, contour_depth / (3.0 if contour_depth > 10.0 else 2.0)), 3)
     pocket_depth = min(h * 0.4, 8.0) if max(w, d) <= 800.0 else min(h * 0.35, 20.0)
     pocket_z_bot = round(max(z_stock_bot + 0.2, z_top - pocket_depth), 3)
     pocket_z_step = round(max(0.5, pocket_depth / (2.0 if max(w, d) <= 800.0 else 3.0)), 3)

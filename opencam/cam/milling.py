@@ -750,12 +750,15 @@ def generate_2d_pocket_toolpath(
             offset += n_dr
 
     for zl in z_passes:
+        engaged_at_zl = False
+        prev_ring_end: Optional[tuple[float, float]] = None
         for r_idx, ring in enumerate(rings):
             if surf is not None and guard_cutter is not None:
                 dense_ring, cl_z = cached_rings[r_idx]
                 if min(cl_z) + 0.05 >= z_top - 0.05:
                     continue
-                if max(cl_z) + 0.05 <= zl:
+                is_flat_clear = max(cl_z) + 0.05 <= zl
+                if is_flat_clear:
                     safe_pts = [(float(px), float(py), float(zl)) for px, py in ring]
                 else:
                     raw_pts = [(float(dense_ring[k][0]), float(dense_ring[k][1]), max(float(zl), cl_z[k] + 0.05)) for k in range(len(dense_ring))]
@@ -764,17 +767,38 @@ def generate_2d_pocket_toolpath(
                 if not safe_pts or min(pt[2] for pt in safe_pts) >= z_top - 0.05:
                     continue
                 p0 = safe_pts[0]
-                blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=round(z_safe, 3), live_tool=True))
-                blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=round(p0[0], 3), y=round(p0[1], 3), live_tool=True))
-                blocks.append(
-                    ToolpathBlock(
-                        motion=MotionType.LINEAR,
-                        z=round(p0[2], 3),
-                        feed=cond.plunge_feed_per_min,
-                        live_tool=True,
-                        coolant=CoolantMode.FLOOD if first else None,
-                    )
+                can_direct_step = (
+                    engaged_at_zl
+                    and is_flat_clear
+                    and prev_ring_end is not None
+                    and math.hypot(p0[0] - prev_ring_end[0], p0[1] - prev_ring_end[1]) <= max(stepover * 2.2, tool.diameter * 1.5)
                 )
+                if can_direct_step:
+                    blocks.append(
+                        ToolpathBlock(
+                            motion=MotionType.LINEAR,
+                            x=round(p0[0], 3),
+                            y=round(p0[1], 3),
+                            z=round(p0[2], 3),
+                            feed=cond.feed_per_min,
+                            live_tool=True,
+                        )
+                    )
+                else:
+                    if engaged_at_zl:
+                        blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=round(z_safe, 3), live_tool=True))
+                    else:
+                        blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=round(z_safe, 3), live_tool=True))
+                    blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=round(p0[0], 3), y=round(p0[1], 3), live_tool=True))
+                    blocks.append(
+                        ToolpathBlock(
+                            motion=MotionType.LINEAR,
+                            z=round(p0[2], 3),
+                            feed=cond.plunge_feed_per_min,
+                            live_tool=True,
+                            coolant=CoolantMode.FLOOD if first else None,
+                        )
+                    )
                 for idx, (px, py, pz) in enumerate(safe_pts[1:]):
                     blocks.append(
                         ToolpathBlock(
@@ -782,37 +806,62 @@ def generate_2d_pocket_toolpath(
                             x=round(px, 3),
                             y=round(py, 3),
                             z=round(pz, 3),
-                            feed=cond.feed_per_min if idx == 0 else None,
+                            feed=cond.feed_per_min if (idx == 0 and not can_direct_step) else None,
                             live_tool=True,
                         )
                     )
                 first = False
-                blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=round(z_safe, 3), live_tool=True))
+                if is_flat_clear:
+                    engaged_at_zl = True
+                    prev_ring_end = (safe_pts[-1][0], safe_pts[-1][1])
+                else:
+                    blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=round(z_safe, 3), live_tool=True))
+                    engaged_at_zl = False
+                    prev_ring_end = None
             else:
                 p0 = ring[0]
-                blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=z_safe, live_tool=True))
-                blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=p0[0], y=p0[1], live_tool=True))
-                blocks.append(
-                    ToolpathBlock(
-                        motion=MotionType.LINEAR,
-                        z=zl,
-                        feed=cond.plunge_feed_per_min,
-                        live_tool=True,
-                        coolant=CoolantMode.FLOOD if first else None,
-                    )
+                can_direct_step = (
+                    engaged_at_zl
+                    and prev_ring_end is not None
+                    and math.hypot(p0[0] - prev_ring_end[0], p0[1] - prev_ring_end[1]) <= max(stepover * 2.2, tool.diameter * 1.5)
                 )
+                if can_direct_step:
+                    blocks.append(
+                        ToolpathBlock(
+                            motion=MotionType.LINEAR,
+                            x=p0[0],
+                            y=p0[1],
+                            feed=cond.feed_per_min,
+                            live_tool=True,
+                        )
+                    )
+                else:
+                    blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=z_safe, live_tool=True))
+                    blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=p0[0], y=p0[1], live_tool=True))
+                    blocks.append(
+                        ToolpathBlock(
+                            motion=MotionType.LINEAR,
+                            z=zl,
+                            feed=cond.plunge_feed_per_min,
+                            live_tool=True,
+                            coolant=CoolantMode.FLOOD if first else None,
+                        )
+                    )
                 for idx, (px, py) in enumerate(ring[1:]):
                     blocks.append(
                         ToolpathBlock(
                             motion=MotionType.LINEAR,
                             x=px,
                             y=py,
-                            feed=cond.feed_per_min if idx == 0 else None,
+                            feed=cond.feed_per_min if (idx == 0 and not can_direct_step) else None,
                             live_tool=True,
                         )
                     )
                 first = False
-                blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=z_safe, live_tool=True))
+                engaged_at_zl = True
+                prev_ring_end = (ring[-1][0], ring[-1][1])
+        if engaged_at_zl:
+            blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=round(z_safe, 3), live_tool=True))
 
     tp = OperationToolpath(
         operation_id=op.id,
