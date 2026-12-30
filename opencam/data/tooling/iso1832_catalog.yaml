@@ -1,0 +1,493 @@
+# Parametric ISO-1832 Indexable Insert & 3D Tool Holder Catalog (BT40 / HSK-A63 / VDI40 / CAPTO C6)
+version: "1.0"
+standard: "ISO-1832 / DIN 69871 / DIN 69893 / DIN 69880 / ISO 26623"
+
+inserts:
+  - key: cnmg_120408_pm
+    code: "CNMG 120408-PM"
+    family: "CNMG"
+    shape_name: "Ромб 80° негативная (4 кромки)"
+    process: "turning"
+    operations: ["turning_rough", "turning_semi", "facing"]
+    nose_angle_deg: 80.0
+    clearance_angle_deg: 0.0
+    ic_mm: 12.7
+    thickness_mm: 4.76
+    nose_radius_mm: 0.8
+    edge_length_mm: 12.9
+    chipbreaker: "PM"
+    grade: "GC4425"
+    coating: "CVD TiCN+Al2O3+TiN"
+    iso_groups: ["P", "K"]
+    vc_range_m_min: [180.0, 340.0]
+    feed_range_mm: [0.18, 0.45]
+    ap_range_mm: [1.0, 4.5]
+    lead_angle_deg: 95.0
+    rake_angle_deg: -6.0
+    notes: "Универсальная черновая и получистовая пластина для сталей Ст45/40Х/30ХГСА и чугуна СЧ20."
+
+  - key: cnmg_120404_mf
+    code: "CNMG 120404-MF"
+    family: "CNMG"
+    shape_name: "Ромб 80° негативная чистовая"
+    process: "turning"
+    operations: ["turning_finish", "turning_semi", "facing"]
+    nose_angle_deg: 80.0
+    clearance_angle_deg: 0.0
+    ic_mm: 12.7
+    thickness_mm: 4.76
+    nose_radius_mm: 0.4
+    edge_length_mm: 12.9
+    chipbreaker: "MF"
+    grade: "GC2220"
+    coating: "PVD TiAlN"
+    iso_groups: ["M", "P", "S"]
+    vc_range_m_min: [120.0, 240.0]
+    feed_range_mm: [0.10, 0.28]
+    ap_range_mm: [0.4, 2.5]
+    lead_angle_deg: 95.0
+    rake_angle_deg: 6.0
+    notes: "Острая кромка для нержавеющих сталей 12Х18Н10Т и чистовой токарки."
+
+  - key: wnmg_080408_pm
+    code: "WNMG 080408-PM"
+    family: "WNMG"
+    shape_name: "Тригон 80° негативная (6 кромок)"
+    process: "turning"
+    operations: ["turning_rough", "facing"]
+    nose_angle_deg: 80.0
+    clearance_angle_deg: 0.0
+    ic_mm: 12.7
+    thickness_mm: 4.76
+    nose_radius_mm: 0.8
+    edge_length_mm: 8.7
+    chipbreaker: "PM"
+    grade: "GC4415"
+    coating: "CVD Al2O3"
+    iso_groups: ["P", "K"]
+    vc_range_m_min: [200.0, 380.0]
+    feed_range_mm: [0.20, 0.50]
+    ap_range_mm: [1.2, 4.0]
+    lead_angle_deg: 95.0
+    rake_angle_deg: -6.0
+    notes: "Экономичная 6-кромочная пластина для производительного чернового точения и торцевания."
+
+  - key: dcmt_11t304_pf
+    code: "DCMT 11T304-PF"
+    family: "DCMT"
+    shape_name: "Ромб 55° позитивная 7°"
+    process: "turning"
+    operations: ["turning_finish", "boring", "profiling"]
+    nose_angle_deg: 55.0
+    clearance_angle_deg: 7.0
+    ic_mm: 9.525
+    thickness_mm: 3.97
+    nose_radius_mm: 0.4
+    edge_length_mm: 11.6
+    chipbreaker: "PF"
+    grade: "GC4415"
+    coating: "CVD TiCN+Al2O3"
+    iso_groups: ["P", "K", "M"]
+    vc_range_m_min: [180.0, 360.0]
+    feed_range_mm: [0.08, 0.24]
+    ap_range_mm: [0.25, 2.0]
+    lead_angle_deg: 93.0
+    rake_angle_deg: 10.0
+    notes: "Позитивная геометрия с низкими силами резания для чистовой токарки и расточки."
+
+  - key: dcmt_11t308_al
+    code: "DCMT 11T308-AL"
+    family: "DCMT"
+    shape_name: "Ромб 55° полированная для цветных сплавов"
+    process: "turning"
+    operations: ["turning_rough", "turning_finish", "boring"]
+    nose_angle_deg: 55.0
+    clearance_angle_deg: 7.0
+    ic_mm: 9.525
+    thickness_mm: 3.97
+    nose_radius_mm: 0.8
+    edge_length_mm: 11.6
+    chipbreaker: "AL"
+    grade: "H10"
+    coating: "Uncoated Polished Carbide"
+    iso_groups: ["N"]
+    vc_range_m_min: [350.0, 900.0]
+    feed_range_mm: [0.10, 0.35]
+    ap_range_mm: [0.3, 4.0]
+    lead_angle_deg: 93.0
+    rake_angle_deg: 18.0
+    notes: "Полированная стружечная канавка против налипания для Д16Т, АМг6, БрАЖ9-4, ЛС59-1."
+
+  - key: vnmg_160404_pf
+    code: "VNMG 160404-PF"
+    family: "VNMG"
+    shape_name: "Ромб 35° профильная копировальная"
+    process: "turning"
+    operations: ["turning_finish", "profiling"]
+    nose_angle_deg: 35.0
+    clearance_angle_deg: 0.0
+    ic_mm: 9.525
+    thickness_mm: 4.76
+    nose_radius_mm: 0.4
+    edge_length_mm: 16.6
+    chipbreaker: "PF"
+    grade: "GC4425"
+    coating: "CVD TiCN+Al2O3"
+    iso_groups: ["P", "M", "K"]
+    vc_range_m_min: [170.0, 330.0]
+    feed_range_mm: [0.08, 0.22]
+    ap_range_mm: [0.25, 1.8]
+    lead_angle_deg: 93.0
+    rake_angle_deg: 7.0
+    notes: "Узкий угол 35° для сложных контуров, галтелей и поднутрений."
+
+  - key: ccmt_09t304_mp
+    code: "CCMT 09T304-MP"
+    family: "CCMT"
+    shape_name: "Ромб 80° позитивная 7°"
+    process: "turning"
+    operations: ["boring", "turning_finish", "turning_semi"]
+    nose_angle_deg: 80.0
+    clearance_angle_deg: 7.0
+    ic_mm: 9.525
+    thickness_mm: 3.97
+    nose_radius_mm: 0.4
+    edge_length_mm: 9.7
+    chipbreaker: "MP"
+    grade: "GC1115"
+    coating: "PVD TiAlCrN"
+    iso_groups: ["P", "M", "K"]
+    vc_range_m_min: [140.0, 290.0]
+    feed_range_mm: [0.10, 0.26]
+    ap_range_mm: [0.3, 2.5]
+    lead_angle_deg: 95.0
+    rake_angle_deg: 9.0
+    notes: "Низкий радиальный отжим для внутренних расточных резцов малого диаметра."
+
+  - key: ccmt_060204_sm
+    code: "CCMT 060204-SM"
+    family: "CCMT"
+    shape_name: "Ромб 80° позитивная 7° для титана/жаропрочки"
+    process: "turning"
+    operations: ["turning_finish", "turning_rough", "boring"]
+    nose_angle_deg: 80.0
+    clearance_angle_deg: 7.0
+    ic_mm: 6.35
+    thickness_mm: 2.38
+    nose_radius_mm: 0.4
+    edge_length_mm: 6.4
+    chipbreaker: "SM"
+    grade: "GC1105"
+    coating: "PVD TiAlN"
+    iso_groups: ["S", "M"]
+    vc_range_m_min: [45.0, 95.0]
+    feed_range_mm: [0.08, 0.20]
+    ap_range_mm: [0.25, 2.0]
+    lead_angle_deg: 95.0
+    rake_angle_deg: 12.0
+    notes: "Специализированная геометрия для титана ВТ6 и жаропрочных сплавов."
+
+  - key: apmt_1604pder_m2
+    code: "APMT 1604PDER-M2"
+    family: "APMT"
+    shape_name: "Параллелограмм 85° фрезерная 90° уступ"
+    process: "milling"
+    operations: ["milling_rough", "milling_finish", "pocket", "contour", "facing"]
+    nose_angle_deg: 85.0
+    clearance_angle_deg: 11.0
+    ic_mm: 9.25
+    thickness_mm: 4.76
+    nose_radius_mm: 0.8
+    edge_length_mm: 16.0
+    chipbreaker: "M2"
+    grade: "GC1130"
+    coating: "PVD AlTiCrN"
+    iso_groups: ["P", "M", "K", "S"]
+    vc_range_m_min: [130.0, 260.0]
+    feed_range_mm: [0.08, 0.20]
+    ap_range_mm: [0.5, 10.0]
+    lead_angle_deg: 90.0
+    rake_angle_deg: 11.0
+    notes: "Корпусная фреза 90° для карманов, уступов и торцевания сталей и нержавейки."
+
+  - key: apmt_1135pder_al
+    code: "APMT 1135PDER-AL"
+    family: "APMT"
+    shape_name: "Параллелограмм 85° полированная (алюминий)"
+    process: "milling"
+    operations: ["milling_rough", "milling_finish", "pocket", "contour", "facing"]
+    nose_angle_deg: 85.0
+    clearance_angle_deg: 11.0
+    ic_mm: 6.5
+    thickness_mm: 3.5
+    nose_radius_mm: 0.4
+    edge_length_mm: 11.0
+    chipbreaker: "AL"
+    grade: "H10F"
+    coating: "DLC Polished"
+    iso_groups: ["N"]
+    vc_range_m_min: [400.0, 1100.0]
+    feed_range_mm: [0.08, 0.22]
+    ap_range_mm: [0.5, 8.0]
+    lead_angle_deg: 90.0
+    rake_angle_deg: 18.0
+    notes: "Высокоскоростное фрезерование Д16Т, АМг6 и цветных металлов без наростообразования."
+
+  - key: spmt_09t308_dr
+    code: "SPMT 09T308-DR"
+    family: "SPMT"
+    shape_name: "Квадрат 90° позитивная 11° (сверление/торцевание)"
+    process: "milling"
+    operations: ["drilling", "facing", "milling_rough"]
+    nose_angle_deg: 90.0
+    clearance_angle_deg: 11.0
+    ic_mm: 9.525
+    thickness_mm: 3.97
+    nose_radius_mm: 0.8
+    edge_length_mm: 9.525
+    chipbreaker: "DR"
+    grade: "GC4344"
+    coating: "PVD TiAlN"
+    iso_groups: ["P", "M", "K", "N", "S"]
+    vc_range_m_min: [110.0, 240.0]
+    feed_range_mm: [0.06, 0.16]
+    ap_range_mm: [0.5, 6.0]
+    lead_angle_deg: 90.0
+    rake_angle_deg: 10.0
+    notes: "4-кромочная пластина для корпусных U-свёрл и высокопроизводительного торцевания."
+
+  - key: mgmn_300_m
+    code: "MGMN 300-M"
+    family: "MGMN"
+    shape_name: "Канавочно-отрезная ширина 3.0 мм"
+    process: "turning"
+    operations: ["grooving", "parting"]
+    nose_angle_deg: 90.0
+    clearance_angle_deg: 7.0
+    ic_mm: 3.0
+    thickness_mm: 3.0
+    nose_radius_mm: 0.2
+    edge_length_mm: 21.0
+    chipbreaker: "M"
+    grade: "GC1125"
+    coating: "PVD TiAlN"
+    iso_groups: ["P", "M", "K", "N", "S"]
+    vc_range_m_min: [90.0, 190.0]
+    feed_range_mm: [0.06, 0.16]
+    ap_range_mm: [0.5, 3.0]
+    lead_angle_deg: 90.0
+    rake_angle_deg: 8.0
+    notes: "Двусторонняя канавочная/отрезная пластина шириной 3.0 мм."
+
+  - key: er16_ag60_th
+    code: "16ER AG60"
+    family: "16ER"
+    shape_name: "Резьбовая 60° (ГОСТ 24705, шаг 0.5–3.0 мм)"
+    process: "turning"
+    operations: ["threading"]
+    nose_angle_deg: 60.0
+    clearance_angle_deg: 11.0
+    ic_mm: 9.525
+    thickness_mm: 3.5
+    nose_radius_mm: 0.15
+    edge_length_mm: 16.0
+    chipbreaker: "AG60"
+    grade: "GC1125"
+    coating: "PVD TiAlN"
+    iso_groups: ["P", "M", "K", "N", "S"]
+    vc_range_m_min: [90.0, 180.0]
+    feed_range_mm: [0.5, 3.0]
+    ap_range_mm: [0.08, 0.35]
+    lead_angle_deg: 60.0
+    rake_angle_deg: 6.0
+    notes: "Наружная метрическая резьба 60° по ГОСТ 24705 / ISO 68-1."
+
+holders:
+  - key: bt40_er32_70
+    name: "BT40-ER32-70 Цанговый патрон"
+    interface_type: "BT40"
+    clamping: "ER32 (Ø2–20 мм)"
+    process: "milling"
+    operations: ["milling_rough", "milling_finish", "pocket", "contour", "drilling"]
+    gauge_length_mm: 70.0
+    max_rpm: 15000
+    balanced_grade: "G2.5 @ 15000 rpm"
+    coolant_through: true
+    color_hex: "#475569"
+    steps:
+      - { name: "flange", z_start_mm: 52.0, z_end_mm: 70.0, diameter_mm: 63.0, shape: "cylinder" }
+      - { name: "body", z_start_mm: 24.0, z_end_mm: 52.0, diameter_mm: 50.0, shape: "cylinder" }
+      - { name: "nut", z_start_mm: 0.0, z_end_mm: 24.0, diameter_mm: 50.0, shape: "cylinder" }
+
+  - key: bt40_shrink12_90
+    name: "BT40-SHRINK12-90 Термозажимной Slim"
+    interface_type: "BT40"
+    clamping: "Shrink-Fit Ø12 мм"
+    process: "milling"
+    operations: ["milling_finish", "pocket", "contour", "drilling"]
+    gauge_length_mm: 90.0
+    max_rpm: 20000
+    balanced_grade: "G2.5 @ 20000 rpm"
+    coolant_through: true
+    color_hex: "#334155"
+    steps:
+      - { name: "flange", z_start_mm: 72.0, z_end_mm: 90.0, diameter_mm: 63.0, shape: "cylinder" }
+      - { name: "body", z_start_mm: 36.0, z_end_mm: 72.0, diameter_mm: 38.0, shape: "cylinder" }
+      - { name: "nose", z_start_mm: 0.0, z_end_mm: 36.0, diameter_mm: 24.0, shape: "cylinder" }
+
+  - key: bt40_fmb22_60
+    name: "BT40-FMB22-60 Оправка торцевой фрезы"
+    interface_type: "BT40"
+    clamping: "Посадка Ø22 мм"
+    process: "milling"
+    operations: ["facing", "milling_rough"]
+    gauge_length_mm: 60.0
+    max_rpm: 12000
+    balanced_grade: "G6.3 @ 12000 rpm"
+    coolant_through: true
+    color_hex: "#3f4c5e"
+    steps:
+      - { name: "flange", z_start_mm: 42.0, z_end_mm: 60.0, diameter_mm: 63.0, shape: "cylinder" }
+      - { name: "arbor", z_start_mm: 0.0, z_end_mm: 42.0, diameter_mm: 48.0, shape: "cylinder" }
+
+  - key: hsk_a63_shrink12_85
+    name: "HSK-A63-SHRINK12-85 Высокоскоростной термопатрон"
+    interface_type: "HSK-A63"
+    clamping: "Shrink-Fit Ø12 мм (4.5° Slim)"
+    process: "milling"
+    operations: ["milling_finish", "milling_rough", "pocket", "contour", "drilling"]
+    gauge_length_mm: 85.0
+    max_rpm: 28000
+    balanced_grade: "G2.5 @ 25000 rpm"
+    coolant_through: true
+    color_hex: "#1e293b"
+    steps:
+      - { name: "flange", z_start_mm: 59.0, z_end_mm: 85.0, diameter_mm: 63.0, shape: "cylinder" }
+      - { name: "body", z_start_mm: 28.0, z_end_mm: 59.0, diameter_mm: 36.0, shape: "cylinder" }
+      - { name: "slim_nose", z_start_mm: 0.0, z_end_mm: 28.0, diameter_mm: 22.0, shape: "cylinder" }
+
+  - key: hsk_a63_er32_100
+    name: "HSK-A63-ER32-100 Цанговый патрон"
+    interface_type: "HSK-A63"
+    clamping: "ER32 (Ø2–20 мм)"
+    process: "milling"
+    operations: ["milling_rough", "milling_finish", "pocket", "contour", "drilling"]
+    gauge_length_mm: 100.0
+    max_rpm: 20000
+    balanced_grade: "G2.5 @ 20000 rpm"
+    coolant_through: true
+    color_hex: "#334155"
+    steps:
+      - { name: "flange", z_start_mm: 74.0, z_end_mm: 100.0, diameter_mm: 63.0, shape: "cylinder" }
+      - { name: "body", z_start_mm: 26.0, z_end_mm: 74.0, diameter_mm: 50.0, shape: "cylinder" }
+      - { name: "nut", z_start_mm: 0.0, z_end_mm: 26.0, diameter_mm: 50.0, shape: "cylinder" }
+
+  - key: hsk_a63_fmb27_60
+    name: "HSK-A63-FMB27-60 Оправка торцевой фрезы"
+    interface_type: "HSK-A63"
+    clamping: "Посадка Ø27 мм"
+    process: "milling"
+    operations: ["facing", "milling_rough"]
+    gauge_length_mm: 60.0
+    max_rpm: 16000
+    balanced_grade: "G2.5 @ 16000 rpm"
+    coolant_through: true
+    color_hex: "#475569"
+    steps:
+      - { name: "flange", z_start_mm: 34.0, z_end_mm: 60.0, diameter_mm: 63.0, shape: "cylinder" }
+      - { name: "arbor", z_start_mm: 0.0, z_end_mm: 34.0, diameter_mm: 60.0, shape: "cylinder" }
+
+  - key: vdi40_b1_25x25_od
+    name: "VDI40-B1-25x25 Радиальный токарный блок"
+    interface_type: "VDI40"
+    clamping: "Державка 25×25 мм (PCLNR / DCLNR)"
+    process: "turning"
+    operations: ["turning_rough", "turning_semi", "turning_finish", "facing", "profiling", "grooving", "parting", "threading"]
+    gauge_length_mm: 64.0
+    max_rpm: 6000
+    balanced_grade: "Static VDI DIN 69880"
+    coolant_through: true
+    color_hex: "#273449"
+    steps:
+      - { name: "vdi_flange", z_start_mm: 42.0, z_end_mm: 64.0, diameter_mm: 83.0, shape: "cylinder" }
+      - { name: "block_body", z_start_mm: 14.0, z_end_mm: 42.0, diameter_mm: 58.0, shape: "box" }
+      - { name: "shank_clamp", z_start_mm: 0.0, z_end_mm: 14.0, diameter_mm: 32.0, shape: "box" }
+
+  - key: vdi40_e2_d32_boring
+    name: "VDI40-E2-D32 Расточной осевой блок"
+    interface_type: "VDI40"
+    clamping: "Хвостовик Ø32 мм (расточная оправка)"
+    process: "turning"
+    operations: ["boring", "drilling"]
+    gauge_length_mm: 72.0
+    max_rpm: 6000
+    balanced_grade: "Static VDI DIN 69880"
+    coolant_through: true
+    color_hex: "#2b3a4f"
+    steps:
+      - { name: "vdi_flange", z_start_mm: 50.0, z_end_mm: 72.0, diameter_mm: 83.0, shape: "cylinder" }
+      - { name: "boring_sleeve", z_start_mm: 0.0, z_end_mm: 50.0, diameter_mm: 52.0, shape: "cylinder" }
+
+  - key: vdi40_axial_live_er25
+    name: "VDI40 Приводной осевой блок ER25"
+    interface_type: "VDI40"
+    clamping: "ER25 (Ø2–16 мм, 6000 об/мин)"
+    process: "milling"
+    operations: ["milling_rough", "milling_finish", "pocket", "contour", "drilling"]
+    gauge_length_mm: 78.0
+    max_rpm: 6000
+    balanced_grade: "Live VDI40 DIN 5480"
+    coolant_through: true
+    color_hex: "#3b4c63"
+    steps:
+      - { name: "vdi_flange", z_start_mm: 54.0, z_end_mm: 78.0, diameter_mm: 83.0, shape: "cylinder" }
+      - { name: "gearbox", z_start_mm: 20.0, z_end_mm: 54.0, diameter_mm: 62.0, shape: "cylinder" }
+      - { name: "er25_nut", z_start_mm: 0.0, z_end_mm: 20.0, diameter_mm: 42.0, shape: "cylinder" }
+
+  - key: capto_c6_dclnl_25
+    name: "CAPTO C6-DCLNL-45065-12 Быстросменная токарная державка"
+    interface_type: "CAPTO C6"
+    clamping: "Coromant Capto C6 (ISO 26623)"
+    process: "turning"
+    operations: ["turning_rough", "turning_semi", "turning_finish", "facing", "profiling", "boring", "grooving", "parting", "threading"]
+    gauge_length_mm: 65.0
+    max_rpm: 12000
+    balanced_grade: "ISO 26623 C6 High-Rigidity"
+    coolant_through: true
+    color_hex: "#1f2937"
+    steps:
+      - { name: "capto_flange", z_start_mm: 43.0, z_end_mm: 65.0, diameter_mm: 63.0, shape: "cylinder" }
+      - { name: "capto_neck", z_start_mm: 16.0, z_end_mm: 43.0, diameter_mm: 44.0, shape: "cylinder" }
+      - { name: "insert_head", z_start_mm: 0.0, z_end_mm: 16.0, diameter_mm: 28.0, shape: "box" }
+
+  - key: capto_c6_er32_80
+    name: "CAPTO C6-ER32-80 Быстросменный цанговый патрон"
+    interface_type: "CAPTO C6"
+    clamping: "ER32 (Ø2–20 мм)"
+    process: "milling"
+    operations: ["milling_rough", "milling_finish", "pocket", "contour", "drilling", "facing"]
+    gauge_length_mm: 80.0
+    max_rpm: 20000
+    balanced_grade: "G2.5 @ 20000 rpm"
+    coolant_through: true
+    color_hex: "#374151"
+    steps:
+      - { name: "capto_flange", z_start_mm: 58.0, z_end_mm: 80.0, diameter_mm: 63.0, shape: "cylinder" }
+      - { name: "body", z_start_mm: 24.0, z_end_mm: 58.0, diameter_mm: 50.0, shape: "cylinder" }
+      - { name: "nut", z_start_mm: 0.0, z_end_mm: 24.0, diameter_mm: 50.0, shape: "cylinder" }
+
+  - key: capto_c6_shrink16_100
+    name: "CAPTO C6-SHRINK16-100 Термопатрон для токарно-фрезерных центров"
+    interface_type: "CAPTO C6"
+    clamping: "Shrink-Fit Ø16 мм"
+    process: "milling"
+    operations: ["milling_rough", "milling_finish", "pocket", "contour", "drilling"]
+    gauge_length_mm: 100.0
+    max_rpm: 24000
+    balanced_grade: "G2.5 @ 24000 rpm"
+    coolant_through: true
+    color_hex: "#1e293b"
+    steps:
+      - { name: "capto_flange", z_start_mm: 78.0, z_end_mm: 100.0, diameter_mm: 63.0, shape: "cylinder" }
+      - { name: "body", z_start_mm: 38.0, z_end_mm: 78.0, diameter_mm: 40.0, shape: "cylinder" }
+      - { name: "slim_nose", z_start_mm: 0.0, z_end_mm: 38.0, diameter_mm: 27.0, shape: "cylinder" }

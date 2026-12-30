@@ -21,6 +21,8 @@ def build_sidecar(out_dir: Path, work_dir: Path) -> Path:
         raise FileNotFoundError(f"Missing compiled WASM simulation module: {wasm_path}")
     if not (data_dir / "robots" / "catalog.yaml").is_file():
         raise FileNotFoundError(f"Missing robot catalog YAML: {data_dir / 'robots' / 'catalog.yaml'}")
+    if not (data_dir / "tooling" / "iso1832_catalog.yaml").is_file():
+        raise FileNotFoundError(f"Missing ISO-1832 tooling catalog YAML: {data_dir / 'tooling' / 'iso1832_catalog.yaml'}")
     entry = ROOT / "desktop" / "sidecar" / "entry.py"
 
     cmd = [
@@ -65,7 +67,11 @@ def build_sidecar(out_dir: Path, work_dir: Path) -> Path:
         "--hidden-import",
         "opencam.cam.true_shape_nesting",
         "--hidden-import",
+        "opencam.models.iso1832_tooling",
+        "--hidden-import",
         "opencam.robotics",
+        "--hidden-import",
+        "opencam.simulation.cimco_light",
         "--hidden-import",
         "opencam.simulation.gcode_simulator",
         "--collect-all",
