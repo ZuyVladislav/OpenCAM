@@ -4852,7 +4852,7 @@ function _renderShopfloor3dEditCard(state) {
           (z) => `
       <div class="cad-tree-row mono" style="font-size:10px">
         <span><strong>${escAttr(z.name)}</strong> [${z.bmin.join(",")} → ${z.bmax.join(",")}] (${escAttr(z.avoid_mode)})</span>
-        <button type="button" class="swiss-ch-tab" data-del-keepout="${escAttr(z.id)}" style="padding:1px 6px">✕</button>
+        <button type="button" class="swiss-ch-tab" data-del-keepout="${escAttr(z.id)}" style="padding:1px 6px">&times;</button>
       </div>`
         )
         .join("")
