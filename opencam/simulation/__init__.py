@@ -10,6 +10,17 @@ from .backplotter import (
     compare_backplot_to_toolpath,
     detect_gcode_dialect,
 )
+from .cimco_light import (
+    SUPPORTED_NC_EXTENSIONS,
+    CimcoDiffLine,
+    CimcoDiffResult,
+    CimcoDiffSpec,
+    CimcoInspectResult,
+    CimcoInspectSpec,
+    CimcoSegment,
+    diff_nc_programs,
+    inspect_external_nc,
+)
 from .cycle_time import (
     AxisKinematicsConfig,
     CycleTimeBreakdown,
@@ -65,8 +76,15 @@ from .snapshot import render_simulation_snapshot
 
 __all__ = [
     "SUPPORTED_BACKPLOT_DIALECTS",
+    "SUPPORTED_NC_EXTENSIONS",
     "SUPPORTED_SIM_DIALECTS",
     "AxisKinematicsConfig",
+    "CimcoDiffLine",
+    "CimcoDiffResult",
+    "CimcoDiffSpec",
+    "CimcoInspectResult",
+    "CimcoInspectSpec",
+    "CimcoSegment",
     "GCodeSimFrame",
     "GCodeSimResult",
     "GCodeSimSpec",
@@ -101,6 +119,8 @@ __all__ = [
     "compare_backplot_to_toolpath",
     "default_dynamics_for_machine",
     "detect_gcode_dialect",
+    "diff_nc_programs",
+    "inspect_external_nc",
     "estimate_cldata_cycle_time",
     "estimate_gcode_cycle_time",
     "evaluate_tool_assembly_clearance",

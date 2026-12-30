@@ -1426,6 +1426,44 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
         except (ValueError, TypeError, ValidationError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    @app.post("/api/cimco/inspect")
+    def api_cimco_inspect(req: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+        try:
+            return svc.cimco_inspect_nc(req)
+        except (ValueError, TypeError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/cimco/import-file")
+    async def api_cimco_import_file(
+        file: UploadFile = File(...),
+        dialect: str = Query(default="auto"),
+        material_key: str = Query(default="steel_45"),
+        tool_diameter_mm: float = Query(default=10.0),
+        run_tri_dexel: bool = Query(default=True),
+    ) -> dict[str, Any]:
+        try:
+            raw = await file.read()
+            text = raw.decode("utf-8", errors="replace")
+            return svc.cimco_inspect_nc(
+                {
+                    "gcode": text,
+                    "filename": file.filename or "uploaded.nc",
+                    "dialect": dialect,
+                    "material_key": material_key,
+                    "tool_diameter_mm": tool_diameter_mm,
+                    "run_tri_dexel": run_tri_dexel,
+                }
+            )
+        except (ValueError, TypeError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/cimco/diff")
+    def api_cimco_diff(req: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+        try:
+            return svc.cimco_diff_nc(req)
+        except (ValueError, TypeError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     @app.post("/api/batch")
     def api_batch(req: BatchRequest) -> dict[str, Any]:
         try:
