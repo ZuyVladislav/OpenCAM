@@ -1705,7 +1705,7 @@ def _compute_tilted_stock_clearance(
                 if proj > max_corner_proj:
                     max_corner_proj = proj
 
-    z_safe_local = round(max(20.0, max_corner_proj + tool_radius_mm + 8.0), 2)
+    z_safe_local = round(max(35.0, max_corner_proj + tool_radius_mm + 24.0), 2)
 
     # Exact local stock height above the actual feature points (expanded by tool_radius)
     pts = local_points_2d or [(0.0, 0.0)]

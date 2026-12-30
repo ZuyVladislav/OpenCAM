@@ -407,3 +407,19 @@ def test_rest_and_mcp_parity_for_m54_endpoints(tmp_path: Path) -> None:
     )
     assert r_rw.status_code == 200
     assert "rewind_events" in r_rw.json()["report"]
+
+
+def test_3plus2_tilted_plane_separates_z_safe_and_lateral_rapid(tmp_path: Path) -> None:
+    svc = OpenCAMService(workspace_dir=tmp_path)
+    gen = svc.generate_reference_part("multi_face_prism")
+    plan = svc.plan_operations(gen.part_id, machine_key="dmu50_5axis", postprocessor="fanuc")
+    svc.generate_toolpath(plan.project_id)
+    gc = svc.postprocess(plan.project_id, postprocessor="fanuc")
+    lines = gc.setups[0].gcode.splitlines()
+    # Immediately after G53.1 (tilted plane activation), the first G00 must retract Z-only before X/Y rapid
+    g53_hits = [i for i, ln in enumerate(lines) if ln.strip().startswith("G53.1")]
+    assert g53_hits, "Expected G53.1 tilted plane block in multi_face_prism Fanuc output"
+    for idx in g53_hits:
+        nxt = next((lines[j].strip() for j in range(idx + 1, min(idx + 4, len(lines))) if lines[j].strip()), "")
+        assert nxt.startswith("G00 Z") and "X" not in nxt and "Y" not in nxt, f"Unsafe diagonal rapid after G53.1: {nxt}"
+
