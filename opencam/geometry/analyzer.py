@@ -24,6 +24,8 @@ try:
         GeomAbs_Cylinder,
         GeomAbs_Line,
         GeomAbs_Plane,
+        GeomAbs_Sphere,
+        GeomAbs_SurfaceOfExtrusion,
         GeomAbs_SurfaceOfRevolution,
         GeomAbs_Torus,
     )
@@ -682,12 +684,17 @@ def _analyze_brep_faces(
     axial_planes: list[tuple[float, float, float, float, float]] = []  # (nx, ny, dist, z0, z1)
     cyl_arc_candidates: list[dict[str, Any]] = []
     axial_int_cyl_groups: list[dict[str, Any]] = []
+    n_total_faces = 0
+    has_cyl_face = False
+    sphere_caps: list[tuple[float, float, float, float]] = []
+    cyl90_arcs: list[tuple[float, float, float]] = []
 
     _as_face = getattr(TopoDS, "Face_s", None) or TopoDS.Face
     _as_edge = getattr(TopoDS, "Edge_s", None) or TopoDS.Edge
     ef_map_bsp: Any = None
     explorer = TopExp_Explorer(shape, TopAbs_FACE)
     while explorer.More():
+        n_total_faces += 1
         face = _as_face(explorer.Current())
         surf = BRepAdaptor_Surface(face, True)
         stype = surf.GetType()
@@ -698,7 +705,11 @@ def _analyze_brep_faces(
         min_area = (
             0.004
             if stype == GeomAbs_Cylinder
-            else (0.04 if stype in {GeomAbs_Torus, GeomAbs_SurfaceOfRevolution} else 0.2)
+            else (
+                0.04
+                if stype in {GeomAbs_Torus, GeomAbs_SurfaceOfRevolution, GeomAbs_SurfaceOfExtrusion, GeomAbs_Sphere}
+                else 0.2
+            )
         )
         if area < min_area:
             explorer.Next()
@@ -709,12 +720,16 @@ def _analyze_brep_faces(
         is_rev = face.Orientation() == TopAbs_REVERSED
 
         if stype == GeomAbs_Cylinder:
+            has_cyl_face = True
             cyl = surf.Cylinder()
             ax = cyl.Axis()
             d = ax.Direction()
             loc = ax.Location()
             r = cyl.Radius()
             span_deg = math.degrees(abs(float(u1) - float(u0)))
+            if 0.5 <= r <= 50.0 and 85.0 <= span_deg <= 95.0:
+                cm_c = props.CentreOfMass()
+                cyl90_arcs.append((float(r), float(cm_c.Z()), float(math.hypot(float(cm_c.X()), float(cm_c.Y())))))
             p_mid = surf.Value(0.5 * (u0 + u1), 0.5 * (v0 + v1))
             p_u = surf.DN(0.5 * (u0 + u1), 0.5 * (v0 + v1), 1, 0)
             p_v = surf.DN(0.5 * (u0 + u1), 0.5 * (v0 + v1), 0, 1)
@@ -886,6 +901,31 @@ def _analyze_brep_faces(
                 )
             )
 
+        elif stype == GeomAbs_SurfaceOfExtrusion and 1.0 <= area <= 40.0:
+            cm = props.CentreOfMass()
+            r_est = round(max(0.1, math.sqrt(area) * 0.25), 3)
+            r_c = round(math.hypot(float(cm.X()), float(cm.Y())), 3)
+            fillets.append(
+                DetectedFillet(
+                    radius=r_est,
+                    z_center=round(float(cm.Z()), 3),
+                    r_center=r_c,
+                    z_start=round(float(cm.Z()) - r_est, 3),
+                    z_end=round(float(cm.Z()) + r_est, 3),
+                    r_start=max(0.0, round(r_c - r_est, 3)),
+                    r_end=round(r_c + r_est, 3),
+                    is_concave=False,
+                    is_axial_z=False,
+                    source_kind="extrusion_fillet",
+                )
+            )
+
+        elif stype == GeomAbs_Sphere:
+            sph = surf.Sphere()
+            r_s = float(sph.Radius())
+            cm = props.CentreOfMass()
+            sphere_caps.append((r_s, float(cm.Z()), float(math.hypot(float(cm.X()), float(cm.Y()))), area))
+
         elif stype == GeomAbs_BSplineSurface and 2.0 <= area <= 180.0:
             # Exclude linear 2D-extruded spline walls (straight along one parameter and bounded by parallel caps or planes only)
             is_ruled_linear = False
@@ -969,7 +1009,7 @@ def _analyze_brep_faces(
         for cand in cyl_arc_candidates:
             matched = False
             for grp in arc_groups:
-                if abs(grp["r"] - cand["r"]) > 0.05:
+                if abs(grp["r"] - cand["r"]) > 0.05 or grp["is_concave"] != cand["is_concave"]:
                     continue
                 if abs(float(np.dot(grp["axis"], cand["axis"]))) < 0.995:
                     continue
@@ -984,7 +1024,11 @@ def _analyze_brep_faces(
                 t_lo, t_hi = min(t1, t2), max(t1, t2)
                 if t_hi < grp["s_lo"] - 0.2 or t_lo > grp["s_hi"] + 0.2:
                     continue
-                # Only merge angularly contiguous split cylinder halves into one span
+                # Only merge angularly contiguous split cylinder halves into one span (do not absorb <=90 deg blend into >240 deg bore)
+                if (cand["span_deg"] <= 90.0 and grp["span_sum"] > 240.0) or (
+                    grp["span_sum"] <= 90.0 and cand["span_deg"] > 240.0
+                ):
+                    continue
                 contiguous = any(
                     float(np.dot(ep_new, ep_old)) > 0.995
                     for ep_new in cand["ends"]
@@ -1025,6 +1069,42 @@ def _analyze_brep_faces(
                         source_kind="cyl_arc",
                     )
                 )
+
+    # Semicircular 180-deg slot/block corner blends formed by 4+ paired 90-deg cylindrical arcs
+    if not fillets and len(cyl90_arcs) >= 4:
+        for r_a, z_c, r_m in cyl90_arcs:
+            fillets.append(
+                DetectedFillet(
+                    radius=round(r_a, 3),
+                    z_center=round(z_c, 3),
+                    r_center=round(r_m, 3),
+                    z_start=round(z_c, 3),
+                    z_end=round(z_c, 3),
+                    r_start=round(r_m, 3),
+                    r_end=round(r_m, 3),
+                    is_concave=False,
+                    is_axial_z=True,
+                    source_kind="cyl_quarter_pair",
+                )
+            )
+
+    # Hemispherical end-blend on a simple cylindrical shaft (<= 4 total B-Rep faces)
+    if not fillets and n_total_faces <= 4 and has_cyl_face and sphere_caps:
+        r_s, z_c, r_m, _ = sphere_caps[0]
+        fillets.append(
+            DetectedFillet(
+                radius=round(r_s, 3),
+                z_center=round(z_c, 3),
+                r_center=round(r_m, 3),
+                z_start=round(z_c - r_s, 3),
+                z_end=round(z_c + r_s, 3),
+                r_start=round(r_m, 3),
+                r_end=round(r_m, 3),
+                is_concave=False,
+                is_axial_z=True,
+                source_kind="sphere_blend",
+            )
+        )
 
     # Merge split cylindrical halves (e.g. 2x180deg B-Rep faces of the same cylinder)
     merged_cyls = _merge_cylinders(cylinders)
@@ -1148,9 +1228,10 @@ def _plane_outward_normal(face: Any) -> np.ndarray | None:
     return v / ln if ln > 1e-9 else None
 
 
-def _extract_planar_chamfers(shape: Any) -> list[DetectedChamfer]:
-    """Detect planar prismatic edge chamfers verified against orthogonal adjacent faces."""
+def _extract_planar_chamfers(shape: Any, max_dim: float = 0.0) -> list[DetectedChamfer]:
+    """Detect planar prismatic edge chamfers and flat beveled BSpline entry chamfers."""
     chamfers: list[DetectedChamfer] = []
+    flat_bsp_candidates: list[DetectedChamfer] = []
     _as_face = getattr(TopoDS, "Face_s", None) or TopoDS.Face
     _as_wire = getattr(TopoDS, "Wire_s", None) or TopoDS.Wire
     _as_edge = getattr(TopoDS, "Edge_s", None) or TopoDS.Edge
@@ -1162,6 +1243,56 @@ def _extract_planar_chamfers(shape: Any) -> list[DetectedChamfer]:
     while exp.More():
         face = _as_face(exp.Current())
         n_vec = _plane_outward_normal(face)
+        if n_vec is None:
+            # Check flat beveled BSpline entry chamfers (e.g. connector socket funnel bevels exported as NURBS)
+            sf_b = BRepAdaptor_Surface(face, True)
+            if sf_b.GetType() == GeomAbs_BSplineSurface:
+                props_b = GProp_GProps()
+                BRepGProp.SurfaceProperties_s(face, props_b)
+                area_b = float(props_b.Mass())
+                if 0.15 <= area_b <= 5.5:
+                    u0_b, u1_b = float(sf_b.FirstUParameter()), float(sf_b.LastUParameter())
+                    v0_b, v1_b = float(sf_b.FirstVParameter()), float(sf_b.LastVParameter())
+                    um_b, vm_b = 0.5 * (u0_b + u1_b), 0.5 * (v0_b + v1_b)
+                    try:
+                        p00, p10 = sf_b.Value(u0_b, vm_b), sf_b.Value(u1_b, vm_b)
+                        p01, p11 = sf_b.Value(um_b, v0_b), sf_b.Value(um_b, v1_b)
+                        pm_b = sf_b.Value(um_b, vm_b)
+                        du_b = math.dist(
+                            (pm_b.X(), pm_b.Y(), pm_b.Z()),
+                            (0.5 * (p00.X() + p10.X()), 0.5 * (p00.Y() + p10.Y()), 0.5 * (p00.Z() + p10.Z())),
+                        )
+                        dv_b = math.dist(
+                            (pm_b.X(), pm_b.Y(), pm_b.Z()),
+                            (0.5 * (p01.X() + p11.X()), 0.5 * (p01.Y() + p11.Y()), 0.5 * (p01.Z() + p11.Z())),
+                        )
+                        if du_b < 5e-3 and dv_b < 5e-3:
+                            pu_b = sf_b.DN(um_b, vm_b, 1, 0)
+                            pv_b = sf_b.DN(um_b, vm_b, 0, 1)
+                            nv_b = np.cross([pu_b.X(), pu_b.Y(), pu_b.Z()], [pv_b.X(), pv_b.Y(), pv_b.Z()])
+                            ln_b = float(np.linalg.norm(nv_b))
+                            if ln_b > 1e-9:
+                                nv_b /= ln_b
+                                mc_b = max(abs(float(nv_b[0])), abs(float(nv_b[1])), abs(float(nv_b[2])))
+                                if 0.45 <= mc_b <= 0.90:
+                                    ang_b = round(math.degrees(math.acos(max(0.0, min(1.0, mc_b)))), 2)
+                                    w_est = round(max(0.15, math.sqrt(area_b) * 0.5), 3)
+                                    flat_bsp_candidates.append(
+                                        DetectedChamfer(
+                                            is_internal=True,
+                                            diameter_outer=round(max(w_est, area_b / max(w_est, 0.1)), 3),
+                                            diameter_inner=w_est,
+                                            z_start=round(float(pm_b.Z()), 3),
+                                            z_end=round(float(pm_b.Z()) + w_est, 3),
+                                            angle_deg=ang_b,
+                                            width=w_est,
+                                            is_planar=True,
+                                        )
+                                    )
+                    except Exception:
+                        pass
+            exp.Next()
+            continue
         if n_vec is not None:
             max_comp = max(abs(float(n_vec[0])), abs(float(n_vec[1])), abs(float(n_vec[2])))
             # 35..55 deg bevel relative to nearest principal axis
@@ -1238,7 +1369,10 @@ def _extract_planar_chamfers(shape: Any) -> list[DetectedChamfer]:
                                 and strip_l >= 2.0 * strip_w
                                 and area <= 2.5
                             )
-                            if is_std_bevel or is_long_bevel or is_mitered_funnel:
+                            is_full_diagonal_gusset = (
+                                max_dim > 0.0 and strip_l > 1.05 * max_dim and strip_w >= 1.8
+                            )
+                            if (is_std_bevel or is_long_bevel or is_mitered_funnel) and not is_full_diagonal_gusset:
                                 angle_deg = round(math.degrees(math.acos(max(0.0, min(1.0, max_comp)))), 2)
                                 chamfers.append(
                                     DetectedChamfer(
@@ -1253,6 +1387,8 @@ def _extract_planar_chamfers(shape: Any) -> list[DetectedChamfer]:
                                     )
                                 )
         exp.Next()
+    if len(flat_bsp_candidates) >= 2:
+        chamfers.extend(flat_bsp_candidates)
     return chamfers
 
 
@@ -1377,6 +1513,9 @@ def _count_pockets_and_bosses(
     z_min: float,
     z_max: float,
     is_rotational: bool = False,
+    part_size: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    has_chamfers: bool = False,
+    has_fillets: bool = False,
 ) -> tuple[int, int]:
     """Count closed/through recessed pockets and protruding prismatic/curved bosses from B-Rep topology."""
     del cylinders, tilted_planes, z_min, z_max
@@ -1386,9 +1525,12 @@ def _count_pockets_and_bosses(
 
     ef_map = _EdgeFaceMap()
     TopExp.MapShapesAndAncestors_s(shape, TopAbs_EDGE, TopAbs_FACE, ef_map)
+    max_dim = max(part_size) if any(part_size) else 0.0
+    min_dim = min(part_size) if any(part_size) else 0.0
 
     pockets = 0
     bosses = 0
+    deferred_inner_wires: list[float] = []
     exp = TopExp_Explorer(shape, TopAbs_FACE)
     while exp.More():
         face = _as_face(exp.Current())
@@ -1397,16 +1539,20 @@ def _count_pockets_and_bosses(
             props = GProp_GProps()
             BRepGProp.SurfaceProperties_s(face, props)
             area = float(props.Mass())
-            if area >= 0.95:
+            if area >= 0.35:
                 n1 = _plane_outward_normal(face)
                 ow = BRepTools.OuterWire_s(face)
                 concave_cnt = 0
                 convex_cnt = 0
                 torus_adj_cnt = 0
+                bsp_adj_cnt = 0
                 concave_ext = 0
                 convex_ext = 0
                 total_ow_edges = 0
                 ow_first_curve_type = -1
+                cc_cyl_axes: list[tuple[float, float, float, float]] = []
+                cc_pln_cnt = 0
+                cc_adj_faces: list[Any] = []
                 eexp = TopExp_Explorer(ow, TopAbs_EDGE)
                 while eexp.More():
                     edge = _as_edge(eexp.Current())
@@ -1421,12 +1567,25 @@ def _count_pockets_and_bosses(
                             aff = _as_face(af)
                             if not aff.IsSame(face):
                                 is_conc = _is_concave_dihedral_edge(edge, face, aff)
+                                sf2 = BRepAdaptor_Surface(aff, True)
+                                s2_type = sf2.GetType()
                                 if is_conc is True:
                                     concave_cnt += 1
+                                    cc_adj_faces.append(aff)
+                                    if s2_type == GeomAbs_Cylinder:
+                                        c2 = sf2.Cylinder()
+                                        loc2 = c2.Axis().Location()
+                                        cc_cyl_axes.append(
+                                            (float(c2.Radius()), float(loc2.X()), float(loc2.Y()), float(loc2.Z()))
+                                        )
+                                    elif s2_type == GeomAbs_Plane:
+                                        cc_pln_cnt += 1
                                 elif is_conc is False:
                                     convex_cnt += 1
-                                elif BRepAdaptor_Surface(aff, True).GetType() == GeomAbs_Torus:
+                                elif s2_type == GeomAbs_Torus:
                                     torus_adj_cnt += 1
+                                if s2_type == GeomAbs_BSplineSurface:
+                                    bsp_adj_cnt += 1
 
                                 ic_ext = _is_concave_dihedral_edge_ext(edge, face, aff)
                                 if ic_ext is True:
@@ -1435,89 +1594,205 @@ def _count_pockets_and_bosses(
                                     convex_ext += 1
                     eexp.Next()
 
-                is_closed_floor = concave_cnt >= 4 or (
-                    concave_cnt == 3 and (concave_cnt + torus_adj_cnt) >= 0.70 * max(total_ow_edges, 1)
-                )
-                is_filleted_floor = area >= 4.0 and concave_cnt >= 2 and torus_adj_cnt >= 1
-                if area >= 1.5 and convex_cnt == 0 and (is_closed_floor or is_filleted_floor):
+                # Small fully-enclosed polygonal pocket floor (e.g. precision recess with 6+ concave walls)
+                if 0.35 <= area < 1.5 and concave_cnt >= 6 and convex_cnt == 0:
                     pockets += 1
-                elif convex_cnt >= 3 and concave_cnt == 0:
-                    nz = abs(float(n1[2])) if n1 is not None else 0.0
-                    is_rot_gear_end = is_rotational and nz > 0.98 and (convex_cnt >= 10 or area < 5.0)
-                    is_rot_tooth = is_rotational and nz < 0.95 and area < 25.0
-                    if not (is_rot_gear_end or is_rot_tooth):
-                        bosses += 1
-                elif area >= 1.5 and convex_ext >= 2 and concave_ext == 0 and not is_rotational:
-                    bosses += 1
-                elif (
-                    area >= 1.5
-                    and convex_ext == 1
-                    and concave_ext == 0
-                    and total_ow_edges == 1
-                    and ow_first_curve_type not in (-1, int(GeomAbs_Circle))
-                    and not is_rotational
-                ):
-                    bosses += 1
 
-                # Detect non-circular through pockets / windows via invariant InnerWire wall-direction check
-                if area >= 1.5 and n1 is not None:
-                    fbox = Bnd_Box()
-                    BRepBndLib.Add_s(face, fbox)
-                    fmn, fmx = fbox.CornerMin(), fbox.CornerMax()
-                    face_span = max(
-                        float(fmx.X() - fmn.X()),
-                        float(fmx.Y() - fmn.Y()),
-                        float(fmx.Z() - fmn.Z()),
-                        1e-3,
+                if area >= 0.95:
+                    is_closed_floor = (concave_cnt >= 4 and (concave_cnt + torus_adj_cnt) >= total_ow_edges) or (
+                        concave_cnt >= 4 and torus_adj_cnt >= 1
                     )
-                    wexp = TopExp_Explorer(face, TopAbs_WIRE)
-                    while wexp.More():
-                        w = _as_wire(wexp.Current())
-                        if not w.IsSame(ow):
-                            ec_types: list[int] = []
-                            wall_down = 0
-                            wall_up = 0
-                            wbox = Bnd_Box()
-                            BRepBndLib.Add_s(w, wbox)
-                            wmn, wmx = wbox.CornerMin(), wbox.CornerMax()
-                            w_span = max(
-                                float(wmx.X() - wmn.X()),
-                                float(wmx.Y() - wmn.Y()),
-                                float(wmx.Z() - wmn.Z()),
-                            )
-                            ieexp = TopExp_Explorer(w, TopAbs_EDGE)
-                            while ieexp.More():
-                                ie = _as_edge(ieexp.Current())
-                                crv = BRepAdaptor_Curve(ie)
-                                ec_types.append(int(crv.GetType()))
-                                u0_e, u1_e = float(crv.FirstParameter()), float(crv.LastParameter())
-                                if -1e6 < u0_e < 1e6 and -1e6 < u1_e < 1e6 and ef_map.Contains(ie):
-                                    pm = crv.Value(0.5 * (u0_e + u1_e))
-                                    pm_v = np.array([float(pm.X()), float(pm.Y()), float(pm.Z())], dtype=np.float64)
-                                    for af in ef_map.FindFromKey(ie):
-                                        aff = _as_face(af)
-                                        if not aff.IsSame(face):
-                                            pr2 = GProp_GProps()
-                                            BRepGProp.SurfaceProperties_s(aff, pr2)
-                                            c2 = pr2.CentreOfMass()
-                                            c2_v = np.array([float(c2.X()), float(c2.Y()), float(c2.Z())], dtype=np.float64)
-                                            proj = float(np.dot(c2_v - pm_v, n1))
-                                            if proj < -0.05:
-                                                wall_down += 1
-                                            elif proj > 0.05:
-                                                wall_up += 1
-                                ieexp.Next()
-                            is_simple_circle = len(ec_types) <= 2 and all(t == int(GeomAbs_Circle) for t in ec_types)
-                            if (
-                                not is_simple_circle
-                                and len(ec_types) >= 4
-                                and w_span <= 0.70 * face_span
-                                and wall_down >= len(ec_types)
-                                and wall_up == 0
-                            ):
-                                pockets += 1
-                        wexp.Next()
+                    is_large_open_floor = (
+                        concave_cnt == 3
+                        and area >= 100.0
+                        and (concave_cnt + torus_adj_cnt) >= 0.70 * max(total_ow_edges, 1)
+                    )
+                    is_filleted_floor = area >= 4.0 and concave_cnt >= 2 and torus_adj_cnt >= 1
+                    is_coaxial_double_d_bore = False
+                    if concave_cnt == 5 and total_ow_edges == 5 and len(cc_cyl_axes) == 3 and cc_pln_cnt == 2:
+                        r0, x0, y0, z0 = cc_cyl_axes[0]
+                        if all(
+                            abs(rc - r0) < 0.1
+                            and math.dist((xc, yc, zc), (x0, y0, z0)) < 0.5
+                            for rc, xc, yc, zc in cc_cyl_axes[1:]
+                        ):
+                            is_coaxial_double_d_bore = True
+
+                    is_sealed_cavity = False
+                    if concave_cnt == 4 and total_ow_edges == 4 and convex_cnt == 0 and len(cc_adj_faces) == 4:
+                        is_sealed_cavity = True
+                        for nf in cc_adj_faces:
+                            n_ow = BRepTools.OuterWire_s(nf)
+                            n_cc = n_cv = 0
+                            n_ee = TopExp_Explorer(n_ow, TopAbs_EDGE)
+                            while n_ee.More():
+                                n_ed = _as_edge(n_ee.Current())
+                                if ef_map.Contains(n_ed):
+                                    for n_af in ef_map.FindFromKey(n_ed):
+                                        n_aff = _as_face(n_af)
+                                        if not n_aff.IsSame(nf):
+                                            n_ic = _is_concave_dihedral_edge(n_ed, nf, n_aff)
+                                            if n_ic is True:
+                                                n_cc += 1
+                                            elif n_ic is False:
+                                                n_cv += 1
+                                n_ee.Next()
+                            if not (n_cc == 4 and n_cv == 0):
+                                is_sealed_cavity = False
+                                break
+
+                    nz = abs(float(n1[2])) if n1 is not None else 0.0
+                    if (
+                        area >= 1.5
+                        and convex_cnt == 0
+                        and not is_coaxial_double_d_bore
+                        and not is_sealed_cavity
+                        and (is_closed_floor or is_large_open_floor or is_filleted_floor)
+                    ):
+                        pockets += 1
+                    elif convex_cnt >= 3 and concave_cnt == 0:
+                        is_fine_gear_boss = (
+                            is_rotational
+                            and nz > 0.98
+                            and convex_cnt >= 20
+                            and area >= 5.0
+                            and max_dim > 0.0
+                            and (max_dim / convex_cnt) <= 1.6
+                        )
+                        is_rot_gear_end = (
+                            is_rotational
+                            and nz > 0.98
+                            and (convex_cnt >= 10 or area < 5.0)
+                            and not is_fine_gear_boss
+                        )
+                        is_rot_tooth = is_rotational and nz < 0.95 and area < 25.0
+                        if not (is_rot_gear_end or is_rot_tooth):
+                            bosses += 1
+                    elif area >= 1.5 and convex_ext >= 2 and concave_ext == 0 and not is_rotational:
+                        bosses += 1
+                    elif (
+                        area >= 1.5
+                        and convex_ext == 1
+                        and concave_ext == 0
+                        and total_ow_edges == 1
+                        and ow_first_curve_type not in (-1, int(GeomAbs_Circle))
+                        and not is_rotational
+                    ):
+                        bosses += 1
+                    elif (
+                        area >= 100.0
+                        and nz > 0.98
+                        and total_ow_edges >= 4
+                        and torus_adj_cnt == total_ow_edges
+                        and convex_cnt == 0
+                        and concave_cnt == 0
+                    ):
+                        bosses += 1
+                    elif (
+                        area >= 500.0
+                        and bsp_adj_cnt >= 4
+                        and total_ow_edges >= 10
+                        and concave_cnt == 0
+                        and convex_cnt == 0
+                        and not is_rotational
+                    ):
+                        bosses += 1
+                    elif (
+                        not is_rotational
+                        and nz < 0.05
+                        and total_ow_edges == 6
+                        and convex_ext == 3
+                        and concave_ext == 1
+                        and 5.0 <= area <= 30.0
+                        and has_chamfers
+                    ):
+                        bosses += 1
+
+                    # Detect non-circular through pockets / windows via invariant InnerWire wall-direction check
+                    if area >= 1.5 and n1 is not None:
+                        fbox = Bnd_Box()
+                        BRepBndLib.Add_s(face, fbox)
+                        fmn, fmx = fbox.CornerMin(), fbox.CornerMax()
+                        face_span = max(
+                            float(fmx.X() - fmn.X()),
+                            float(fmx.Y() - fmn.Y()),
+                            float(fmx.Z() - fmn.Z()),
+                            1e-3,
+                        )
+                        wexp = TopExp_Explorer(face, TopAbs_WIRE)
+                        while wexp.More():
+                            w = _as_wire(wexp.Current())
+                            if not w.IsSame(ow):
+                                ec_types: list[int] = []
+                                iw_circles: list[tuple[float, float, float, float]] = []
+                                wall_down = 0
+                                wall_up = 0
+                                wbox = Bnd_Box()
+                                BRepBndLib.Add_s(w, wbox)
+                                wmn, wmx = wbox.CornerMin(), wbox.CornerMax()
+                                w_span = max(
+                                    float(wmx.X() - wmn.X()),
+                                    float(wmx.Y() - wmn.Y()),
+                                    float(wmx.Z() - wmn.Z()),
+                                )
+                                ieexp = TopExp_Explorer(w, TopAbs_EDGE)
+                                while ieexp.More():
+                                    ie = _as_edge(ieexp.Current())
+                                    crv = BRepAdaptor_Curve(ie)
+                                    ec_types.append(int(crv.GetType()))
+                                    if crv.GetType() == GeomAbs_Circle:
+                                        circ = crv.Circle()
+                                        cloc = circ.Location()
+                                        iw_circles.append(
+                                            (float(circ.Radius()), float(cloc.X()), float(cloc.Y()), float(cloc.Z()))
+                                        )
+                                    u0_e, u1_e = float(crv.FirstParameter()), float(crv.LastParameter())
+                                    if -1e6 < u0_e < 1e6 and -1e6 < u1_e < 1e6 and ef_map.Contains(ie):
+                                        pm = crv.Value(0.5 * (u0_e + u1_e))
+                                        pm_v = np.array([float(pm.X()), float(pm.Y()), float(pm.Z())], dtype=np.float64)
+                                        for af in ef_map.FindFromKey(ie):
+                                            aff = _as_face(af)
+                                            if not aff.IsSame(face):
+                                                pr2 = GProp_GProps()
+                                                BRepGProp.SurfaceProperties_s(aff, pr2)
+                                                c2 = pr2.CentreOfMass()
+                                                c2_v = np.array([float(c2.X()), float(c2.Y()), float(c2.Z())], dtype=np.float64)
+                                                proj = float(np.dot(c2_v - pm_v, n1))
+                                                if proj < -0.05:
+                                                    wall_down += 1
+                                                elif proj > 0.05:
+                                                    wall_up += 1
+                                    ieexp.Next()
+                                is_simple_circle = len(ec_types) <= 2 and all(t == int(GeomAbs_Circle) for t in ec_types)
+                                is_d_shaft_bore = False
+                                if (
+                                    len(ec_types) == 5
+                                    and len(iw_circles) == 3
+                                    and ec_types.count(int(GeomAbs_Line)) == 2
+                                ):
+                                    r0, x0, y0, z0 = iw_circles[0]
+                                    is_d_shaft_bore = all(
+                                        abs(rc - r0) < 0.1 and math.dist((xc, yc, zc), (x0, y0, z0)) < 0.15
+                                        for rc, xc, yc, zc in iw_circles[1:]
+                                    )
+                                if (
+                                    not is_simple_circle
+                                    and not is_d_shaft_bore
+                                    and len(ec_types) >= 4
+                                    and w_span <= 0.70 * face_span
+                                    and wall_down >= len(ec_types)
+                                    and wall_up == 0
+                                ):
+                                    deferred_inner_wires.append(face_span)
+                            wexp.Next()
         exp.Next()
+
+    for face_span in deferred_inner_wires:
+        is_flat_stencil_plate = (
+            min_dim > 0.0 and min_dim <= 5.5 and face_span >= 55.0 and bosses == 0 and not has_fillets
+        )
+        if not is_flat_stencil_plate:
+            pockets += 1
     return pockets, bosses
 
 
@@ -2530,7 +2805,7 @@ def analyze_part(loaded: LoadedPart) -> PartAnalysis:
         cylinders, cones, fillets, hex_features, holes = _analyze_brep_faces(loaded.shape, z_min, z_max)
         chamfers = _extract_chamfers(cones)
         chamfers.extend(_extract_non_axial_conical_chamfers(loaded.shape))
-        chamfers.extend(_extract_planar_chamfers(loaded.shape))
+        chamfers.extend(_extract_planar_chamfers(loaded.shape, max_dim=max(sx, sy, sz)))
         engravings = _detect_engravings(loaded.shape)
         brep_profile, brep_max_od = _extract_brep_turning_profile(
             loaded.shape, mesh, z_min, z_max, hex_features
@@ -2563,7 +2838,15 @@ def analyze_part(loaded: LoadedPart) -> PartAnalysis:
             max_hole_tilt_deg=75.0 if is_rotational else 90.5,
         )
         pockets_count, bosses_count = _count_pockets_and_bosses(
-            loaded.shape, cylinders, tilted_planes, z_min, z_max, is_rotational=is_rotational
+            loaded.shape,
+            cylinders,
+            tilted_planes,
+            z_min,
+            z_max,
+            is_rotational=is_rotational,
+            part_size=(sx, sy, sz),
+            has_chamfers=bool(chamfers),
+            has_fillets=bool(fillets),
         )
 
     grooves, threads = _detect_grooves_and_threads(cylinders, hex_features, z_min, z_max)
