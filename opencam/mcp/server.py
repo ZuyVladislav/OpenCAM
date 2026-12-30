@@ -126,6 +126,11 @@ REST_TO_MCP_MAP: dict[tuple[str, str], str] = {
     ("POST", "/api/cimco/inspect"): "cam_cimco_inspect",
     ("POST", "/api/cimco/import-file"): "cam_cimco_import_file",
     ("POST", "/api/cimco/diff"): "cam_cimco_diff",
+    ("GET", "/api/tooling/iso1832/catalog"): "cam_iso1832_catalog",
+    ("POST", "/api/tooling/iso1832/recommend"): "cam_iso1832_recommend",
+    ("POST", "/api/tooling/iso1832/collision-check"): "cam_iso1832_collision_check",
+    ("POST", "/api/tooling/iso1832/export"): "cam_iso1832_export",
+    ("POST", "/api/tooling/iso1832/import"): "cam_iso1832_import",
     ("GET", "/api/robotics/catalog"): "cam_robotics_catalog",
     ("POST", "/api/robotics/kinematics/solve"): "cam_robotics_solve_kinematics",
     ("POST", "/api/robotics/reachability"): "cam_robotics_reachability",
@@ -1367,6 +1372,69 @@ def _tool_definitions() -> list[dict[str, Any]]:
                 required=["gcode_a", "gcode_b"],
             ),
         },
+        # --- ISO-1832 Indexable Inserts & 3D Holders ---
+        {
+            "name": "cam_iso1832_catalog",
+            "description": "Query the parametric YAML catalog of ISO-1832 inserts (CNMG/WNMG/DCMT/VNMG/APMT/SPMT/CCMT) and 3D holders (BT40/HSK-A63/VDI40/CAPTO C6).",
+            "inputSchema": _schema(
+                {
+                    "iso_group": {"type": "string"},
+                    "interface_type": {"type": "string"},
+                    "operation_kind": {"type": "string"},
+                    "query": {"type": "string"},
+                }
+            ),
+        },
+        {
+            "name": "cam_iso1832_recommend",
+            "description": "Auto-select optimal ISO-1832 insert, 3D holder (BT40/HSK-A63/VDI40/CAPTO C6), and GOST cutting parameters via Kienzle force/deflection physics.",
+            "inputSchema": _schema(
+                {
+                    "material_key": {"type": "string", "default": "steel_45"},
+                    "operation_kind": {"type": "string", "default": "turning_rough"},
+                    "interface_type": {"type": "string"},
+                    "tool_diameter_mm": {"type": "number", "default": 32.0},
+                    "flutes": {"type": "integer", "default": 4},
+                    "overhang_mm": {"type": "number", "default": 45.0},
+                }
+            ),
+        },
+        {
+            "name": "cam_iso1832_collision_check",
+            "description": "Bind exact 3D holder geometry (BT40/HSK-A63/VDI40/CAPTO C6) to Rust MachineCollisionTree and verify poses against workpiece and fixtures.",
+            "inputSchema": _schema(
+                {
+                    "holder_key": {"type": "string", "default": "bt40_er32_70"},
+                    "tool_diameter_mm": {"type": "number", "default": 16.0},
+                    "tool_overhang_mm": {"type": "number", "default": 40.0},
+                    "safety_margin_mm": {"type": "number", "default": 0.5},
+                    "obstacles": {"type": "array", "items": {"type": "object"}},
+                    "poses": {"type": "array", "items": {"type": "object"}},
+                }
+            ),
+        },
+        {
+            "name": "cam_iso1832_export",
+            "description": "Export ISO-1832 insert + 3D holder assemblies to portable .tools.json or .csv format.",
+            "inputSchema": _schema(
+                {
+                    "format": {"type": "string", "enum": ["tools_json", "csv"], "default": "tools_json"},
+                    "items": {"type": "array", "items": {"type": "object"}},
+                },
+                required=["items"],
+            ),
+        },
+        {
+            "name": "cam_iso1832_import",
+            "description": "Import and validate portable .tools.json or .csv ISO-1832 toolset files.",
+            "inputSchema": _schema(
+                {
+                    "content": {"type": "string"},
+                    "format": {"type": "string", "enum": ["auto", "tools_json", "csv"], "default": "auto"},
+                },
+                required=["content"],
+            ),
+        },
         {
             "name": "cam_inspect_stcp",
             "description": "Read-only inspection of .stcp container metadata (machine type and operations list).",
@@ -2312,6 +2380,23 @@ class OpenCAMMCPServer:
             )
         if name == "cam_cimco_diff":
             return s.cimco_diff_nc(args)
+
+        # --- ISO-1832 Indexable Inserts & 3D Holders ---
+        if name == "cam_iso1832_catalog":
+            return s.get_iso1832_catalog(
+                iso_group=args.get("iso_group"),
+                interface_type=args.get("interface_type"),
+                operation_kind=args.get("operation_kind"),
+                query=args.get("query"),
+            )
+        if name == "cam_iso1832_recommend":
+            return s.recommend_iso1832_tooling(args)
+        if name == "cam_iso1832_collision_check":
+            return s.check_iso1832_holder_collision(args)
+        if name == "cam_iso1832_export":
+            return s.export_iso1832_toolset(args)
+        if name == "cam_iso1832_import":
+            return s.import_iso1832_toolset(args)
 
         # --- Batch & Legacy Inspection ---
         if name == "cam_batch_variants":

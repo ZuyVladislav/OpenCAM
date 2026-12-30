@@ -2315,6 +2315,7 @@ export function renderSimReport() {
 
   const ganttHtml = _renderMultichannelGantt(state.ganttPayload || sim.multichannel_gantt);
   const cimcoLightHtml = _renderCimcoLightCard(state);
+  const iso1832Html = _renderIso1832ToolingCard(state);
   const gcodeKinSimHtml = _renderGcodeKinSimCard(state);
   const adaptiveRestHtml = _renderAdaptiveRestCard(state);
   const stepDoctor2dHtml = _renderStepDoctor2dCard(state);
@@ -2337,6 +2338,7 @@ export function renderSimReport() {
       <div><strong>${pt("simFrames")}:</strong> ${frames.length}</div>
     </div>
     ${cimcoLightHtml}
+    ${iso1832Html}
     ${gcodeKinSimHtml}
     ${adaptiveRestHtml}
     ${stepDoctor2dHtml}
@@ -2405,6 +2407,7 @@ export function renderSimReport() {
   });
 
   _wireCimcoLightCardEvents(box, state);
+  _wireIso1832ToolingCardEvents(box, state);
   _wireGcodeKinSimCardEvents(box, state);
   _wireAdaptiveRestCardEvents(box, state);
   _wireStepDoctor2dCardEvents(box, state);
@@ -4514,4 +4517,200 @@ function _wireCimcoLightCardEvents(box, state) {
       }
     });
   });
+}
+
+// =============================================================================
+// ISO-1832 Indexable Inserts & 3D Holders (BT40 / HSK-A63 / VDI40 / CAPTO C6)
+// =============================================================================
+
+function _renderIso1832ToolingCard(state) {
+  const isRu = getLang() !== "en";
+  const cfg = state.iso1832Config || {
+    material_key: "steel_45",
+    operation_kind: "turning_rough",
+    interface_type: "CAPTO C6",
+    tool_diameter_mm: 32,
+    overhang_mm: 45,
+  };
+  state.iso1832Config = cfg;
+  const rec = state.iso1832Recommendation || null;
+  const col = state.iso1832Collision || null;
+
+  let bodyHtml = `<div class="muted-note">${
+    isRu
+      ? "Подберите пластину ISO-1832 (CNMG/WNMG/DCMT/VNMG/APMT/SPMT/CCMT) и 3D-державку (BT40/HSK-A63/VDI40/CAPTO C6) под ГОСТ-материал с проверкой в Rust MachineCollisionTree."
+      : "Auto-select ISO-1832 insert and 3D holder with GOST Kienzle regimes and Rust MachineCollisionTree verification."
+  }</div>`;
+
+  if (rec) {
+    const ins = rec.insert || {};
+    const hld = rec.holder || {};
+    const stepsHtml = (hld.steps || [])
+      .map((s) => `${escAttr(s.name)}: Ø${s.diameter_mm}×${(Number(s.z_end_mm) - Number(s.z_start_mm)).toFixed(0)}`)
+      .join(" | ");
+    const colHtml = col
+      ? `<div class="swiss-metrics mono" style="margin-top:4px">
+           <div>Rust 3D-проверка (${escAttr(col.engine)}): <strong class="${col.collision_free ? "ok-tag" : "err-tag"}">${
+             col.collision_free ? "0 КОЛЛИЗИЙ" : `${col.collision_count} КОЛЛИЗ.`
+           }</strong> (${col.checked_poses} поз, узлов: ${(col.kinematic_tree?.nodes || []).length})</div>
+         </div>`
+      : "";
+    const expNote = state.iso1832ExportNote
+      ? `<div class="mono muted-note" style="margin-top:4px">${escAttr(state.iso1832ExportNote)}</div>`
+      : "";
+
+    bodyHtml = `
+      <div class="swiss-metrics mono">
+        <div><strong>${escAttr(ins.code)}</strong> (${escAttr(ins.shape_name)}) · ${escAttr(ins.grade)} / ${escAttr(ins.coating)}</div>
+        <div>3D-державка: <strong>${escAttr(hld.name)}</strong> (${escAttr(hld.interface_type)}, L=${hld.gauge_length_mm} мм, до ${hld.max_rpm} об/мин)</div>
+        <div class="muted-note">Ступени 3D: ${stepsHtml}</div>
+        <div>${escAttr(rec.gost_grade)} (ISO ${escAttr(rec.iso_group)}): Vc=<strong>${rec.vc_m_min}</strong> м/мин | S=<strong>${rec.rpm}</strong> об/мин | F=<strong>${rec.feed_per_unit_mm}</strong> ${escAttr(rec.feed_unit)} (${rec.feed_mm_min} мм/мин)</div>
+        <div>ap=<strong>${rec.ap_mm}</strong> мм | Fc=<strong>${rec.fc_peak_n}</strong> Н | P=<strong>${rec.spindle_power_kw}</strong> кВт | Отжим: <strong>${rec.deflection_mm}</strong> мм · <span class="${rec.overall_safe ? "ok-tag" : "warn-tag"}">${rec.overall_safe ? "БЕЗОПАСНО" : "ВНИМАНИЕ"}</span></div>
+      </div>
+      <div class="swiss-row" style="margin-top:5px">
+        <button id="btnIso1832Check3d" type="button" class="swiss-ch-tab">${isRu ? "3D Коллизии (Rust)" : "3D Collision"}</button>
+        <button id="btnIso1832ExportJson" type="button" class="swiss-ch-tab">.tools.json</button>
+        <button id="btnIso1832ExportCsv" type="button" class="swiss-ch-tab">.csv</button>
+      </div>
+      ${colHtml}
+      ${expNote}
+    `;
+  }
+
+  return `
+    <div id="iso1832ToolingCard" class="stat-card gantt-card swiss-card">
+      <div class="gantt-hdr">
+        <strong>${isRu ? "Каталог ISO-1832 и 3D-державки (BT40 / HSK / VDI / CAPTO)" : "ISO-1832 Inserts & 3D Holders"}</strong>
+        <span class="pill mono">ISO-1832</span>
+      </div>
+      <div class="swiss-controls">
+        <div class="swiss-row">
+          <select id="iso1832Material" class="swiss-select" style="flex:1">
+            <option value="steel_45"${cfg.material_key === "steel_45" ? " selected" : ""}>Сталь 45 (P)</option>
+            <option value="steel_40x"${cfg.material_key === "steel_40x" ? " selected" : ""}>40Х (P)</option>
+            <option value="stainless_12x18h10t"${cfg.material_key === "stainless_12x18h10t" ? " selected" : ""}>12Х18Н10Т (M)</option>
+            <option value="aluminum_d16t"${cfg.material_key === "aluminum_d16t" ? " selected" : ""}>Д16Т (N)</option>
+            <option value="titanium_vt6"${cfg.material_key === "titanium_vt6" ? " selected" : ""}>ВТ6 Титан (S)</option>
+            <option value="cast_iron_sch20"${cfg.material_key === "cast_iron_sch20" ? " selected" : ""}>СЧ20 Чугун (K)</option>
+          </select>
+          <select id="iso1832Op" class="swiss-select" style="flex:1">
+            <option value="turning_rough"${cfg.operation_kind === "turning_rough" ? " selected" : ""}>Точение черновое</option>
+            <option value="turning_finish"${cfg.operation_kind === "turning_finish" ? " selected" : ""}>Точение чистовое</option>
+            <option value="boring"${cfg.operation_kind === "boring" ? " selected" : ""}>Расточка</option>
+            <option value="milling_rough"${cfg.operation_kind === "milling_rough" ? " selected" : ""}>Фрезерование 90°</option>
+            <option value="pocket"${cfg.operation_kind === "pocket" ? " selected" : ""}>Карман / Контур</option>
+            <option value="drilling"${cfg.operation_kind === "drilling" ? " selected" : ""}>Сверление корпус.</option>
+          </select>
+        </div>
+        <div class="swiss-row">
+          <select id="iso1832Interface" class="swiss-select" style="flex:1">
+            <option value="CAPTO C6"${cfg.interface_type === "CAPTO C6" ? " selected" : ""}>CAPTO C6</option>
+            <option value="VDI40"${cfg.interface_type === "VDI40" ? " selected" : ""}>VDI40</option>
+            <option value="HSK-A63"${cfg.interface_type === "HSK-A63" ? " selected" : ""}>HSK-A63</option>
+            <option value="BT40"${cfg.interface_type === "BT40" ? " selected" : ""}>BT40</option>
+          </select>
+          <button id="btnIso1832Recommend" type="button" class="swiss-run-btn" style="flex:1">${isRu ? "Подобрать ISO-1832" : "Auto-Select"}</button>
+        </div>
+      </div>
+      ${bodyHtml}
+    </div>
+  `;
+}
+
+function _wireIso1832ToolingCardEvents(box, state) {
+  const recBtn = box.querySelector("#btnIso1832Recommend");
+  if (!recBtn) return;
+
+  recBtn.addEventListener("click", async () => {
+    recBtn.disabled = true;
+    try {
+      const material_key = String(box.querySelector("#iso1832Material")?.value || "steel_45");
+      const operation_kind = String(box.querySelector("#iso1832Op")?.value || "turning_rough");
+      const interface_type = String(box.querySelector("#iso1832Interface")?.value || "CAPTO C6");
+      state.iso1832Config = { ...state.iso1832Config, material_key, operation_kind, interface_type };
+      const resp = await fetch("/api/tooling/iso1832/recommend", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          material_key,
+          operation_kind,
+          interface_type,
+          tool_diameter_mm: operation_kind.startsWith("milling") || operation_kind === "pocket" ? 16 : 32,
+          overhang_mm: 45,
+        }),
+      });
+      if (resp.ok) {
+        state.iso1832Recommendation = await resp.json();
+        state.iso1832Collision = null;
+        state.iso1832ExportNote = "";
+        renderSimReport(state);
+      }
+    } finally {
+      recBtn.disabled = false;
+    }
+  });
+
+  box.querySelector("#btnIso1832Check3d")?.addEventListener("click", async (ev) => {
+    const rec = state.iso1832Recommendation;
+    if (!rec?.holder?.key) return;
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    try {
+      const resp = await fetch("/api/tooling/iso1832/collision-check", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          holder_key: rec.holder.key,
+          tool_diameter_mm: rec.tool_spec?.diameter || 16,
+          tool_overhang_mm: 45,
+          obstacles: [{ name: "vise_jaw", bmin: [-60, 52, -20], bmax: [60, 72, 12] }],
+          poses: [
+            { x: 0, y: 0, z: 18 },
+            { x: 20, y: 10, z: 8 },
+          ],
+        }),
+      });
+      if (resp.ok) {
+        state.iso1832Collision = await resp.json();
+        renderSimReport(state);
+      }
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  const runExport = async (fmt) => {
+    const rec = state.iso1832Recommendation;
+    if (!rec) return;
+    const item = {
+      tool_number: 1,
+      name: rec.tool_spec?.name || rec.insert?.code || "ISO Tool",
+      insert_code: rec.insert?.code || "CNMG 120408-PM",
+      holder_key: rec.holder?.key || "bt40_er32_70",
+      interface_type: rec.holder?.interface_type || "BT40",
+      material_key: rec.material_key || "steel_45",
+      operation_kind: rec.operation_kind || "turning_rough",
+      diameter_mm: rec.tool_spec?.diameter || 16,
+      nose_radius_mm: rec.insert?.nose_radius_mm || 0.8,
+      overhang_mm: 45,
+      gauge_length_mm: rec.holder?.gauge_length_mm || 70,
+      vc_m_min: rec.vc_m_min || 180,
+      rpm: rec.rpm || 2400,
+      feed_mm: rec.feed_per_unit_mm || 0.15,
+      ap_mm: rec.ap_mm || 2.0,
+    };
+    const resp = await fetch("/api/tooling/iso1832/export", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ format: fmt, items: [item] }),
+    });
+    if (resp.ok) {
+      const data = await resp.json();
+      state.iso1832ExportNote = `Экспортировано: ${data.filename} (${data.content.length} байт)`;
+      renderSimReport(state);
+    }
+  };
+
+  box.querySelector("#btnIso1832ExportJson")?.addEventListener("click", () => runExport("tools_json"));
+  box.querySelector("#btnIso1832ExportCsv")?.addEventListener("click", () => runExport("csv"));
 }

@@ -1464,6 +1464,48 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
         except (ValueError, TypeError, ValidationError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    @app.get("/api/tooling/iso1832/catalog")
+    def api_iso1832_catalog(
+        iso_group: Optional[str] = Query(default=None),
+        interface_type: Optional[str] = Query(default=None),
+        operation_kind: Optional[str] = Query(default=None),
+        query: Optional[str] = Query(default=None),
+    ) -> dict[str, Any]:
+        return svc.get_iso1832_catalog(
+            iso_group=iso_group,
+            interface_type=interface_type,
+            operation_kind=operation_kind,
+            query=query,
+        )
+
+    @app.post("/api/tooling/iso1832/recommend")
+    def api_iso1832_recommend(req: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+        try:
+            return svc.recommend_iso1832_tooling(req)
+        except (ValueError, TypeError, KeyError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/tooling/iso1832/collision-check")
+    def api_iso1832_collision_check(req: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+        try:
+            return svc.check_iso1832_holder_collision(req)
+        except (ValueError, TypeError, KeyError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/tooling/iso1832/export")
+    def api_iso1832_export(req: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+        try:
+            return svc.export_iso1832_toolset(req)
+        except (ValueError, TypeError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/tooling/iso1832/import")
+    def api_iso1832_import(req: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+        try:
+            return svc.import_iso1832_toolset(req)
+        except (ValueError, TypeError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     @app.post("/api/batch")
     def api_batch(req: BatchRequest) -> dict[str, Any]:
         try:

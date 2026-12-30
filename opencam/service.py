@@ -4223,3 +4223,73 @@ class OpenCAMService:
 
         spec = CimcoDiffSpec.model_validate(payload or {})
         return diff_nc_programs(spec).model_dump()
+
+    # ------------------------------------------------------------------
+    # ISO-1832 Indexable Inserts, 3D Holders & Rust Collision Verification
+    # ------------------------------------------------------------------
+    def get_iso1832_catalog(
+        self,
+        *,
+        iso_group: Optional[str] = None,
+        interface_type: Optional[str] = None,
+        operation_kind: Optional[str] = None,
+        query: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Return ISO-1832 inserts and 3D holders (BT40/HSK-A63/VDI40/CAPTO C6) with optional filtering."""
+        from opencam.models.iso1832_tooling import (
+            get_iso1832_catalog_summary,
+            list_3d_holders,
+            list_iso1832_inserts,
+        )
+
+        summary = get_iso1832_catalog_summary()
+        if any(v is not None and str(v).strip() != "" for v in (iso_group, interface_type, operation_kind, query)):
+            summary["inserts"] = list_iso1832_inserts(
+                iso_group=iso_group, operation_kind=operation_kind, query=query
+            )
+            summary["holders"] = list_3d_holders(
+                interface_type=interface_type, operation_kind=operation_kind, query=query
+            )
+            summary["insert_count"] = len(summary["inserts"])
+            summary["holder_count"] = len(summary["holders"])
+        return summary
+
+    def recommend_iso1832_tooling(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Auto-select optimal ISO-1832 insert, 3D holder, and GOST cutting regime via Kienzle physics."""
+        from opencam.models.iso1832_tooling import Iso1832RecommendSpec, recommend_iso1832_tooling
+
+        spec = Iso1832RecommendSpec.model_validate(payload or {})
+        return recommend_iso1832_tooling(spec).model_dump()
+
+    def check_iso1832_holder_collision(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Verify 3D holder assembly (BT40/HSK-A63/VDI40/CAPTO C6) inside Rust MachineCollisionTree."""
+        from opencam.models.iso1832_tooling import (
+            HolderCollisionCheckSpec,
+            check_holder_assembly_collision,
+        )
+
+        spec = HolderCollisionCheckSpec.model_validate(payload or {})
+        return check_holder_assembly_collision(spec).model_dump()
+
+    def export_iso1832_toolset(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Export ISO-1832 tool assemblies to .tools.json or .csv."""
+        from opencam.models.iso1832_tooling import Iso1832ToolsetItem, export_iso1832_toolset
+
+        data = payload or {}
+        fmt = str(data.get("format", "tools_json")).strip().lower()
+        if fmt not in {"tools_json", "csv"}:
+            raise ValueError(f"Unsupported export format '{fmt}'. Expected 'tools_json' or 'csv'.")
+        raw_items = data.get("items") or []
+        items = [Iso1832ToolsetItem.model_validate(x) for x in raw_items]
+        return export_iso1832_toolset(items, fmt=fmt)
+
+    def import_iso1832_toolset(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Import and validate .tools.json or .csv ISO-1832 tool assemblies."""
+        from opencam.models.iso1832_tooling import import_iso1832_toolset
+
+        data = payload or {}
+        content = str(data.get("content", ""))
+        fmt = str(data.get("format", "auto")).strip().lower()
+        if fmt not in {"auto", "tools_json", "csv"}:
+            raise ValueError(f"Unsupported import format '{fmt}'. Expected 'auto', 'tools_json', or 'csv'.")
+        return import_iso1832_toolset(content, fmt=fmt)
