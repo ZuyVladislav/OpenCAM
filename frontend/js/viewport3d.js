@@ -3111,9 +3111,16 @@ export function renderCadPreview3D(buildRes, focusCamera = true) {
   geo.setIndex(buildRes.mesh_indices || []);
   geo.computeVertexNormals();
 
-  const mat = satinMetal(0xc6d0dc, 0.38);
-  mat.side = THREE.DoubleSide;
-  mat.metalness = 0.28;
+  const mat = new THREE.MeshStandardMaterial({
+    color: 0xc5d2df,
+    metalness: 0.28,
+    roughness: 0.42,
+    envMapIntensity: 1.05,
+    side: THREE.DoubleSide,
+    polygonOffset: true,
+    polygonOffsetFactor: 1,
+    polygonOffsetUnits: 1,
+  });
   const mesh = new THREE.Mesh(geo, mat);
   mesh.castShadow = true;
   mesh.receiveShadow = true;
