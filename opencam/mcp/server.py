@@ -77,6 +77,8 @@ REST_TO_MCP_MAP: dict[tuple[str, str], str] = {
     ("GET", "/api/postprocessors/presets"): "cam_list_post_presets",
     ("POST", "/api/gcode/verify-iso"): "cam_verify_iso_gcode",
     ("POST", "/api/gcode/backplot"): "cam_backplot_gcode",
+    ("POST", "/api/gcode/macro-expand"): "cam_expand_macro_b",
+    ("POST", "/api/gcode/simulate"): "cam_simulate_gcode",
     ("POST", "/api/parts/upload"): "cam_import_step",
     ("POST", "/api/parts/generate"): "cam_generate_reference_part",
     ("GET", "/api/parts/{part_id}/mesh"): "cam_get_part_mesh",
@@ -1224,6 +1226,39 @@ def _tool_definitions() -> list[dict[str, Any]]:
             ),
         },
         {
+            "name": "cam_expand_macro_b",
+            "description": "Expand Fanuc Macro B expressions (#1..#33, #100..#531, IF/GOTO/THEN, WHILE/DO/END, G65) into plain ISO G-code.",
+            "inputSchema": _schema(
+                {
+                    "gcode": {"type": "string"},
+                    "initial_vars": {"type": "object"},
+                    "max_steps": {"type": "integer", "default": 8000, "minimum": 100, "maximum": 100000},
+                },
+                required=["gcode"],
+            ),
+        },
+        {
+            "name": "cam_simulate_gcode",
+            "description": "G-code-driven kinematic & 5X Tri-Dexel IPW simulator across all 9 CNC controllers (G41/G42, G43.4 RTCP, CYCLE800, PLANE SPATIAL, TRAORI, M128, G81-G84, M98/M99, Fanuc Macro B).",
+            "inputSchema": _schema(
+                {
+                    "gcode": {"type": "string"},
+                    "dialect": {"type": "string", "default": "auto"},
+                    "tool_diameter_mm": {"type": "number", "default": 10.0},
+                    "tool_flute_length_mm": {"type": "number", "default": 28.0},
+                    "is_ball_end": {"type": "boolean", "default": False},
+                    "run_tri_dexel": {"type": "boolean", "default": True},
+                    "stock_box": {"type": "array", "items": {"type": "number"}},
+                    "tri_dexel_resolution": {"type": "array", "items": {"type": "integer"}},
+                    "target_vertices": {"type": "array", "items": {"type": "number"}},
+                    "target_normals": {"type": "array", "items": {"type": "number"}},
+                    "deviation_tolerance_mm": {"type": "number", "default": 0.005},
+                    "initial_variables": {"type": "object"},
+                },
+                required=["gcode"],
+            ),
+        },
+        {
             "name": "cam_inspect_stcp",
             "description": "Read-only inspection of .stcp container metadata (machine type and operations list).",
             "inputSchema": _schema({"file_path": {"type": "string"}}, required=["file_path"]),
@@ -2138,6 +2173,12 @@ class OpenCAMMCPServer:
             return s.generate_probing_program(args)
         if name == "cam_true_shape_nesting":
             return s.run_true_shape_nesting(args)
+
+        # --- G-code-Driven 9-Controller Kinematic Simulator + Macro B + 5X Tri-Dexel ---
+        if name == "cam_expand_macro_b":
+            return s.expand_gcode_macro_b(args)
+        if name == "cam_simulate_gcode":
+            return s.simulate_gcode_kinematic(args)
 
         # --- Batch & Legacy Inspection ---
         if name == "cam_batch_variants":

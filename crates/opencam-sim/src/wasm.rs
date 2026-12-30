@@ -7,7 +7,13 @@
 
 use crate::dexel::{LatheDexelStock, MeshData, MillDexelStock};
 use crate::machine_tree::{MachineCollisionTree, MachinePose};
+use crate::tri_dexel::TriDexelStock;
 use crate::voxel_ipw::{ToolSweep5Axis, VoxelIpwStock};
+
+pub struct WasmTriDexelHandle {
+    stock: TriDexelStock,
+    mesh: MeshData,
+}
 
 pub struct WasmMachineTreeHandle {
     tree: MachineCollisionTree,
@@ -632,9 +638,138 @@ pub unsafe extern "C" fn wasm_machine_tree_matrices_ptr(ptr: *const WasmMachineT
     unsafe { ptr.as_ref().map_or(std::ptr::null(), |h| h.last_matrices.as_ptr()) }
 }
 
+// --- 5-Axis Orthogonal Tri-Dexel IPW (X/Y/Z multi-span, zero undercut blind spots) ---
+
+#[no_mangle]
+pub extern "C" fn wasm_tridexel_create_box(
+    x_min: f64,
+    x_max: f64,
+    y_min: f64,
+    y_max: f64,
+    z_min: f64,
+    z_max: f64,
+    nx: u32,
+    ny: u32,
+    nz: u32,
+) -> *mut WasmTriDexelHandle {
+    let stock = TriDexelStock::new_box(
+        x_min,
+        x_max,
+        y_min,
+        y_max,
+        z_min,
+        z_max,
+        nx as usize,
+        ny as usize,
+        nz as usize,
+    );
+    let mesh = stock.to_mesh_arrays();
+    Box::into_raw(Box::new(WasmTriDexelHandle { stock, mesh }))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wasm_tridexel_free(ptr: *mut WasmTriDexelHandle) {
+    if !ptr.is_null() {
+        unsafe {
+            drop(Box::from_raw(ptr));
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wasm_tridexel_sweep(
+    ptr: *mut WasmTriDexelHandle,
+    x0: f64,
+    y0: f64,
+    z0: f64,
+    ax0: f64,
+    ay0: f64,
+    az0: f64,
+    x1: f64,
+    y1: f64,
+    z1: f64,
+    ax1: f64,
+    ay1: f64,
+    az1: f64,
+    tool_r: f64,
+    flute_len: f64,
+    is_ball: u32,
+    is_rapid: u32,
+) {
+    if let Some(h) = unsafe { ptr.as_mut() } {
+        h.stock.apply_5axis_sweep(
+            ToolSweep5Axis {
+                p0: [x0, y0, z0],
+                p1: [x1, y1, z1],
+                axis0: [ax0, ay0, az0],
+                axis1: [ax1, ay1, az1],
+                tool_radius: tool_r,
+                flute_length: flute_len,
+                is_ball: is_ball != 0,
+                is_rapid: is_rapid != 0,
+            },
+            "wasm_5x",
+            0,
+        );
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wasm_tridexel_rebuild_mesh(ptr: *mut WasmTriDexelHandle) -> u32 {
+    if let Some(h) = unsafe { ptr.as_mut() } {
+        h.mesh = h.stock.to_mesh_arrays();
+        h.mesh.vertices.len() as u32
+    } else {
+        0
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wasm_tridexel_vertices_ptr(ptr: *const WasmTriDexelHandle) -> *const f32 {
+    unsafe { ptr.as_ref().map_or(std::ptr::null(), |h| h.mesh.vertices.as_ptr()) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wasm_tridexel_indices_ptr(ptr: *const WasmTriDexelHandle) -> *const u32 {
+    unsafe { ptr.as_ref().map_or(std::ptr::null(), |h| h.mesh.indices.as_ptr()) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wasm_tridexel_indices_len(ptr: *const WasmTriDexelHandle) -> u32 {
+    unsafe { ptr.as_ref().map_or(0, |h| h.mesh.indices.len() as u32) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wasm_tridexel_removed_percent(ptr: *const WasmTriDexelHandle) -> f64 {
+    unsafe { ptr.as_ref().map_or(0.0, |h| h.stock.removal_percent()) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wasm_tridexel_undercut_rays(ptr: *const WasmTriDexelHandle) -> u32 {
+    unsafe { ptr.as_ref().map_or(0, |h| h.stock.undercut_rays_count() as u32) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_wasm_tridexel_5axis_undercut_removal() {
+        unsafe {
+            let th = wasm_tridexel_create_box(-20.0, 20.0, -20.0, 20.0, 0.0, 30.0, 24, 24, 20);
+            assert!(!th.is_null());
+            assert_eq!(wasm_tridexel_removed_percent(th), 0.0);
+            wasm_tridexel_sweep(
+                th, -22.0, 0.0, 15.0, 1.0, 0.0, 0.0, 22.0, 0.0, 15.0, 1.0, 0.0, 0.0, 4.0, 12.0, 0, 0,
+            );
+            let vlen = wasm_tridexel_rebuild_mesh(th);
+            assert!(vlen > 200);
+            assert!(wasm_tridexel_indices_len(th) > 200);
+            assert!(wasm_tridexel_removed_percent(th) > 2.0);
+            assert!(wasm_tridexel_undercut_rays(th) > 10);
+            wasm_tridexel_free(th);
+        }
+    }
 
     #[test]
     fn test_wasm_mill_and_voxel_progressive_removal() {

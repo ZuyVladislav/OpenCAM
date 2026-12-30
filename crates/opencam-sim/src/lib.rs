@@ -7,6 +7,7 @@ pub mod bvh;
 pub mod dexel;
 pub mod gcode;
 pub mod machine_tree;
+pub mod tri_dexel;
 pub mod voxel_ipw;
 #[cfg(any(target_arch = "wasm32", feature = "wasm"))]
 pub mod wasm;
@@ -18,6 +19,7 @@ pub use machine_tree::{
     CollisionPairRule, JointKind, LocalBox, MachineCollisionTree, MachineLinkSpec, MachinePose,
     MachinePoseCheckReport, MachineTreeCollisionEvent, MachineTreeSpec, NodeRole,
 };
+pub use tri_dexel::{TriDexelStock, TriDexelSummary};
 pub use voxel_ipw::{compute_mesh_deviation_map, DeviationMapReport, ToolSweep5Axis, VoxelIpwStock};
 
 /// Serialize fast G-code verification stats to JSON (used by Tauri/WASM/Python callers).
@@ -661,6 +663,108 @@ mod py_bindings {
         serde_json::to_string(&rep).unwrap_or_else(|_| "{}".into())
     }
 
+    #[pyclass(name = "TriDexelStock")]
+    pub struct PyTriDexelStock {
+        inner: TriDexelStock,
+    }
+
+    #[pymethods]
+    impl PyTriDexelStock {
+        #[new]
+        #[allow(clippy::too_many_arguments)]
+        #[pyo3(signature = (x_min, x_max, y_min, y_max, z_min, z_max, nx=48, ny=48, nz=32))]
+        fn new(
+            x_min: f64,
+            x_max: f64,
+            y_min: f64,
+            y_max: f64,
+            z_min: f64,
+            z_max: f64,
+            nx: usize,
+            ny: usize,
+            nz: usize,
+        ) -> Self {
+            Self {
+                inner: TriDexelStock::new_box(x_min, x_max, y_min, y_max, z_min, z_max, nx, ny, nz),
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        #[pyo3(signature = (p0, p1, axis0, axis1, tool_radius, flute_length=25.0, is_ball=false, is_rapid=false, op_id="", block_index=0))]
+        fn apply_5axis_sweep(
+            &mut self,
+            p0: [f64; 3],
+            p1: [f64; 3],
+            axis0: [f64; 3],
+            axis1: [f64; 3],
+            tool_radius: f64,
+            flute_length: f64,
+            is_ball: bool,
+            is_rapid: bool,
+            op_id: &str,
+            block_index: usize,
+        ) {
+            self.inner.apply_5axis_sweep(
+                ToolSweep5Axis {
+                    p0,
+                    p1,
+                    axis0,
+                    axis1,
+                    tool_radius,
+                    flute_length,
+                    is_ball,
+                    is_rapid,
+                },
+                op_id,
+                block_index,
+            );
+        }
+
+        fn is_point_inside(&self, x: f64, y: f64, z: f64) -> bool {
+            self.inner.is_point_inside([x, y, z])
+        }
+
+        fn current_volume_mm3(&self) -> f64 {
+            self.inner.current_volume_mm3()
+        }
+
+        fn removed_volume_mm3(&self) -> f64 {
+            self.inner.removed_volume_mm3()
+        }
+
+        fn removal_percent(&self) -> f64 {
+            self.inner.removal_percent()
+        }
+
+        fn undercut_rays_count(&self) -> usize {
+            self.inner.undercut_rays_count()
+        }
+
+        fn collisions_json(&self) -> String {
+            serde_json::to_string(&self.inner.collisions).unwrap_or_else(|_| "[]".into())
+        }
+
+        fn summary_json(&self) -> String {
+            serde_json::to_string(&self.inner.summary()).unwrap_or_else(|_| "{}".into())
+        }
+
+        #[pyo3(signature = (part_vertices, part_normals, tolerance_mm=0.005))]
+        fn evaluate_deviation_json(
+            &self,
+            part_vertices: Vec<f32>,
+            part_normals: Vec<f32>,
+            tolerance_mm: f64,
+        ) -> String {
+            let rep = self.inner.evaluate_deviation_map(&part_vertices, &part_normals, tolerance_mm);
+            serde_json::to_string(&rep).unwrap_or_else(|_| "{}".into())
+        }
+
+        fn to_mesh_arrays(&self) -> (Vec<f32>, Vec<u32>) {
+            let m = self.inner.to_mesh_arrays();
+            (m.vertices, m.indices)
+        }
+    }
+
     #[pyfunction]
     #[pyo3(signature = (gcode, dialect="haas"))]
     fn verify_gcode_fast(gcode: &str, dialect: &str) -> String {
@@ -673,6 +777,7 @@ mod py_bindings {
         m.add_class::<PyLatheDexelStock>()?;
         m.add_class::<PyMillDexelStock>()?;
         m.add_class::<PyVoxelIpwStock>()?;
+        m.add_class::<PyTriDexelStock>()?;
         m.add_class::<PyTriangleBvh>()?;
         m.add_class::<PyMachineCollisionTree>()?;
         m.add_function(wrap_pyfunction!(verify_gcode_fast, m)?)?;
