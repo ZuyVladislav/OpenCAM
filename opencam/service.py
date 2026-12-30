@@ -4098,3 +4098,24 @@ class OpenCAMService:
 
         spec = TrueShapeNestingSpec.model_validate(payload or {})
         return run_true_shape_nesting(spec).model_dump()
+
+    # ------------------------------------------------------------------
+    # G-code-Driven 9-Controller Kinematic Simulator + Fanuc Macro B + 5X Tri-Dexel IPW
+    # ------------------------------------------------------------------
+    def expand_gcode_macro_b(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Expand Fanuc Macro B expressions (#100..#531, IF/GOTO/THEN, WHILE/DO/END, G65) into plain ISO G-code."""
+        from opencam.simulation.gcode_simulator import expand_macro_b
+
+        data = payload or {}
+        gcode = str(data.get("gcode") or "")
+        raw_vars = data.get("initial_variables") or data.get("initial_vars") or {}
+        init_vars = {int(str(k).lstrip("#")): float(v) for k, v in raw_vars.items()} if isinstance(raw_vars, dict) else None
+        max_blocks = int(data.get("max_expanded_blocks") or data.get("max_steps") or 12_000)
+        return expand_macro_b(gcode, initial_variables=init_vars, max_expanded_blocks=max_blocks).model_dump()
+
+    def simulate_gcode_kinematic(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Run G-code-driven kinematic & 5X Tri-Dexel IPW simulation across all 9 CNC controllers."""
+        from opencam.simulation.gcode_simulator import GCodeSimSpec, simulate_gcode_kinematic
+
+        spec = GCodeSimSpec.model_validate(payload or {})
+        return simulate_gcode_kinematic(spec).model_dump()

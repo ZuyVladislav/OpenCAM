@@ -27,6 +27,15 @@ from .engine import (
     bind_frames_to_gcode_lines,
     simulate_setup,
 )
+from .gcode_simulator import (
+    SUPPORTED_SIM_DIALECTS,
+    GCodeSimFrame,
+    GCodeSimResult,
+    GCodeSimSpec,
+    MacroBExpandResult,
+    expand_macro_b,
+    simulate_gcode_kinematic,
+)
 from .kinematics import (
     BoxFixture,
     MachineKinematicAssembly,
@@ -56,7 +65,12 @@ from .snapshot import render_simulation_snapshot
 
 __all__ = [
     "SUPPORTED_BACKPLOT_DIALECTS",
+    "SUPPORTED_SIM_DIALECTS",
     "AxisKinematicsConfig",
+    "GCodeSimFrame",
+    "GCodeSimResult",
+    "GCodeSimSpec",
+    "MacroBExpandResult",
     "BackplotArcInfo",
     "BackplotBounds",
     "BackplotComparisonIssue",
@@ -96,6 +110,8 @@ __all__ = [
     "render_simulation_snapshot",
     "auto_balance_dual_turret_setup",
     "simulate_dual_turret_gantt",
+    "simulate_gcode_kinematic",
+    "expand_macro_b",
     "simulate_setup",
     "trapezoidal_move_time_s",
     "trunnion_cradle_mesh",
