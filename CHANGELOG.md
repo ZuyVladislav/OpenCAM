@@ -18,8 +18,12 @@ While OpenCAM is in active pre-1.0 engineering development and shop-floor valida
   - Switches feed mode to `G98` (`G94` on Sinumerik) around live cross-milling/cross-drilling and restores `G99` (`G95`) (#166).
   - Merges adjacent Star/Tsugami sync comments into a single clean ISO-6983 comment (`M210 (!L10 - ...)`) and adds `single_channel_iso_gcode` export (#166).
 - **Simulator Z-X-Z Euler Basis & Exact Mesh XY Bounding Box (`opencam/simulation/gcode_simulator.py`, `opencam/geometry/analyzer.py`):**
-  - Fixes `G68.2` tilted working plane simulation to use the exact Z-X-Z Euler matrix (`Rz(I)*Rx(J)*Rz(K)`) (#166).
-  - Uses `loaded.mesh.bounds` for `PartAnalysis.min_x/max_x/min_y/max_y` so inflated OCC `Bnd_Box` extents cannot shift 2.5D contours off-part (fixes `S00031`) (#166).
+  - Fixes `G68.2` tilted working plane simulation to use the exact Z-X-Z Euler matrix (`Rz(I)*Rx(J)*Rz(K)`), preserves world WCS continuity across `G69`/`CYCLE800()`/`PLANE RESET`, prevents sticky `G91` on combined `G90 G68.2` blocks, and aligns `CYCLE800` MODE=57 `Z-Y-X` angle order (#166, #168).
+  - Uses `loaded.mesh.bounds` for `PartAnalysis.min_x/max_x/min_y/max_y` so inflated OCC `Bnd_Box` extents cannot shift 2.5D contours off-part (fixes `S00031`), with safe B-Rep bbox fallback on `None`/faceless/`NaN`/degenerate meshes (#166, #168).
+- **Pre-Release Security, Geometry & Controller Hardening (`shopfloor_edit.py`, `milling.py`, `postprocessors`, `swiss_turn.py`):**
+  - Hardens `EntryPointEditSpec`, `KeepOutZoneSpec`, and `IpwTransferSpec` against `NaN`/`Inf` coordinates, zero-volume clamps, path-traversal IDs, and WCS G-code injection; converts `detour_xy` reroutes over `G02`/`G03` arcs to clean linear segments and clears stacked keep-out clamps (#168).
+  - Checks 2D segment-AABB intersections in `generate_2d_contour_toolpath` geometric bypass and requires adjacent ring indices before direct pocket `stepover` links so skipped boss rings are never cut across (#168).
+  - Replaces the 6-line window check with full `has_active_g43` tracking before `G43.4`/`G234`, honors `retract_mode="G53"` before `G68.2` on Fanuc/Haas, brackets Swiss CH2 `F1500.` sub-spindle approach with `G98`/`G99` (`G94`/`G95`), and syncs `Cargo.lock` workspace versions to `0.9.2` (#168).
 
 ### Verified
 - **Regression, Backplot & Parity (`v0.9.2`):** `ruff` PASS; targeted & full `pytest` PASS (`tests/test_milestone52_oracle_residuals.py` covering all 5+5 residual oracle cases); `0 / 73,872` dense (`0.25 mm`) OCL gouges; `36/36` 9-controller CIMCO Light backplot PASS (`0` collisions, `0` ISO errors); `115/115` (`100%`) REST<->MCP parity; `hard988` `988/988` + `web1000` `991/991` (`17,811/17,811` NC programs PASS, `col_files=0`, `gouge_files=0`); `AFR 988` `99.19%` mean (`0` regressions).

@@ -14,6 +14,7 @@ Tsugami, Sinumerik 840D sl):
 from __future__ import annotations
 
 import math
+import re
 from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field
@@ -351,8 +352,8 @@ def _channel_header(dialect: SwissDialect, ch: int, part: SwissPartSpec, preset:
         ]
     return [
         f"${ch}",
-        f"O{1000 + ch * 100} ({preset.brand.upper()} SWISS CH{ch} - D{part.bar_diameter_mm:.1f} L{part.part_length_mm:.1f})",
-        "G21 G18 G40 G99 G97",
+        f"O{1000 + ch * 100} ({_ascii_gcode_comment(preset.brand)} SWISS CH{ch} - D{part.bar_diameter_mm:.1f} L{part.part_length_mm:.1f})",
+        "G21 G18 G40 G90 G99 G97",
     ]
 
 
@@ -777,6 +778,8 @@ def plan_and_post_swiss(
         tool_st="S1=S2",
         lines=[f"M03 S{pick_rpm}", sync_on_cmd],
     )
+    pick_f_min = "G94" if dialect == "sinumerik" else "G98"
+    pick_f_rev = "G95" if dialect == "sinumerik" else "G99"
     add_op(
         2,
         "ch2_pickoff_clamp",
@@ -788,8 +791,10 @@ def plan_and_post_swiss(
             f"M23 S{pick_rpm}",
             sync_on_cmd,
             f"G00 Z{part_l + 5.0:.2f}",
+            f"{pick_f_min} (FEED MM/MIN FOR SUB APPROACH)",
             f"G01 Z{part_l - 8.0:.2f} F1500.",
             "M15 (SUB COLLET CLAMP)",
+            f"{pick_f_rev} (RESTORE FEED MM/REV)",
         ],
     )
     if num_ch == 3:
@@ -856,12 +861,16 @@ def plan_and_post_swiss(
     combined = "\n".join(channel_programs[f"${c}"] for c in channels)
 
     # Single-channel ISO-6983 ASCII export (CH1) for 1-channel interpreters & backplotters
-    iso_lines: list[str] = ["%", f"O{1100} ({preset.brand.upper()} SWISS 1CH ISO - D{bar_d:.1f} L{part_l:.1f})"]
+    iso_lines: list[str] = ["%", f"O{1100} ({_ascii_gcode_comment(preset.brand)} SWISS 1CH ISO - D{bar_d:.1f} L{part_l:.1f})"]
     for raw in code_ch[1]:
         st = raw.strip()
         if not st or st in {"%"} or st.startswith("$") or st.startswith("O1100"):
             continue
-        if st.startswith("!") or st.startswith("WAITM(") or st.startswith("M2") and "(!L" in st or st.startswith("M5") and "(!L" in st:
+        if (
+            st.startswith(("!", "WAITM(", "COUPON(", "COUPOF("))
+            or (st.startswith("M2") and "(!L" in st)
+            or (st.startswith("M5") and "(!L" in st)
+        ):
             iso_lines.append(f"({st.replace('(', '[').replace(')', ']')})")
             continue
         if st.startswith(("G810", "G811", "M72", "M73", "M58", "M60", "M18", "M20", "M07", "M06")):
@@ -873,11 +882,18 @@ def plan_and_post_swiss(
         if st.startswith("G87 "):
             iso_lines.append(f"(LIVE CROSS DRILL {st})")
             continue
-        if st.startswith(";"):
-            iso_lines.append(f"({st.lstrip('; ').replace('(', '[').replace(')', ']')})")
+        if st.startswith(";") or re.match(r"^N\d+\s*;", st):
+            clean_semi = re.sub(r"^N\d+\s*;\s*", "", st).lstrip("; ")
+            iso_lines.append(f"({clean_semi.replace('(', '[').replace(')', ']')})")
             continue
         if st.startswith("N20 G71 "):
-            iso_lines.append("G21 G18 G40 G99 G97")
+            iso_lines.append("G21 G18 G40 G90 G99 G97")
+            continue
+        if st.startswith("G94 "):
+            iso_lines.append("G98 " + st[4:])
+            continue
+        if st.startswith("G95 "):
+            iso_lines.append("G99 " + st[4:])
             continue
         iso_lines.append(st)
     iso_lines.append("%")

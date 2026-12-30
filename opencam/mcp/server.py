@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 from typing import Any, Optional
@@ -1468,6 +1469,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "entry_x": {"type": "number"},
                     "entry_y": {"type": "number"},
                     "entry_z": {"type": "number"},
+                    "safe_z": {"type": "number"},
                     "lead_mode": {"type": "string", "enum": ["helical", "ramp", "arc", "direct"], "default": "helical"},
                 },
                 required=["project_id", "setup_id", "op_id", "entry_x", "entry_y"],
@@ -1663,7 +1665,20 @@ class OpenCAMMCPServer:
             return default
         if isinstance(val, bool):
             raise ValueError(f"Parameter '{key}' must be a number, not boolean")
-        return float(val)
+        res = float(val)
+        if not math.isfinite(res):
+            raise ValueError(f"Parameter '{key}' must be a finite number")
+        return res
+
+    @staticmethod
+    def _req_float(args: dict[str, Any], key: str) -> float:
+        val = args.get(key)
+        if val is None or isinstance(val, bool):
+            raise ValueError(f"Missing or invalid required numeric parameter '{key}'")
+        res = float(val)
+        if not math.isfinite(res):
+            raise ValueError(f"Parameter '{key}' must be a finite number")
+        return res
 
     @staticmethod
     def _extract_post_config_overrides(args: dict[str, Any]) -> Optional[dict[str, Any]]:
@@ -2501,9 +2516,10 @@ class OpenCAMMCPServer:
                 self._req_str(args, "setup_id"),
                 self._req_str(args, "op_id"),
                 {
-                    "entry_x": self._opt_float(args, "entry_x", 0.0),
-                    "entry_y": self._opt_float(args, "entry_y", 0.0),
+                    "entry_x": self._req_float(args, "entry_x"),
+                    "entry_y": self._req_float(args, "entry_y"),
                     "entry_z": args.get("entry_z"),
+                    "safe_z": args.get("safe_z"),
                     "lead_mode": self._opt_str(args, "lead_mode", "helical"),
                 },
             )

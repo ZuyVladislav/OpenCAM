@@ -51,6 +51,17 @@ def fmt_num(value: float, decimals: int = 3) -> str:
     return s
 
 
+def has_active_g43(lines: list[str]) -> bool:
+    """Return True if standard G43 length compensation is active and not yet cancelled by G49."""
+    for ln in reversed(lines):
+        s = ln.strip()
+        if s == "G49" or " G49" in s or s.startswith(("G49 ", "G43.4", "G234", "G169")):
+            return False
+        if s == "G43" or s.startswith("G43 ") or " G43 " in s:
+            return True
+    return False
+
+
 def _resolve_plane_axis(
     tool_axis: Optional[tuple[float, float, float]],
     a_deg: Optional[float],
