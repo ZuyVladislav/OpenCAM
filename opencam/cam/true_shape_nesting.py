@@ -14,10 +14,11 @@ Features:
 from __future__ import annotations
 
 import math
+import re
 from typing import Any, Literal, Optional
 
 import pyclipr
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from shapely.geometry import Polygon as ShapelyPolygon
 
 from opencam.postprocessors.iso_verifier import IsoVerificationReport, verify_iso6983
@@ -34,6 +35,12 @@ class TrueShapePartInput(BaseModel):
     polygon: list[tuple[float, float]] = Field(min_length=3)
     quantity: int = Field(default=1, ge=1, le=64)
     allow_rotation: bool = True
+
+    @field_validator("part_id", "name")
+    @classmethod
+    def _sanitize_comment_text(cls, v: str) -> str:
+        cleaned = re.sub(r"[\r\n();%]+", " ", str(v)).strip()
+        return cleaned[:64] or "part"
 
 
 class TrueShapeNestingSpec(BaseModel):
@@ -68,6 +75,14 @@ class TrueShapeNestingSpec(BaseModel):
         description="Optional built-in nesting set preset: l_brackets, gussets_mix, flanges_plate",
     )
     parts: list[TrueShapePartInput] = Field(default_factory=list)
+
+    @field_validator("wcs_code")
+    @classmethod
+    def _validate_wcs_code(cls, v: str) -> str:
+        norm = re.sub(r"\s+", " ", str(v).strip().upper())
+        if re.fullmatch(r"G5[4-9]", norm) or re.fullmatch(r"G54\.1\s+P(?:[1-9]|[1-9]\d)", norm):
+            return norm
+        raise ValueError(f"Invalid wcs_code '{v}'. Expected G54..G59 or G54.1 P1..P99.")
 
 
 class TabPlacement(BaseModel):

@@ -202,9 +202,10 @@ M30
         assert res.valid, res.issues
         assert res.cutter_comp_used
         assert res.cutter_comp_balanced
-        # Left offset along +X move (X10->X50 at Y=0) shifts compensated Y to +5.0 mm (R=5mm)
+        # Left offset along +X move (X10->X50 at Y=0) -> +Y move (X50, Y0->Y40) forms an inner 90° corner
+        # where exact G41 miter intersection places tool center (R=5mm) at (X=45.0, Y=+5.0) without wall gouging
         comp_frames = [
-            f for f in res.frames if f.comp_mode == "G41" and abs(f.x - 50.0) < 0.1 and abs(f.y - 5.0) < 0.1
+            f for f in res.frames if f.comp_mode == "G41" and abs(f.x - 45.0) < 0.1 and abs(f.y - 5.0) < 0.1
         ]
         assert len(comp_frames) >= 1
 

@@ -59,29 +59,47 @@ _ALLOWED_FUNCS = {
     "sin": lambda x: math.sin(math.radians(x)),
     "cos": lambda x: math.cos(math.radians(x)),
     "tan": lambda x: math.tan(math.radians(x)),
-    "round": round,
+    "round": lambda x, n=0.0: float(round(x, int(round(n)))),
 }
 
 
 def eval_param_expr(expr: NumericExpr, params: dict[str, float]) -> float:
     """Safely evaluate a numeric value or arithmetic expression over CAD parameters."""
+    if isinstance(expr, bool):
+        raise ValueError("Boolean is not a valid CAD numeric expression")
     if isinstance(expr, (int, float)):
-        return float(expr)
+        val = float(expr)
+        if not math.isfinite(val):
+            raise ValueError(f"Non-finite CAD parameter value '{expr}'")
+        return val
     text = str(expr).strip()
     if not text:
         return 0.0
+    if len(text) > 512:
+        raise ValueError("CAD parameter expression exceeds maximum length (512 chars)")
     try:
-        return float(text)
-    except ValueError:
-        pass
+        val = float(text)
+        if not math.isfinite(val):
+            raise ValueError(f"Non-finite CAD parameter literal '{text}'")
+        return val
+    except ValueError as exc:
+        if "Non-finite" in str(exc):
+            raise
 
-    tree = ast.parse(text, mode="eval")
+    try:
+        tree = ast.parse(text, mode="eval")
+    except SyntaxError as exc:
+        raise ValueError(f"Invalid CAD expression syntax '{text}': {exc}") from exc
+
+    if sum(1 for _ in ast.walk(tree)) > 64:
+        raise ValueError(f"CAD expression '{text}' exceeds maximum complexity (64 AST nodes)")
+
     env = {"pi": math.pi, **{k: float(v) for k, v in params.items()}}
 
     def _eval(node: ast.AST) -> float:
         if isinstance(node, ast.Expression):
             return _eval(node.body)
-        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
             return float(node.value)
         if isinstance(node, ast.Name):
             if node.id in env:
@@ -92,15 +110,35 @@ def eval_param_expr(expr: NumericExpr, params: dict[str, float]) -> float:
         if isinstance(node, ast.BinOp) and type(node.op) in _ALLOWED_BINOPS:
             lv = _eval(node.left)
             rv = _eval(node.right)
-            if isinstance(node.op, ast.Div) and abs(rv) < 1e-12:
-                raise ValueError(f"Division by zero in CAD expression '{text}'")
-            return float(_ALLOWED_BINOPS[type(node.op)](lv, rv))
+            if isinstance(node.op, (ast.Div, ast.Mod)) and abs(rv) < 1e-12:
+                raise ValueError(f"Division/modulo by zero in CAD expression '{text}'")
+            if isinstance(node.op, ast.Pow):
+                if abs(rv) > 32.0:
+                    raise ValueError(f"Exponent {rv} out of safe bounds (|exp| <= 32) in '{text}'")
+                if lv < 0.0 and abs(rv - round(rv)) > 1e-12:
+                    raise ValueError(f"Fractional power of negative base in CAD expression '{text}'")
+            try:
+                res = _ALLOWED_BINOPS[type(node.op)](lv, rv)
+            except (OverflowError, ZeroDivisionError, ValueError) as exc:
+                raise ValueError(f"Arithmetic overflow/error in CAD expression '{text}': {exc}") from exc
+            if isinstance(res, complex) or not math.isfinite(float(res)):
+                raise ValueError(f"Non-real or non-finite result in CAD expression '{text}'")
+            return float(res)
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _ALLOWED_FUNCS:
             args = [_eval(a) for a in node.args]
-            return float(_ALLOWED_FUNCS[node.func.id](*args))
+            try:
+                res = _ALLOWED_FUNCS[node.func.id](*args)
+            except (OverflowError, ZeroDivisionError, ValueError, TypeError) as exc:
+                raise ValueError(f"Function error in CAD expression '{text}': {exc}") from exc
+            if not math.isfinite(float(res)):
+                raise ValueError(f"Non-finite function result in CAD expression '{text}'")
+            return float(res)
         raise ValueError(f"Unsupported syntax in CAD expression '{text}'")
 
-    return _eval(tree)
+    result = _eval(tree)
+    if not math.isfinite(result):
+        raise ValueError(f"Non-finite result in CAD expression '{text}'")
+    return result
 
 
 # =============================================================================
