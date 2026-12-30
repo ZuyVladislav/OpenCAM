@@ -4072,3 +4072,29 @@ class OpenCAMService:
 
         req = LoadOptimizationSpec.model_validate(payload or {})
         return optimize_feed_constant_load(req).model_dump()
+
+    # ------------------------------------------------------------------
+    # CNC Probing (Renishaw / Sinumerik / Heidenhain / Blum / Balt-System)
+    # ------------------------------------------------------------------
+    def list_probing_systems(self) -> list[dict[str, Any]]:
+        """List supported CNC touch-probe systems and available WCS auto-alignment cycles."""
+        from opencam.cam.probing import list_probing_systems
+
+        return [s.model_dump() for s in list_probing_systems()]
+
+    def generate_probing_program(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Generate and independently verify a CNC probing & G54-G59 WCS auto-alignment program."""
+        from opencam.cam.probing import ProbingProgramSpec, generate_probing_program
+
+        spec = ProbingProgramSpec.model_validate(payload or {})
+        return generate_probing_program(spec).model_dump()
+
+    # ------------------------------------------------------------------
+    # 2D True-Shape Polygonal Nesting (NFP / Clipper2)
+    # ------------------------------------------------------------------
+    def run_true_shape_nesting(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Run 2D true-shape NFP/Clipper2 polygonal nesting with micro-tabs and verified laser/milling NC."""
+        from opencam.cam.true_shape_nesting import TrueShapeNestingSpec, run_true_shape_nesting
+
+        spec = TrueShapeNestingSpec.model_validate(payload or {})
+        return run_true_shape_nesting(spec).model_dump()

@@ -129,6 +129,9 @@ REST_TO_MCP_MAP: dict[tuple[str, str], str] = {
     ("POST", "/api/cad/to-cam"): "cam_cad_to_cam",
     ("POST", "/api/physics/analyze"): "cam_physics_analyze",
     ("POST", "/api/physics/optimize-load"): "cam_physics_optimize_load",
+    ("GET", "/api/probing/systems"): "cam_probing_systems",
+    ("POST", "/api/probing/generate"): "cam_probing_generate",
+    ("POST", "/api/nesting/true-shape"): "cam_true_shape_nesting",
     ("POST", "/api/batch"): "cam_batch_variants",
 }
 
@@ -1163,6 +1166,49 @@ def _tool_definitions() -> list[dict[str, Any]]:
                 }
             ),
         },
+        # --- CNC Probing & 2D True-Shape Nesting ---
+        {
+            "name": "cam_probing_systems",
+            "description": "List supported CNC probing systems (Renishaw, Sinumerik, Heidenhain, Blum, Balt-System) and WCS alignment cycles.",
+            "inputSchema": _schema(),
+        },
+        {
+            "name": "cam_probing_generate",
+            "description": "Generate and independently verify a CNC touch-probe inspection and G54-G59 WCS auto-alignment program.",
+            "inputSchema": _schema(
+                {
+                    "system": {
+                        "type": "string",
+                        "enum": ["renishaw", "sinumerik", "heidenhain", "blum", "baltsystem"],
+                        "default": "renishaw",
+                    },
+                    "target_wcs": {"type": "string", "default": "G54"},
+                    "probe_tool_number": {"type": "integer", "default": 99},
+                    "stylus_ball_diameter_mm": {"type": "number", "default": 6.0},
+                    "z_safe_mm": {"type": "number", "default": 60.0},
+                    "operations": {"type": "array", "items": {"type": "object"}},
+                }
+            ),
+        },
+        {
+            "name": "cam_true_shape_nesting",
+            "description": "Run 2D True-Shape Polygonal Nesting (NFP/Clipper2) with gap, rotation, KIM %, micro-tabs, and ISO-6983 verified batch laser/plasma/milling NC.",
+            "inputSchema": _schema(
+                {
+                    "sheet_width_mm": {"type": "number", "default": 400.0},
+                    "sheet_height_mm": {"type": "number", "default": 250.0},
+                    "margin_mm": {"type": "number", "default": 8.0},
+                    "part_gap_mm": {"type": "number", "default": 4.0},
+                    "kerf_mm": {"type": "number", "default": 0.3},
+                    "rotation_step_deg": {"type": "integer", "default": 90},
+                    "process_kind": {"type": "string", "enum": ["laser", "plasma", "milling"], "default": "laser"},
+                    "tabs_per_part": {"type": "integer", "default": 2},
+                    "tab_width_mm": {"type": "number", "default": 3.0},
+                    "preset_key": {"type": "string", "default": "l_brackets"},
+                    "parts": {"type": "array", "items": {"type": "object"}},
+                }
+            ),
+        },
         # --- Batch & Legacy Inspection ---
         {
             "name": "cam_batch_variants",
@@ -2084,6 +2130,14 @@ class OpenCAMMCPServer:
             return s.analyze_cutting_physics(args)
         if name == "cam_physics_optimize_load":
             return s.optimize_cutting_load(args)
+
+        # --- CNC Probing & 2D True-Shape Nesting ---
+        if name == "cam_probing_systems":
+            return s.list_probing_systems()
+        if name == "cam_probing_generate":
+            return s.generate_probing_program(args)
+        if name == "cam_true_shape_nesting":
+            return s.run_true_shape_nesting(args)
 
         # --- Batch & Legacy Inspection ---
         if name == "cam_batch_variants":
