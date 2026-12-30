@@ -730,10 +730,12 @@ def generate_2d_pocket_toolpath(
     )
 
     first = True
+    # Build dense rings + check direct stepover transitions against 3D mesh in one batch
     cached_rings: list[tuple[list[tuple[float, float]], list[float]]] = []
+    link_max_cl_z: dict[int, float] = {}
     if surf is not None and guard_cutter is not None and rings:
         z_floor_all = min(z_passes) if z_passes else z_bottom
-        dense_rings = [_subdivide_2d_polyline(ring, max_step_mm=2.0, max_total_points=64) for ring in rings]
+        dense_rings = [_subdivide_2d_polyline(ring, max_step_mm=1.0, max_total_points=96) for ring in rings]
         # Single BatchDropCutter call across all rings (avoids rebuilding OCL KD-tree per ring!)
         bdc_all = ocl.BatchDropCutter()
         bdc_all.setSTL(surf)
@@ -741,6 +743,19 @@ def generate_2d_pocket_toolpath(
         for dr in dense_rings:
             for x, y in dr:
                 bdc_all.appendPoint(ocl.CLPoint(float(x), float(y), float(z_floor_all)))
+        # Also sample mid-points of inter-ring direct stepover links (r_idx-1 end -> r_idx start)
+        link_samples_start = sum(len(dr) for dr in dense_rings)
+        link_pairs: list[tuple[int, int]] = []
+        for r_idx in range(1, len(rings)):
+            p_prev = rings[r_idx - 1][-1]
+            p_next = rings[r_idx][0]
+            if math.hypot(p_next[0] - p_prev[0], p_next[1] - p_prev[1]) <= max(stepover * 2.2, tool.diameter * 1.5):
+                start_k = len(link_pairs)
+                for frac in (0.2, 0.4, 0.5, 0.6, 0.8):
+                    mx = float(p_prev[0] + frac * (p_next[0] - p_prev[0]))
+                    my = float(p_prev[1] + frac * (p_next[1] - p_prev[1]))
+                    bdc_all.appendPoint(ocl.CLPoint(mx, my, float(z_floor_all)))
+                link_pairs.append((r_idx, start_k))
         bdc_all.run()
         all_cl = bdc_all.getCLPoints()
         offset = 0
@@ -748,6 +763,9 @@ def generate_2d_pocket_toolpath(
             n_dr = len(dr)
             cached_rings.append((dr, [float(all_cl[offset + k].z) for k in range(n_dr)]))
             offset += n_dr
+        for r_idx, pair_idx in link_pairs:
+            base = link_samples_start + pair_idx * 5
+            link_max_cl_z[r_idx] = max(float(all_cl[base + m].z) for m in range(5))
 
     for zl in z_passes:
         engaged_at_zl = False
@@ -767,9 +785,11 @@ def generate_2d_pocket_toolpath(
                 if not safe_pts or min(pt[2] for pt in safe_pts) >= z_top - 0.05:
                     continue
                 p0 = safe_pts[0]
+                link_clear = (r_idx not in link_max_cl_z) or (link_max_cl_z[r_idx] + 0.05 <= zl)
                 can_direct_step = (
                     engaged_at_zl
                     and is_flat_clear
+                    and link_clear
                     and prev_ring_end is not None
                     and math.hypot(p0[0] - prev_ring_end[0], p0[1] - prev_ring_end[1]) <= max(stepover * 2.2, tool.diameter * 1.5)
                 )
@@ -945,7 +965,7 @@ def _refine_cl_path_gouge_free(
     if len(pts) < 2:
         return pts
 
-    # 2. Fast optional midpoint refinement for steep Z jumps or raster stepover transitions
+    # 2. Fast midpoint refinement for steep Z jumps, raster stepovers, and horizontal moves over sharp edges
     for _ in range(max_iters):
         check_indices: list[int] = []
         mids: list[tuple[float, float, float]] = []
@@ -955,7 +975,7 @@ def _refine_cl_path_gouge_free(
             dxy = math.hypot(x1 - x0, y1 - y0)
             if dxy < 0.08:
                 continue
-            if abs(z1 - z0) > 0.02 or (abs(y1 - y0) > 1e-3 and abs(x1 - x0) < 1e-3):
+            if abs(z1 - z0) > 0.02 or dxy > 0.15:
                 check_indices.append(i)
                 mids.append((0.5 * (x0 + x1), 0.5 * (y0 + y1), 0.5 * (z0 + z1)))
         if not mids:
@@ -981,13 +1001,14 @@ def _refine_cl_path_gouge_free(
                 new_pts.append(inserts[i])
         pts = new_pts
 
-    # 3. Single-batch corner-bridge pass (0.25/0.5/0.75) for 90-degree vertical walls
+    # 3. Single-batch corner-bridge pass (0.25/0.5/0.75) for vertical walls and horizontal crossings over ridges
     final_pts: list[tuple[float, float, float]] = [pts[0]]
     check_segs: list[tuple[int, float, float, float]] = []
     for i in range(len(pts) - 1):
         x0, y0, z0 = pts[i]
         x1, y1, z1 = pts[i + 1]
-        if (abs(z1 - z0) > 0.015 or (abs(y1 - y0) > 1e-3 and abs(x1 - x0) < 1e-3)) and math.hypot(x1 - x0, y1 - y0) > 1e-4:
+        dxy = math.hypot(x1 - x0, y1 - y0)
+        if (abs(z1 - z0) > 0.015 or dxy > 0.15) and dxy > 1e-4:
             for frac in (0.25, 0.5, 0.75):
                 check_segs.append(
                     (i, x0 + frac * (x1 - x0), y0 + frac * (y1 - y0), z0 + frac * (z1 - z0))
@@ -1009,14 +1030,24 @@ def _refine_cl_path_gouge_free(
     for i in range(len(pts) - 1):
         x0, y0, z0 = pts[i]
         x1, y1, z1 = pts[i + 1]
+        dxy = math.hypot(x1 - x0, y1 - y0)
+        dz = z1 - z0
         if i in bridge_z:
             zb = bridge_z[i]
-            if z1 > z0:
+            if dz > 0:
                 final_pts.append((x0, y0, zb))
                 if zb > z1 + 1e-4:
                     final_pts.append((x1, y1, zb))
             else:
+                if zb > z0 + 1e-4:
+                    final_pts.append((x0, y0, zb))
                 final_pts.append((x1, y1, zb))
+        elif abs(dz) > 0.4 and dxy > 0.02 and (abs(dz) / max(dxy, 1e-6)) > 0.8:
+            # Steep wall drop/climb: always use a safe L-bridge so linear diagonals never clip sharp rims
+            if dz > 0:
+                final_pts.append((x0, y0, z1))
+            else:
+                final_pts.append((x1, y1, z0))
         final_pts.append((x1, y1, z1))
     return final_pts
 

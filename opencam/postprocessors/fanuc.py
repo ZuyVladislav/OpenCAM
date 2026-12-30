@@ -225,6 +225,8 @@ class FanucPostProcessor(PostProcessor):
         if m == MotionType.RTCP_ON:
             if not ctx.rtcp_active:
                 toff = b.tool_offset or 1
+                if is_mill and any(ln.startswith("G43 H") for ln in reversed(ctx.lines[-6:])):
+                    ctx.lines.append("G49")
                 ctx.lines.append(f"G43.4 H{toff:02d}")
                 ctx.rtcp_active = True
                 ctx.reset_motion_modals()
@@ -244,6 +246,9 @@ class FanucPostProcessor(PostProcessor):
             ia, jb, kc = tilted_plane_euler_zxz(b.tool_axis, b.a, b.b, b.c, ctx.machine.five_axis_kinematics)
             if not is_mill:
                 ctx.lines.append("G17")
+            else:
+                ctx.lines.append("G91 G28 Z0.")
+                ctx.lines.append("G90")
             ctx.lines.append(
                 f"G68.2 X{fmt_num(ox)} Y{fmt_num(oy)} Z{fmt_num(oz)} I{fmt_num(ia)} J{fmt_num(jb)} K{fmt_num(kc)}"
             )
