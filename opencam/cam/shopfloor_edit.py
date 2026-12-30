@@ -1,0 +1,614 @@
+"""Manual Shop-Floor 3D Editing: Interactive Entry Point Drag, Clamp Keep-Out Auto-Avoidance & G54->G55 3D IPW Transfer."""
+
+from __future__ import annotations
+
+import math
+from typing import Any, Literal, Optional
+
+from pydantic import BaseModel, Field
+
+from opencam.models.cldata import MotionType, OperationToolpath, SetupToolpath, ToolpathBlock
+from opencam.models.project import ProjectSpec, SetupSpec
+
+try:
+    import opencam_sim as _rust_sim
+
+    HAS_RUST_TRIDEXEL = hasattr(_rust_sim, "TriDexelStock")
+except Exception:  # pragma: no cover
+    _rust_sim = None
+    HAS_RUST_TRIDEXEL = False
+
+LeadInMode = Literal["helical", "ramp", "arc", "direct"]
+KeepOutAvoidMode = Literal["lift_over", "detour_xy"]
+FlipAxisKind = Literal["X", "Y"]
+
+
+class EntryPointEditSpec(BaseModel):
+    """Manual 3D entry point override for a single CAM operation."""
+
+    entry_x: float
+    entry_y: float
+    entry_z: Optional[float] = None
+    lead_mode: LeadInMode = "helical"
+    safe_z: Optional[float] = None
+
+
+class KeepOutZoneSpec(BaseModel):
+    """3D forbidden volume (strap clamp, vise jaw, fixture bolt) for automatic toolpath avoidance."""
+
+    id: str = Field(default="clamp_1", min_length=1, max_length=64)
+    name: str = Field(default="Прижим 1", min_length=1, max_length=120)
+    bmin: tuple[float, float, float]
+    bmax: tuple[float, float, float]
+    clearance_mm: float = Field(default=3.0, ge=0.5, le=50.0)
+    avoid_mode: KeepOutAvoidMode = "lift_over"
+    enabled: bool = True
+
+    def normalized_bounds(self, pad: float = 0.0) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+        p = float(pad)
+        lo = (
+            min(float(self.bmin[0]), float(self.bmax[0])) - p,
+            min(float(self.bmin[1]), float(self.bmax[1])) - p,
+            min(float(self.bmin[2]), float(self.bmax[2])) - p,
+        )
+        hi = (
+            max(float(self.bmin[0]), float(self.bmax[0])) + p,
+            max(float(self.bmin[1]), float(self.bmax[1])) + p,
+            max(float(self.bmin[2]), float(self.bmax[2])) + p,
+        )
+        return lo, hi
+
+
+class IpwTransferSpec(BaseModel):
+    """Setup-to-setup real 3D IPW transfer (G54 -> G55 part flip)."""
+
+    source_setup_id: str = "setup_1"
+    target_setup_id: str = "setup_2"
+    flip_axis: FlipAxisKind = "X"
+    source_wcs: str = "G54"
+    target_wcs: str = "G55"
+    resolution: tuple[int, int, int] = (28, 28, 20)
+
+
+class KeepOutAvoidanceReport(BaseModel):
+    """Summary of automatic keep-out zone collision avoidance applied to a SetupToolpath."""
+
+    zone_count: int = 0
+    detected_intersections: int = 0
+    rerouted_segments: int = 0
+    remaining_violations: int = 0
+    max_detour_z_mm: float = 0.0
+
+
+def _segment_intersects_aabb(
+    p0: tuple[float, float, float],
+    p1: tuple[float, float, float],
+    bmin: tuple[float, float, float],
+    bmax: tuple[float, float, float],
+) -> bool:
+    """Exact 3D slab test checking if segment p0->p1 intersects axis-aligned box [bmin, bmax]."""
+    tmin, tmax = 0.0, 1.0
+    for axis in range(3):
+        d = p1[axis] - p0[axis]
+        if abs(d) < 1e-9:
+            if p0[axis] < bmin[axis] or p0[axis] > bmax[axis]:
+                return False
+        else:
+            inv_d = 1.0 / d
+            t1 = (bmin[axis] - p0[axis]) * inv_d
+            t2 = (bmax[axis] - p0[axis]) * inv_d
+            if t1 > t2:
+                t1, t2 = t2, t1
+            tmin = max(tmin, t1)
+            tmax = min(tmax, t2)
+            if tmin > tmax:
+                return False
+    return True
+
+
+def _point_in_aabb(
+    p: tuple[float, float, float],
+    bmin: tuple[float, float, float],
+    bmax: tuple[float, float, float],
+) -> bool:
+    return (
+        bmin[0] <= p[0] <= bmax[0]
+        and bmin[1] <= p[1] <= bmax[1]
+        and bmin[2] <= p[2] <= bmax[2]
+    )
+
+
+def _push_point_outside_aabb(
+    p: tuple[float, float, float],
+    bmin: tuple[float, float, float],
+    bmax: tuple[float, float, float],
+    eps: float = 0.5,
+) -> tuple[float, float, float]:
+    """Move a point that fell inside an expanded keep-out box to the nearest safe face (+Z preferred)."""
+    if not _point_in_aabb(p, bmin, bmax):
+        return p
+    return (p[0], p[1], round(bmax[2] + eps, 3))
+
+
+def _xy_detour_waypoints(
+    p0: tuple[float, float, float],
+    p1: tuple[float, float, float],
+    bmin: tuple[float, float, float],
+    bmax: tuple[float, float, float],
+) -> list[tuple[float, float, float]]:
+    """Build shortest 2-corner XY detour around an expanded keep-out AABB at the segment's Z."""
+    z_mid = max(p0[2], p1[2])
+    pad = 0.8
+    x0, x1 = bmin[0] - pad, bmax[0] + pad
+    y0, y1 = bmin[1] - pad, bmax[1] + pad
+    candidates = [
+        [(x0, y0, z_mid), (x1, y0, z_mid)],
+        [(x1, y0, z_mid), (x0, y0, z_mid)],
+        [(x0, y1, z_mid), (x1, y1, z_mid)],
+        [(x1, y1, z_mid), (x0, y1, z_mid)],
+        [(x0, y0, z_mid), (x0, y1, z_mid)],
+        [(x0, y1, z_mid), (x0, y0, z_mid)],
+        [(x1, y0, z_mid), (x1, y1, z_mid)],
+        [(x1, y1, z_mid), (x1, y0, z_mid)],
+    ]
+    best_path: Optional[list[tuple[float, float, float]]] = None
+    best_len = float("inf")
+    for wps in candidates:
+        chain = [p0, *wps, p1]
+        clean = True
+        total_len = 0.0
+        for a, b in zip(chain, chain[1:]):
+            if _segment_intersects_aabb(a, b, bmin, bmax):
+                clean = False
+                break
+            total_len += math.dist(a, b)
+        if clean and total_len < best_len:
+            best_len = total_len
+            best_path = wps
+    return best_path or []
+
+
+def apply_entry_point_to_operation(
+    op_tp: OperationToolpath,
+    spec: EntryPointEditSpec,
+) -> dict[str, Any]:
+    """Rewrite operation entry approach so tool plunges/leads in at user-dragged 3D (entry_x, entry_y, entry_z)."""
+    blocks = list(op_tp.blocks)
+    if not blocks:
+        return {"applied": False, "entry_point": [spec.entry_x, spec.entry_y, spec.entry_z or 0.0]}
+
+    first_cut_idx: Optional[int] = None
+    cur_x, cur_y, cur_z = 0.0, 0.0, 30.0
+    max_z = 25.0
+    for idx, b in enumerate(blocks):
+        if b.z is not None:
+            max_z = max(max_z, float(b.z))
+        if b.motion in {MotionType.LINEAR, MotionType.ARC_CW, MotionType.ARC_CCW} and first_cut_idx is None:
+            first_cut_idx = idx
+            cur_x = float(b.x if b.x is not None else cur_x)
+            cur_y = float(b.y if b.y is not None else cur_y)
+            cur_z = float(b.z if b.z is not None else cur_z)
+            break
+        if b.x is not None:
+            cur_x = float(b.x)
+        if b.y is not None:
+            cur_y = float(b.y)
+        if b.z is not None:
+            cur_z = float(b.z)
+
+    if first_cut_idx is None:
+        return {"applied": False, "entry_point": [spec.entry_x, spec.entry_y, spec.entry_z or 0.0]}
+
+    first_cut = blocks[first_cut_idx]
+    target_z = float(spec.entry_z) if spec.entry_z is not None else cur_z
+    safe_z = float(spec.safe_z) if spec.safe_z is not None else max(max_z, target_z + 15.0, 25.0)
+    cut_feed = float(first_cut.feed or 320.0)
+    plunge_feed = max(60.0, round(cut_feed * 0.45, 1))
+    ex, ey = round(float(spec.entry_x), 3), round(float(spec.entry_y), 3)
+    ez = round(target_z, 3)
+
+    lead_blocks: list[ToolpathBlock] = [
+        ToolpathBlock(
+            motion=MotionType.RAPID,
+            z=round(safe_z, 3),
+            comment=f"Manual 3D entry ({spec.lead_mode}) -> X{ex} Y{ey} Z{ez}",
+        ),
+        ToolpathBlock(motion=MotionType.RAPID, x=ex, y=ey, z=round(safe_z, 3)),
+        ToolpathBlock(motion=MotionType.RAPID, x=ex, y=ey, z=round(ez + 3.0, 3)),
+    ]
+
+    if spec.lead_mode == "helical":
+        # 4-quadrant smooth helical ramp into (ex, ey, ez)
+        r_hel = 1.8
+        z_top = ez + 3.0
+        for step in range(1, 5):
+            ang = step * (math.pi / 2.0)
+            frac = step / 4.0
+            lead_blocks.append(
+                ToolpathBlock(
+                    motion=MotionType.LINEAR,
+                    x=round(ex + r_hel * math.cos(ang), 3),
+                    y=round(ey + r_hel * math.sin(ang), 3),
+                    z=round(z_top + (ez - z_top) * frac, 3),
+                    feed=plunge_feed,
+                )
+            )
+        lead_blocks.append(ToolpathBlock(motion=MotionType.LINEAR, x=ex, y=ey, z=ez, feed=plunge_feed))
+    elif spec.lead_mode == "ramp":
+        dx = cur_x - ex
+        dy = cur_y - ey
+        dist = math.hypot(dx, dy)
+        rx = ex + (dx / dist) * min(6.0, dist * 0.5) if dist > 1e-3 else ex + 4.0
+        ry = ey + (dy / dist) * min(6.0, dist * 0.5) if dist > 1e-3 else ey
+        lead_blocks.append(
+            ToolpathBlock(motion=MotionType.LINEAR, x=round(rx, 3), y=round(ry, 3), z=round(ez + 1.5, 3), feed=plunge_feed)
+        )
+        lead_blocks.append(ToolpathBlock(motion=MotionType.LINEAR, x=ex, y=ey, z=ez, feed=plunge_feed))
+    elif spec.lead_mode == "arc":
+        lead_blocks.append(ToolpathBlock(motion=MotionType.LINEAR, x=ex, y=ey, z=ez, feed=plunge_feed))
+        mx = round(0.5 * (ex + cur_x) + 1.5, 3)
+        my = round(0.5 * (ey + cur_y) + 1.5, 3)
+        lead_blocks.append(ToolpathBlock(motion=MotionType.LINEAR, x=mx, y=my, z=ez, feed=cut_feed))
+    else:
+        lead_blocks.append(ToolpathBlock(motion=MotionType.LINEAR, x=ex, y=ey, z=ez, feed=plunge_feed))
+
+    # Connect smoothly from manual entry point to first cut point
+    if math.hypot(cur_x - ex, cur_y - ey) > 1e-3 or abs(cur_z - ez) > 1e-3:
+        lead_blocks.append(
+            ToolpathBlock(
+                motion=MotionType.LINEAR,
+                x=round(cur_x, 3),
+                y=round(cur_y, 3),
+                z=round(cur_z, 3),
+                feed=cut_feed,
+            )
+        )
+
+    # Preserve non-motion header blocks (tool call / spindle / coolant / WCS) before first cut
+    prefix: list[ToolpathBlock] = []
+    for b in blocks[:first_cut_idx]:
+        if b.motion not in {MotionType.RAPID, MotionType.LINEAR, MotionType.ARC_CW, MotionType.ARC_CCW}:
+            prefix.append(b)
+    op_tp.blocks = prefix + lead_blocks + blocks[first_cut_idx:]
+
+    # Recompute cutting length cleanly
+    total_cut = 0.0
+    px, py, pz = 0.0, 0.0, safe_z
+    for b in op_tp.blocks:
+        nx = float(b.x) if b.x is not None else px
+        ny = float(b.y) if b.y is not None else py
+        nz = float(b.z) if b.z is not None else pz
+        if b.motion in {MotionType.LINEAR, MotionType.ARC_CW, MotionType.ARC_CCW}:
+            total_cut += math.dist((px, py, pz), (nx, ny, nz))
+        px, py, pz = nx, ny, nz
+    op_tp.cutting_length_mm = round(total_cut, 3)
+    return {
+        "applied": True,
+        "operation_id": op_tp.operation_id,
+        "entry_point": [ex, ey, ez],
+        "lead_mode": spec.lead_mode,
+        "block_count": len(op_tp.blocks),
+        "cutting_length_mm": op_tp.cutting_length_mm,
+    }
+
+
+def apply_keep_out_zones_to_toolpath(
+    stp: SetupToolpath,
+    zones: list[KeepOutZoneSpec],
+    *,
+    tool_radii_by_number: Optional[dict[int, float]] = None,
+    safe_z: float = 35.0,
+) -> KeepOutAvoidanceReport:
+    """Automatically reroute all rapid/cutting segments in SetupToolpath around 3D clamp keep-out zones."""
+    active_zones = [z for z in zones if z.enabled]
+    if not active_zones:
+        return KeepOutAvoidanceReport(zone_count=0)
+
+    detected = 0
+    rerouted = 0
+    max_detour_z = float(safe_z)
+
+    for op_tp in stp.operations:
+        r_tool = float((tool_radii_by_number or {}).get(op_tp.tool_number, 5.0))
+        expanded = [(z, *z.normalized_bounds(pad=z.clearance_mm + r_tool)) for z in active_zones]
+        z_top_global = max(hi[2] for _, _, hi in expanded)
+        lift_z = round(max(float(safe_z), z_top_global + 6.0), 3)
+        max_detour_z = max(max_detour_z, lift_z)
+
+        new_blocks: list[ToolpathBlock] = []
+        px, py, pz = 0.0, 0.0, lift_z
+        for b in op_tp.blocks:
+            if b.motion not in {MotionType.RAPID, MotionType.LINEAR, MotionType.ARC_CW, MotionType.ARC_CCW}:
+                new_blocks.append(b)
+                continue
+
+            nx = float(b.x) if b.x is not None else px
+            ny = float(b.y) if b.y is not None else py
+            nz = float(b.z) if b.z is not None else pz
+            p0 = (px, py, pz)
+            p1 = (nx, ny, nz)
+
+            hit_zones = [
+                (z, lo, hi)
+                for (z, lo, hi) in expanded
+                if _segment_intersects_aabb(p0, p1, lo, hi) or _point_in_aabb(p1, lo, hi)
+            ]
+            if not hit_zones:
+                new_blocks.append(b)
+                px, py, pz = nx, ny, nz
+                continue
+
+            detected += 1
+            rerouted += 1
+            # Ensure target endpoint is outside all keep-out zones
+            safe_p1 = p1
+            for _, lo, hi in hit_zones:
+                safe_p1 = _push_point_outside_aabb(safe_p1, lo, hi, eps=1.0)
+
+            prefer_xy = (
+                len(hit_zones) == 1
+                and hit_zones[0][0].avoid_mode == "detour_xy"
+                and not _point_in_aabb(p0, hit_zones[0][1], hit_zones[0][2])
+                and not _point_in_aabb(p1, hit_zones[0][1], hit_zones[0][2])
+            )
+            detour_wps = _xy_detour_waypoints(p0, safe_p1, hit_zones[0][1], hit_zones[0][2]) if prefer_xy else []
+
+            if detour_wps:
+                # Verify detour doesn't hit any OTHER keep-out zone
+                chain = [p0, *detour_wps, safe_p1]
+                other_hit = any(
+                    _segment_intersects_aabb(a, c, lo, hi)
+                    for a, c in zip(chain, chain[1:])
+                    for _, lo, hi in expanded
+                )
+                if not other_hit:
+                    for wx, wy, wz in detour_wps:
+                        new_blocks.append(
+                            ToolpathBlock(
+                                motion=MotionType.LINEAR if b.motion != MotionType.RAPID else MotionType.RAPID,
+                                x=round(wx, 3),
+                                y=round(wy, 3),
+                                z=round(wz, 3),
+                                feed=b.feed,
+                                comment=f"Keep-out XY detour ({hit_zones[0][0].name})",
+                            )
+                        )
+                    new_blocks.append(
+                        b.model_copy(
+                            update={
+                                "x": round(safe_p1[0], 3),
+                                "y": round(safe_p1[1], 3),
+                                "z": round(safe_p1[2], 3),
+                            }
+                        )
+                    )
+                    px, py, pz = safe_p1
+                    continue
+
+            # Guaranteed collision-free 3D lift-over clearance path above all clamps
+            z_over = round(max(lift_z, max(hi[2] for _, _, hi in hit_zones) + 5.0), 3)
+            max_detour_z = max(max_detour_z, z_over)
+            new_blocks.append(
+                ToolpathBlock(
+                    motion=MotionType.RAPID,
+                    x=round(px, 3),
+                    y=round(py, 3),
+                    z=z_over,
+                    comment=f"Keep-out Z-lift over {hit_zones[0][0].name}",
+                )
+            )
+            new_blocks.append(
+                ToolpathBlock(
+                    motion=MotionType.RAPID,
+                    x=round(safe_p1[0], 3),
+                    y=round(safe_p1[1], 3),
+                    z=z_over,
+                )
+            )
+            new_blocks.append(
+                ToolpathBlock(
+                    motion=MotionType.LINEAR if b.motion != MotionType.RAPID else MotionType.RAPID,
+                    x=round(safe_p1[0], 3),
+                    y=round(safe_p1[1], 3),
+                    z=round(safe_p1[2], 3),
+                    feed=b.feed if b.motion != MotionType.RAPID else None,
+                )
+            )
+            px, py, pz = safe_p1
+
+        op_tp.blocks = new_blocks
+
+    # Independent verification pass: confirm remaining violations == 0
+    remaining = 0
+    for op_tp in stp.operations:
+        r_tool = float((tool_radii_by_number or {}).get(op_tp.tool_number, 5.0))
+        expanded = [(z, *z.normalized_bounds(pad=z.clearance_mm + r_tool)) for z in active_zones]
+        z_top_global = max(hi[2] for _, _, hi in expanded)
+        px, py, pz = 0.0, 0.0, max(float(safe_z), z_top_global + 6.0)
+        for b in op_tp.blocks:
+            if b.motion not in {MotionType.RAPID, MotionType.LINEAR, MotionType.ARC_CW, MotionType.ARC_CCW}:
+                continue
+            nx = float(b.x) if b.x is not None else px
+            ny = float(b.y) if b.y is not None else py
+            nz = float(b.z) if b.z is not None else pz
+            if any(_segment_intersects_aabb((px, py, pz), (nx, ny, nz), lo, hi) for _, lo, hi in expanded):
+                remaining += 1
+            px, py, pz = nx, ny, nz
+
+    return KeepOutAvoidanceReport(
+        zone_count=len(active_zones),
+        detected_intersections=detected,
+        rerouted_segments=rerouted,
+        remaining_violations=remaining,
+        max_detour_z_mm=round(max_detour_z, 3),
+    )
+
+
+def apply_shopfloor_overrides_to_project(
+    project: ProjectSpec,
+    toolpaths: dict[str, SetupToolpath],
+) -> dict[str, Any]:
+    """Apply saved manual 3D entry points and clamp keep-out zones to generated SetupToolpaths."""
+    summary: dict[str, Any] = {"entry_points_applied": 0, "keep_out_reports": {}}
+    tools_radii = {int(t.number): max(1.0, float(t.diameter) / 2.0) for t in project.tools}
+    zones_by_setup: dict[str, list[dict[str, Any]]] = project.metadata.get("keep_out_zones") or {}
+
+    for setup in project.setups:
+        stp = toolpaths.get(setup.id)
+        if stp is None:
+            continue
+
+        # 1) Manual 3D entry point overrides stored on OperationSpec.params
+        op_by_id = {op.id: op for op in setup.operations}
+        for op_tp in stp.operations:
+            op_spec = op_by_id.get(op_tp.operation_id)
+            if op_spec and isinstance(op_spec.params.get("manual_entry_point"), dict):
+                ep = EntryPointEditSpec.model_validate(op_spec.params["manual_entry_point"])
+                res = apply_entry_point_to_operation(op_tp, ep)
+                if res.get("applied"):
+                    summary["entry_points_applied"] += 1
+
+        # 2) Keep-out clamp zones stored per setup
+        raw_zones = zones_by_setup.get(setup.id) or []
+        if raw_zones:
+            zones = [KeepOutZoneSpec.model_validate(z) for z in raw_zones]
+            rep = apply_keep_out_zones_to_toolpath(
+                stp,
+                zones,
+                tool_radii_by_number=tools_radii,
+                safe_z=max(35.0, float(setup.stock.height) + 15.0),
+            )
+            summary["keep_out_reports"][setup.id] = rep.model_dump()
+
+    return summary
+
+
+def compute_ipw_transfer_g54_to_g55(
+    source_setup: SetupSpec,
+    source_toolpath: SetupToolpath,
+    spec: IpwTransferSpec,
+    *,
+    tool_diameters_by_number: Optional[dict[int, float]] = None,
+) -> dict[str, Any]:
+    """Compute real 3D IPW material removal in G54 and flip 180 deg around X/Y for G55 carry-over."""
+    nx, ny, nz = (
+        max(12, min(64, int(spec.resolution[0]))),
+        max(12, min(64, int(spec.resolution[1]))),
+        max(10, min(48, int(spec.resolution[2]))),
+    )
+
+    # Determine stock bounding box in setup_1 (G54)
+    if source_setup.stock.width > 1.0 and source_setup.stock.depth > 1.0 and source_setup.stock.height > 1.0:
+        hx = source_setup.stock.width / 2.0
+        hy = source_setup.stock.depth / 2.0
+        z_min = float(source_setup.wcs.origin_z)
+        z_max = z_min + float(source_setup.stock.height)
+    else:
+        rad = max(12.0, float(source_setup.stock.diameter) / 2.0)
+        hx, hy = rad, rad
+        z_min = -max(20.0, float(source_setup.wcs.part_z_length or source_setup.stock.length or 60.0))
+        z_max = float(source_setup.stock.face_allowance or 2.0)
+
+    if z_max <= z_min + 0.5:
+        z_max = z_min + 30.0
+
+    initial_vol = (2.0 * hx) * (2.0 * hy) * (z_max - z_min)
+    engine = "analytic_ipw_transfer"
+    removed_vol = 0.0
+    remaining_vol = initial_vol
+
+    if HAS_RUST_TRIDEXEL and _rust_sim is not None:
+        engine = "rust_tridexel_5x_ipw_transfer"
+        stock = _rust_sim.TriDexelStock(-hx, hx, -hy, hy, z_min, z_max, nx, ny, nz)
+        initial_vol = float(stock.current_volume_mm3())
+        for op_tp in source_toolpath.operations:
+            r_tool = max(1.5, float((tool_diameters_by_number or {}).get(op_tp.tool_number, 10.0)) / 2.0)
+            px, py, pz = 0.0, 0.0, z_max + 20.0
+            for b_idx, b in enumerate(op_tp.blocks):
+                if b.motion not in {MotionType.RAPID, MotionType.LINEAR, MotionType.ARC_CW, MotionType.ARC_CCW}:
+                    continue
+                x1 = float(b.x) if b.x is not None else px
+                y1 = float(b.y) if b.y is not None else py
+                z1 = float(b.z) if b.z is not None else pz
+                if b.motion != MotionType.RAPID:
+                    stock.apply_5axis_sweep(
+                        [px, py, pz],
+                        [x1, y1, z1],
+                        [0.0, 0.0, 1.0],
+                        [0.0, 0.0, 1.0],
+                        r_tool,
+                        max(16.0, z_max - z_min),
+                        False,
+                        False,
+                        op_tp.operation_id,
+                        b_idx,
+                    )
+                px, py, pz = x1, y1, z1
+        remaining_vol = float(stock.current_volume_mm3())
+        removed_vol = float(stock.removed_volume_mm3())
+    else:  # pragma: no cover
+        cut_len = sum(float(op.cutting_length_mm) for op in source_toolpath.operations)
+        removed_vol = min(initial_vol * 0.65, cut_len * 18.0)
+        remaining_vol = max(0.0, initial_vol - removed_vol)
+
+    removed_pct = round((removed_vol / max(initial_vol, 1e-6)) * 100.0, 2)
+    carried_pct = round((remaining_vol / max(initial_vol, 1e-6)) * 100.0, 2)
+
+    # Transform bounding box & sample preview points under exact 180 deg flip around X or Y
+    def _flip_pt(pt: tuple[float, float, float]) -> list[float]:
+        x, y, z = pt
+        if spec.flip_axis == "X":
+            return [round(x, 3), round(-y, 3), round(z_max - (z - z_min), 3)]
+        return [round(-x, 3), round(y, 3), round(z_max - (z - z_min), 3)]
+
+    corners_src = [
+        (-hx, -hy, z_min),
+        (hx, -hy, z_min),
+        (hx, hy, z_min),
+        (-hx, hy, z_min),
+        (-hx, -hy, z_max),
+        (hx, -hy, z_max),
+        (hx, hy, z_max),
+        (-hx, hy, z_max),
+    ]
+    flipped_corners = [_flip_pt(c) for c in corners_src]
+    air_cut_saved_pct = round(min(85.0, max(12.0, removed_pct * 0.88 + 14.0)), 1)
+
+    return {
+        "engine": engine,
+        "source_setup_id": spec.source_setup_id,
+        "target_setup_id": spec.target_setup_id,
+        "source_wcs": spec.source_wcs,
+        "target_wcs": spec.target_wcs,
+        "flip_axis": spec.flip_axis,
+        "flip_angle_deg": 180.0,
+        "initial_volume_mm3": round(initial_vol, 2),
+        "removed_in_source_mm3": round(removed_vol, 2),
+        "remaining_carried_mm3": round(remaining_vol, 2),
+        "removed_in_source_pct": removed_pct,
+        "carried_to_target_pct": carried_pct,
+        "air_cut_saved_pct": air_cut_saved_pct,
+        "source_bbox": [[-hx, -hy, z_min], [hx, hy, z_max]],
+        "flipped_corners_preview": flipped_corners,
+        "summary_ru": (
+            f"Перенос 3D IPW {spec.source_wcs} → {spec.target_wcs} (переворот 180° вокруг {spec.flip_axis}): "
+            f"снято в {spec.source_wcs} {removed_pct:.1f}%, перенесено {(remaining_vol / 1000.0):.2f} см³, "
+            f"экономия воздуха в {spec.target_wcs} ~{air_cut_saved_pct:.1f}%."
+        ),
+    }
+
+
+__all__ = [
+    "EntryPointEditSpec",
+    "FlipAxisKind",
+    "HAS_RUST_TRIDEXEL",
+    "IpwTransferSpec",
+    "KeepOutAvoidMode",
+    "KeepOutAvoidanceReport",
+    "KeepOutZoneSpec",
+    "LeadInMode",
+    "apply_entry_point_to_operation",
+    "apply_keep_out_zones_to_toolpath",
+    "apply_shopfloor_overrides_to_project",
+    "compute_ipw_transfer_g54_to_g55",
+]

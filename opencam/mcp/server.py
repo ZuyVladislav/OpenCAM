@@ -133,6 +133,11 @@ REST_TO_MCP_MAP: dict[tuple[str, str], str] = {
     ("POST", "/api/tooling/iso1832/import"): "cam_iso1832_import",
     ("GET", "/api/tutorials"): "cam_list_tutorials",
     ("POST", "/api/tutorials/{tutorial_id}/run"): "cam_run_tutorial",
+    ("POST", "/api/projects/{project_id}/setups/{setup_id}/operations/{op_id}/entry-point"): "cam_set_entry_point",
+    ("GET", "/api/projects/{project_id}/setups/{setup_id}/keep-out-zones"): "cam_list_keep_out_zones",
+    ("POST", "/api/projects/{project_id}/setups/{setup_id}/keep-out-zones"): "cam_upsert_keep_out_zone",
+    ("DELETE", "/api/projects/{project_id}/setups/{setup_id}/keep-out-zones/{zone_id}"): "cam_delete_keep_out_zone",
+    ("POST", "/api/projects/{project_id}/ipw-transfer"): "cam_transfer_ipw_g54_g55",
     ("GET", "/api/robotics/catalog"): "cam_robotics_catalog",
     ("POST", "/api/robotics/kinematics/solve"): "cam_robotics_solve_kinematics",
     ("POST", "/api/robotics/reachability"): "cam_robotics_reachability",
@@ -1451,6 +1456,75 @@ def _tool_definitions() -> list[dict[str, Any]]:
                 required=["tutorial_id"],
             ),
         },
+        # --- Manual Shop-Floor 3D Editing (Entry Point, Keep-Out Clamps, G54->G55 IPW Transfer) ---
+        {
+            "name": "cam_set_entry_point",
+            "description": "Set a manual 3D entry point (X, Y, Z) and lead-in mode (helical/ramp/arc/direct) on an operation and recalculate toolpath & G-code.",
+            "inputSchema": _schema(
+                {
+                    "project_id": {"type": "string"},
+                    "setup_id": {"type": "string"},
+                    "op_id": {"type": "string"},
+                    "entry_x": {"type": "number"},
+                    "entry_y": {"type": "number"},
+                    "entry_z": {"type": "number"},
+                    "lead_mode": {"type": "string", "enum": ["helical", "ramp", "arc", "direct"], "default": "helical"},
+                },
+                required=["project_id", "setup_id", "op_id", "entry_x", "entry_y"],
+            ),
+        },
+        {
+            "name": "cam_list_keep_out_zones",
+            "description": "List all 3D clamp/vise keep-out volumes configured on a setup.",
+            "inputSchema": _schema(
+                {"project_id": {"type": "string"}, "setup_id": {"type": "string"}},
+                required=["project_id", "setup_id"],
+            ),
+        },
+        {
+            "name": "cam_upsert_keep_out_zone",
+            "description": "Add or update a 3D clamp/vise keep-out zone and automatically reroute toolpaths around it (lift_over or detour_xy).",
+            "inputSchema": _schema(
+                {
+                    "project_id": {"type": "string"},
+                    "setup_id": {"type": "string"},
+                    "id": {"type": "string", "default": "clamp_1"},
+                    "name": {"type": "string", "default": "Прижим 1"},
+                    "bmin": {"type": "array", "items": {"type": "number"}},
+                    "bmax": {"type": "array", "items": {"type": "number"}},
+                    "clearance_mm": {"type": "number", "default": 3.0},
+                    "avoid_mode": {"type": "string", "enum": ["lift_over", "detour_xy"], "default": "lift_over"},
+                },
+                required=["project_id", "setup_id", "bmin", "bmax"],
+            ),
+        },
+        {
+            "name": "cam_delete_keep_out_zone",
+            "description": "Remove a 3D clamp/vise keep-out zone from a setup and recalculate toolpath.",
+            "inputSchema": _schema(
+                {
+                    "project_id": {"type": "string"},
+                    "setup_id": {"type": "string"},
+                    "zone_id": {"type": "string"},
+                },
+                required=["project_id", "setup_id", "zone_id"],
+            ),
+        },
+        {
+            "name": "cam_transfer_ipw_g54_g55",
+            "description": "Transfer real 3D Rust Tri-Dexel IPW material state from Setup 1 (G54) to Setup 2 (G55) across a 180-deg part flip.",
+            "inputSchema": _schema(
+                {
+                    "project_id": {"type": "string"},
+                    "source_setup_id": {"type": "string", "default": "setup_1"},
+                    "target_setup_id": {"type": "string", "default": "setup_2"},
+                    "flip_axis": {"type": "string", "enum": ["X", "Y"], "default": "X"},
+                    "source_wcs": {"type": "string", "default": "G54"},
+                    "target_wcs": {"type": "string", "default": "G55"},
+                },
+                required=["project_id"],
+            ),
+        },
         {
             "name": "cam_inspect_stcp",
             "description": "Read-only inspection of .stcp container metadata (machine type and operations list).",
@@ -2419,6 +2493,34 @@ class OpenCAMMCPServer:
             return s.list_tutorials(category=args.get("category"))
         if name == "cam_run_tutorial":
             return s.run_tutorial(self._req_str(args, "tutorial_id"))
+
+        # --- Manual Shop-Floor 3D Editing ---
+        if name == "cam_set_entry_point":
+            return s.set_operation_entry_point(
+                self._req_str(args, "project_id"),
+                self._req_str(args, "setup_id"),
+                self._req_str(args, "op_id"),
+                {
+                    "entry_x": self._opt_float(args, "entry_x", 0.0),
+                    "entry_y": self._opt_float(args, "entry_y", 0.0),
+                    "entry_z": args.get("entry_z"),
+                    "lead_mode": self._opt_str(args, "lead_mode", "helical"),
+                },
+            )
+        if name == "cam_list_keep_out_zones":
+            return s.list_keep_out_zones(self._req_str(args, "project_id"), self._req_str(args, "setup_id"))
+        if name == "cam_upsert_keep_out_zone":
+            payload = {k: v for k, v in args.items() if k not in {"project_id", "setup_id"}}
+            return s.upsert_keep_out_zone(self._req_str(args, "project_id"), self._req_str(args, "setup_id"), payload)
+        if name == "cam_delete_keep_out_zone":
+            return s.delete_keep_out_zone(
+                self._req_str(args, "project_id"),
+                self._req_str(args, "setup_id"),
+                self._req_str(args, "zone_id"),
+            )
+        if name == "cam_transfer_ipw_g54_g55":
+            payload = {k: v for k, v in args.items() if k != "project_id"}
+            return s.transfer_ipw_g54_to_g55(self._req_str(args, "project_id"), payload)
 
         # --- Batch & Legacy Inspection ---
         if name == "cam_batch_variants":

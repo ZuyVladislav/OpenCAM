@@ -29,9 +29,11 @@ import {
   clearCadPreview3D,
   clearCimcoToolpath3D,
   clearRoboticsCell3D,
+  clearShopfloorEditOverlay3D,
   renderCadPreview3D,
   renderCimcoToolpath3D,
   renderRoboticsCell3D,
+  renderShopfloorEditOverlay3D,
 } from "./viewport3d.js";
 
 let onSelectSetupFn = null;
@@ -2314,6 +2316,7 @@ export function renderSimReport() {
     : "";
 
   const ganttHtml = _renderMultichannelGantt(state.ganttPayload || sim.multichannel_gantt);
+  const shopfloor3dHtml = _renderShopfloor3dEditCard(state);
   const cimcoLightHtml = _renderCimcoLightCard(state);
   const iso1832Html = _renderIso1832ToolingCard(state);
   const tutorialsHtml = _renderTutorialsGalleryCard(state);
@@ -2338,6 +2341,7 @@ export function renderSimReport() {
       <div><strong>${pt("finalPart")}:</strong> ${(sim.final_volume_mm3 / 1000).toFixed(2)} см³</div>
       <div><strong>${pt("simFrames")}:</strong> ${frames.length}</div>
     </div>
+    ${shopfloor3dHtml}
     ${cimcoLightHtml}
     ${iso1832Html}
     ${tutorialsHtml}
@@ -2408,6 +2412,7 @@ export function renderSimReport() {
     });
   });
 
+  _wireShopfloor3dEditCardEvents(box, state);
   _wireCimcoLightCardEvents(box, state);
   _wireIso1832ToolingCardEvents(box, state);
   _wireTutorialsGalleryCardEvents(box, state);
@@ -4810,6 +4815,264 @@ function _wireTutorialsGalleryCardEvents(box, state) {
       }
     } finally {
       runBtn.disabled = false;
+    }
+  });
+}
+
+// =============================================================================
+// Manual Shop-Floor 3D Editing Card (Entry Drag, Keep-Out Clamps, G54->G55 IPW)
+// =============================================================================
+
+function _renderShopfloor3dEditCard(state) {
+  const isRu = getLang() !== "en";
+  const cfg = state.shopfloorEditCfg || {
+    entry_x: 18,
+    entry_y: 12,
+    entry_z: 2,
+    lead_mode: "helical",
+    drag_enabled: false,
+    clamp_name: "Прижим левый",
+    clamp_x0: -25,
+    clamp_x1: -5,
+    clamp_y0: 14,
+    clamp_y1: 32,
+    clamp_z1: 18,
+    avoid_mode: "lift_over",
+    flip_axis: "X",
+  };
+  state.shopfloorEditCfg = cfg;
+  const zones = state.shopfloorKeepOutZones || [];
+  const ipwRes = state.shopfloorIpwTransfer || null;
+  const epNote = state.shopfloorEntryNote || "";
+  const koRep = state.shopfloorKeepOutReport || null;
+
+  const zonesListHtml = zones.length
+    ? zones
+        .map(
+          (z) => `
+      <div class="cad-tree-row mono" style="font-size:10px">
+        <span><strong>${escAttr(z.name)}</strong> [${z.bmin.join(",")} → ${z.bmax.join(",")}] (${escAttr(z.avoid_mode)})</span>
+        <button type="button" class="swiss-ch-tab" data-del-keepout="${escAttr(z.id)}" style="padding:1px 6px">✕</button>
+      </div>`
+        )
+        .join("")
+    : `<div class="muted-note">${isRu ? "Запретные зоны прижимов не заданы." : "No keep-out clamp zones."}</div>`;
+
+  const koHtml = koRep
+    ? `<div id="shopfloorKeepOutStatus" class="swiss-metrics mono" style="margin-top:4px">
+         <div>Автообход прижимов: зон <strong>${koRep.zone_count || 0}</strong> | перестроено сегм.: <strong>${koRep.rerouted_segments || 0}</strong> | нарушений: <strong class="${(koRep.remaining_violations || 0) === 0 ? "ok-tag" : "err-tag"}">${koRep.remaining_violations || 0}</strong></div>
+       </div>`
+    : "";
+
+  const ipwHtml = ipwRes
+    ? `<div id="shopfloorIpwStatus" class="swiss-metrics mono" style="margin-top:4px">
+         <div><strong>${escAttr(ipwRes.source_wcs)} → ${escAttr(ipwRes.target_wcs)}</strong> (${escAttr(ipwRes.engine)}, ось ${escAttr(ipwRes.flip_axis)} 180°)</div>
+         <div>${escAttr(ipwRes.summary_ru || "")}</div>
+       </div>`
+    : "";
+
+  return `
+    <div id="shopfloor3dEditCard" class="stat-card gantt-card swiss-card">
+      <div class="gantt-hdr">
+        <strong>${isRu ? "Ручное 3D-редактирование цеха (врезание, прижимы, G54→G55)" : "Manual Shop-Floor 3D Editing"}</strong>
+        <span class="pill mono">3D Edit</span>
+      </div>
+      <div class="swiss-controls">
+        <div class="cad-section-lbl">${isRu ? "1. Точка врезания (перетаскивание в 3D)" : "1. Entry Point (3D Drag)"}</div>
+        <div class="swiss-row">
+          <input id="sfEntryX" type="number" step="1" class="swiss-select mono" style="width:64px" value="${cfg.entry_x}" title="X (мм)" />
+          <input id="sfEntryY" type="number" step="1" class="swiss-select mono" style="width:64px" value="${cfg.entry_y}" title="Y (мм)" />
+          <input id="sfEntryZ" type="number" step="1" class="swiss-select mono" style="width:58px" value="${cfg.entry_z}" title="Z (мм)" />
+          <select id="sfLeadMode" class="swiss-select" style="flex:1">
+            <option value="helical"${cfg.lead_mode === "helical" ? " selected" : ""}>Спираль</option>
+            <option value="ramp"${cfg.lead_mode === "ramp" ? " selected" : ""}>Наклон</option>
+            <option value="arc"${cfg.lead_mode === "arc" ? " selected" : ""}>Дуга</option>
+            <option value="direct"${cfg.lead_mode === "direct" ? " selected" : ""}>Прямое</option>
+          </select>
+        </div>
+        <div class="swiss-row">
+          <button id="btnSfToggleDrag" type="button" class="swiss-ch-tab${cfg.drag_enabled ? " active" : ""}" style="flex:1">${
+            cfg.drag_enabled ? "3D-перетаскивание: ВКЛ" : "Перетаскивать в 3D"
+          }</button>
+          <button id="btnSfApplyEntry" type="button" class="swiss-run-btn" style="flex:1">${isRu ? "Применить врезание" : "Apply Entry"}</button>
+        </div>
+        ${epNote ? `<div id="shopfloorEntryStatus" class="mono ok-tag" style="font-size:10px;margin-top:2px">${escAttr(epNote)}</div>` : ""}
+
+        <div class="cad-section-lbl" style="margin-top:6px">${isRu ? "2. Запретные зоны прижимов / тисков (Keep-Out)" : "2. Keep-Out Clamp Zones"}</div>
+        <div class="swiss-row">
+          <select id="sfAvoidMode" class="swiss-select" style="flex:1">
+            <option value="lift_over"${cfg.avoid_mode === "lift_over" ? " selected" : ""}>Облёт по Z (Lift-Over)</option>
+            <option value="detour_xy"${cfg.avoid_mode === "detour_xy" ? " selected" : ""}>Обход в XY (Detour)</option>
+          </select>
+          <button id="btnSfAddClamp" type="button" class="swiss-run-btn" style="flex:1">+ ${isRu ? "Прижим + Автообход" : "Add Clamp"}</button>
+        </div>
+        ${zonesListHtml}
+        ${koHtml}
+
+        <div class="cad-section-lbl" style="margin-top:6px">${isRu ? "3. Перенос 3D IPW между установами (G54 → G55)" : "3. Setup 3D IPW Transfer"}</div>
+        <div class="swiss-row">
+          <select id="sfFlipAxis" class="swiss-select" style="width:96px">
+            <option value="X"${cfg.flip_axis === "X" ? " selected" : ""}>Переворот X</option>
+            <option value="Y"${cfg.flip_axis === "Y" ? " selected" : ""}>Переворот Y</option>
+          </select>
+          <button id="btnSfTransferIpw" type="button" class="swiss-run-btn" style="flex:1">${isRu ? "Перенести 3D IPW (G54→G55)" : "Transfer IPW"}</button>
+        </div>
+        ${ipwHtml}
+      </div>
+    </div>
+  `;
+}
+
+function _wireShopfloor3dEditCardEvents(box, state) {
+  const card = box.querySelector("#shopfloor3dEditCard");
+  if (!card) return;
+
+  const getContextIds = () => {
+    const pid = state.projectId;
+    const setup = state.project?.setups?.[0];
+    const sid = state.activeSetupId || setup?.id || "setup_1";
+    const activeSetup = state.project?.setups?.find((s) => s.id === sid) || setup;
+    const opId = state.selectedOpId || activeSetup?.operations?.[0]?.id || "";
+    return { pid, sid, opId };
+  };
+
+  const syncOverlay = () => {
+    const cfg = state.shopfloorEditCfg;
+    renderShopfloorEditOverlay3D({
+      entryPoint: [Number(cfg.entry_x), Number(cfg.entry_y), Number(cfg.entry_z)],
+      keepOutZones: state.shopfloorKeepOutZones || [],
+      dragEnabled: Boolean(cfg.drag_enabled),
+      onEntryDragged: async ([nx, ny, nz]) => {
+        cfg.entry_x = nx;
+        cfg.entry_y = ny;
+        cfg.entry_z = nz;
+        await applyEntry(nx, ny, nz);
+      },
+    });
+  };
+
+  const applyEntry = async (ex, ey, ez) => {
+    const { pid, sid, opId } = getContextIds();
+    if (!pid || !opId) return;
+    const lead_mode = String(card.querySelector("#sfLeadMode")?.value || state.shopfloorEditCfg.lead_mode || "helical");
+    state.shopfloorEditCfg = { ...state.shopfloorEditCfg, entry_x: ex, entry_y: ey, entry_z: ez, lead_mode };
+    const resp = await fetch(
+      `/api/projects/${encodeURIComponent(pid)}/setups/${encodeURIComponent(sid)}/operations/${encodeURIComponent(opId)}/entry-point`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ entry_x: ex, entry_y: ey, entry_z: ez, lead_mode }),
+      }
+    );
+    if (resp.ok) {
+      const data = await resp.json();
+      state.shopfloorEntryNote = `Врезание обновлено: X=${ex} Y=${ey} Z=${ez} (${lead_mode}), УП пересчитана (${(data.gcode || "").split("\n").length} стр.)`;
+      syncOverlay();
+      renderSimReport(state);
+    }
+  };
+
+  card.querySelector("#btnSfToggleDrag")?.addEventListener("click", () => {
+    state.shopfloorEditCfg.drag_enabled = !state.shopfloorEditCfg.drag_enabled;
+    syncOverlay();
+    renderSimReport(state);
+  });
+
+  card.querySelector("#btnSfApplyEntry")?.addEventListener("click", async (ev) => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    try {
+      const ex = Number(card.querySelector("#sfEntryX")?.value || 0);
+      const ey = Number(card.querySelector("#sfEntryY")?.value || 0);
+      const ez = Number(card.querySelector("#sfEntryZ")?.value || 0);
+      await applyEntry(ex, ey, ez);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  card.querySelector("#btnSfAddClamp")?.addEventListener("click", async (ev) => {
+    const { pid, sid } = getContextIds();
+    if (!pid) return;
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    try {
+      const avoid_mode = String(card.querySelector("#sfAvoidMode")?.value || "lift_over");
+      state.shopfloorEditCfg.avoid_mode = avoid_mode;
+      const idx = (state.shopfloorKeepOutZones || []).length + 1;
+      const payload = {
+        id: `clamp_${idx}`,
+        name: `Прижим #${idx}`,
+        bmin: [-22 + (idx - 1) * 14, 12, -10],
+        bmax: [-4 + (idx - 1) * 14, 30, 18],
+        clearance_mm: 3.0,
+        avoid_mode,
+        enabled: true,
+      };
+      const resp = await fetch(`/api/projects/${encodeURIComponent(pid)}/setups/${encodeURIComponent(sid)}/keep-out-zones`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (resp.ok) {
+        const data = await resp.json();
+        state.shopfloorKeepOutZones = data.zones || [];
+        state.shopfloorKeepOutReport = data.avoidance_report || null;
+        syncOverlay();
+        renderSimReport(state);
+      }
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  card.querySelectorAll("[data-del-keepout]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const { pid, sid } = getContextIds();
+      const zid = btn.dataset.delKeepout;
+      if (!pid || !zid) return;
+      const resp = await fetch(
+        `/api/projects/${encodeURIComponent(pid)}/setups/${encodeURIComponent(sid)}/keep-out-zones/${encodeURIComponent(zid)}`,
+        { method: "DELETE" }
+      );
+      if (resp.ok) {
+        const data = await resp.json();
+        state.shopfloorKeepOutZones = data.zones || [];
+        if (!state.shopfloorKeepOutZones.length && !state.shopfloorEditCfg.drag_enabled) {
+          clearShopfloorEditOverlay3D();
+        } else {
+          syncOverlay();
+        }
+        renderSimReport(state);
+      }
+    });
+  });
+
+  card.querySelector("#btnSfTransferIpw")?.addEventListener("click", async (ev) => {
+    const { pid, sid } = getContextIds();
+    if (!pid) return;
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    try {
+      const flip_axis = String(card.querySelector("#sfFlipAxis")?.value || "X");
+      state.shopfloorEditCfg.flip_axis = flip_axis;
+      const resp = await fetch(`/api/projects/${encodeURIComponent(pid)}/ipw-transfer`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          source_setup_id: sid,
+          target_setup_id: "setup_2",
+          flip_axis,
+          source_wcs: "G54",
+          target_wcs: "G55",
+        }),
+      });
+      if (resp.ok) {
+        state.shopfloorIpwTransfer = await resp.json();
+        renderSimReport(state);
+      }
+    } finally {
+      btn.disabled = false;
     }
   });
 }

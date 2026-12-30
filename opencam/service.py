@@ -2902,6 +2902,11 @@ class OpenCAMService:
         mach = self._resolve_machine(sess.project.machine_key)
 
         tps = calculate_project(sess.project, mesh=mesh, machine_profile=mach)
+        from opencam.cam.shopfloor_edit import apply_shopfloor_overrides_to_project
+
+        override_summary = apply_shopfloor_overrides_to_project(sess.project, tps)
+        if override_summary.get("entry_points_applied") or override_summary.get("keep_out_reports"):
+            sess.project.metadata["shopfloor_overrides_last"] = override_summary
         sess.toolpaths = tps
 
         summaries: list[SetupToolpathSummary] = []
@@ -4309,3 +4314,160 @@ class OpenCAMService:
         from opencam.tutorials.catalog import run_tutorial
 
         return run_tutorial(self, tutorial_id).model_dump()
+
+    # ------------------------------------------------------------------
+    # Manual Shop-Floor 3D Editing: Entry Point Drag, Keep-Out Clamps & G54->G55 IPW Transfer
+    # ------------------------------------------------------------------
+    def set_operation_entry_point(
+        self,
+        project_id: str,
+        setup_id: str,
+        op_id: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Save user-dragged 3D entry point on an operation and recalculate toolpath & G-code."""
+        from opencam.cam.shopfloor_edit import EntryPointEditSpec
+
+        if project_id not in self._projects:
+            raise KeyError(f"Unknown project_id '{project_id}'")
+        sess = self._projects[project_id]
+        setup = next((s for s in sess.project.setups if s.id == setup_id), None)
+        if setup is None:
+            raise KeyError(f"Setup '{setup_id}' not found")
+        op = next((o for o in setup.operations if o.id == op_id), None)
+        if op is None:
+            raise KeyError(f"Operation '{op_id}' not found in setup '{setup_id}'")
+
+        spec = EntryPointEditSpec.model_validate(payload)
+        op.params["manual_entry_point"] = spec.model_dump()
+        tp_resp = self.generate_toolpath(project_id, setup_id=setup_id)
+        sim_resp = self.simulate(project_id, setup_id=setup_id, include_mesh=False)
+        post_resp = self.postprocess(project_id, setup_id=setup_id)
+        return {
+            "project_id": project_id,
+            "setup_id": setup_id,
+            "operation_id": op_id,
+            "entry_point": [spec.entry_x, spec.entry_y, spec.entry_z],
+            "lead_mode": spec.lead_mode,
+            "toolpath": tp_resp.model_dump(),
+            "simulation": sim_resp.model_dump(),
+            "gcode": post_resp.setups[0].gcode if post_resp.setups else "",
+        }
+
+    def list_keep_out_zones(self, project_id: str, setup_id: str) -> dict[str, Any]:
+        """List all 3D clamp/vise keep-out volumes configured for a setup."""
+        if project_id not in self._projects:
+            raise KeyError(f"Unknown project_id '{project_id}'")
+        sess = self._projects[project_id]
+        if not any(s.id == setup_id for s in sess.project.setups):
+            raise KeyError(f"Setup '{setup_id}' not found")
+        zones_map = sess.project.metadata.get("keep_out_zones") or {}
+        zones = list(zones_map.get(setup_id) or [])
+        return {"project_id": project_id, "setup_id": setup_id, "count": len(zones), "zones": zones}
+
+    def upsert_keep_out_zone(
+        self,
+        project_id: str,
+        setup_id: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Create/update a 3D clamp/vise keep-out volume and recalculate toolpath with auto-avoidance."""
+        from opencam.cam.shopfloor_edit import KeepOutZoneSpec
+
+        if project_id not in self._projects:
+            raise KeyError(f"Unknown project_id '{project_id}'")
+        sess = self._projects[project_id]
+        setup = next((s for s in sess.project.setups if s.id == setup_id), None)
+        if setup is None:
+            raise KeyError(f"Setup '{setup_id}' not found")
+
+        zone = KeepOutZoneSpec.model_validate(payload)
+        zones_map = dict(sess.project.metadata.get("keep_out_zones") or {})
+        cur_list = [z for z in (zones_map.get(setup_id) or []) if str(z.get("id")) != zone.id]
+        cur_list.append(zone.model_dump())
+        zones_map[setup_id] = cur_list
+        sess.project.metadata["keep_out_zones"] = zones_map
+
+        # Sync keep-out volumes into setup.fixture_boxes for Rust BVH verification
+        existing_fx = [f for f in (setup.fixture_boxes or []) if not str(f.get("name", "")).startswith("keepout_")]
+        for z in cur_list:
+            if z.get("enabled", True):
+                existing_fx.append({"name": f"keepout_{z['id']}", "bmin": list(z["bmin"]), "bmax": list(z["bmax"])})
+        setup.fixture_boxes = existing_fx
+
+        tp_resp = self.generate_toolpath(project_id, setup_id=setup_id)
+        post_resp = self.postprocess(project_id, setup_id=setup_id)
+        rep = ((sess.project.metadata.get("shopfloor_overrides_last") or {}).get("keep_out_reports") or {}).get(setup_id, {})
+        return {
+            "project_id": project_id,
+            "setup_id": setup_id,
+            "zone": zone.model_dump(),
+            "zones": cur_list,
+            "avoidance_report": rep,
+            "toolpath": tp_resp.model_dump(),
+            "gcode": post_resp.setups[0].gcode if post_resp.setups else "",
+        }
+
+    def delete_keep_out_zone(self, project_id: str, setup_id: str, zone_id: str) -> dict[str, Any]:
+        """Remove a 3D keep-out zone and recalculate setup toolpath."""
+        if project_id not in self._projects:
+            raise KeyError(f"Unknown project_id '{project_id}'")
+        sess = self._projects[project_id]
+        setup = next((s for s in sess.project.setups if s.id == setup_id), None)
+        if setup is None:
+            raise KeyError(f"Setup '{setup_id}' not found")
+
+        zones_map = dict(sess.project.metadata.get("keep_out_zones") or {})
+        before = list(zones_map.get(setup_id) or [])
+        after = [z for z in before if str(z.get("id")) != zone_id]
+        zones_map[setup_id] = after
+        sess.project.metadata["keep_out_zones"] = zones_map
+        setup.fixture_boxes = [f for f in (setup.fixture_boxes or []) if f.get("name") != f"keepout_{zone_id}"]
+
+        self.generate_toolpath(project_id, setup_id=setup_id)
+        return {
+            "project_id": project_id,
+            "setup_id": setup_id,
+            "deleted": len(after) < len(before),
+            "zones": after,
+        }
+
+    def transfer_ipw_g54_to_g55(self, project_id: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Transfer real 3D Rust Tri-Dexel IPW from Setup 1 (G54) to Setup 2 (G55) across 180-deg part flip."""
+        from opencam.cam.shopfloor_edit import IpwTransferSpec, compute_ipw_transfer_g54_to_g55
+
+        if project_id not in self._projects:
+            raise KeyError(f"Unknown project_id '{project_id}'")
+        sess = self._projects[project_id]
+        if not sess.toolpaths:
+            self.generate_toolpath(project_id)
+
+        spec = IpwTransferSpec.model_validate(payload or {})
+        src_setup = next((s for s in sess.project.setups if s.id == spec.source_setup_id), None)
+        if src_setup is None:
+            src_setup = sess.project.setups[0]
+            spec.source_setup_id = src_setup.id
+
+        # Ensure target Setup 2 (G55) exists so flipped IPW carry-over is attached to a real setup
+        tgt_setup = next((s for s in sess.project.setups if s.id == spec.target_setup_id), None)
+        if tgt_setup is None:
+            tgt_setup = src_setup.model_copy(deep=True)
+            tgt_setup.id = spec.target_setup_id
+            tgt_setup.name = f"Установ 2 ({spec.target_wcs} переворот {spec.flip_axis})"
+            tgt_setup.wcs.code = spec.target_wcs
+            tgt_setup.wcs.flipped = not src_setup.wcs.flipped
+            tgt_setup.program_number = int(src_setup.program_number) + 1
+            sess.project.setups.append(tgt_setup)
+        else:
+            tgt_setup.wcs.code = spec.target_wcs
+            tgt_setup.wcs.flipped = not src_setup.wcs.flipped
+
+        tool_diams = {int(t.number): float(t.diameter) for t in sess.project.tools}
+        result = compute_ipw_transfer_g54_to_g55(
+            src_setup,
+            sess.toolpaths[src_setup.id],
+            spec,
+            tool_diameters_by_number=tool_diams,
+        )
+        sess.project.metadata["ipw_transfer_g54_g55"] = result
+        return {"project_id": project_id, "setup_count": len(sess.project.setups), **result}

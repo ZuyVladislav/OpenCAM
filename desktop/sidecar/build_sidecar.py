@@ -65,6 +65,8 @@ def build_sidecar(out_dir: Path, work_dir: Path) -> Path:
         "--hidden-import",
         "opencam.cam.probing",
         "--hidden-import",
+        "opencam.cam.shopfloor_edit",
+        "--hidden-import",
         "opencam.cam.true_shape_nesting",
         "--hidden-import",
         "opencam.models.iso1832_tooling",

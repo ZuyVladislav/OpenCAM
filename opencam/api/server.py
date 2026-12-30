@@ -1519,6 +1519,59 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
         except (ValueError, TypeError, ValidationError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    @app.post("/api/projects/{project_id}/setups/{setup_id}/operations/{op_id}/entry-point")
+    def api_set_entry_point(
+        project_id: str,
+        setup_id: str,
+        op_id: str,
+        req: dict[str, Any] = Body(default_factory=dict),
+    ) -> dict[str, Any]:
+        try:
+            return svc.set_operation_entry_point(project_id, setup_id, op_id, req)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, TypeError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.get("/api/projects/{project_id}/setups/{setup_id}/keep-out-zones")
+    def api_list_keep_out_zones(project_id: str, setup_id: str) -> dict[str, Any]:
+        try:
+            return svc.list_keep_out_zones(project_id, setup_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/projects/{project_id}/setups/{setup_id}/keep-out-zones")
+    def api_upsert_keep_out_zone(
+        project_id: str,
+        setup_id: str,
+        req: dict[str, Any] = Body(default_factory=dict),
+    ) -> dict[str, Any]:
+        try:
+            return svc.upsert_keep_out_zone(project_id, setup_id, req)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, TypeError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.delete("/api/projects/{project_id}/setups/{setup_id}/keep-out-zones/{zone_id}")
+    def api_delete_keep_out_zone(project_id: str, setup_id: str, zone_id: str) -> dict[str, Any]:
+        try:
+            return svc.delete_keep_out_zone(project_id, setup_id, zone_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/projects/{project_id}/ipw-transfer")
+    def api_transfer_ipw_g54_g55(
+        project_id: str,
+        req: dict[str, Any] = Body(default_factory=dict),
+    ) -> dict[str, Any]:
+        try:
+            return svc.transfer_ipw_g54_to_g55(project_id, req)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, TypeError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     @app.post("/api/batch")
     def api_batch(req: BatchRequest) -> dict[str, Any]:
         try:

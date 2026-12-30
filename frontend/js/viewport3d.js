@@ -3291,3 +3291,171 @@ export function renderCimcoToolpath3D(result, activeSegmentIdx = 0, focusCamera 
     controls.update();
   }
 }
+
+// =============================================================================
+// Manual Shop-Floor 3D Editing: Draggable Entry Point & Keep-Out Clamp Volumes
+// =============================================================================
+
+let _grpShopfloorEdit = null;
+let _entryMarkerMesh = null;
+let _entryDragEnabled = false;
+let _entryDragging = false;
+let _entryDragPlane = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0);
+let _entryDragCallback = null;
+let _entryDragListenersBound = false;
+
+function _ensureShopfloorEditGroup() {
+  if (!_grpShopfloorEdit && scene) {
+    _grpShopfloorEdit = new THREE.Group();
+    _grpShopfloorEdit.name = "shopfloorEditOverlay";
+    scene.add(_grpShopfloorEdit);
+  }
+  return _grpShopfloorEdit;
+}
+
+export function renderShopfloorEditOverlay3D({
+  entryPoint = null,
+  keepOutZones = [],
+  dragEnabled = false,
+  onEntryDragged = null,
+} = {}) {
+  const grp = _ensureShopfloorEditGroup();
+  if (!grp) return;
+  clearGroup(grp);
+  _entryMarkerMesh = null;
+  _entryDragEnabled = Boolean(dragEnabled);
+  _entryDragCallback = typeof onEntryDragged === "function" ? onEntryDragged : null;
+
+  // 1) Semi-transparent red/amber keep-out clamp boxes with crisp wireframe edges
+  const matFill = new THREE.MeshStandardMaterial({
+    color: 0xdc2626,
+    transparent: true,
+    opacity: 0.28,
+    roughness: 0.45,
+    metalness: 0.1,
+    depthWrite: false,
+  });
+  for (const z of keepOutZones || []) {
+    if (z.enabled === false || !Array.isArray(z.bmin) || !Array.isArray(z.bmax)) continue;
+    const sx = Math.max(2, Math.abs(z.bmax[0] - z.bmin[0]));
+    const sy = Math.max(2, Math.abs(z.bmax[1] - z.bmin[1]));
+    const sz = Math.max(2, Math.abs(z.bmax[2] - z.bmin[2]));
+    const cx = 0.5 * (Number(z.bmin[0]) + Number(z.bmax[0]));
+    const cy = 0.5 * (Number(z.bmin[1]) + Number(z.bmax[1]));
+    const cz = 0.5 * (Number(z.bmin[2]) + Number(z.bmax[2]));
+    const box = new THREE.Mesh(new THREE.BoxGeometry(sx, sy, sz), matFill);
+    box.position.set(cx, cy, cz);
+    box.userData = { keepOutId: z.id };
+    grp.add(box);
+    addCrispEdges(box, grp, 0xb91c1c, 0.92, 15);
+  }
+
+  // 2) Draggable 3D entry point cone + glowing ring
+  if (Array.isArray(entryPoint) && entryPoint.length >= 2) {
+    const ex = Number(entryPoint[0]) || 0;
+    const ey = Number(entryPoint[1]) || 0;
+    const ez = Number(entryPoint[2] ?? 4) || 0;
+    const marker = new THREE.Group();
+    marker.position.set(ex, ey, ez);
+
+    const tip = new THREE.Mesh(
+      new THREE.ConeGeometry(2.6, 8.5, 16),
+      new THREE.MeshStandardMaterial({
+        color: _entryDragEnabled ? 0x16a34a : 0x059669,
+        emissive: _entryDragEnabled ? 0x14532d : 0x000000,
+        roughness: 0.3,
+        metalness: 0.25,
+      })
+    );
+    tip.rotation.x = -Math.PI / 2;
+    tip.position.set(0, 0, 4.25);
+    tip.userData = { isEntryHandle: true };
+    marker.add(tip);
+
+    const ring = new THREE.Mesh(
+      new THREE.TorusGeometry(4.2, 0.48, 10, 24),
+      new THREE.MeshBasicMaterial({ color: 0x15803d })
+    );
+    ring.userData = { isEntryHandle: true };
+    marker.add(ring);
+
+    grp.add(marker);
+    _entryMarkerMesh = marker;
+    _entryDragPlane.set(new THREE.Vector3(0, 0, 1), -ez);
+  }
+
+  if (!_entryDragListenersBound && renderer && renderer.domElement) {
+    _entryDragListenersBound = true;
+    const dom = renderer.domElement;
+    const getNdc = (ev) => {
+      const rect = dom.getBoundingClientRect();
+      return new THREE.Vector2(
+        ((ev.clientX - rect.left) / rect.width) * 2 - 1,
+        -((ev.clientY - rect.top) / rect.height) * 2 + 1
+      );
+    };
+
+    dom.addEventListener("pointerdown", (ev) => {
+      if (!_entryDragEnabled || !_entryMarkerMesh || !camera || ev.button !== 0) return;
+      const rc = new THREE.Raycaster();
+      rc.setFromCamera(getNdc(ev), camera);
+      const hits = rc.intersectObjects(_entryMarkerMesh.children, true);
+      if (hits.length > 0) {
+        _entryDragging = true;
+        if (controls) controls.enabled = false;
+        dom.style.cursor = "grabbing";
+        ev.stopPropagation();
+      }
+    });
+
+    dom.addEventListener("pointermove", (ev) => {
+      if (!_entryDragging || !_entryMarkerMesh || !camera) return;
+      const rc = new THREE.Raycaster();
+      rc.setFromCamera(getNdc(ev), camera);
+      const target = new THREE.Vector3();
+      if (rc.ray.intersectPlane(_entryDragPlane, target)) {
+        _entryMarkerMesh.position.set(
+          Math.round(target.x * 10) / 10,
+          Math.round(target.y * 10) / 10,
+          _entryMarkerMesh.position.z
+        );
+        window.__opencamShopfloor3DState = {
+          ...(window.__opencamShopfloor3DState || {}),
+          entryPoint: [
+            _entryMarkerMesh.position.x,
+            _entryMarkerMesh.position.y,
+            _entryMarkerMesh.position.z,
+          ],
+        };
+      }
+    });
+
+    window.addEventListener("pointerup", () => {
+      if (!_entryDragging) return;
+      _entryDragging = false;
+      if (controls) controls.enabled = true;
+      dom.style.cursor = "";
+      if (_entryMarkerMesh && _entryDragCallback) {
+        _entryDragCallback([
+          Math.round(_entryMarkerMesh.position.x * 100) / 100,
+          Math.round(_entryMarkerMesh.position.y * 100) / 100,
+          Math.round(_entryMarkerMesh.position.z * 100) / 100,
+        ]);
+      }
+    });
+  }
+
+  window.__opencamShopfloor3DState = {
+    dragEnabled: _entryDragEnabled,
+    entryPoint: entryPoint ? entryPoint.map(Number) : null,
+    keepOutCount: (keepOutZones || []).filter((z) => z.enabled !== false).length,
+  };
+}
+
+export function clearShopfloorEditOverlay3D() {
+  _entryDragEnabled = false;
+  _entryDragging = false;
+  _entryMarkerMesh = null;
+  if (_grpShopfloorEdit) clearGroup(_grpShopfloorEdit);
+  window.__opencamShopfloor3DState = { dragEnabled: false, entryPoint: null, keepOutCount: 0 };
+}
