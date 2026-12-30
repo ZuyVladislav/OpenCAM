@@ -36,8 +36,8 @@ jobs:
         with:
           workspaces: crates/opencam-sim
 
-      - name: Run Rust unit tests (opencam-sim)
-        run: cargo test --manifest-path crates/opencam-sim/Cargo.toml -- --nocapture
+      - name: Run Rust unit tests (opencam-sim, native + WASM ABI)
+        run: cargo test --manifest-path crates/opencam-sim/Cargo.toml --features wasm -- --nocapture
 
       - name: Run Clippy lints (native + WASM)
         run: |

@@ -17,6 +17,7 @@ mkdir -p "$APPDIR/usr/share/mime/packages"
 
 cp -a "$BUNDLE_DIR/." "$APPDIR/usr/bin/"
 chmod +x "$APPDIR/usr/bin/opencam-desktop" || true
+chmod +x "$APPDIR/usr/bin/opencam-server/opencam-server" || true
 
 cp "$SCRIPT_DIR/opencam-studio.desktop" "$APPDIR/opencam-studio.desktop"
 cp "$SCRIPT_DIR/opencam-studio.desktop" "$APPDIR/usr/share/applications/"
@@ -26,7 +27,7 @@ cat > "$APPDIR/AppRun" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-export LD_LIBRARY_PATH="$HERE/usr/bin:${LD_LIBRARY_PATH:-}"
+export LD_LIBRARY_PATH="$HERE/usr/bin:$HERE/usr/bin/opencam-server:$HERE/usr/bin/opencam-server/_internal:${LD_LIBRARY_PATH:-}"
 exec "$HERE/usr/bin/opencam-desktop" "$@"
 EOF
 chmod 0755 "$APPDIR/AppRun"

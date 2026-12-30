@@ -9,6 +9,7 @@ the repository with hundreds of megabytes of static CAD files.
 
 from __future__ import annotations
 
+import sys
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Optional
@@ -19,7 +20,16 @@ from pydantic import BaseModel
 from opencam.models.machine_builder import MachineBuilderDefinition, MachineNodeSpec
 from opencam.models.machines import AxisLimits, ChuckSpec, MachineKind, MachineProfile
 
-_CATALOG_DIR = Path(__file__).resolve().parent.parent / "data" / "machines"
+
+def _resolve_catalog_dir() -> Path:
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        bundled = Path(sys._MEIPASS) / "opencam" / "data" / "machines"
+        if bundled.is_dir():
+            return bundled
+    return Path(__file__).resolve().parent.parent / "data" / "machines"
+
+
+_CATALOG_DIR = _resolve_catalog_dir()
 
 
 class CatalogMachineEntry(BaseModel):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
@@ -55,7 +56,15 @@ class RobotSpec(BaseModel):
     default_turntable_limits_deg: tuple[float, float] = (-360.0, 360.0)
 
 
-_CATALOG_PATH = Path(__file__).resolve().parent.parent / "data" / "robots" / "catalog.yaml"
+def _resolve_robot_catalog_path() -> Path:
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        bundled = Path(sys._MEIPASS) / "opencam" / "data" / "robots" / "catalog.yaml"
+        if bundled.is_file():
+            return bundled
+    return Path(__file__).resolve().parent.parent / "data" / "robots" / "catalog.yaml"
+
+
+_CATALOG_PATH = _resolve_robot_catalog_path()
 
 
 @lru_cache(maxsize=1)
