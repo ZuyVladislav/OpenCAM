@@ -292,9 +292,43 @@ def test_2d_contour_edge_crossing_and_pocket_skipped_boss_ring_gouge_guard() -> 
         },
     )
     tp_p = generate_2d_pocket_toolpath(op_pocket, setup, tool, mesh=ring_wall_mesh)
-    from tests.test_milestone52_oracle_residuals import _max_ocl_gouge
+    from opencamlib import ocl
 
-    mg = _max_ocl_gouge(ring_wall_mesh, tp_p.blocks, tool, 0.0, step_mm=0.5)
+    surf = ocl.STLSurf()
+    rv = ring_wall_mesh.vertices
+    for f in ring_wall_mesh.faces:
+        surf.addTriangle(
+            ocl.Triangle(
+                ocl.Point(float(rv[f[0]][0]), float(rv[f[0]][1]), float(rv[f[0]][2])),
+                ocl.Point(float(rv[f[1]][0]), float(rv[f[1]][1]), float(rv[f[1]][2])),
+                ocl.Point(float(rv[f[2]][0]), float(rv[f[2]][1]), float(rv[f[2]][2])),
+            )
+        )
+    cutter = ocl.CylCutter(float(tool.diameter), float(tool.overall_length))
+    bdc = ocl.BatchDropCutter()
+    bdc.setSTL(surf)
+    bdc.setCutter(cutter)
+    zs: list[float] = []
+    px = py = pz = 0.0
+    has_p = False
+    for b in tp_p.blocks:
+        if b.motion not in {MotionType.LINEAR, MotionType.RAPID}:
+            continue
+        nx = float(b.x) if b.x is not None else px
+        ny = float(b.y) if b.y is not None else py
+        nz = float(b.z) if b.z is not None else pz
+        if has_p and b.motion == MotionType.LINEAR:
+            dist = math.sqrt((nx - px) ** 2 + (ny - py) ** 2 + (nz - pz) ** 2)
+            n_s = max(2, min(24, int(math.ceil(dist / 0.5)) + 1))
+            for k in range(n_s):
+                t = k / (n_s - 1)
+                bdc.appendPoint(ocl.CLPoint(px + t * (nx - px), py + t * (ny - py), 0.0))
+                zs.append(pz + t * (nz - pz))
+        px, py, pz = nx, ny, nz
+        has_p = True
+    bdc.run()
+    cl_pts = bdc.getCLPoints()
+    mg = max((float(cl_pts[k].z) - zs[k] for k in range(len(zs))), default=0.0)
     assert mg <= 0.01, f"Pocket direct stepover gouged skipped ring wall: {mg:.4f} mm"
 
 
