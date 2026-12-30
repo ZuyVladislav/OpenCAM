@@ -229,6 +229,24 @@ impl TriDexelStock {
         ny: usize,
         nz: usize,
     ) -> Self {
+        let (xa, xb) = if x_min.is_finite() && x_max.is_finite() {
+            (x_min.min(x_max), x_min.max(x_max))
+        } else {
+            (-10.0, 10.0)
+        };
+        let (ya, yb) = if y_min.is_finite() && y_max.is_finite() {
+            (y_min.min(y_max), y_min.max(y_max))
+        } else {
+            (-10.0, 10.0)
+        };
+        let (za, zb) = if z_min.is_finite() && z_max.is_finite() {
+            (z_min.min(z_max), z_min.max(z_max))
+        } else {
+            (-10.0, 0.0)
+        };
+        let (x_min, x_max) = (xa, xb.max(xa + 1e-3));
+        let (y_min, y_max) = (ya, yb.max(ya + 1e-3));
+        let (z_min, z_max) = (za, zb.max(za + 1e-3));
         let nx = nx.clamp(8, 256);
         let ny = ny.clamp(8, 256);
         let nz = nz.clamp(8, 256);
@@ -325,6 +343,9 @@ impl TriDexelStock {
 
     /// Check whether a 3D point `(x, y, z)` lies inside remaining material using majority vote across X/Y/Z rays.
     pub fn is_point_inside(&self, p: [f64; 3]) -> bool {
+        if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+            return false;
+        }
         if p[0] < self.x_min
             || p[0] > self.x_max
             || p[1] < self.y_min
@@ -433,6 +454,17 @@ impl TriDexelStock {
 
     /// Apply a 5-axis (or 3-axis / robotics) linear tool sweep across all 3 orthogonal dexel grids.
     pub fn apply_5axis_sweep(&mut self, sweep: ToolSweep5Axis, op_id: &str, block_index: usize) {
+        if !sweep.p0.iter().all(|v| v.is_finite())
+            || !sweep.p1.iter().all(|v| v.is_finite())
+            || !sweep.axis0.iter().all(|v| v.is_finite())
+            || !sweep.axis1.iter().all(|v| v.is_finite())
+            || !sweep.tool_radius.is_finite()
+            || !sweep.flute_length.is_finite()
+            || sweep.tool_radius <= 1e-6
+            || sweep.flute_length <= 1e-6
+        {
+            return;
+        }
         let u0 = norm3(sweep.axis0);
         let u1 = norm3(sweep.axis1);
         let dp = sub3(sweep.p1, sweep.p0);
@@ -535,6 +567,11 @@ impl TriDexelStock {
             let vx = part_vertices[i * 3] as f64;
             let vy = part_vertices[i * 3 + 1] as f64;
             let vz = part_vertices[i * 3 + 2] as f64;
+            if !vx.is_finite() || !vy.is_finite() || !vz.is_finite() {
+                in_tol_count += 1;
+                vertex_colors.extend_from_slice(&[0.16, 0.78, 0.36]);
+                continue;
+            }
             let (nx_v, ny_v, nz_v) = if has_normals {
                 (
                     part_normals[i * 3] as f64,
@@ -786,5 +823,27 @@ mod tests {
         };
         stock.apply_5axis_sweep(crash, "rapid_crash", 7);
         assert!(stock.collisions.iter().any(|c| c.code == "RAPID_IN_STOCK"));
+    }
+
+    #[test]
+    fn test_tridexel_nan_and_inverted_bounds_safety() {
+        // Inverted bounds (20..-20) must normalize safely without panicking or negative volume
+        let mut stock = TriDexelStock::new_box(20.0, -20.0, 15.0, -15.0, 10.0, 0.0, 16, 16, 12);
+        assert!((stock.current_volume_mm3() - 12_000.0).abs() < 1.0);
+
+        // NaN / zero-radius sweeps must be ignored cleanly without UB or panic
+        let nan_sweep = ToolSweep5Axis {
+            p0: [f64::NAN, 0.0, 5.0],
+            p1: [10.0, 0.0, 5.0],
+            axis0: [0.0, 0.0, 1.0],
+            axis1: [0.0, 0.0, 1.0],
+            tool_radius: -2.0,
+            flute_length: 10.0,
+            is_ball: false,
+            is_rapid: false,
+        };
+        stock.apply_5axis_sweep(nan_sweep, "bad", 1);
+        assert!(!stock.is_point_inside([f64::NAN, 0.0, 5.0]));
+        assert!((stock.current_volume_mm3() - 12_000.0).abs() < 1.0);
     }
 }

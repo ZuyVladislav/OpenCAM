@@ -94,7 +94,7 @@ _G65_ARG_MAP: dict[str, int] = {
 
 _BLOCK_NUM_RE = re.compile(r"^\s*N(\d+)\b", re.IGNORECASE)
 _PROG_HDR_RE = re.compile(r"^\s*O(\d+)\b", re.IGNORECASE)
-_VAR_ASSIGN_RE = re.compile(r"^\s*#(\d+)\s*=\s*(.+)$")
+_VAR_ASSIGN_RE = re.compile(r"^\s*#(\d+|\[[^\]]+\])\s*=\s*(.+)$")
 _IF_GOTO_RE = re.compile(r"^\s*IF\s*\[(.+)\]\s*GOTO\s*(\d+)\s*$", re.IGNORECASE)
 _IF_THEN_RE = re.compile(r"^\s*IF\s*\[(.+)\]\s*THEN\s+(.+)$", re.IGNORECASE)
 _GOTO_RE = re.compile(r"^\s*GOTO\s*(\d+)\s*$", re.IGNORECASE)
@@ -196,6 +196,7 @@ class GCodeSimResult(BaseModel):
 _TOKEN_RE = re.compile(
     r"\s*(?:"
     r"(#\d+)"
+    r"|(#)"
     r"|(\d+(?:\.\d*)?|\.\d+)"
     r"|([A-Za-z]+)"
     r"|(\[|\]|\+|\-|\*|/|,)"
@@ -233,9 +234,13 @@ class _MacroExprParser:
         return tok
 
     def parse(self) -> float:
+        if len(self.tokens) > 256:
+            raise ValueError("Macro B expression exceeds maximum token count (256)")
         val = self._parse_or()
         if self.idx < len(self.tokens):
             raise ValueError(f"Unexpected trailing token '{self.tokens[self.idx]}'")
+        if not math.isfinite(val):
+            raise ValueError("Non-finite Macro B expression value")
         return val
 
     def _parse_or(self) -> float:
@@ -321,6 +326,13 @@ class _MacroExprParser:
             val = self._parse_or()
             self._consume("]")
             return val
+        if tok == "#":
+            # Indirect variable addressing: #[expr] (e.g. #[#100 + 1])
+            self._consume("#")
+            self._consume("[")
+            var_num = int(round(self._parse_or()))
+            self._consume("]")
+            return float(self.env.get(var_num, 0.0))
         if tok.startswith("#"):
             self._consume()
             var_num = int(tok[1:])
@@ -333,10 +345,16 @@ class _MacroExprParser:
         self._consume("[")
         arg1 = self._parse_or()
         arg2: Optional[float] = None
-        if self._peek() in (",", "/"):
-            self._consume()
+        if self._peek() == ",":
+            self._consume(",")
             arg2 = self._parse_or()
         self._consume("]")
+        # Canonical Fanuc 2-argument arctangent syntax: ATAN[y]/[x]
+        if fn == "ATAN" and arg2 is None and self._peek() == "/" and self.idx + 1 < len(self.tokens) and self.tokens[self.idx + 1] == "[":
+            self._consume("/")
+            self._consume("[")
+            arg2 = self._parse_or()
+            self._consume("]")
         if fn == "SIN":
             return math.sin(math.radians(arg1))
         if fn == "COS":
@@ -375,11 +393,23 @@ def _eval_macro_expr(expr: str, env: dict[int, float]) -> float:
 
 
 def _substitute_inline_expressions(line: str, env: dict[int, float]) -> str:
-    """Resolve `#nnn` and `[expr]` tokens inside a G-code block to concrete numbers."""
-    # First resolve innermost [...] brackets iteratively
+    """Resolve `#[expr]`, `#nnn`, and `[expr]` tokens inside a G-code block to concrete numbers."""
     cur = line
-    for _ in range(16):
-        # Match innermost bracket pair not containing nested '[' or ']'
+    # Pre-resolve canonical Fanuc ATAN[y]/[x] before generic innermost-bracket substitution
+    for _ in range(8):
+        m_atan = re.search(r"\bATAN\[([^\[\]]+)\]/\[([^\[\]]+)\]", cur, flags=re.IGNORECASE)
+        if not m_atan:
+            break
+        val_a = _eval_macro_expr(f"ATAN[{m_atan.group(1)}]/[{m_atan.group(2)}]", env)
+        cur = cur[: m_atan.start()] + f"{val_a:.4f}" + cur[m_atan.end() :]
+
+    # Resolve indirect variable references #[inner] first, then innermost [...] brackets
+    for _ in range(20):
+        m_ind = re.search(r"#\[([^\[\]]+)\]", cur)
+        if m_ind:
+            vn = int(round(_eval_macro_expr(m_ind.group(1), env)))
+            cur = cur[: m_ind.start()] + f"{float(env.get(vn, 0.0)):.4f}" + cur[m_ind.end() :]
+            continue
         m = re.search(r"([A-Z]+)?\[([^\[\]]+)\]", cur, flags=re.IGNORECASE)
         if not m:
             break
@@ -464,7 +494,14 @@ def expand_macro_b(
     expanded_lines: list[str] = []
     source_line_map: list[int] = []
     errors: list[str] = []
-    stats = {"macro_calls": 0, "sub_calls": 0, "loop_iters": 0}
+    stats = {"macro_calls": 0, "sub_calls": 0, "loop_iters": 0, "total_steps": 0}
+    max_total_steps = max(200, max_expanded_blocks * 4)
+
+    def _resolve_var_lhs(lhs_token: str, env: dict[int, float]) -> int:
+        s_lhs = lhs_token.strip()
+        if s_lhs.startswith("[") and s_lhs.endswith("]"):
+            return int(round(_eval_macro_expr(s_lhs[1:-1], env)))
+        return int(s_lhs)
 
     def _build_label_map(lines_list: list[tuple[int, str]]) -> dict[int, int]:
         labels: dict[int, int] = {}
@@ -501,11 +538,11 @@ def expand_macro_b(
                         break
 
         pc = 0
-        steps = 0
-        max_steps = max_expanded_blocks * 4
         while pc < len(lines_list):
-            steps += 1
-            if steps > max_steps or len(expanded_lines) >= max_expanded_blocks:
+            if errors:
+                return
+            stats["total_steps"] += 1
+            if stats["total_steps"] > max_total_steps or len(expanded_lines) >= max_expanded_blocks:
                 errors.append("Macro B execution hit max block/iteration safety limit.")
                 return
             src_ln, raw_txt = lines_list[pc]
@@ -519,12 +556,13 @@ def expand_macro_b(
             if re.search(r"\bM99\b", code_no_n, re.IGNORECASE):
                 return
 
-            # 2. Variable assignment: #100 = [expr]
+            # 2. Variable assignment: #100 = [expr] or #[#100] = [expr]
             m_asg = _VAR_ASSIGN_RE.match(code_no_n)
             if m_asg:
                 try:
-                    vnum = int(m_asg.group(1))
-                    val = _eval_macro_expr(m_asg.group(2), _merged_env())
+                    cur_env = _merged_env()
+                    vnum = _resolve_var_lhs(m_asg.group(1), cur_env)
+                    val = _eval_macro_expr(m_asg.group(2), cur_env)
                     _set_var(vnum, val)
                 except Exception as exc:
                     errors.append(f"Line {src_ln}: {exc}")
@@ -554,19 +592,20 @@ def expand_macro_b(
             m_it = _IF_THEN_RE.match(code_no_n)
             if m_it:
                 try:
-                    cond = _eval_macro_expr(m_it.group(1), _merged_env())
+                    cur_env = _merged_env()
+                    cond = _eval_macro_expr(m_it.group(1), cur_env)
+                    if abs(cond) > 1e-9:
+                        stmt = m_it.group(2).strip()
+                        m_sub_asg = _VAR_ASSIGN_RE.match(stmt)
+                        if m_sub_asg:
+                            _set_var(_resolve_var_lhs(m_sub_asg.group(1), cur_env), _eval_macro_expr(m_sub_asg.group(2), cur_env))
+                        else:
+                            resolved = _substitute_inline_expressions(stmt, cur_env)
+                            expanded_lines.append(resolved)
+                            source_line_map.append(src_ln)
                 except Exception as exc:
                     errors.append(f"Line {src_ln}: {exc}")
                     return
-                if abs(cond) > 1e-9:
-                    stmt = m_it.group(2).strip()
-                    m_sub_asg = _VAR_ASSIGN_RE.match(stmt)
-                    if m_sub_asg:
-                        _set_var(int(m_sub_asg.group(1)), _eval_macro_expr(m_sub_asg.group(2), _merged_env()))
-                    else:
-                        resolved = _substitute_inline_expressions(stmt, _merged_env())
-                        expanded_lines.append(resolved)
-                        source_line_map.append(src_ln)
                 pc += 1
                 continue
 
@@ -615,13 +654,18 @@ def expand_macro_b(
                 words = [(w.upper(), float(v)) for w, v in _WORD_RE.findall(resolved_call)]
                 p_word = next((int(round(v)) for w, v in words if w == "P"), None)
                 l_cnt = next((max(1, int(round(v))) for w, v in words if w == "L"), 1)
+                if l_cnt > max_expanded_blocks:
+                    errors.append(f"Line {src_ln}: G65 repeat count L{l_cnt} exceeds safety limit ({max_expanded_blocks}).")
+                    return
                 if p_word is not None and p_word in programs:
                     local_frame: dict[int, float] = {}
                     for w, v in words:
                         if w in _G65_ARG_MAP:
                             local_frame[_G65_ARG_MAP[w]] = v
-                    stats["macro_calls"] += 1
+                    stats["macro_calls"] += l_cnt
                     for _ in range(l_cnt):
+                        if errors:
+                            return
                         local_stack.append(dict(local_frame))
                         try:
                             _execute_stream(programs[p_word], depth + 1)
@@ -640,9 +684,14 @@ def expand_macro_b(
                 words = [(w.upper(), float(v)) for w, v in _WORD_RE.findall(resolved_sub)]
                 p_word = next((int(round(v)) for w, v in words if w == "P"), None)
                 l_cnt = next((max(1, int(round(v))) for w, v in words if w == "L"), 1)
+                if l_cnt > max_expanded_blocks:
+                    errors.append(f"Line {src_ln}: M98 repeat count L{l_cnt} exceeds safety limit ({max_expanded_blocks}).")
+                    return
                 if p_word is not None and p_word in programs:
                     stats["sub_calls"] += l_cnt
                     for _ in range(l_cnt):
+                        if errors:
+                            return
                         _execute_stream(programs[p_word], depth + 1)
                 else:
                     expanded_lines.append(resolved_sub)
@@ -716,31 +765,49 @@ def _apply_cutter_comp_offset(
     frames: list[GCodeSimFrame],
     tool_radius: float,
 ) -> list[GCodeSimFrame]:
-    """Apply geometric G41 (left) / G42 (right) XY radius offset to cutting frames."""
+    """Apply geometric G41 (left) / G42 (right) XY radius offset with corner miter bisector."""
     if not frames or tool_radius <= 1e-6:
         return frames
     out: list[GCodeSimFrame] = []
     n = len(frames)
+
+    def _seg_normal(p0: GCodeSimFrame, p1: GCodeSimFrame, mode: str) -> Optional[tuple[float, float]]:
+        dx = p1.x - p0.x
+        dy = p1.y - p0.y
+        seg_len = math.hypot(dx, dy)
+        if seg_len < 1e-5:
+            return None
+        sign = 1.0 if mode == "G41" else -1.0
+        return (sign * (-dy / seg_len), sign * (dx / seg_len))
+
     for i, fr in enumerate(frames):
         if fr.comp_mode == "G40" or fr.motion == "rapid":
             out.append(fr)
             continue
-        prev = frames[i - 1] if i > 0 else fr
-        dx = fr.x - prev.x
-        dy = fr.y - prev.y
-        seg_len = math.hypot(dx, dy)
-        if seg_len < 1e-5 and i + 1 < n:
-            nxt = frames[i + 1]
-            dx = nxt.x - fr.x
-            dy = nxt.y - fr.y
-            seg_len = math.hypot(dx, dy)
-        if seg_len < 1e-5:
+        n_in = _seg_normal(frames[i - 1], fr, fr.comp_mode) if i > 0 else None
+        n_out = (
+            _seg_normal(fr, frames[i + 1], fr.comp_mode)
+            if (i + 1 < n and frames[i + 1].comp_mode == fr.comp_mode and frames[i + 1].motion != "rapid")
+            else None
+        )
+        if n_in is not None and n_out is not None:
+            # Corner miter bisector: n_miter = (n_in + n_out) / (1 + n_in . n_out), clamped to 2.0*R
+            bx = n_in[0] + n_out[0]
+            by = n_in[1] + n_out[1]
+            blen = math.hypot(bx, by)
+            if blen > 1e-4:
+                dot = max(-0.75, min(1.0, n_in[0] * n_out[0] + n_in[1] * n_out[1]))
+                scale = min(2.0, math.sqrt(2.0 / max(1.0 + dot, 0.25)))
+                nx, ny = (bx / blen) * scale, (by / blen) * scale
+            else:
+                nx, ny = n_in
+        elif n_in is not None:
+            nx, ny = n_in
+        elif n_out is not None:
+            nx, ny = n_out
+        else:
             out.append(fr)
             continue
-        # Left normal = (-dy/L, dx/L), Right normal = (dy/L, -dx/L)
-        sign = 1.0 if fr.comp_mode == "G41" else -1.0
-        nx = sign * (-dy / seg_len)
-        ny = sign * (dx / seg_len)
         out.append(
             fr.model_copy(
                 update={
@@ -750,6 +817,101 @@ def _apply_cutter_comp_offset(
             )
         )
     return out
+
+
+def _interpolate_arc_points(
+    p0: tuple[float, float, float],
+    p1: tuple[float, float, float],
+    *,
+    is_cw: bool,
+    plane: str,
+    ijk: tuple[Optional[float], Optional[float], Optional[float]],
+    r_word: Optional[float],
+    max_step_deg: float = 6.0,
+) -> list[tuple[float, float, float]]:
+    """Interpolate G02/G03 circular/helical arc in G17 (XY), G18 (XZ), or G19 (YZ) into chord points."""
+    if plane == "G18":
+        # ZX plane: G02 CW in ZX corresponds to standard CW when horizontal=Z, vertical=X -> map (u=Z, v=X, w=Y)
+        u0, v0, w0 = p0[2], p0[0], p0[1]
+        u1, v1, w1 = p1[2], p1[0], p1[1]
+        du_c = ijk[2] or 0.0
+        dv_c = ijk[0] or 0.0
+        has_ij = ijk[2] is not None or ijk[0] is not None
+    elif plane == "G19":
+        # YZ plane: (u=Y, v=Z, w=X)
+        u0, v0, w0 = p0[1], p0[2], p0[0]
+        u1, v1, w1 = p1[1], p1[2], p1[0]
+        du_c = ijk[1] or 0.0
+        dv_c = ijk[2] or 0.0
+        has_ij = ijk[1] is not None or ijk[2] is not None
+    else:
+        # G17 XY plane: (u=X, v=Y, w=Z)
+        u0, v0, w0 = p0[0], p0[1], p0[2]
+        u1, v1, w1 = p1[0], p1[1], p1[2]
+        du_c = ijk[0] or 0.0
+        dv_c = ijk[1] or 0.0
+        has_ij = ijk[0] is not None or ijk[1] is not None
+
+    chord = math.hypot(u1 - u0, v1 - v0)
+    if has_ij:
+        cu, cv = u0 + du_c, v0 + dv_c
+        rad = math.hypot(u0 - cu, v0 - cv)
+    elif r_word is not None and abs(r_word) > 1e-6 and chord > 1e-6:
+        rad = abs(r_word)
+        half_c = chord * 0.5
+        if rad < half_c:
+            rad = half_c
+        h = math.sqrt(max(0.0, rad * rad - half_c * half_c))
+        mx, my = 0.5 * (u0 + u1), 0.5 * (v0 + v1)
+        # Left normal to chord (u0->u1)
+        nx, ny = -(v1 - v0) / chord, (u1 - u0) / chord
+        # Standard ISO R-sign convention: R>0 => minor arc (<=180°), R<0 => major arc (>180°)
+        # For CW minor arc, center lies to the RIGHT of chord (-n); for CCW minor, to the LEFT (+n)
+        side = -1.0 if is_cw else 1.0
+        if r_word < 0.0:
+            side = -side
+        cu, cv = mx + side * h * nx, my + side * h * ny
+    else:
+        return [p1]
+
+    if rad < 1e-6:
+        return [p1]
+
+    a0 = math.atan2(v0 - cv, u0 - cu)
+    a1 = math.atan2(v1 - cv, u1 - cu)
+    if chord < 1e-5 and has_ij:
+        # Full 360-degree circle!
+        sweep = -2.0 * math.pi if is_cw else 2.0 * math.pi
+    else:
+        if is_cw:
+            sweep = a1 - a0
+            while sweep >= -1e-7:
+                sweep -= 2.0 * math.pi
+        else:
+            sweep = a1 - a0
+            while sweep <= 1e-7:
+                sweep += 2.0 * math.pi
+
+    n_seg = max(2, min(144, int(math.ceil(math.degrees(abs(sweep)) / max(1.0, max_step_deg)))))
+    r1 = math.hypot(u1 - cu, v1 - cv)
+    pts: list[tuple[float, float, float]] = []
+    for k in range(1, n_seg + 1):
+        t = k / n_seg
+        if k == n_seg:
+            pts.append(p1)
+            break
+        ang = a0 + sweep * t
+        rk = rad + (r1 - rad) * t
+        uk = cu + rk * math.cos(ang)
+        vk = cv + rk * math.sin(ang)
+        wk = w0 + (w1 - w0) * t
+        if plane == "G18":
+            pts.append((vk, wk, uk))
+        elif plane == "G19":
+            pts.append((wk, uk, vk))
+        else:
+            pts.append((uk, vk, wk))
+    return pts
 
 
 def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
@@ -768,6 +930,7 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
     x, y, z = 0.0, 0.0, 50.0
     a_deg, b_deg, c_deg = 0.0, 0.0, 0.0
     abs_mode = True
+    plane_mode = "G17"
     motion_mode = "rapid"
     feed = 600.0
     rpm = 3000.0
@@ -1037,6 +1200,12 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
                 comp_used = True
             elif abs(g - 40.0) < 0.05:
                 comp_mode = "G40"
+            elif abs(g - 17.0) < 0.05:
+                plane_mode = "G17"
+            elif abs(g - 18.0) < 0.05:
+                plane_mode = "G18"
+            elif abs(g - 19.0) < 0.05:
+                plane_mode = "G19"
             elif abs(g - 90.0) < 0.05:
                 abs_mode = True
             elif abs(g - 91.0) < 0.05:
@@ -1073,6 +1242,7 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
             continue
 
         has_axis = any(k in word_map for k in ("X", "Y", "Z", "A", "B", "C"))
+        has_arc_param = motion_mode in ("arc_cw", "arc_ccw") and any(k in word_map for k in ("I", "J", "K", "R"))
         if active_cycle is not None and has_axis:
             if "X" in word_map:
                 x = word_map["X"] if abs_mode else x + word_map["X"]
@@ -1089,7 +1259,8 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
             z = initial_z if retract_mode == "G98" else cycle_r
             continue
 
-        if has_axis:
+        if has_axis or has_arc_param:
+            prev_pt = (x, y, z)
             if "X" in word_map:
                 x = word_map["X"] if abs_mode else x + word_map["X"]
             if "Y" in word_map:
@@ -1104,7 +1275,18 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
                 c_deg = word_map["C"]
             if motion_mode in ("arc_cw", "arc_ccw"):
                 arcs_count += 1
-            _emit(src_ln, motion_mode, x, y, z, feed)
+                arc_pts = _interpolate_arc_points(
+                    prev_pt,
+                    (x, y, z),
+                    is_cw=(motion_mode == "arc_cw"),
+                    plane=plane_mode,
+                    ijk=(word_map.get("I"), word_map.get("J"), word_map.get("K")),
+                    r_word=word_map.get("R"),
+                )
+                for ax_x, ax_y, ax_z in arc_pts:
+                    _emit(src_ln, motion_mode, ax_x, ax_y, ax_z, feed)
+            else:
+                _emit(src_ln, motion_mode, x, y, z, feed)
 
     comp_balanced = comp_mode == "G40"
     if not comp_balanced:

@@ -67,6 +67,11 @@ class ProbingOperationSpec(BaseModel):
     nominal_angle_deg: float = Field(default=0.0, ge=-180.0, le=180.0)
     direction_sign: Literal[1, -1] = 1
 
+    @field_validator("label")
+    @classmethod
+    def _sanitize_label(cls, v: str) -> str:
+        return re.sub(r"[\r\n();%]+", " ", str(v)).strip()[:64]
+
 
 class ProbingProgramSpec(BaseModel):
     """Complete probing & WCS auto-alignment program specification."""
