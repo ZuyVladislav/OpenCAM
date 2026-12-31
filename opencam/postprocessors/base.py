@@ -66,6 +66,41 @@ def normalize_surface_normal(
     return (round(nx / mag, 5), round(ny / mag, 5), round(nz / mag, 5))
 
 
+def sync_mill_feed_mode(
+    ctx: PostContext,
+    feed_mode: Optional[str],
+    *,
+    is_mill: bool,
+    is_rapid: bool,
+    words: list[str],
+) -> None:
+    """Emit modal G93 / G94 transitions on milling blocks and restore G94 before normal feeds or rapids."""
+    if not is_mill:
+        return
+    if not is_rapid and feed_mode == "G93":
+        if ctx.modal_feed_mode != "G93":
+            words.append("G93")
+            ctx.modal_feed_mode = "G93"
+            ctx.modal_f = None
+    elif not is_rapid and feed_mode == "G94":
+        if ctx.modal_feed_mode != "G94":
+            words.append("G94")
+            ctx.modal_feed_mode = "G94"
+            ctx.modal_f = None
+    elif ctx.modal_feed_mode == "G93":
+        words.append("G94")
+        ctx.modal_feed_mode = "G94"
+        ctx.modal_f = None
+
+
+def restore_g94_if_g93(ctx: PostContext) -> None:
+    """Ensure active G93 inverse-time mode is cancelled back to G94 at tool change / polar off / op end."""
+    if ctx.modal_feed_mode == "G93":
+        ctx.lines.append("G94")
+        ctx.modal_feed_mode = "G94"
+        ctx.modal_f = None
+
+
 def has_active_g43(lines: list[str]) -> bool:
     """Return True if standard G43 length compensation is active and not yet cancelled by G49."""
     for ln in reversed(lines):
@@ -498,6 +533,7 @@ class PostContext:
     smoothing_active: bool = False
     tnrc_active: bool = False
     comp_3d_active: bool = False
+    comp_3d_side: str = "left"
     wcs_emitted: bool = False
     lines: list[str] = field(default_factory=list)
 

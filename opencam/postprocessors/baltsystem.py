@@ -33,7 +33,9 @@ from .base import (
     apply_line_numbers,
     fmt_num,
     register_postprocessor,
+    restore_g94_if_g93,
     sanitize_comment,
+    sync_mill_feed_mode,
     tilted_plane_euler_zxz,
 )
 
@@ -119,6 +121,7 @@ class BaltSystemPostProcessor(PostProcessor):
             if ctx.tnrc_active:
                 ctx.lines.append("G40")
                 ctx.tnrc_active = False
+            restore_g94_if_g93(ctx)
             if ctx.polar_active:
                 ctx.lines.append("G13.1")
                 if not is_mill:
@@ -185,6 +188,7 @@ class BaltSystemPostProcessor(PostProcessor):
                 if ctx.tnrc_active:
                     ctx.lines.append("G40")
                     ctx.tnrc_active = False
+                restore_g94_if_g93(ctx)
                 if ctx.coolant_on:
                     ctx.lines.append("M09")
                     ctx.coolant_on = False
@@ -258,6 +262,10 @@ class BaltSystemPostProcessor(PostProcessor):
             return
 
         if m == MotionType.POLAR_OFF:
+            if ctx.tnrc_active:
+                ctx.lines.append("G40")
+                ctx.tnrc_active = False
+            restore_g94_if_g93(ctx)
             if ctx.polar_active:
                 ctx.lines.append("G13.1")
                 if not is_mill:
@@ -426,6 +434,13 @@ class BaltSystemPostProcessor(PostProcessor):
         }
         g_code = g_map[m]
         words: list[str] = []
+        sync_mill_feed_mode(
+            ctx,
+            b.feed_mode,
+            is_mill=is_mill,
+            is_rapid=(m == MotionType.RAPID),
+            words=words,
+        )
         if comp_prefix:
             words.append(comp_prefix.strip())
         if g_code != ctx.modal_g or m in {MotionType.ARC_CW, MotionType.ARC_CCW}:
@@ -464,7 +479,7 @@ class BaltSystemPostProcessor(PostProcessor):
                 words.append(f"R{fmt_num(b.r)}")
 
         if m != MotionType.RAPID and b.feed is not None:
-            if ctx.modal_f is None or abs(b.feed - ctx.modal_f) > 1e-4:
+            if ctx.modal_feed_mode == "G93" or ctx.modal_f is None or abs(b.feed - ctx.modal_f) > 1e-4:
                 words.append(f"F{fmt_num(b.feed, 3)}")
                 ctx.modal_f = b.feed
 

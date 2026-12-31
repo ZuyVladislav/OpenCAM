@@ -25,15 +25,20 @@ import re
 from pathlib import Path
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from opencam.cam.cutting_physics import CuttingPhysicsSpec, compute_kienzle_forces
 from opencam.postprocessors.iso_verifier import verify_iso6983
 from opencam.simulation.gcode_simulator import (
+    MAX_SIM_GCODE_CHARS,
+    MAX_SIM_GCODE_LINES,
     GCodeDialect,
     GCodeSimSpec,
     simulate_gcode_kinematic,
 )
+
+MAX_LIVE_EDIT_GCODE_CHARS = 512_000
+MAX_LIVE_EDIT_GCODE_LINES = 15_000
 
 SUPPORTED_NC_EXTENSIONS: tuple[str, ...] = (
     ".nc",
@@ -83,8 +88,10 @@ class CimcoSegment(BaseModel):
 class CimcoInspectSpec(BaseModel):
     """Input configuration for CIMCO / VERICUT Light universal NC inspection."""
 
-    gcode: str = Field(min_length=1)
-    filename: str = "program.nc"
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    gcode: str = Field(min_length=1, max_length=MAX_SIM_GCODE_CHARS)
+    filename: str = Field(default="program.nc", max_length=256)
     dialect: GCodeDialect = "auto"
     material_key: str = "steel_45"
     tool_diameter_mm: float = Field(default=10.0, gt=0.2, le=200.0)
@@ -97,6 +104,22 @@ class CimcoInspectSpec(BaseModel):
     tri_dexel_resolution: tuple[int, int, int] = (32, 32, 20)
     stock_box: Optional[tuple[float, float, float, float, float, float]] = None
     initial_variables: dict[int, float] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _validate_inspect_limits(self) -> CimcoInspectSpec:
+        if self.gcode.count("\n") + 1 > MAX_SIM_GCODE_LINES:
+            raise ValueError(f"G-code line count exceeds limit ({MAX_SIM_GCODE_LINES})")
+        rx, ry, rz = self.tri_dexel_resolution
+        if not (4 <= rx <= 256 and 4 <= ry <= 256 and 4 <= rz <= 256):
+            raise ValueError("tri_dexel_resolution dimensions must each be in [4, 256]")
+        if self.stock_box is not None:
+            if not all(math.isfinite(v) for v in self.stock_box):
+                raise ValueError("stock_box values must be finite numbers")
+        if len(self.initial_variables) > 2048:
+            raise ValueError("initial_variables exceeds maximum entry count (2048)")
+        if not all(math.isfinite(v) for v in self.initial_variables.values()):
+            raise ValueError("initial_variables values must be finite numbers")
+        return self
 
 
 class CimcoInspectResult(BaseModel):
@@ -152,8 +175,10 @@ class CimcoDiffLine(BaseModel):
 class CimcoDiffSpec(BaseModel):
     """Input configuration for CIMCO-style G-code & 3D trajectory comparison."""
 
-    gcode_a: str = Field(min_length=1)
-    gcode_b: str = Field(min_length=1)
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    gcode_a: str = Field(min_length=1, max_length=MAX_SIM_GCODE_CHARS)
+    gcode_b: str = Field(min_length=1, max_length=MAX_SIM_GCODE_CHARS)
     label_a: str = "Ревизия A"
     label_b: str = "Ревизия B"
     dialect_a: GCodeDialect = "auto"
@@ -327,17 +352,25 @@ def inspect_external_nc(spec: CimcoInspectSpec) -> CimcoInspectResult:
         p0 = (f0.x, f0.y, f0.z)
         p1 = (f1.x, f1.y, f1.z)
         seg_len = math.sqrt((p1[0] - p0[0]) ** 2 + (p1[1] - p0[1]) ** 2 + (p1[2] - p0[2]) ** 2)
+        is_g93 = "G93" in f1.g_modes and f1.motion != "rapid"
         if f1.motion == "rapid":
             rapid_len += seg_len
-            spd = 15000.0
+            cum_time += (seg_len / 15000.0) * 60.0
+            eff_feed_mm_min = f1.feed_mm_min
+        elif is_g93 and f1.feed_mm_min > 0.05:
+            cutting_len += seg_len
+            dt_seg = 60.0 / f1.feed_mm_min
+            cum_time += dt_seg
+            eff_feed_mm_min = max(10.0, seg_len * f1.feed_mm_min)
         else:
             cutting_len += seg_len
             spd = max(f1.feed_mm_min, 50.0)
-        cum_time += (seg_len / spd) * 60.0
+            cum_time += (seg_len / spd) * 60.0
+            eff_feed_mm_min = f1.feed_mm_min
 
         pwr_kw, grade = _estimate_segment_power_kw(
             motion=f1.motion,
-            feed_mm_min=f1.feed_mm_min,
+            feed_mm_min=eff_feed_mm_min,
             rpm=f1.rpm,
             material_key=spec.material_key,
             tool_diameter_mm=spec.tool_diameter_mm,
@@ -582,10 +615,12 @@ def diff_nc_programs(spec: CimcoDiffSpec) -> CimcoDiffResult:
 class CimcoLiveEditSpec(BaseModel):
     """Input payload for live interactive G-code editing with instant backplot & Tri-Dexel audit."""
 
-    gcode: str = Field(min_length=1)
-    previous_gcode: Optional[str] = None
-    cursor_line: Optional[int] = Field(default=None, ge=1)
-    filename: str = "live_edit.nc"
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    gcode: str = Field(min_length=1, max_length=MAX_LIVE_EDIT_GCODE_CHARS)
+    previous_gcode: Optional[str] = Field(default=None, max_length=MAX_LIVE_EDIT_GCODE_CHARS)
+    cursor_line: Optional[int] = Field(default=None, ge=1, le=MAX_LIVE_EDIT_GCODE_LINES)
+    filename: str = Field(default="live_edit.nc", max_length=256)
     dialect: GCodeDialect = "auto"
     material_key: str = "steel_45"
     tool_diameter_mm: float = Field(default=10.0, gt=0.2, le=200.0)
@@ -596,6 +631,27 @@ class CimcoLiveEditSpec(BaseModel):
     tri_dexel_resolution: tuple[int, int, int] = (24, 24, 16)
     stock_box: Optional[tuple[float, float, float, float, float, float]] = None
     initial_variables: dict[int, float] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _validate_live_edit_limits(self) -> CimcoLiveEditSpec:
+        if self.gcode.count("\n") + 1 > MAX_LIVE_EDIT_GCODE_LINES:
+            raise ValueError(f"Live-edit G-code exceeds maximum line count ({MAX_LIVE_EDIT_GCODE_LINES})")
+        if self.previous_gcode is not None and self.previous_gcode.count("\n") + 1 > MAX_LIVE_EDIT_GCODE_LINES:
+            raise ValueError(f"previous_gcode exceeds maximum line count ({MAX_LIVE_EDIT_GCODE_LINES})")
+        rx, ry, rz = self.tri_dexel_resolution
+        if not (4 <= rx <= 160 and 4 <= ry <= 160 and 4 <= rz <= 160):
+            raise ValueError("tri_dexel_resolution dimensions for live-edit must each be in [4, 160]")
+        if self.stock_box is not None:
+            bx0, bx1, by0, by1, bz0, bz1 = self.stock_box
+            if not all(math.isfinite(v) for v in self.stock_box):
+                raise ValueError("stock_box values must be finite numbers")
+            if bx1 <= bx0 or by1 <= by0 or bz1 <= bz0:
+                raise ValueError("stock_box must satisfy x_min < x_max, y_min < y_max, z_min < z_max")
+        if len(self.initial_variables) > 1024:
+            raise ValueError("initial_variables exceeds maximum entry count (1024)")
+        if not all(math.isfinite(v) for v in self.initial_variables.values()):
+            raise ValueError("initial_variables values must be finite numbers")
+        return self
 
 
 class CimcoLiveEditResult(BaseModel):
@@ -676,10 +732,17 @@ def live_edit_nc(spec: CimcoLiveEditSpec) -> CimcoLiveEditResult:
         dcol = len(cur.collisions) - len(prev.collisions)
         prev_lines = spec.previous_gcode.splitlines()
         cur_lines = spec.gcode.splitlines()
-        sm = difflib.SequenceMatcher(None, prev_lines, cur_lines)
-        for tag, _i1, _i2, j1, j2 in sm.get_opcodes():
-            if tag != "equal":
-                changed_lines.extend(range(j1 + 1, j2 + 1))
+        if len(prev_lines) + len(cur_lines) <= 4000:
+            sm = difflib.SequenceMatcher(None, prev_lines, cur_lines, autojunk=False)
+            for tag, _i1, _i2, j1, j2 in sm.get_opcodes():
+                if tag != "equal":
+                    changed_lines.extend(range(j1 + 1, j2 + 1))
+        else:
+            for ln_idx, cur_ln in enumerate(cur_lines):
+                if ln_idx >= len(prev_lines) or prev_lines[ln_idx] != cur_ln:
+                    changed_lines.append(ln_idx + 1)
+                if len(changed_lines) >= 100:
+                    break
 
     active_idx, active_ln = _resolve_active_segment_for_line(cur, spec.cursor_line)
     telemetry: Optional[dict[str, Any]] = None

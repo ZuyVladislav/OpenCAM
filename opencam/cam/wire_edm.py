@@ -14,14 +14,23 @@ from __future__ import annotations
 import math
 from typing import Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 WireEdmDialect = Literal["fanuc", "agiecharmilles", "mitsubishi", "sodick"]
 WireSyncMode = Literal["arc_length", "vertex_pairs"]
 
 
+def _poly_signed_area_2d(pts: list[tuple[float, float]]) -> float:
+    n = len(pts)
+    if n < 3:
+        return 0.0
+    return 0.5 * sum(pts[i][0] * pts[(i + 1) % n][1] - pts[(i + 1) % n][0] * pts[i][1] for i in range(n))
+
+
 class WireEdm4AxisSpec(BaseModel):
     """4-axis Wire EDM XYUV geometry, technology & postprocessor parameters."""
+
+    model_config = ConfigDict(allow_inf_nan=False)
 
     name: str = "Матрица 4X Wire EDM (квадрат→окружность)"
     lower_contour: list[tuple[float, float]] = Field(
@@ -43,8 +52,8 @@ class WireEdm4AxisSpec(BaseModel):
         default_factory=list,
         description="Optional explicit (lower_idx, upper_idx) synchronization pairs",
     )
-    z_lower_mm: float = 0.0
-    z_upper_mm: float = Field(default=30.0, gt=1.0, le=500.0)
+    z_lower_mm: float = Field(default=0.0, ge=-500.0, le=499.0)
+    z_upper_mm: float = Field(default=30.0, gt=-499.0, le=500.0)
     taper_deg: float = Field(default=3.0, ge=-30.0, le=30.0)
     max_taper_deg: float = Field(default=30.0, gt=1.0, le=45.0)
     u_limit_mm: float = Field(default=60.0, gt=1.0, le=300.0)
@@ -59,6 +68,31 @@ class WireEdm4AxisSpec(BaseModel):
     start_hole_xy: tuple[float, float] = (0.0, 0.0)
     cut_feed_mm_min: float = Field(default=3.2, gt=0.1, le=50.0)
     dialect: WireEdmDialect = "fanuc"
+
+    @model_validator(mode="after")
+    def _validate_edm_geometry(self) -> WireEdm4AxisSpec:
+        if self.z_upper_mm - self.z_lower_mm < 0.5:
+            raise ValueError(
+                f"Workpiece thickness (z_upper_mm - z_lower_mm) must be >= 0.5 mm (got {self.z_upper_mm - self.z_lower_mm:.3f} mm)"
+            )
+        if not all(math.isfinite(v) for v in self.start_hole_xy):
+            raise ValueError("start_hole_xy coordinates must be finite numbers")
+        if len(self.lower_contour) > 2000:
+            raise ValueError("lower_contour exceeds maximum vertex count (2000)")
+        for x, y in self.lower_contour:
+            if not (math.isfinite(x) and math.isfinite(y)):
+                raise ValueError("lower_contour contains non-finite coordinates")
+        if abs(_poly_signed_area_2d(self.lower_contour)) <= 1e-4:
+            raise ValueError("lower_contour is degenerate (zero enclosed 2D area)")
+        if self.upper_contour is not None:
+            if len(self.upper_contour) < 3 or len(self.upper_contour) > 2000:
+                raise ValueError("upper_contour must contain between 3 and 2000 vertices")
+            for x, y in self.upper_contour:
+                if not (math.isfinite(x) and math.isfinite(y)):
+                    raise ValueError("upper_contour contains non-finite coordinates")
+            if abs(_poly_signed_area_2d(self.upper_contour)) <= 1e-4:
+                raise ValueError("upper_contour is degenerate (zero enclosed 2D area)")
+        return self
 
 
 class WireEdmSyncedPoint(BaseModel):
@@ -261,7 +295,7 @@ def _sync_upper_lower(
     sync_mode: WireSyncMode,
     sync_pairs: list[tuple[int, int]],
 ) -> list[WireEdmSyncedPoint]:
-    if sync_mode == "arc_length":
+    if sync_mode == "arc_length" or len(sync_pairs) < 2:
         upper_open = _align_upper_to_lower(lower_open, upper_open)
     low_c = _close_poly(lower_open)
     up_c = _close_poly(upper_open)
@@ -424,7 +458,7 @@ def _emit_wire_edm_gcode(
 
 def generate_wire_edm_4axis(spec: WireEdm4AxisSpec) -> WireEdm4AxisResult:
     """Generate synchronized 4-axis XYUV Wire EDM toolpath & verified controller G-code."""
-    height_mm = max(1.0, float(spec.z_upper_mm - spec.z_lower_mm))
+    height_mm = float(spec.z_upper_mm - spec.z_lower_mm)
     lower_open = [(float(p[0]), float(p[1])) for p in spec.lower_contour]
 
     if spec.upper_contour and len(spec.upper_contour) >= 3:
@@ -433,6 +467,17 @@ def generate_wire_edm_4axis(spec: WireEdm4AxisSpec) -> WireEdm4AxisResult:
         # Derive upper contour via constant taper angle over workpiece height
         shift_mm = height_mm * math.tan(math.radians(spec.taper_deg))
         upper_open = _offset_closed_poly(lower_open, shift_mm)
+        n_lo = len(lower_open)
+        edge_reversed = any(
+            (upper_open[(i + 1) % n_lo][0] - upper_open[i][0]) * (lower_open[(i + 1) % n_lo][0] - lower_open[i][0])
+            + (upper_open[(i + 1) % n_lo][1] - upper_open[i][1]) * (lower_open[(i + 1) % n_lo][1] - lower_open[i][1])
+            <= 1e-6
+            for i in range(n_lo)
+        )
+        if edge_reversed or _poly_signed_area_2d(lower_open) * _poly_signed_area_2d(upper_open) <= 1e-4:
+            raise ValueError(
+                f"Negative taper_deg ({spec.taper_deg} deg) over height {height_mm:.2f} mm collapses/inverts upper contour"
+            )
 
     synced = _sync_upper_lower(
         lower_open,
@@ -514,7 +559,7 @@ def generate_wire_edm_4axis(spec: WireEdm4AxisSpec) -> WireEdm4AxisResult:
         max_abs_v_mm=round(max_abs_v, 4),
         uv_within_limits=uv_ok,
         tab_inserted=has_tab,
-        tab_width_mm=spec.tab_width_mm,
+        tab_width_mm=spec.tab_width_mm if has_tab else 0.0,
         slug_status=slug_status,
         slug_detached=slug_detached,
         slug_volume_mm3=round(slug_vol, 2),

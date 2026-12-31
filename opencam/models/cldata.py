@@ -200,7 +200,10 @@ class OperationToolpath(BaseModel):
                 t_sec += (dist / max(rapid_mm_min, 1000.0)) * 60.0
             elif b.motion in {MotionType.LINEAR, MotionType.ARC_CW, MotionType.ARC_CCW, MotionType.THREAD_PASS}:
                 cut_len += dist
-                t_sec += (dist / max(cur_feed_mm_min, 10.0)) * 60.0
+                if feed_mode == "G93" and b.feed and b.feed > 0.05:
+                    t_sec += 60.0 / b.feed
+                else:
+                    t_sec += (dist / max(cur_feed_mm_min, 10.0)) * 60.0
             elif b.motion == MotionType.DRILL_CYCLE and b.drill_cycle:
                 depth = abs(b.drill_cycle.r_plane - b.drill_cycle.z_bottom)
                 pecks = max(1, math.ceil(depth / max(b.drill_cycle.peck_q, 1.0)))

@@ -91,6 +91,18 @@ def _norm_g(val_str: str) -> str:
     return str(int(val_str))
 
 
+def _mask_multiline_comments(gcode: str, dialect: str) -> str:
+    """Mask /* ... */ and multiline (...) comments while keeping exact 1-based line numbers."""
+    out = re.sub(r"/\*.*?\*/", lambda m: "\n" * m.group(0).count("\n"), gcode, flags=re.DOTALL)
+    if dialect not in {"sinumerik", "heidenhain"}:
+        out = re.sub(
+            r"\([^)]*\)",
+            lambda m: ("\n" * m.group(0).count("\n")) if "\n" in m.group(0) else m.group(0),
+            out,
+        )
+    return out
+
+
 def _strip_comments(line: str, dialect: str) -> str:
     s = line.strip()
     if not s or s == "%":
@@ -109,7 +121,7 @@ def _verify_heidenhain_iso(
     machine: Optional[MachineProfile] = None,
 ) -> IsoVerificationReport:
     """Independent Klartext parser/auditor for Heidenhain TNC 640 / iTNC 530."""
-    raw_lines = gcode.splitlines()
+    raw_lines = _mask_multiline_comments(gcode, "heidenhain").splitlines()
     issues: list[IsoDiagnostic] = []
     cycles: set[str] = set()
     axis_vals: dict[str, list[float]] = {a: [] for a in ("X", "Y", "Z", "A", "B", "C")}
@@ -315,7 +327,7 @@ def verify_iso6983(
     if d == "heidenhain":
         return _verify_heidenhain_iso(gcode, machine=machine)
 
-    raw_lines = gcode.splitlines()
+    raw_lines = _mask_multiline_comments(gcode, d).splitlines()
     issues: list[IsoDiagnostic] = []
     cycles: set[str] = set()
     axis_vals: dict[str, list[float]] = {a: [] for a in ("X", "Y", "Z", "A", "B", "C")}
@@ -347,6 +359,7 @@ def verify_iso6983(
     axis_violations = 0
 
     comp_active = False
+    comp_3d_has_normal = False
     tool_len_active = False
     canned_active = False
     tilted_active = False
@@ -587,15 +600,27 @@ def verify_iso6983(
                 cycles.add("G41.2")
             if "42.2" in g_codes:
                 cycles.add("G42.2")
-            if ("41.2" in g_codes or "42.2" in g_codes) and any(k in words for k in ("I", "J", "K")):
-                n_len = math.sqrt((words.get("I", 0.0)) ** 2 + (words.get("J", 0.0)) ** 2 + (words.get("K", 0.0)) ** 2)
-                if n_len < 1e-6:
+            if ("41.2" in g_codes or "42.2" in g_codes):
+                if any(k in words for k in ("I", "J", "K")):
+                    n_len = math.sqrt((words.get("I", 0.0)) ** 2 + (words.get("J", 0.0)) ** 2 + (words.get("K", 0.0)) ** 2)
+                    if n_len < 1e-6:
+                        issues.append(
+                            IsoDiagnostic(
+                                severity="error",
+                                line=idx,
+                                code="ZERO_SURFACE_NORMAL",
+                                message="3D cutter compensation G41.2/G42.2 surface normal (I,J,K) has zero length",
+                            )
+                        )
+                    else:
+                        comp_3d_has_normal = True
+                elif not comp_3d_has_normal:
                     issues.append(
                         IsoDiagnostic(
                             severity="error",
                             line=idx,
-                            code="ZERO_SURFACE_NORMAL",
-                            message="3D cutter compensation G41.2/G42.2 surface normal (I,J,K) has zero length",
+                            code="MISSING_SURFACE_NORMAL",
+                            message="3D cutter compensation G41.2/G42.2 activated without surface normal (I,J,K)",
                         )
                     )
             comp_active = True
@@ -610,6 +635,7 @@ def verify_iso6983(
                     )
                 )
             comp_active = False
+            comp_3d_has_normal = False
         elif comp_active and modal[1] in {"0", "1"} and ("G41.2" in cycles or "G42.2" in cycles) and any(k in words for k in ("I", "J", "K")):
             n_len = math.sqrt((words.get("I", 0.0)) ** 2 + (words.get("J", 0.0)) ** 2 + (words.get("K", 0.0)) ** 2)
             if n_len < 1e-6:
@@ -663,6 +689,24 @@ def verify_iso6983(
             continue
         if any(gc in {"71", "72", "76"} for gc in g_codes):
             continue
+
+        # ISO-6983 G93 inverse-time feed requires non-modal F word on every cutting motion block
+        if (
+            modal[5] == "93"
+            and modal[1] in {"1", "2", "3"}
+            and not canned_active
+            and "4" not in g_codes
+            and any(ax in words for ax in ("X", "Y", "Z", "A", "B", "C"))
+            and "F" not in words
+        ):
+            issues.append(
+                IsoDiagnostic(
+                    severity="error",
+                    line=idx,
+                    code="G93_MISSING_FEED",
+                    message="G93 inverse-time feed mode requires non-modal F word on every cutting block",
+                )
+            )
 
         # Target coordinates for motion
         is_inc = modal[3] == "91"

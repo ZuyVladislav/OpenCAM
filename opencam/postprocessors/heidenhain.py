@@ -431,12 +431,17 @@ class HeidenhainPostProcessor(PostProcessor):
             ctx.coolant_on = False
 
         comp3d_norm = normalize_surface_normal(b.surface_normal)
+        if b.surface_normal is not None and comp3d_norm is None and (b.comp_3d_mode in ("left", "right") or ctx.comp_3d_active):
+            raise ValueError("3D cutter radius compensation surface_normal must be a non-zero finite vector")
         comp_word = ""
         use_ln_3d = False
         if b.comp_3d_mode in ("left", "right"):
             ctx.comp_3d_active = True
+            ctx.comp_3d_side = b.comp_3d_mode
             ctx.tnrc_active = True
-            use_ln_3d = comp3d_norm is not None
+            if comp3d_norm is None:
+                comp3d_norm = (0.0, 0.0, 1.0)
+            use_ln_3d = True
             comp_word = "RL" if b.comp_3d_mode == "left" else "RR"
         elif b.comp_3d_mode == "off":
             comp_word = "R0"
@@ -444,6 +449,7 @@ class HeidenhainPostProcessor(PostProcessor):
             ctx.tnrc_active = False
         elif ctx.comp_3d_active and m == MotionType.LINEAR and comp3d_norm is not None:
             use_ln_3d = True
+            comp_word = "RL" if ctx.comp_3d_side == "left" else "RR"
         elif b.comp_mode == "left":
             comp_word = "RL"
             ctx.tnrc_active = True
@@ -457,7 +463,21 @@ class HeidenhainPostProcessor(PostProcessor):
 
         feed_val = cur_feed
         if b.feed is not None and m != MotionType.RAPID:
-            if is_mill or b.live_tool or b.is_polar_coords or b.feed >= 5.0:
+            if b.feed_mode == "G93":
+                # Klartext has no G93; convert inverse-time F (1/min) to equivalent linear mm/min = dist * F
+                px = ctx.modal_x if ctx.modal_x is not None else 0.0
+                py = ctx.modal_y if ctx.modal_y is not None else 0.0
+                pz = ctx.modal_z if ctx.modal_z is not None else 0.0
+                nx = b.x if b.x is not None else px
+                ny = (b.c if (ctx.polar_active and b.c is not None) else b.y)
+                ny_f = ny if ny is not None else py
+                nz = b.z if b.z is not None else pz
+                dist_3d = math.sqrt((nx - px) ** 2 + (ny_f - py) ** 2 + (nz - pz) ** 2)
+                if dist_3d > 1e-4 and float(b.feed) > 0.0:
+                    feed_val = max(20.0, min(30000.0, dist_3d * float(b.feed)))
+                else:
+                    feed_val = max(50.0, cur_feed)
+            elif is_mill or b.live_tool or b.is_polar_coords or b.feed >= 5.0:
                 feed_val = max(1.0, float(b.feed))
             else:
                 feed_val = max(1.0, float(b.feed) * max(tool_rpm, 200))
@@ -531,13 +551,14 @@ class HeidenhainPostProcessor(PostProcessor):
             return cur_feed
 
         if use_ln_3d and m == MotionType.LINEAR and comp3d_norm is not None:
+            ln_side = comp_word if comp_word in ("RL", "RR") else ("RR" if ctx.comp_3d_side == "right" else "RL")
             parts = [
                 "LN",
                 *coords,
                 f"NX{_fmt_hh(comp3d_norm[0], 4)}",
                 f"NY{_fmt_hh(comp3d_norm[1], 4)}",
                 f"NZ{_fmt_hh(comp3d_norm[2], 4)}",
-                "R0",
+                ln_side,
                 f"F{_fmt_hh_unsigned(feed_val, 1)}",
             ]
             ctx.lines.append(" ".join(parts))
