@@ -11,7 +11,6 @@ from __future__ import annotations
 import json
 import math
 import re
-import tempfile
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -3033,6 +3032,9 @@ class OpenCAMService:
         return PlanOperationsResponse(project_id=project_id, part_id=sess.part_id, project=sess.project)
 
     def register_project(self, project: ProjectSpec) -> PlanOperationsResponse:
+        for setup in project.setups:
+            if setup.fixture_assembly is not None:
+                self._sync_fixture_boxes_from_assembly(setup, setup.fixture_assembly)
         proj_id = f"proj_{uuid.uuid4().hex[:10]}"
         self._projects[proj_id] = _ProjectSession(project_id=proj_id, project=project)
         return PlanOperationsResponse(project_id=proj_id, project=project)
@@ -3040,6 +3042,9 @@ class OpenCAMService:
     def update_project(self, project_id: str, project: ProjectSpec) -> PlanOperationsResponse:
         if project_id not in self._projects:
             raise KeyError(f"Unknown project_id '{project_id}'")
+        for setup in project.setups:
+            if setup.fixture_assembly is not None:
+                self._sync_fixture_boxes_from_assembly(setup, setup.fixture_assembly)
         sess = self._projects[project_id]
         sess.project = project
         sess.toolpaths.clear()
@@ -4114,6 +4119,8 @@ class OpenCAMService:
             plan_robot_joint_trajectory,
         )
 
+        if not math.isfinite(float(tool_radius_mm)) or float(tool_radius_mm) <= 0.0:
+            raise ValueError("tool_radius_mm must be finite and > 0.")
         spec = CustomRobotDHConfig.model_validate(custom_robot).to_robot_spec()
         ext = ExternalAxesConfig.model_validate(external_axes) if external_axes else None
         pose_objs = [RobotPose.model_validate(p) for p in poses]
@@ -4991,12 +4998,25 @@ class OpenCAMService:
     def _sync_fixture_boxes_from_assembly(self, setup: Any, assembly: Any) -> None:
         from opencam.models.fixture_assembly import component_world_aabb
 
-        boxes: list[dict[str, Any]] = []
+        preserved = [
+            f
+            for f in (setup.fixture_boxes or [])
+            if isinstance(f, dict) and f.get("source") != "fixture_assembly"
+        ]
+        boxes: list[dict[str, Any]] = list(preserved)
         for comp in assembly.components:
             if not comp.enabled:
                 continue
             bmin, bmax = component_world_aabb(comp)
-            boxes.append({"name": comp.name, "id": comp.id, "bmin": list(bmin), "bmax": list(bmax)})
+            boxes.append(
+                {
+                    "name": comp.name,
+                    "id": comp.id,
+                    "source": "fixture_assembly",
+                    "bmin": list(bmin),
+                    "bmax": list(bmax),
+                }
+            )
         setup.fixture_boxes = boxes
 
     def _serialize_fixture_assembly(self, project_id: str, setup_id: str, assembly: Any) -> dict[str, Any]:
@@ -5032,33 +5052,46 @@ class OpenCAMService:
     ) -> dict[str, Any]:
         """Add or update a 3D fixture component (built-in preset or external STEP file) with 6-DOF transform."""
         from opencam.models.fixture_assembly import (
+            MAX_FIXTURE_COMPONENTS,
             FixtureComponentSpec,
             ensure_component_mesh,
             list_fixture_presets,
             load_fixture_step_mesh,
         )
 
+        def _vec3(raw_val: Any, field_name: str, *, positive: bool = False, max_abs: float = 100_000.0) -> tuple[float, float, float]:
+            if not isinstance(raw_val, (list, tuple)) or len(raw_val) != 3:
+                raise ValueError(f"'{field_name}' must be a 3-element coordinate array.")
+            out_vals: list[float] = []
+            for v in raw_val:
+                fv = float(v)
+                if not math.isfinite(fv) or abs(fv) > max_abs or (positive and fv <= 0.0):
+                    raise ValueError(f"Invalid non-finite or out-of-range value in '{field_name}': {v!r}")
+                out_vals.append(round(fv, 3))
+            return (out_vals[0], out_vals[1], out_vals[2])
+
         _, setup, asm = self._ensure_setup_fixture_assembly(project_id, setup_id)
         data = dict(payload or {})
         comp_id = str(data.get("id") or "").strip()
         existing = next((c for c in asm.components if c.id == comp_id), None) if comp_id else None
+        if existing is None and len(asm.components) >= MAX_FIXTURE_COMPONENTS:
+            raise ValueError(
+                f"Fixture assembly reached maximum limit of {MAX_FIXTURE_COMPONENTS} components."
+            )
 
         if existing is not None and not data.get("step_content") and not data.get("step_path"):
             if "name" in data and data["name"]:
                 existing.name = str(data["name"])
             if "pos_mm" in data and data["pos_mm"] is not None:
-                p = data["pos_mm"]
-                existing.pos_mm = (round(float(p[0]), 3), round(float(p[1]), 3), round(float(p[2]), 3))
+                existing.pos_mm = _vec3(data["pos_mm"], "pos_mm")
             if "rot_deg" in data and data["rot_deg"] is not None:
-                r = data["rot_deg"]
-                existing.rot_deg = (round(float(r[0]), 3), round(float(r[1]), 3), round(float(r[2]), 3))
+                existing.rot_deg = _vec3(data["rot_deg"], "rot_deg")
             if "enabled" in data and data["enabled"] is not None:
                 existing.enabled = bool(data["enabled"])
             if "color_hex" in data and data["color_hex"]:
                 existing.color_hex = str(data["color_hex"])
             if "dimensions_mm" in data and data["dimensions_mm"] is not None and existing.source == "preset":
-                dm = data["dimensions_mm"]
-                existing.dimensions_mm = (float(dm[0]), float(dm[1]), float(dm[2]))
+                existing.dimensions_mm = _vec3(data["dimensions_mm"], "dimensions_mm", positive=True)
                 existing.mesh_vertices = []
                 existing.mesh_indices = []
                 ensure_component_mesh(existing)
@@ -5073,11 +5106,16 @@ class OpenCAMService:
         if step_content or step_path_raw:
             safe_step_path: Optional[Path] = None
             if step_path_raw and not step_content:
-                cand_p = Path(str(step_path_raw)).resolve()
+                raw_s = str(step_path_raw).strip()
+                if not raw_s or any(ch in raw_s for ch in ("\x00", "\r", "\n")):
+                    raise ValueError("Invalid fixture step_path.")
+                raw_p = Path(raw_s)
+                if ".." in raw_p.parts:
+                    raise ValueError("Path traversal '..' is not permitted in fixture step_path.")
                 ws_root = self.workspace_dir.resolve()
-                tmp_root = Path(tempfile.gettempdir()).resolve()
-                if not (cand_p.is_relative_to(ws_root) or cand_p.is_relative_to(tmp_root)):
-                    raise ValueError("Fixture STEP path must reside within the OpenCAM workspace or temp directory.")
+                cand_p = (ws_root / raw_p).resolve() if not raw_p.is_absolute() else raw_p.resolve()
+                if not cand_p.is_relative_to(ws_root):
+                    raise ValueError("Fixture STEP path must reside within the OpenCAM workspace directory.")
                 safe_step_path = cand_p
             verts, idxs, dims = load_fixture_step_mesh(
                 step_path=safe_step_path,
@@ -5093,8 +5131,8 @@ class OpenCAMService:
                 preset_key=None,
                 step_filename=fname,
                 dimensions_mm=dims,
-                pos_mm=tuple(round(float(v), 3) for v in (data.get("pos_mm") or [0.0, 0.0, asm.table_z_mm])),  # type: ignore[arg-type]
-                rot_deg=tuple(round(float(v), 3) for v in (data.get("rot_deg") or [0.0, 0.0, 0.0])),  # type: ignore[arg-type]
+                pos_mm=_vec3(data.get("pos_mm") if data.get("pos_mm") is not None else [0.0, 0.0, asm.table_z_mm], "pos_mm"),
+                rot_deg=_vec3(data.get("rot_deg") if data.get("rot_deg") is not None else [0.0, 0.0, 0.0], "rot_deg"),
                 color_hex=str(data.get("color_hex") or "#3b82f6"),
                 enabled=bool(data.get("enabled", True)),
                 mesh_vertices=verts,
@@ -5104,16 +5142,16 @@ class OpenCAMService:
             pkey = str(data.get("preset_key") or "machine_vise_125")
             presets = {p["key"]: p for p in list_fixture_presets()}
             pmeta = presets.get(pkey, presets["machine_vise_125"])
-            dims_raw = data.get("dimensions_mm") or pmeta["dimensions_mm"]
+            dims_raw = data.get("dimensions_mm") if data.get("dimensions_mm") is not None else pmeta["dimensions_mm"]
             comp = FixtureComponentSpec(
                 id=comp_id or f"fix_{uuid.uuid4().hex[:6]}",
                 name=str(data.get("name") or pmeta["name"]),
                 kind=data.get("kind") or pmeta["kind"],
                 source="preset",
                 preset_key=pmeta["key"],
-                dimensions_mm=(float(dims_raw[0]), float(dims_raw[1]), float(dims_raw[2])),
-                pos_mm=tuple(round(float(v), 3) for v in (data.get("pos_mm") or [0.0, 0.0, asm.table_z_mm])),  # type: ignore[arg-type]
-                rot_deg=tuple(round(float(v), 3) for v in (data.get("rot_deg") or [0.0, 0.0, 0.0])),  # type: ignore[arg-type]
+                dimensions_mm=_vec3(dims_raw, "dimensions_mm", positive=True),
+                pos_mm=_vec3(data.get("pos_mm") if data.get("pos_mm") is not None else [0.0, 0.0, asm.table_z_mm], "pos_mm"),
+                rot_deg=_vec3(data.get("rot_deg") if data.get("rot_deg") is not None else [0.0, 0.0, 0.0], "rot_deg"),
                 color_hex=str(data.get("color_hex") or pmeta["color_hex"]),
                 enabled=bool(data.get("enabled", True)),
             )
@@ -5234,6 +5272,7 @@ class OpenCAMService:
                         cx = cx if b.x is None else float(b.x)
                         cy = cy if b.y is None else float(b.y)
                         cz = cz if b.z is None else float(b.z)
+                        ta = b.tool_axis or (0.0, 0.0, 1.0)
                         frames.append(
                             {
                                 "x": cx,
@@ -5242,6 +5281,9 @@ class OpenCAMService:
                                 "a": float(b.a or 0.0),
                                 "b": float(b.b or 0.0),
                                 "c": float(b.c or 0.0),
+                                "ax": float(ta[0]),
+                                "ay": float(ta[1]),
+                                "az": float(ta[2]),
                                 "op_id": op_tp.operation_id,
                                 "frame_index": f_idx,
                             }

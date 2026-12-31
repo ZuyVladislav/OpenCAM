@@ -17,7 +17,7 @@ import math
 import re
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from opencam.postprocessors.base import sanitize_comment
 
@@ -85,6 +85,8 @@ class SwissMachinePreset(BaseModel):
 
 class SwissPartSpec(BaseModel):
     """Parametric Swiss-type workpiece specification."""
+
+    model_config = ConfigDict(allow_inf_nan=False)
 
     name: str = "Прецизионный вал-штуцер Ø16×58"
     bar_diameter_mm: float = Field(default=16.0, gt=2.0, le=65.0)
@@ -1309,7 +1311,11 @@ def _simulate_sub_spindle_ipw_transfer(
 _RE_WAITM = re.compile(r"\bWAITM\s*\(\s*(\d+)\s*,\s*([0-9,\s]+)\)", re.IGNORECASE)
 _RE_BANG_SYNC = re.compile(r"!([123]*)L(\d+)\b", re.IGNORECASE)
 _RE_M_SYNC = re.compile(r"\bM([25]\d{2})\b", re.IGNORECASE)
+_RE_G_WORD = re.compile(r"\bG(\d+(?:\.\d*)?)", re.IGNORECASE)
 _RE_WORD = re.compile(r"\b([XYZWBFCSTGM])([-+]?\d+(?:\.\d*)?)", re.IGNORECASE)
+_MOTION_G_CODES = frozenset({0, 1, 2, 3, 83, 87, 92})
+_CUT_G_CODES = frozenset({1, 2, 3, 83, 87, 92})
+MAX_SWISS_SIM_LINES = 25_000
 
 
 def _parse_channel_program(
@@ -1320,11 +1326,17 @@ def _parse_channel_program(
     part_l: float,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Parse one Swiss CNC channel program into sync barriers and timed motion primitives."""
+    lines_raw = code.splitlines()
+    if len(lines_raw) > MAX_SWISS_SIM_LINES:
+        raise ValueError(
+            f"Channel {ch} program length ({len(lines_raw)} lines) exceeds safety limit ({MAX_SWISS_SIM_LINES})."
+        )
     ops: list[dict[str, Any]] = []
     meta = {
         "has_spindle_sync": False,
         "has_sub_clamp": False,
         "has_part_off": False,
+        "has_cut": False,
         "rechuck_shifts": 0,
         "min_z_cut": 1e9,
         "max_z_cut": 0.0,
@@ -1336,10 +1348,11 @@ def _parse_channel_program(
     cur_tool = f"T{ch}000"
     cur_zone_z_start = 0.0
     cur_zone_z_max = 0.0
+    modal_g = 0
     in_pickoff_sync = False
     is_back_work = (ch == 2)
 
-    for line_no, raw in enumerate(code.splitlines(), start=1):
+    for line_no, raw in enumerate(lines_raw, start=1):
         st = raw.strip()
         if not st or st.startswith((";", "%", "$")):
             continue
@@ -1350,8 +1363,9 @@ def _parse_channel_program(
         m_waitm = _RE_WAITM.search(pre_semi)
         if m_waitm:
             sid = int(m_waitm.group(1))
-            partners = sorted({int(tok.strip()) for tok in m_waitm.group(2).split(",") if tok.strip().isdigit()})
-            ops.append({"kind": "sync", "sync_id": sid, "partners": partners or list(all_channels), "line": line_no})
+            parsed_partners = {int(tok.strip()) for tok in m_waitm.group(2).split(",") if tok.strip().isdigit()}
+            partners = sorted(({ch} | parsed_partners) if parsed_partners else set(all_channels))
+            ops.append({"kind": "sync", "sync_id": sid, "partners": partners, "line": line_no})
             continue
 
         # Strip ISO (...) comments for remaining motion/sync parsing
@@ -1380,9 +1394,9 @@ def _parse_channel_program(
             if m_val == 205:
                 in_pickoff_sync = False
                 continue
-            if (210 <= m_val <= 299) or (510 <= m_val <= 599) or ("!L" in upper):
-                sid = m_val - 200 if m_val < 500 else m_val - 500
-                m_sub_bang = _RE_BANG_SYNC.search(upper)
+            m_sub_bang = _RE_BANG_SYNC.search(upper)
+            if (200 <= m_val <= 299) or (500 <= m_val <= 599) or (m_sub_bang is not None):
+                sid = int(m_sub_bang.group(2)) if m_sub_bang else (m_val - 200 if m_val < 500 else m_val - 500)
                 if m_sub_bang and m_sub_bang.group(1):
                     partners = sorted({ch} | {int(d) for d in m_sub_bang.group(1)})
                 else:
@@ -1423,9 +1437,14 @@ def _parse_channel_program(
                 is_back_work = False
 
         words = {m.group(1).upper(): float(m.group(2)) for m in _RE_WORD.finditer(no_comment)}
-        has_g = "G" in words
-        g_code = int(round(words["G"])) if has_g else -1
-        if g_code in {0, 1, 83, 87, 92} or any(ax in words for ax in ("X", "Z", "W", "B")):
+        g_words = [int(round(float(gm.group(1)))) for gm in _RE_G_WORD.finditer(no_comment)]
+        if 80 in g_words and modal_g in {83, 87, 92}:
+            modal_g = 0
+        explicit_motion_g = next((g for g in g_words if g in _MOTION_G_CODES), None)
+        if explicit_motion_g is not None:
+            modal_g = explicit_motion_g
+        if explicit_motion_g is not None or any(ax in words for ax in ("X", "Z", "W", "B")):
+            g_code = explicit_motion_g if explicit_motion_g is not None else modal_g
             nx = words.get("X", cur_x)
             nz = words.get("Z", cur_z)
             nw = words.get("W", words.get("B", cur_w))
@@ -1436,8 +1455,9 @@ def _parse_channel_program(
             elif ch == 2 and "Z" in words and nz >= 180.0:
                 is_back_work = True
 
-            is_cut = g_code in {1, 83, 87, 92}
+            is_cut = g_code in _CUT_G_CODES
             if ch == 1 and is_cut:
+                meta["has_cut"] = True
                 meta["min_z_cut"] = min(meta["min_z_cut"], nz)
                 meta["max_z_cut"] = max(meta["max_z_cut"], nz)
                 # Part-off under sub-spindle support (in_pickoff=True) is dual-supported, not cantilevered stickout
@@ -1484,17 +1504,38 @@ def simulate_swiss_multichannel(
     safety_clearance_mm: float = 2.0,
 ) -> SwissMultichannelSimReport:
     """Simulate 2-3CH Swiss NC programs: sync marks (WAITM/!L/M210), deadlocks, channel collisions & guide bushing."""
+    for pname, pval, min_v, strict in (
+        ("bar_diameter_mm", bar_diameter_mm, 0.0, True),
+        ("part_length_mm", part_length_mm, 0.0, True),
+        ("guide_bushing_z_mm", guide_bushing_z_mm, 0.0, False),
+        ("safety_clearance_mm", safety_clearance_mm, 0.0, False),
+    ):
+        fv = float(pval)
+        if not math.isfinite(fv) or (fv <= min_v if strict else fv < min_v):
+            op_cmp = ">" if strict else ">="
+            raise ValueError(f"{pname} must be finite and {op_cmp} {min_v} (got {pval!r}).")
+    if max_stickout_mm is not None:
+        ms_v = float(max_stickout_mm)
+        if not math.isfinite(ms_v) or ms_v <= 0.0:
+            raise ValueError(f"max_stickout_mm must be finite and > 0 (got {max_stickout_mm!r}).")
+
     # Normalize channel map keys ("$1"/"1"/1 -> int channel)
     ch_code_map: dict[int, str] = {}
+    total_lines = 0
     for raw_k, code in channel_programs.items():
         digits = re.sub(r"\D+", "", str(raw_k))
         if digits:
             ch_id = int(digits)
             if 1 <= ch_id <= 3:
-                ch_code_map[ch_id] = code
+                code_str = str(code)
+                total_lines += code_str.count("\n") + 1
+                ch_code_map[ch_id] = code_str
+    if total_lines > MAX_SWISS_SIM_LINES * 3:
+        raise ValueError(f"Total multi-channel program length ({total_lines} lines) exceeds safety limit.")
     channels = sorted(ch_code_map.keys())
     if not channels:
         channels = [1]
+        ch_code_map[1] = ""
 
     eff_max_stickout = (
         float(max_stickout_mm)
@@ -1558,14 +1599,17 @@ def simulate_swiss_multichannel(
         released = False
         for c_lead, w_op in list(waiting.items()):
             sid = int(w_op["sync_id"])
-            req_partners = sorted(set(w_op["partners"]) & set(channels))
+            req_partners = sorted(set(w_op["partners"]))
             if not req_partners:
                 req_partners = [c_lead]
+            if any(p not in channels for p in req_partners):
+                # Explicitly waiting on a channel that does not exist in the loaded program set
+                continue
             if all(p in waiting and int(waiting[p]["sync_id"]) == sid for p in req_partners):
-                # Check partner-set agreement
+                # Check partner-set agreement across all participating channels
                 mismatch = False
                 for p in req_partners:
-                    p_req = sorted(set(waiting[p]["partners"]) & set(channels))
+                    p_req = sorted(set(waiting[p]["partners"]))
                     if p_req != req_partners:
                         mismatch = True
                         break
@@ -1620,14 +1664,19 @@ def simulate_swiss_multichannel(
                     )
             break
 
-    # --- Dynamic 3D Channel-to-Channel Collision Detection along Timeline ---
+    # --- Dynamic 3D Channel-to-Channel Collision Detection along Timeline (sorted O(N log N) sweep) ---
     collisions: list[SwissChannelCollisionEvent] = []
     # Filter to active cutting/approach segments in main-spindle workspace (back-working in sub home is separated by >90mm)
-    active_segs = [s for s in timeline_segs if s["is_cut"] or (s["ch"] == 2 and not s["is_back"])]
+    active_segs = sorted(
+        (s for s in timeline_segs if s["is_cut"] or (s["ch"] == 2 and not s["is_back"])),
+        key=lambda s: (s["t0"], s["t1"]),
+    )
     for i in range(len(active_segs)):
         sa = active_segs[i]
         for j in range(i + 1, len(active_segs)):
             sb = active_segs[j]
+            if sb["t0"] >= sa["t1"] - 1e-3:
+                break
             if sa["ch"] == sb["ch"]:
                 continue
             ov_start = max(sa["t0"], sb["t0"])
@@ -1681,7 +1730,7 @@ def simulate_swiss_multichannel(
     m1 = parsed_meta.get(1, {})
     zone_ranges: list[tuple[float, float]] = list(m1.get("zone_z_ranges") or [])
     if not zone_ranges:
-        max_z_seen = float(m1.get("max_z_cut") or part_length_mm)
+        max_z_seen = max(0.0, float(m1.get("max_z_cut", 0.0))) if m1.get("has_cut") else float(part_length_mm)
         zone_ranges = [(0.0, max_z_seen)]
 
     zones: list[GuideBushingZoneTelemetry] = []

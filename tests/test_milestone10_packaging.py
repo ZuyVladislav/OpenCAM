@@ -117,3 +117,9 @@ def test_repository_zero_local_paths_and_clean_hygiene() -> None:
             txt = path.read_text(encoding="utf-8", errors="ignore")
             assert not rx.search(txt), f"Forbidden token found in {path.relative_to(ROOT)}"
             assert not local_path_rx.search(txt), f"Developer local path found in {path.relative_to(ROOT)}"
+
+    # Binary WASM asset must also be stripped of developer home/Users paths
+    wasm_bytes = (ROOT / "frontend" / "wasm" / "opencam_sim.wasm").read_bytes()
+    assert not re.search(rb"[A-Za-z]:\\Users\\", wasm_bytes, re.IGNORECASE), (
+        "Developer local path leaked inside frontend/wasm/opencam_sim.wasm"
+    )

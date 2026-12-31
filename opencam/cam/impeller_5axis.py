@@ -21,7 +21,7 @@ import math
 from typing import Any, Literal, Optional
 
 import numpy as np
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 try:
     import opencam_sim as _rust_sim
@@ -231,6 +231,8 @@ def _post_5axis_rtcp_gcode(
 class ImpellerSpec(BaseModel):
     """Parametric 5-axis impeller / blisk geometry & cutting parameters."""
 
+    model_config = ConfigDict(allow_inf_nan=False)
+
     name: str = "Импеллер компрессора Ø120 (7 лопаток)"
     hub_radius_inlet_mm: float = Field(default=18.0, gt=4.0, le=200.0)
     hub_radius_outlet_mm: float = Field(default=44.0, gt=6.0, le=260.0)
@@ -286,6 +288,61 @@ class ImpellerSpec(BaseModel):
     feed_mm_min: float = Field(default=1400.0, gt=50.0, le=15000.0)
     channels_to_generate: int = Field(default=1, ge=1, le=24, description="Number of blade passages to post (1 for preview or all)")
     dialect: FiveAxisDialect = "sinumerik"
+
+    @model_validator(mode="after")
+    def _validate_impeller_geometry_and_cutter_envelope(self) -> "ImpellerSpec":
+        if self.shroud_radius_inlet_mm <= self.hub_radius_inlet_mm + 2.0:
+            raise ValueError("shroud_radius_inlet_mm must exceed hub_radius_inlet_mm by at least 2.0 mm.")
+        if self.shroud_radius_outlet_mm <= self.hub_radius_outlet_mm + 2.0:
+            raise ValueError("shroud_radius_outlet_mm must exceed hub_radius_outlet_mm by at least 2.0 mm.")
+
+        pitch = 2.0 * math.pi / self.blade_count
+        min_hub_r = min(self.hub_radius_inlet_mm, self.hub_radius_outlet_mm)
+        raw_wide_hub_w = min_hub_r * pitch - self.blade_thickness_mm
+        if raw_wide_hub_w <= self.tool_diameter_mm + 0.1:
+            raise ValueError(
+                f"Tool diameter ({self.tool_diameter_mm:.2f} mm) overlaps adjacent main blades "
+                f"(hub passage width {raw_wide_hub_w:.2f} mm)."
+            )
+
+        taper_rad = math.radians(self.tool_taper_half_angle_deg)
+        if self.splitter_blades:
+            split_off_rad = abs(math.radians(self.splitter_offset_angle_deg))
+            min_sub_angle = 0.5 * pitch - split_off_rad
+            if min_sub_angle <= 0.05:
+                raise ValueError(
+                    "splitter_offset_angle_deg causes splitter blade to overlap an adjacent main blade."
+                )
+            u_sp = self.splitter_start_ratio
+            r_hub_sp = self.hub_radius_inlet_mm + (self.hub_radius_outlet_mm - self.hub_radius_inlet_mm) * (u_sp**1.35)
+            r_shr_sp = self.shroud_radius_inlet_mm + (
+                self.shroud_radius_outlet_mm - self.shroud_radius_inlet_mm
+            ) * (u_sp**0.92)
+            raw_narrow_hub_w = r_hub_sp * min_sub_angle - self.blade_thickness_mm
+            if raw_narrow_hub_w <= self.tool_diameter_mm + 0.1:
+                raise ValueError(
+                    f"Conical cutter tip ({self.tool_diameter_mm:.2f} mm) overlaps splitter/main blade "
+                    f"(narrowed subchannel hub width {raw_narrow_hub_w:.2f} mm)."
+                )
+            eff_depth = min(self.flute_length_mm, max(2.0, (r_shr_sp - r_hub_sp) * self.splitter_height_ratio))
+            cone_d_shroud = self.tool_diameter_mm + 2.0 * eff_depth * math.tan(taper_rad)
+            raw_narrow_shr_w = r_shr_sp * min_sub_angle - self.blade_thickness_mm
+            if raw_narrow_shr_w <= cone_d_shroud + 0.1:
+                raise ValueError(
+                    f"Conical cutter upper flute diameter ({cone_d_shroud:.2f} mm) overlaps adjacent blade "
+                    f"at shroud (subchannel shroud width {raw_narrow_shr_w:.2f} mm)."
+                )
+        else:
+            min_shr_r = min(self.shroud_radius_inlet_mm, self.shroud_radius_outlet_mm)
+            eff_depth = min(self.flute_length_mm, max(2.0, min_shr_r - min_hub_r))
+            cone_d_shroud = self.tool_diameter_mm + 2.0 * eff_depth * math.tan(taper_rad)
+            raw_wide_shr_w = min_shr_r * pitch - self.blade_thickness_mm
+            if raw_wide_shr_w <= cone_d_shroud + 0.1:
+                raise ValueError(
+                    f"Conical cutter upper flute diameter ({cone_d_shroud:.2f} mm) overlaps adjacent main blade "
+                    f"at shroud (passage shroud width {raw_wide_shr_w:.2f} mm)."
+                )
+        return self
 
 
 class ImpellerMachiningResult(BaseModel):
@@ -1105,6 +1162,8 @@ def generate_impeller_blade_5axis(spec: ImpellerSpec) -> ImpellerMachiningResult
 
 class PortMachiningSpec(BaseModel):
     """Parametric curved internal channel / cylinder-head port specification."""
+
+    model_config = ConfigDict(allow_inf_nan=False)
 
     name: str = "Впускной порт ГБЦ (L=95 мм, изгиб 48°)"
     port_length_mm: float = Field(default=95.0, gt=20.0, le=300.0)

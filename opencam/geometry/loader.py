@@ -787,6 +787,10 @@ def select_tangent_chain(
     endpoint_tol_mm: float = 0.25,
 ) -> EdgeChainResult:
     """Auto-collect a tangent-continuous chain of B-Rep edges starting from `seed_edge_id`."""
+    if not math.isfinite(float(max_angle_deg)) or not (0.0 <= float(max_angle_deg) <= 180.0):
+        raise ValueError(f"max_angle_deg must be finite and in [0, 180] (got {max_angle_deg!r}).")
+    if not math.isfinite(float(endpoint_tol_mm)) or not (0.0 < float(endpoint_tol_mm) <= 50.0):
+        raise ValueError(f"endpoint_tol_mm must be finite and in (0, 50] (got {endpoint_tol_mm!r}).")
     edge_by_id = {e.edge_id: e for e in edges}
     if seed_edge_id not in edge_by_id:
         raise KeyError(f"Unknown edge_id {seed_edge_id}")
@@ -871,6 +875,8 @@ def select_loop(
     endpoint_tol_mm: float = 0.25,
 ) -> EdgeChainResult:
     """Auto-collect a closed contour edge loop containing `seed_edge_id` (face-wire first, then coplanar graph BFS)."""
+    if not math.isfinite(float(endpoint_tol_mm)) or not (0.0 < float(endpoint_tol_mm) <= 50.0):
+        raise ValueError(f"endpoint_tol_mm must be finite and in (0, 50] (got {endpoint_tol_mm!r}).")
     edge_by_id = {e.edge_id: e for e in edges}
     if seed_edge_id not in edge_by_id:
         raise KeyError(f"Unknown edge_id {seed_edge_id}")

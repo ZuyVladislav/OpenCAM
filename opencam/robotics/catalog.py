@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import math
 import sys
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 RobotControllerDialect = Literal["krl", "rapid", "fanuc_ls", "inform", "urscript"]
 RobotKinematicFamily = Literal["spherical_wrist", "ur_offset_wrist", "custom_dh"]
@@ -18,15 +19,28 @@ DHConvention = Literal["standard", "modified"]
 class RobotDHParams(BaseModel):
     """Standard or Modified Denavit-Hartenberg parameters for a 6-axis articulated arm (mm, deg)."""
 
+    model_config = ConfigDict(allow_inf_nan=False)
+
     a: list[float] = Field(..., min_length=6, max_length=6)
     d: list[float] = Field(..., min_length=6, max_length=6)
     alpha_deg: list[float] = Field(..., min_length=6, max_length=6)
     theta_offset_deg: list[float] = Field(default_factory=lambda: [0.0] * 6, min_length=6, max_length=6)
     convention: DHConvention = "standard"
 
+    @model_validator(mode="after")
+    def _validate_dh_non_degenerate(self) -> "RobotDHParams":
+        total_span = sum(abs(v) for v in self.a) + sum(abs(v) for v in self.d)
+        if total_span < 50.0:
+            raise ValueError("Degenerate 6-axis DH table: total arm link length (sum |a| + |d|) must be >= 50 mm.")
+        if any(abs(v) > 25_000.0 for v in (*self.a, *self.d)):
+            raise ValueError("DH link length exceeds 25,000 mm safety bound.")
+        return self
+
 
 class ExternalAxesConfig(BaseModel):
     """Optional 7th/8th external axes: linear rail E1 + turntable E2, or 2-axis Tilt-Rotary Positioner (E1+E2)."""
+
+    model_config = ConfigDict(allow_inf_nan=False)
 
     track_enabled: bool = False
     track_axis: Literal["x", "y"] = "x"
@@ -48,9 +62,40 @@ class ExternalAxesConfig(BaseModel):
     positioner_table_radius_mm: float = Field(default=280.0, gt=30.0, le=1500.0)
     positioner_table_thickness_mm: float = Field(default=45.0, gt=10.0, le=300.0)
 
+    @model_validator(mode="after")
+    def _validate_external_axes(self) -> "ExternalAxesConfig":
+        if self.track_limits_mm[0] >= self.track_limits_mm[1]:
+            raise ValueError("track_limits_mm must satisfy min < max.")
+        if self.turntable_limits_deg[0] >= self.turntable_limits_deg[1]:
+            raise ValueError("turntable_limits_deg must satisfy min < max.")
+        if self.positioner_e1_tilt_limits_deg[0] >= self.positioner_e1_tilt_limits_deg[1]:
+            raise ValueError("positioner_e1_tilt_limits_deg must satisfy min < max.")
+        if self.positioner_e2_rotary_limits_deg[0] >= self.positioner_e2_rotary_limits_deg[1]:
+            raise ValueError("positioner_e2_rotary_limits_deg must satisfy min < max.")
+        ox, oy, oz = self.optimal_tool_axis_world
+        if math.sqrt(ox * ox + oy * oy + oz * oz) < 1e-6:
+            raise ValueError("optimal_tool_axis_world must be a non-zero vector.")
+        return self
+
+
+def _validate_joint_kinematic_arrays(
+    joint_limits_deg: list[tuple[float, float]],
+    max_joint_vel_deg_s: list[float],
+    link_radii_mm: list[float],
+) -> None:
+    for idx, (lo, hi) in enumerate(joint_limits_deg, start=1):
+        if lo >= hi:
+            raise ValueError(f"joint_limits_deg[J{idx}] must satisfy min < max (got {lo} >= {hi}).")
+    if any(v <= 0.0 for v in max_joint_vel_deg_s):
+        raise ValueError("max_joint_vel_deg_s entries must all be > 0.")
+    if any(r <= 0.0 for r in link_radii_mm):
+        raise ValueError("link_radii_mm entries must all be > 0.")
+
 
 class RobotSpec(BaseModel):
     """Complete parametric specification of an industrial 6-axis robot (standard or custom DH)."""
+
+    model_config = ConfigDict(allow_inf_nan=False)
 
     key: str
     name: str
@@ -71,9 +116,16 @@ class RobotSpec(BaseModel):
     base_frame_pose: tuple[float, float, float, float, float, float] = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
     tool_frame_pose: tuple[float, float, float, float, float, float] = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
 
+    @model_validator(mode="after")
+    def _validate_robot_spec(self) -> "RobotSpec":
+        _validate_joint_kinematic_arrays(self.joint_limits_deg, self.max_joint_vel_deg_s, self.link_radii_mm)
+        return self
+
 
 class CustomRobotDHConfig(BaseModel):
     """User-defined 6-8X non-standard DH kinematics (non-orthogonal axes, offset wrists, custom base/tool frames)."""
+
+    model_config = ConfigDict(allow_inf_nan=False)
 
     key: str = "custom_non_ortho_6x"
     name: str = "Custom Non-Orthogonal Offset-Wrist 6X Robot"
@@ -114,6 +166,11 @@ class CustomRobotDHConfig(BaseModel):
     )
     base_frame_pose: tuple[float, float, float, float, float, float] = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
     tool_frame_pose: tuple[float, float, float, float, float, float] = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+
+    @model_validator(mode="after")
+    def _validate_custom_robot_config(self) -> "CustomRobotDHConfig":
+        _validate_joint_kinematic_arrays(self.joint_limits_deg, self.max_joint_vel_deg_s, self.link_radii_mm)
+        return self
 
     def to_robot_spec(self) -> RobotSpec:
         return RobotSpec(
