@@ -32,7 +32,7 @@
         </svg>
         <div class="brand-text">
           <span class="brand-title">OpenCAM Studio</span>
-          <span class="brand-sub mono" id="engineStatus">v0.9.3</span>
+          <span class="brand-sub mono" id="engineStatus">v0.9.4</span>
         </div>
         <nav class="mode-tabs" id="modeTabs" aria-label="Режимы работы">
           <button type="button" class="mode-tab" data-mode="model" data-i18n="mode_model">Модель</button>
@@ -205,9 +205,13 @@
           <div id="faceInspector" class="face-inspector">
             <div class="face-header">
               <span id="faceTitle" data-i18n="face_picker_title">Выбор граней и кромок B-Rep</span>
-              <button id="btnClearFace" class="mini-btn" type="button" title="Сбросить выбор">×</button>
+              <div style="display:flex;gap:3px;align-items:center">
+                <button id="btnPickModeFace" class="mini-btn active" type="button" title="Режим выбора граней B-Rep (Shift+Click: мультивыбор)">Грани</button>
+                <button id="btnPickModeEdge" class="mini-btn" type="button" title="Режим выбора кромок и цепочек контуров (Shift+Click: мультивыбор)">Кромки</button>
+                <button id="btnClearFace" class="mini-btn" type="button" title="Сбросить выбор">×</button>
+              </div>
             </div>
-            <div id="faceDetails" class="face-hint" data-i18n="face_picker_hint">Выберите грань левой кнопкой мыши или кромку с зажатой Shift</div>
+            <div id="faceDetails" class="face-hint" data-i18n="face_picker_hint">Клик по грани или кромке (Shift+клик — мультивыбор, Alt+клик — кромка)</div>
             <div id="faceActions" class="face-actions"></div>
           </div>
           <table class="prop-grid">
@@ -646,7 +650,7 @@
       <span id="statusMetrics" class="status-item mono">Установ: G54</span>
     </div>
     <div class="status-right">
-      <span id="statusNavHint" class="status-hint" data-i18n="status_nav_hint">ЛКМ: выбор грани · Shift+ЛКМ: кромка · ПКМ: панорама · Колесо: масштаб</span>
+      <span id="statusNavHint" class="status-hint" data-i18n="status_nav_hint">ЛКМ: грань · Shift+ЛКМ: мультивыбор · Alt+ЛКМ: кромка · ПКМ: панорама · Колесо: масштаб</span>
     </div>
   </footer>
 

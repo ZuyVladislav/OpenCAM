@@ -49,6 +49,7 @@ from .generator import (
 from .loader import (
     BRepEdgeInfo,
     BRepFaceInfo,
+    EdgeChainResult,
     LoadedPart,
     PartPmiData,
     PmiDatum,
@@ -56,10 +57,13 @@ from .loader import (
     PmiGeometricTolerance,
     PmiSurfaceFinish,
     PmiThreadCallout,
+    build_part_topology_map,
     extract_brep_face_map,
     extract_step_pmi,
     load_dxf_contours,
     load_part,
+    select_loop,
+    select_tangent_chain,
     shape_to_trimesh,
 )
 
@@ -78,6 +82,7 @@ __all__ = [
     "DetectedHex",
     "DetectedHole",
     "DetectedThread",
+    "EdgeChainResult",
     "EccentricCamParams",
     "FittingParams",
     "FlangeParams",
@@ -101,6 +106,7 @@ __all__ = [
     "ThreadedNutParams",
     "TiltedBlockParams",
     "analyze_part",
+    "build_part_topology_map",
     "extract_brep_face_map",
     "extract_step_pmi",
     "generate_bushing_step",
@@ -121,5 +127,7 @@ __all__ = [
     "generate_tilted_block_step",
     "load_dxf_contours",
     "load_part",
+    "select_loop",
+    "select_tangent_chain",
     "shape_to_trimesh",
 ]

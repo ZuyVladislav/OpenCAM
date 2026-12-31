@@ -76,6 +76,8 @@ class EdgeOperationRequest(BaseModel):
 class BindGeometryRequest(BaseModel):
     face_id: Optional[int] = None
     edge_id: Optional[int] = None
+    face_ids: Optional[list[int]] = None
+    edge_chain_ids: Optional[list[int]] = None
 
 
 class MoveOperationRequest(BaseModel):
@@ -751,6 +753,8 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
                 op_id=op_id,
                 face_id=req.face_id,
                 edge_id=req.edge_id,
+                face_ids=req.face_ids,
+                edge_chain_ids=req.edge_chain_ids,
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -1648,6 +1652,112 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
     ) -> dict[str, Any]:
         try:
             return svc.trim_operation_toolpath_segments(project_id, setup_id, op_id, req)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, TypeError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.get("/api/parts/{part_id}/topology")
+    def api_get_part_topology(
+        part_id: str,
+        include_triangles: bool = Query(default=True),
+    ) -> dict[str, Any]:
+        try:
+            return svc.get_part_topology(part_id, include_triangles=include_triangles)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/parts/{part_id}/topology/select-chain")
+    def api_select_part_edge_chain(
+        part_id: str,
+        req: dict[str, Any] = Body(default_factory=dict),
+    ) -> dict[str, Any]:
+        try:
+            return svc.select_part_edge_chain(
+                part_id,
+                seed_edge_id=int(req.get("seed_edge_id", 0)),
+                mode=str(req.get("mode") or "tangent"),
+                max_angle_deg=float(req.get("max_angle_deg", 25.0)),
+                preferred_face_id=int(req["preferred_face_id"]) if req.get("preferred_face_id") is not None else None,
+                endpoint_tol_mm=float(req.get("endpoint_tol_mm", 0.25)),
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, TypeError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.get("/api/fixtures/presets")
+    def api_fixture_presets() -> list[dict[str, Any]]:
+        return svc.list_fixture_presets()
+
+    @app.get("/api/projects/{project_id}/setups/{setup_id}/fixture-assembly")
+    def api_get_fixture_assembly(project_id: str, setup_id: str) -> dict[str, Any]:
+        try:
+            return svc.get_fixture_assembly(project_id, setup_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/projects/{project_id}/setups/{setup_id}/fixture-assembly/components")
+    def api_upsert_fixture_component(
+        project_id: str,
+        setup_id: str,
+        req: dict[str, Any] = Body(default_factory=dict),
+    ) -> dict[str, Any]:
+        try:
+            return svc.upsert_fixture_component(project_id, setup_id, req)
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, TypeError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.delete("/api/projects/{project_id}/setups/{setup_id}/fixture-assembly/components/{component_id}")
+    def api_delete_fixture_component(
+        project_id: str,
+        setup_id: str,
+        component_id: str,
+    ) -> dict[str, Any]:
+        try:
+            return svc.delete_fixture_component(project_id, setup_id, component_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/projects/{project_id}/setups/{setup_id}/fixture-assembly/snap")
+    def api_snap_fixture_component(
+        project_id: str,
+        setup_id: str,
+        req: dict[str, Any] = Body(default_factory=dict),
+    ) -> dict[str, Any]:
+        try:
+            return svc.snap_fixture_component_in_setup(
+                project_id,
+                setup_id,
+                component_id=str(req.get("component_id") or ""),
+                mode=str(req.get("mode") or "mate_to_table"),
+                side=str(req.get("side") or "auto"),
+                face_id=int(req["face_id"]) if req.get("face_id") is not None else None,
+                clearance_mm=float(req.get("clearance_mm", 0.0)),
+                table_z_mm=float(req["table_z_mm"]) if req.get("table_z_mm") is not None else None,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, TypeError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/projects/{project_id}/setups/{setup_id}/fixture-assembly/check-collisions")
+    def api_check_fixture_assembly_collisions(
+        project_id: str,
+        setup_id: str,
+        req: dict[str, Any] = Body(default_factory=dict),
+    ) -> dict[str, Any]:
+        try:
+            return svc.check_fixture_assembly_collisions_in_setup(
+                project_id,
+                setup_id,
+                safety_margin_mm=float(req.get("safety_margin_mm", 0.5)),
+                tool_radius_mm=float(req["tool_radius_mm"]) if req.get("tool_radius_mm") is not None else None,
+                holder_radius_mm=float(req["holder_radius_mm"]) if req.get("holder_radius_mm") is not None else None,
+                custom_frames=req.get("custom_frames"),
+            )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except (ValueError, TypeError, ValidationError) as exc:

@@ -69,7 +69,9 @@ class BRepFaceInfo(BaseModel):
     normal: tuple[float, float, float] = (0.0, 0.0, 1.0)
     is_internal: bool = False
     area: float = 0.0
+    triangle_start: int = 0
     triangle_count: int = 0
+    adjacent_edge_ids: list[int] = Field(default_factory=list)
     suggested_ops: list[str] = Field(default_factory=list)
 
 
@@ -86,7 +88,27 @@ class BRepEdgeInfo(BaseModel):
     is_closed: bool = False
     center: tuple[float, float, float] = (0.0, 0.0, 0.0)
     points: list[tuple[float, float, float]] = Field(default_factory=list)
+    start_tangent: tuple[float, float, float] = (1.0, 0.0, 0.0)
+    end_tangent: tuple[float, float, float] = (1.0, 0.0, 0.0)
+    adjacent_face_ids: list[int] = Field(default_factory=list)
     suggested_ops: list[str] = Field(default_factory=list)
+
+
+class EdgeChainResult(BaseModel):
+    """Ordered tangent edge chain or closed contour loop extracted from B-Rep topology."""
+
+    mode: str  # tangent | loop
+    seed_edge_id: int
+    edge_ids: list[int] = Field(default_factory=list)
+    is_closed: bool = False
+    total_length_mm: float = 0.0
+    max_corner_angle_deg: float = 0.0
+    loop_face_id: Optional[int] = None
+    adjacent_face_ids: list[int] = Field(default_factory=list)
+    z_min: float = 0.0
+    z_max: float = 0.0
+    polyline_xyz: list[tuple[float, float, float]] = Field(default_factory=list)
+    contour_xy: list[tuple[float, float]] = Field(default_factory=list)
 
 
 class PmiDimensionalTolerance(BaseModel):
@@ -321,6 +343,7 @@ def extract_brep_face_map(
 
             is_rev = face.Orientation() == TopAbs_REVERSED
             n_tris = tri.NbTriangles()
+            tri_start = len(triangle_face_ids)
             radial_dots: list[float] = []
             tri_normals: list[np.ndarray] = []
 
@@ -475,6 +498,7 @@ def extract_brep_face_map(
                     normal=normal,
                     is_internal=is_internal,
                     area=area,
+                    triangle_start=tri_start,
                     triangle_count=int(n_tris),
                     suggested_ops=_suggest_ops_for_face(
                         stype, is_internal, diameter, z_span, normal, tilt_angle_deg=tilt_angle_deg
@@ -489,14 +513,74 @@ def extract_brep_face_map(
     return vertices, indices, triangle_face_ids, face_catalog
 
 
-def extract_brep_edges(shape: Any, max_edges: int = 240) -> list[BRepEdgeInfo]:
-    """Extract deduplicated 3D OpenCASCADE B-Rep edges (circles, lines, splines) for visual edge/chain picking."""
+def _unit_vec3(v: tuple[float, float, float]) -> tuple[float, float, float]:
+    n = math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+    if n < 1e-12:
+        return (1.0, 0.0, 0.0)
+    return (round(v[0] / n, 5), round(v[1] / n, 5), round(v[2] / n, 5))
+
+
+def _dist3(a: tuple[float, float, float], b: tuple[float, float, float]) -> float:
+    return math.sqrt((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2)
+
+
+def extract_brep_edges(
+    shape: Any,
+    max_edges: int = 240,
+    face_catalog: Optional[list[BRepFaceInfo]] = None,
+) -> list[BRepEdgeInfo]:
+    """Extract deduplicated 3D OpenCASCADE B-Rep edges with tangents & adjacent face IDs."""
     if not HAS_OCP:
         return []
     _as_edge = getattr(TopoDS, "Edge_s", None) or TopoDS.Edge
+    _as_face = getattr(TopoDS, "Face_s", None) or TopoDS.Face
+
+    # Build deterministic edge_geom_key -> adjacent face_ids by walking each triangulated B-Rep face's edges
+    edge_key_to_faces: dict[tuple[int, int, int, int, int, int], set[int]] = {}
+
+    def _edge_geom_key(edge_shape: Any) -> Optional[tuple[int, int, int, int, int, int]]:
+        try:
+            c = BRepAdaptor_Curve(edge_shape)
+            u0 = float(c.FirstParameter())
+            u1 = float(c.LastParameter())
+            if not math.isfinite(u0) or not math.isfinite(u1) or abs(u1 - u0) < 1e-6:
+                return None
+            p0 = c.Value(u0)
+            pm = c.Value(0.5 * (u0 + u1))
+            p1 = c.Value(u1)
+            return (
+                int(round(float(pm.X()) * 10)),
+                int(round(float(pm.Y()) * 10)),
+                int(round(float(pm.Z()) * 10)),
+                int(round((float(p0.X()) + float(p1.X())) * 5)),
+                int(round((float(p0.Y()) + float(p1.Y())) * 5)),
+                int(round((float(p0.Z()) + float(p1.Z())) * 5)),
+            )
+        except Exception:
+            return None
+
+    try:
+        f_exp = TopExp_Explorer(shape, TopAbs_FACE)
+        fid_i = 0
+        while f_exp.More():
+            fc = _as_face(f_exp.Current())
+            loc = TopLoc_Location()
+            tri = BRep_Tool.Triangulation_s(fc, loc)
+            if tri is not None and tri.NbTriangles() > 0:
+                e_sub = TopExp_Explorer(fc, TopAbs_EDGE)
+                while e_sub.More():
+                    ek = _edge_geom_key(_as_edge(e_sub.Current()))
+                    if ek is not None:
+                        edge_key_to_faces.setdefault(ek, set()).add(fid_i)
+                    e_sub.Next()
+                fid_i += 1
+            f_exp.Next()
+    except Exception:
+        edge_key_to_faces = {}
+
     explorer = TopExp_Explorer(shape, TopAbs_EDGE)
     edges: list[BRepEdgeInfo] = []
-    seen_keys: set[tuple[int, int, int, int, int, int]] = set()
+    seen_keys: dict[tuple[int, int, int, int, int, int], int] = {}
     eid = 0
 
     while explorer.More() and len(edges) < max_edges:
@@ -528,19 +612,24 @@ def extract_brep_edges(shape: Any, max_edges: int = 240) -> list[BRepEdgeInfo]:
                 int(round((p_start[1] + p_end[1]) * 5)),
                 int(round((p_start[2] + p_end[2]) * 5)),
             )
+            ek_exact = _edge_geom_key(edge)
+            adj_set = set(edge_key_to_faces.get(key, set()))
+            if ek_exact is not None:
+                adj_set |= set(edge_key_to_faces.get(ek_exact, set()))
+            adj_fids = sorted(adj_set)
             if key in seen_keys:
+                prev_idx = seen_keys[key]
+                merged = sorted(set(edges[prev_idx].adjacent_face_ids) | adj_set)
+                edges[prev_idx].adjacent_face_ids = merged
                 explorer.Next()
                 continue
-            seen_keys.add(key)
 
-            length = sum(
-                math.sqrt((pts[k + 1][0] - pts[k][0]) ** 2 + (pts[k + 1][1] - pts[k][1]) ** 2 + (pts[k + 1][2] - pts[k][2]) ** 2)
-                for k in range(len(pts) - 1)
-            )
+            length = sum(_dist3(pts[k], pts[k + 1]) for k in range(len(pts) - 1))
             if length < 0.25:
                 explorer.Next()
                 continue
 
+            seen_keys[key] = len(edges)
             cname = "other"
             rad: Optional[float] = None
             diam: Optional[float] = None
@@ -562,16 +651,16 @@ def extract_brep_edges(shape: Any, max_edges: int = 240) -> list[BRepEdgeInfo]:
             elif ctype == GeomAbs_BSplineCurve:
                 cname = "bspline"
 
-            ez_vals = [pt[2] for pt in pts]
-            is_closed = bool(
-                ctype == GeomAbs_Circle
-                or math.sqrt(
-                    (pts[0][0] - pts[-1][0]) ** 2
-                    + (pts[0][1] - pts[-1][1]) ** 2
-                    + (pts[0][2] - pts[-1][2]) ** 2
-                )
-                < 0.15
+            # Unit tangents at start and end of edge polyline
+            start_tan = _unit_vec3(
+                (pts[1][0] - pts[0][0], pts[1][1] - pts[0][1], pts[1][2] - pts[0][2])
             )
+            end_tan = _unit_vec3(
+                (pts[-1][0] - pts[-2][0], pts[-1][1] - pts[-2][1], pts[-1][2] - pts[-2][2])
+            )
+
+            ez_vals = [pt[2] for pt in pts]
+            is_closed = bool(ctype == GeomAbs_Circle or _dist3(pts[0], pts[-1]) < 0.15)
             edge_ops = ["mill_2d_contour", "mill_chamfer", "mill_curved_engrave"]
             if cname == "circle" and diam is not None and diam <= 40.0:
                 edge_ops.insert(1, "lathe_drill")
@@ -588,6 +677,9 @@ def extract_brep_edges(shape: Any, max_edges: int = 240) -> list[BRepEdgeInfo]:
                     is_closed=is_closed,
                     center=center,
                     points=pts,
+                    start_tangent=start_tan,
+                    end_tangent=end_tan,
+                    adjacent_face_ids=adj_fids,
                     suggested_ops=edge_ops,
                 )
             )
@@ -596,7 +688,311 @@ def extract_brep_edges(shape: Any, max_edges: int = 240) -> list[BRepEdgeInfo]:
             pass
         explorer.Next()
 
+    if face_catalog:
+        face_by_id = {f.face_id: f for f in face_catalog}
+        for e in edges:
+            for fid in e.adjacent_face_ids:
+                f_obj = face_by_id.get(fid)
+                if f_obj is not None and e.edge_id not in f_obj.adjacent_edge_ids:
+                    f_obj.adjacent_edge_ids.append(e.edge_id)
+
     return edges
+
+
+def _edge_oriented_endpoints(
+    edge: BRepEdgeInfo,
+    reversed_dir: bool = False,
+) -> tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float], tuple[float, float, float]]:
+    """Return (start_pt, end_pt, start_tangent, end_tangent) respecting traversal direction."""
+    pts = edge.points
+    if not pts:
+        z = (0.0, 0.0, 0.0)
+        return z, z, (1.0, 0.0, 0.0), (1.0, 0.0, 0.0)
+    st = edge.start_tangent
+    et = edge.end_tangent
+    if len(pts) >= 2 and st == (1.0, 0.0, 0.0) and et == (1.0, 0.0, 0.0):
+        st = _unit_vec3((pts[1][0] - pts[0][0], pts[1][1] - pts[0][1], pts[1][2] - pts[0][2]))
+        et = _unit_vec3((pts[-1][0] - pts[-2][0], pts[-1][1] - pts[-2][1], pts[-1][2] - pts[-2][2]))
+    if not reversed_dir:
+        return pts[0], pts[-1], st, et
+    return (
+        pts[-1],
+        pts[0],
+        (-et[0], -et[1], -et[2]),
+        (-st[0], -st[1], -st[2]),
+    )
+
+
+def _angle_between_unit_deg(a: tuple[float, float, float], b: tuple[float, float, float]) -> float:
+    dot = max(-1.0, min(1.0, a[0] * b[0] + a[1] * b[1] + a[2] * b[2]))
+    return math.degrees(math.acos(dot))
+
+
+def _assemble_chain_result(
+    mode: str,
+    seed_edge_id: int,
+    ordered_chain: list[tuple[BRepEdgeInfo, bool]],
+    *,
+    is_closed: bool,
+    max_corner_angle_deg: float,
+    loop_face_id: Optional[int] = None,
+) -> EdgeChainResult:
+    polyline: list[tuple[float, float, float]] = []
+    edge_ids: list[int] = []
+    total_len = 0.0
+    adj_faces: set[int] = set()
+
+    for edge, is_rev in ordered_chain:
+        edge_ids.append(edge.edge_id)
+        total_len += float(edge.length_mm)
+        adj_faces.update(edge.adjacent_face_ids)
+        pts = list(reversed(edge.points)) if is_rev else list(edge.points)
+        for p in pts:
+            if not polyline or _dist3(polyline[-1], p) > 0.02:
+                polyline.append(p)
+
+    if is_closed and len(polyline) >= 3 and _dist3(polyline[0], polyline[-1]) > 0.02:
+        polyline.append(polyline[0])
+
+    contour_xy: list[tuple[float, float]] = []
+    for p in polyline:
+        xy = (round(p[0], 3), round(p[1], 3))
+        if not contour_xy or math.hypot(xy[0] - contour_xy[-1][0], xy[1] - contour_xy[-1][1]) > 0.02:
+            contour_xy.append(xy)
+    if len(contour_xy) >= 2 and math.hypot(contour_xy[0][0] - contour_xy[-1][0], contour_xy[0][1] - contour_xy[-1][1]) < 0.05:
+        contour_xy.pop()
+
+    z_vals = [p[2] for p in polyline] or [0.0]
+    return EdgeChainResult(
+        mode=mode,
+        seed_edge_id=seed_edge_id,
+        edge_ids=edge_ids,
+        is_closed=is_closed,
+        total_length_mm=round(total_len, 3),
+        max_corner_angle_deg=round(max_corner_angle_deg, 2),
+        loop_face_id=loop_face_id,
+        adjacent_face_ids=sorted(adj_faces),
+        z_min=round(min(z_vals), 3),
+        z_max=round(max(z_vals), 3),
+        polyline_xyz=polyline,
+        contour_xy=contour_xy,
+    )
+
+
+def select_tangent_chain(
+    edges: list[BRepEdgeInfo],
+    seed_edge_id: int,
+    *,
+    max_angle_deg: float = 25.0,
+    endpoint_tol_mm: float = 0.25,
+) -> EdgeChainResult:
+    """Auto-collect a tangent-continuous chain of B-Rep edges starting from `seed_edge_id`."""
+    edge_by_id = {e.edge_id: e for e in edges}
+    if seed_edge_id not in edge_by_id:
+        raise KeyError(f"Unknown edge_id {seed_edge_id}")
+    seed = edge_by_id[seed_edge_id]
+    if seed.is_closed or not seed.points:
+        return _assemble_chain_result("tangent", seed_edge_id, [(seed, False)], is_closed=seed.is_closed, max_corner_angle_deg=0.0)
+
+    chain: list[tuple[BRepEdgeInfo, bool]] = [(seed, False)]
+    visited: set[int] = {seed.edge_id}
+    max_corner = 0.0
+    is_closed = False
+
+    def find_next(
+        anchor_pt: tuple[float, float, float],
+        anchor_tan: tuple[float, float, float],
+    ) -> Optional[tuple[BRepEdgeInfo, bool, float]]:
+        best: Optional[tuple[BRepEdgeInfo, bool, float]] = None
+        for cand in edges:
+            if cand.edge_id in visited or cand.is_closed or len(cand.points) < 2:
+                continue
+            for rev in (False, True):
+                cs, _, ct_start, _ = _edge_oriented_endpoints(cand, rev)
+                if _dist3(anchor_pt, cs) <= endpoint_tol_mm:
+                    ang = _angle_between_unit_deg(anchor_tan, ct_start)
+                    if ang <= max_angle_deg + 1e-3:
+                        if best is None or ang < best[2]:
+                            best = (cand, rev, ang)
+        return best
+
+    # Grow forward from tail
+    while True:
+        head_pt, _, _, _ = _edge_oriented_endpoints(chain[0][0], chain[0][1])
+        _, tail_pt, _, tail_tan = _edge_oriented_endpoints(chain[-1][0], chain[-1][1])
+        if len(chain) >= 2 and _dist3(tail_pt, head_pt) <= endpoint_tol_mm:
+            is_closed = True
+            break
+        nxt = find_next(tail_pt, tail_tan)
+        if nxt is None:
+            break
+        cand, rev, ang = nxt
+        chain.append((cand, rev))
+        visited.add(cand.edge_id)
+        max_corner = max(max_corner, ang)
+
+    # Grow backward from head if chain is still open
+    if not is_closed:
+        while True:
+            head_pt, _, head_tan, _ = _edge_oriented_endpoints(chain[0][0], chain[0][1])
+            _, tail_pt, _, _ = _edge_oriented_endpoints(chain[-1][0], chain[-1][1])
+            if len(chain) >= 2 and _dist3(tail_pt, head_pt) <= endpoint_tol_mm:
+                is_closed = True
+                break
+            back_tan = (-head_tan[0], -head_tan[1], -head_tan[2])
+            prv = find_next(head_pt, back_tan)
+            if prv is None:
+                break
+            cand, rev, ang = prv
+            # Reverse `cand` so its end connects into `head_pt`
+            chain.insert(0, (cand, not rev))
+            visited.add(cand.edge_id)
+            max_corner = max(max_corner, ang)
+
+    head_pt, _, _, _ = _edge_oriented_endpoints(chain[0][0], chain[0][1])
+    _, tail_pt, _, _ = _edge_oriented_endpoints(chain[-1][0], chain[-1][1])
+    if len(chain) >= 2 and _dist3(tail_pt, head_pt) <= endpoint_tol_mm:
+        is_closed = True
+
+    return _assemble_chain_result(
+        "tangent",
+        seed_edge_id,
+        chain,
+        is_closed=is_closed,
+        max_corner_angle_deg=max_corner,
+    )
+
+
+def select_loop(
+    edges: list[BRepEdgeInfo],
+    seed_edge_id: int,
+    *,
+    preferred_face_id: Optional[int] = None,
+    endpoint_tol_mm: float = 0.25,
+) -> EdgeChainResult:
+    """Auto-collect a closed contour edge loop containing `seed_edge_id` (face-wire first, then coplanar graph BFS)."""
+    edge_by_id = {e.edge_id: e for e in edges}
+    if seed_edge_id not in edge_by_id:
+        raise KeyError(f"Unknown edge_id {seed_edge_id}")
+    seed = edge_by_id[seed_edge_id]
+    if seed.is_closed or not seed.points:
+        fid = preferred_face_id if preferred_face_id in seed.adjacent_face_ids else (
+            seed.adjacent_face_ids[0] if seed.adjacent_face_ids else None
+        )
+        return _assemble_chain_result(
+            "loop",
+            seed_edge_id,
+            [(seed, False)],
+            is_closed=seed.is_closed,
+            max_corner_angle_deg=0.0,
+            loop_face_id=fid,
+        )
+
+    def _bfs_loop_in_pool(pool: list[BRepEdgeInfo]) -> Optional[list[tuple[BRepEdgeInfo, bool]]]:
+        start_pt, end_pt, _, _ = _edge_oriented_endpoints(seed, False)
+        # Queue elements: (current_pt, path=[(edge, rev), ...], visited_ids)
+        queue: list[tuple[tuple[float, float, float], list[tuple[BRepEdgeInfo, bool]], frozenset[int]]] = [
+            (end_pt, [(seed, False)], frozenset({seed.edge_id}))
+        ]
+        max_depth = min(len(pool), 48)
+        visited_states = 0
+        while queue and visited_states < 4000:
+            cur_pt, path, vis = queue.pop(0)
+            visited_states += 1
+            if len(path) >= 2 and _dist3(cur_pt, start_pt) <= endpoint_tol_mm:
+                return path
+            if len(path) >= max_depth:
+                continue
+            for cand in pool:
+                if cand.edge_id in vis or cand.is_closed or len(cand.points) < 2:
+                    continue
+                for rev in (False, True):
+                    cs, ce, _, _ = _edge_oriented_endpoints(cand, rev)
+                    if _dist3(cur_pt, cs) <= endpoint_tol_mm:
+                        queue.append((ce, path + [(cand, rev)], vis | {cand.edge_id}))
+        return None
+
+    # 1) Try face-wire loops on adjacent faces (preferred_face_id first; for horizontal edges prefer Z-planar face)
+    cand_faces: list[int] = []
+    if preferred_face_id is not None and preferred_face_id in seed.adjacent_face_ids:
+        cand_faces.append(preferred_face_id)
+    seed_is_horiz = abs(seed.z_max - seed.z_min) <= 0.15
+    rem_faces = [fid for fid in seed.adjacent_face_ids if fid not in cand_faces]
+    if seed_is_horiz and len(rem_faces) > 1:
+        def _face_z_span(fid: int) -> float:
+            fe = [e for e in edges if fid in e.adjacent_face_ids]
+            if not fe:
+                return 1e9
+            return max(e.z_max for e in fe) - min(e.z_min for e in fe)
+        rem_faces.sort(key=_face_z_span)
+    cand_faces.extend(rem_faces)
+
+    found_chain: Optional[list[tuple[BRepEdgeInfo, bool]]] = None
+    loop_fid: Optional[int] = None
+    for fid in cand_faces:
+        face_edges = [e for e in edges if fid in e.adjacent_face_ids]
+        if len(face_edges) < 2:
+            continue
+        res = _bfs_loop_in_pool(face_edges)
+        if res is not None:
+            found_chain = res
+            loop_fid = fid
+            break
+
+    # 2) Fallback: coplanar Z-level pool, then full edge graph
+    if found_chain is None:
+        z_ref = 0.5 * (seed.z_min + seed.z_max)
+        coplanar_pool = [
+            e for e in edges
+            if abs(e.z_min - z_ref) <= 0.5 and abs(e.z_max - z_ref) <= 0.5
+        ]
+        if len(coplanar_pool) >= 3:
+            found_chain = _bfs_loop_in_pool(coplanar_pool)
+    if found_chain is None:
+        found_chain = _bfs_loop_in_pool(edges)
+
+    if found_chain is None:
+        # Fallback to widest tangent chain if graph is genuinely open
+        return select_tangent_chain(edges, seed_edge_id, max_angle_deg=95.0, endpoint_tol_mm=endpoint_tol_mm).model_copy(
+            update={"mode": "loop"}
+        )
+
+    max_corner = 0.0
+    for idx in range(len(found_chain)):
+        e_cur, r_cur = found_chain[idx]
+        e_nxt, r_nxt = found_chain[(idx + 1) % len(found_chain)]
+        _, _, _, et = _edge_oriented_endpoints(e_cur, r_cur)
+        _, _, st, _ = _edge_oriented_endpoints(e_nxt, r_nxt)
+        max_corner = max(max_corner, _angle_between_unit_deg(et, st))
+
+    return _assemble_chain_result(
+        "loop",
+        seed_edge_id,
+        found_chain,
+        is_closed=True,
+        max_corner_angle_deg=max_corner,
+        loop_face_id=loop_fid,
+    )
+
+
+def build_part_topology_map(loaded: LoadedPart) -> dict[str, Any]:
+    """Return full B-Rep topology map (faces with normals/areas/triangles + edges with polylines/adjacencies)."""
+    faces_out: list[dict[str, Any]] = []
+    for f in loaded.face_catalog:
+        fd = f.model_dump()
+        fd["triangle_range"] = [f.triangle_start, f.triangle_start + f.triangle_count]
+        faces_out.append(fd)
+    return {
+        "format": loaded.format,
+        "face_count": len(faces_out),
+        "edge_count": len(loaded.edge_catalog),
+        "triangle_count": len(loaded.triangle_face_ids),
+        "bbox_min": list(loaded.bbox_min),
+        "bbox_max": list(loaded.bbox_max),
+        "faces": faces_out,
+        "edges": [e.model_dump() for e in loaded.edge_catalog],
+        "triangle_face_ids": loaded.triangle_face_ids,
+    }
 
 
 def shape_to_trimesh(
@@ -1249,7 +1645,7 @@ def load_step(path: str | Path, linear_deflection: float = 0.08) -> LoadedPart:
     r_verts, r_idxs, tri_face_ids, face_catalog = extract_brep_face_map(
         shape, linear_deflection=linear_deflection
     )
-    edge_catalog = extract_brep_edges(shape)
+    edge_catalog = extract_brep_edges(shape, face_catalog=face_catalog)
     if not r_verts or not r_idxs:
         raise ValueError("OpenCASCADE shape produced empty triangulation.")
     mesh = trimesh.Trimesh(

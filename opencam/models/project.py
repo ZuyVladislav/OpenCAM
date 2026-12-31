@@ -9,6 +9,7 @@ from typing import Any, Optional
 from pydantic import BaseModel, Field
 
 from .cldata import FeedOptimizerConfig
+from .fixture_assembly import FixtureAssemblySpec
 from .tools import CuttingConditions, ToolSpec, default_turnmill_tool_library
 
 
@@ -112,6 +113,10 @@ class SetupSpec(BaseModel):
     fixture_boxes: list[dict[str, Any]] = Field(
         default_factory=list,
         description="Optional custom 3D obstacle/fixture AABB boxes [{name, bmin, bmax}] for 5-axis collision avoidance & BVH simulation",
+    )
+    fixture_assembly: Optional[FixtureAssemblySpec] = Field(
+        default=None,
+        description="Optional multi-component 3D STEP/preset fixture assembly saved with the setup",
     )
 
 

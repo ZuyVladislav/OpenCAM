@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import tempfile
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -66,6 +67,7 @@ from opencam.geometry import (
     SculptedMoldParams,
     ShaftParams,
     analyze_part,
+    build_part_topology_map,
     generate_fitting_step,
     generate_flange_step,
     generate_impeller_cone_step,
@@ -75,6 +77,8 @@ from opencam.geometry import (
     generate_shaft_step,
     load_dxf_contours,
     load_part,
+    select_loop,
+    select_tangent_chain,
 )
 from opencam.models import (
     ApplyTemplateResult,
@@ -85,6 +89,7 @@ from opencam.models import (
     MachineProfile,
     ManufacturingEconomicsReport,
     MaterialSpec,
+    MotionType,
     OperationKind,
     OperationSpec,
     OperationToolpath,
@@ -1568,6 +1573,51 @@ class OpenCAMService:
             )
         return self.import_part(target)
 
+    def get_part_topology(self, part_id: str, *, include_triangles: bool = True) -> dict[str, Any]:
+        """Return full B-Rep topology map (faces with normals/areas/triangles + edges with polylines/adjacencies)."""
+        if part_id not in self._parts:
+            raise KeyError(f"Unknown part_id '{part_id}'")
+        topo = build_part_topology_map(self._parts[part_id].loaded)
+        topo["part_id"] = part_id
+        if not include_triangles:
+            topo["triangle_face_ids"] = []
+        return topo
+
+    def select_part_edge_chain(
+        self,
+        part_id: str,
+        seed_edge_id: int,
+        *,
+        mode: str = "tangent",
+        max_angle_deg: float = 25.0,
+        preferred_face_id: Optional[int] = None,
+        endpoint_tol_mm: float = 0.25,
+    ) -> dict[str, Any]:
+        """Auto-collect a tangent edge chain (`tangent`) or closed contour loop (`loop`) from `seed_edge_id`."""
+        if part_id not in self._parts:
+            raise KeyError(f"Unknown part_id '{part_id}'")
+        loaded = self._parts[part_id].loaded
+        mode_l = str(mode or "tangent").strip().lower()
+        if mode_l == "loop":
+            res = select_loop(
+                loaded.edge_catalog,
+                int(seed_edge_id),
+                preferred_face_id=int(preferred_face_id) if preferred_face_id is not None else None,
+                endpoint_tol_mm=float(endpoint_tol_mm),
+            )
+        elif mode_l == "tangent":
+            res = select_tangent_chain(
+                loaded.edge_catalog,
+                int(seed_edge_id),
+                max_angle_deg=float(max_angle_deg),
+                endpoint_tol_mm=float(endpoint_tol_mm),
+            )
+        else:
+            raise ValueError(f"Unsupported chain mode '{mode}'. Choose: tangent, loop")
+        out = res.model_dump()
+        out["part_id"] = part_id
+        return out
+
     def get_part_mesh_payload(self, part_id: str) -> dict[str, Any]:
         sess = self._parts[part_id]
         loaded = sess.loaded
@@ -2251,10 +2301,18 @@ class OpenCAMService:
         *,
         face_id: Optional[int] = None,
         edge_id: Optional[int] = None,
+        face_ids: Optional[list[int]] = None,
+        edge_chain_ids: Optional[list[int]] = None,
     ) -> dict[str, Any]:
-        """Restrict/bind an existing CAM operation to a picked OpenCASCADE B-Rep face or edge and recalculate."""
-        if face_id is None and edge_id is None:
-            raise ValueError("Provide either face_id or edge_id to bind geometry.")
+        """Restrict/bind an existing CAM operation to picked B-Rep face(s) or edge/chain and recalculate."""
+        norm_face_ids = [int(f) for f in (face_ids or [])]
+        if face_id is not None and int(face_id) not in norm_face_ids:
+            norm_face_ids.insert(0, int(face_id))
+        norm_edge_ids = [int(e) for e in (edge_chain_ids or [])]
+        if edge_id is not None and int(edge_id) not in norm_edge_ids:
+            norm_edge_ids.insert(0, int(edge_id))
+        if not norm_face_ids and not norm_edge_ids:
+            raise ValueError("Provide face_id/face_ids or edge_id/edge_chain_ids to bind geometry.")
         if project_id not in self._projects:
             raise KeyError(f"Unknown project_id '{project_id}'")
         sess = self._projects[project_id]
@@ -2272,7 +2330,108 @@ class OpenCAMService:
         is_mill = machine.kind in {MachineKind.MILL_3AXIS, MachineKind.MILL_5AXIS}
         updated_fields: list[str] = []
 
-        if face_id is not None:
+        if len(norm_face_ids) > 1:
+            faces_sel = []
+            for fid in norm_face_ids:
+                f_obj = next((f for f in ps.loaded.face_catalog if f.face_id == fid), None)
+                if f_obj is None:
+                    raise KeyError(f"B-Rep face_id {fid} not found in part '{sess.part_id}'")
+                faces_sel.append(f_obj)
+            x_min = round(min(f.x_min for f in faces_sel), 3)
+            x_max = round(max(f.x_max for f in faces_sel), 3)
+            y_min = round(min(f.y_min for f in faces_sel), 3)
+            y_max = round(max(f.y_max for f in faces_sel), 3)
+            z_hi = round(max(f.z_max for f in faces_sel), 3)
+            z_lo = round(min(f.z_min for f in faces_sel), 3)
+            b2d = [[x_min, y_min], [x_max, y_min], [x_max, y_max], [x_min, y_max]]
+            op.params["source_face_id"] = norm_face_ids[0]
+            op.params["selected_face_ids"] = norm_face_ids
+            op.params["bound_geometry_kind"] = "faces"
+            if op.kind in {
+                OperationKind.MILL_2D_POCKET,
+                OperationKind.MILL_HSM_ADAPTIVE,
+                OperationKind.MILL_REST_MACHINING,
+                OperationKind.MILL_PLUNGE_ROUGH,
+            }:
+                op.params["boundary"] = b2d
+                op.params["z_top"] = round(z_hi + 0.5, 3) if abs(z_hi - z_lo) < 0.2 else z_hi
+                op.params["z_bottom"] = z_lo
+                op.params["z_safe"] = round(z_hi + 12.0, 3)
+                updated_fields.extend(["selected_face_ids", "boundary", "z_top", "z_bottom"])
+            elif op.kind == OperationKind.MILL_2D_CONTOUR:
+                op.params["contour"] = b2d
+                op.params["z_top"] = round(z_hi + 0.5, 3) if abs(z_hi - z_lo) < 0.2 else z_hi
+                op.params["z_bottom"] = z_lo
+                op.params["z_safe"] = round(z_hi + 12.0, 3)
+                updated_fields.extend(["selected_face_ids", "contour", "z_top", "z_bottom"])
+            else:
+                op.params["x_min"] = x_min
+                op.params["x_max"] = x_max
+                op.params["y_min"] = y_min
+                op.params["y_max"] = y_max
+                op.params["z_top"] = z_hi
+                op.params["z_bottom"] = z_lo
+                updated_fields.extend(["selected_face_ids", "x_min", "x_max", "y_min", "y_max", "z_top", "z_bottom"])
+            geom_meta = {"kind": "faces", "face_ids": norm_face_ids, "faces": [f.model_dump() for f in faces_sel]}
+        elif len(norm_edge_ids) > 1:
+            # Ordered polyline stitching across selected edge chain / loop
+            chain_edges = []
+            for eid in norm_edge_ids:
+                e_obj = next((e for e in ps.loaded.edge_catalog if e.edge_id == eid), None)
+                if e_obj is None:
+                    raise KeyError(f"B-Rep edge_id {eid} not found in part '{sess.part_id}'")
+                chain_edges.append(e_obj)
+            pts_xyz: list[list[float]] = []
+            for e_obj in chain_edges:
+                e_pts = [[round(float(p[0]), 3), round(float(p[1]), 3), round(float(p[2]), 3)] for p in e_obj.points]
+                if not e_pts:
+                    continue
+                if pts_xyz:
+                    d_fwd = math.dist(pts_xyz[-1], e_pts[0])
+                    d_rev = math.dist(pts_xyz[-1], e_pts[-1])
+                    if d_rev < d_fwd:
+                        e_pts.reverse()
+                for pt in e_pts:
+                    if not pts_xyz or math.dist(pts_xyz[-1], pt) > 0.02:
+                        pts_xyz.append(pt)
+            pts_xy = [[p[0], p[1]] for p in pts_xyz]
+            z_vals = [p[2] for p in pts_xyz] or [0.0]
+            z_hi, z_lo = round(max(z_vals), 3), round(min(z_vals), 3)
+            op.params["source_edge_id"] = norm_edge_ids[0]
+            op.params["selected_edge_chain_ids"] = norm_edge_ids
+            op.params["bound_geometry_kind"] = "edge_chain"
+            if op.kind == OperationKind.MILL_CHAMFER:
+                op.params["edge_points_xyz"] = pts_xyz
+                op.params["z_top"] = z_hi
+                op.params["z_safe"] = round(z_hi + 12.0, 3)
+                updated_fields.extend(["selected_edge_chain_ids", "edge_points_xyz", "z_top"])
+            elif op.kind == OperationKind.MILL_2D_CONTOUR:
+                op.params["contour"] = pts_xy
+                op.params["z_top"] = round(z_hi + 1.0, 3)
+                op.params["z_bottom"] = round(z_lo - 2.0, 3) if abs(z_hi - z_lo) < 0.2 else z_lo
+                op.params["z_safe"] = round(z_hi + 12.0, 3)
+                updated_fields.extend(["selected_edge_chain_ids", "contour", "z_top", "z_bottom"])
+            elif op.kind in {OperationKind.MILL_2D_POCKET, OperationKind.MILL_HSM_ADAPTIVE, OperationKind.MILL_REST_MACHINING}:
+                if len(pts_xy) >= 3:
+                    op.params["boundary"] = pts_xy
+                op.params["z_top"] = round(z_hi + 0.5, 3)
+                op.params["z_bottom"] = round(z_lo - 2.0, 3) if abs(z_hi - z_lo) < 0.2 else z_lo
+                updated_fields.extend(["selected_edge_chain_ids", "boundary", "z_top", "z_bottom"])
+            else:
+                op.params["contour"] = pts_xy
+                op.params["edge_points_xyz"] = pts_xyz
+                op.params["z_top"] = z_hi
+                op.params["z_bottom"] = z_lo
+                updated_fields.extend(["selected_edge_chain_ids", "contour", "edge_points_xyz"])
+            geom_meta = {
+                "kind": "edge_chain",
+                "edge_ids": norm_edge_ids,
+                "point_count": len(pts_xyz),
+                "polyline_xyz": pts_xyz,
+            }
+        elif len(norm_face_ids) == 1:
+            face_id = norm_face_ids[0]
+            op.params["selected_face_ids"] = [face_id]
             face = next((f for f in ps.loaded.face_catalog if f.face_id == face_id), None)
             if face is None:
                 raise KeyError(f"B-Rep face_id {face_id} not found in part '{sess.part_id}'")
@@ -2374,7 +2533,8 @@ class OpenCAMService:
                 updated_fields.extend(["x_min", "x_max", "y_min", "y_max", "z_top", "z_bottom"])
             geom_meta = {"kind": "face", "face": face.model_dump()}
         else:
-            assert edge_id is not None
+            edge_id = norm_edge_ids[0]
+            op.params["selected_edge_chain_ids"] = [edge_id]
             edge = next((e for e in ps.loaded.edge_catalog if e.edge_id == edge_id), None)
             if edge is None:
                 raise KeyError(f"B-Rep edge_id {edge_id} not found in part '{sess.part_id}'")
@@ -4802,3 +4962,310 @@ class OpenCAMService:
             "operation_id": op_id,
             **stats,
         }
+
+    # ------------------------------------------------------------------
+    # Multi-STEP 3D Fixture Assembly Builder, Snapping & Collision Guard
+    # ------------------------------------------------------------------
+    def list_fixture_presets(self) -> list[dict[str, Any]]:
+        """List built-in industrial workholding presets (vise, jaws, 3-jaw chuck, strap clamps, jig plate)."""
+        from opencam.models.fixture_assembly import list_fixture_presets
+
+        return list_fixture_presets()
+
+    def _ensure_setup_fixture_assembly(self, project_id: str, setup_id: str) -> tuple[Any, Any, Any]:
+        from opencam.models.fixture_assembly import FixtureAssemblySpec
+
+        if project_id not in self._projects:
+            raise KeyError(f"Unknown project_id '{project_id}'")
+        sess = self._projects[project_id]
+        setup = next((s for s in sess.project.setups if s.id == setup_id), None)
+        if setup is None:
+            raise KeyError(f"Setup '{setup_id}' not found in project '{project_id}'")
+        if setup.fixture_assembly is None:
+            table_z = 0.0
+            if sess.part_id and sess.part_id in self._parts:
+                table_z = round(float(self._parts[sess.part_id].loaded.bbox_min[2]), 3)
+            setup.fixture_assembly = FixtureAssemblySpec(setup_id=setup_id, table_z_mm=table_z, components=[])
+        return sess, setup, setup.fixture_assembly
+
+    def _sync_fixture_boxes_from_assembly(self, setup: Any, assembly: Any) -> None:
+        from opencam.models.fixture_assembly import component_world_aabb
+
+        boxes: list[dict[str, Any]] = []
+        for comp in assembly.components:
+            if not comp.enabled:
+                continue
+            bmin, bmax = component_world_aabb(comp)
+            boxes.append({"name": comp.name, "id": comp.id, "bmin": list(bmin), "bmax": list(bmax)})
+        setup.fixture_boxes = boxes
+
+    def _serialize_fixture_assembly(self, project_id: str, setup_id: str, assembly: Any) -> dict[str, Any]:
+        from opencam.models.fixture_assembly import component_world_aabb, ensure_component_mesh
+
+        comps_out: list[dict[str, Any]] = []
+        for comp in assembly.components:
+            ensure_component_mesh(comp)
+            bmin, bmax = component_world_aabb(comp)
+            d = comp.model_dump()
+            d["world_aabb_min"] = list(bmin)
+            d["world_aabb_max"] = list(bmax)
+            d["triangle_count"] = len(comp.mesh_indices) // 3
+            comps_out.append(d)
+        return {
+            "project_id": project_id,
+            "setup_id": setup_id,
+            "table_z_mm": assembly.table_z_mm,
+            "component_count": len(comps_out),
+            "components": comps_out,
+        }
+
+    def get_fixture_assembly(self, project_id: str, setup_id: str) -> dict[str, Any]:
+        """Return the multi-component 3D fixture assembly attached to a setup."""
+        _, _, asm = self._ensure_setup_fixture_assembly(project_id, setup_id)
+        return self._serialize_fixture_assembly(project_id, setup_id, asm)
+
+    def upsert_fixture_component(
+        self,
+        project_id: str,
+        setup_id: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Add or update a 3D fixture component (built-in preset or external STEP file) with 6-DOF transform."""
+        from opencam.models.fixture_assembly import (
+            FixtureComponentSpec,
+            ensure_component_mesh,
+            list_fixture_presets,
+            load_fixture_step_mesh,
+        )
+
+        _, setup, asm = self._ensure_setup_fixture_assembly(project_id, setup_id)
+        data = dict(payload or {})
+        comp_id = str(data.get("id") or "").strip()
+        existing = next((c for c in asm.components if c.id == comp_id), None) if comp_id else None
+
+        if existing is not None and not data.get("step_content") and not data.get("step_path"):
+            if "name" in data and data["name"]:
+                existing.name = str(data["name"])
+            if "pos_mm" in data and data["pos_mm"] is not None:
+                p = data["pos_mm"]
+                existing.pos_mm = (round(float(p[0]), 3), round(float(p[1]), 3), round(float(p[2]), 3))
+            if "rot_deg" in data and data["rot_deg"] is not None:
+                r = data["rot_deg"]
+                existing.rot_deg = (round(float(r[0]), 3), round(float(r[1]), 3), round(float(r[2]), 3))
+            if "enabled" in data and data["enabled"] is not None:
+                existing.enabled = bool(data["enabled"])
+            if "color_hex" in data and data["color_hex"]:
+                existing.color_hex = str(data["color_hex"])
+            if "dimensions_mm" in data and data["dimensions_mm"] is not None and existing.source == "preset":
+                dm = data["dimensions_mm"]
+                existing.dimensions_mm = (float(dm[0]), float(dm[1]), float(dm[2]))
+                existing.mesh_vertices = []
+                existing.mesh_indices = []
+                ensure_component_mesh(existing)
+            self._sync_fixture_boxes_from_assembly(setup, asm)
+            res = self._serialize_fixture_assembly(project_id, setup_id, asm)
+            res["active_component_id"] = existing.id
+            return res
+
+        # New component (preset or STEP file/content)
+        step_content = data.get("step_content")
+        step_path_raw = data.get("step_path")
+        if step_content or step_path_raw:
+            safe_step_path: Optional[Path] = None
+            if step_path_raw and not step_content:
+                cand_p = Path(str(step_path_raw)).resolve()
+                ws_root = self.workspace_dir.resolve()
+                tmp_root = Path(tempfile.gettempdir()).resolve()
+                if not (cand_p.is_relative_to(ws_root) or cand_p.is_relative_to(tmp_root)):
+                    raise ValueError("Fixture STEP path must reside within the OpenCAM workspace or temp directory.")
+                safe_step_path = cand_p
+            verts, idxs, dims = load_fixture_step_mesh(
+                step_path=safe_step_path,
+                step_content=str(step_content) if step_content else None,
+                normalize_base_z=bool(data.get("normalize_base_z", True)),
+            )
+            fname = str(data.get("step_filename") or (safe_step_path.name if safe_step_path else "fixture.step"))
+            comp = FixtureComponentSpec(
+                id=comp_id or f"step_{uuid.uuid4().hex[:6]}",
+                name=str(data.get("name") or Path(fname).stem),
+                kind=data.get("kind") or "custom_step",
+                source="inline_step" if step_content else "step_file",
+                preset_key=None,
+                step_filename=fname,
+                dimensions_mm=dims,
+                pos_mm=tuple(round(float(v), 3) for v in (data.get("pos_mm") or [0.0, 0.0, asm.table_z_mm])),  # type: ignore[arg-type]
+                rot_deg=tuple(round(float(v), 3) for v in (data.get("rot_deg") or [0.0, 0.0, 0.0])),  # type: ignore[arg-type]
+                color_hex=str(data.get("color_hex") or "#3b82f6"),
+                enabled=bool(data.get("enabled", True)),
+                mesh_vertices=verts,
+                mesh_indices=idxs,
+            )
+        else:
+            pkey = str(data.get("preset_key") or "machine_vise_125")
+            presets = {p["key"]: p for p in list_fixture_presets()}
+            pmeta = presets.get(pkey, presets["machine_vise_125"])
+            dims_raw = data.get("dimensions_mm") or pmeta["dimensions_mm"]
+            comp = FixtureComponentSpec(
+                id=comp_id or f"fix_{uuid.uuid4().hex[:6]}",
+                name=str(data.get("name") or pmeta["name"]),
+                kind=data.get("kind") or pmeta["kind"],
+                source="preset",
+                preset_key=pmeta["key"],
+                dimensions_mm=(float(dims_raw[0]), float(dims_raw[1]), float(dims_raw[2])),
+                pos_mm=tuple(round(float(v), 3) for v in (data.get("pos_mm") or [0.0, 0.0, asm.table_z_mm])),  # type: ignore[arg-type]
+                rot_deg=tuple(round(float(v), 3) for v in (data.get("rot_deg") or [0.0, 0.0, 0.0])),  # type: ignore[arg-type]
+                color_hex=str(data.get("color_hex") or pmeta["color_hex"]),
+                enabled=bool(data.get("enabled", True)),
+            )
+            ensure_component_mesh(comp)
+
+        if existing is not None:
+            idx = asm.components.index(existing)
+            asm.components[idx] = comp
+        else:
+            asm.components.append(comp)
+        self._sync_fixture_boxes_from_assembly(setup, asm)
+        res = self._serialize_fixture_assembly(project_id, setup_id, asm)
+        res["active_component_id"] = comp.id
+        return res
+
+    def delete_fixture_component(
+        self,
+        project_id: str,
+        setup_id: str,
+        component_id: str,
+    ) -> dict[str, Any]:
+        """Remove a component from a setup's 3D fixture assembly."""
+        _, setup, asm = self._ensure_setup_fixture_assembly(project_id, setup_id)
+        before = len(asm.components)
+        asm.components = [c for c in asm.components if c.id != component_id]
+        if len(asm.components) == before:
+            raise KeyError(f"Fixture component '{component_id}' not found in setup '{setup_id}'")
+        self._sync_fixture_boxes_from_assembly(setup, asm)
+        return self._serialize_fixture_assembly(project_id, setup_id, asm)
+
+    def snap_fixture_component_in_setup(
+        self,
+        project_id: str,
+        setup_id: str,
+        component_id: str,
+        mode: str,
+        *,
+        side: str = "auto",
+        face_id: Optional[int] = None,
+        clearance_mm: float = 0.0,
+        table_z_mm: Optional[float] = None,
+    ) -> dict[str, Any]:
+        """Snap a fixture component using `mate_to_table`, `clamp_to_stock`, or `snap_to_part_face`."""
+        from opencam.models.fixture_assembly import snap_fixture_component
+
+        sess, setup, asm = self._ensure_setup_fixture_assembly(project_id, setup_id)
+        stock_min: Optional[tuple[float, float, float]] = None
+        stock_max: Optional[tuple[float, float, float]] = None
+        part_face_dict: Optional[dict[str, Any]] = None
+
+        if sess.part_id and sess.part_id in self._parts:
+            loaded = self._parts[sess.part_id].loaded
+            stock_min = tuple(float(v) for v in loaded.bbox_min)  # type: ignore[assignment]
+            stock_max = tuple(float(v) for v in loaded.bbox_max)  # type: ignore[assignment]
+            if mode == "snap_to_part_face":
+                if face_id is None:
+                    raise ValueError("face_id is required for snap_to_part_face.")
+                f_obj = next((f for f in loaded.face_catalog if f.face_id == int(face_id)), None)
+                if f_obj is None:
+                    raise KeyError(f"B-Rep face_id {face_id} not found in part '{sess.part_id}'")
+                part_face_dict = f_obj.model_dump()
+        else:
+            st = setup.stock
+            if st.kind == StockKind.BOX:
+                stock_min = (-st.width * 0.5, -st.depth * 0.5, 0.0)
+                stock_max = (st.width * 0.5, st.depth * 0.5, st.height)
+            else:
+                r = st.diameter * 0.5
+                stock_min = (-r, -r, -st.length)
+                stock_max = (r, r, 0.0)
+
+        snapped = snap_fixture_component(
+            asm,
+            component_id,
+            mode,  # type: ignore[arg-type]
+            stock_bbox_min=stock_min,
+            stock_bbox_max=stock_max,
+            part_face=part_face_dict,
+            side=side,
+            clearance_mm=float(clearance_mm),
+            table_z_mm=float(table_z_mm) if table_z_mm is not None else None,
+        )
+        self._sync_fixture_boxes_from_assembly(setup, asm)
+        res = self._serialize_fixture_assembly(project_id, setup_id, asm)
+        res["snapped_component"] = snapped.model_dump()
+        return res
+
+    def check_fixture_assembly_collisions_in_setup(
+        self,
+        project_id: str,
+        setup_id: str,
+        *,
+        safety_margin_mm: float = 0.5,
+        tool_radius_mm: Optional[float] = None,
+        holder_radius_mm: Optional[float] = None,
+        custom_frames: Optional[list[dict[str, Any]]] = None,
+    ) -> dict[str, Any]:
+        """Compile setup's 3D fixture assembly into Rust MachineCollisionTree & check toolpath collisions."""
+        from opencam.models.fixture_assembly import check_fixture_assembly_collisions
+
+        sess, setup, asm = self._ensure_setup_fixture_assembly(project_id, setup_id)
+        self._sync_fixture_boxes_from_assembly(setup, asm)
+
+        frames: list[dict[str, Any]] = []
+        if custom_frames is not None:
+            frames = list(custom_frames)
+        else:
+            if setup.id not in sess.toolpaths:
+                self.generate_toolpath(project_id, setup_id=setup.id)
+            stp = sess.toolpaths.get(setup.id)
+            if stp is not None:
+                cx, cy, cz = 0.0, 0.0, 50.0
+                f_idx = 0
+                for op_tp in stp.operations:
+                    for b in op_tp.blocks:
+                        if b.motion not in {MotionType.RAPID, MotionType.LINEAR, MotionType.ARC_CW, MotionType.ARC_CCW}:
+                            continue
+                        cx = cx if b.x is None else float(b.x)
+                        cy = cy if b.y is None else float(b.y)
+                        cz = cz if b.z is None else float(b.z)
+                        frames.append(
+                            {
+                                "x": cx,
+                                "y": cy,
+                                "z": cz,
+                                "a": float(b.a or 0.0),
+                                "b": float(b.b or 0.0),
+                                "c": float(b.c or 0.0),
+                                "op_id": op_tp.operation_id,
+                                "frame_index": f_idx,
+                            }
+                        )
+                        f_idx += 1
+
+        # Pick active tool radius / holder radius from setup if not overridden
+        eff_tool_r = float(tool_radius_mm) if tool_radius_mm is not None else 5.0
+        eff_holder_r = float(holder_radius_mm) if holder_radius_mm is not None else 20.0
+        if tool_radius_mm is None and setup.operations:
+            try:
+                t0 = sess.project.get_tool(setup.operations[0].tool_id)
+                eff_tool_r = max(1.0, float(t0.diameter) * 0.5)
+                eff_holder_r = max(eff_tool_r + 4.0, float(t0.holder_diameter) * 0.5)
+            except Exception:
+                pass
+
+        rep = check_fixture_assembly_collisions(
+            asm,
+            frames,
+            tool_radius_mm=eff_tool_r,
+            holder_radius_mm=eff_holder_r,
+            safety_margin_mm=float(safety_margin_mm),
+        )
+        out = rep.model_dump()
+        out["project_id"] = project_id
+        return out
