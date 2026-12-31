@@ -22,7 +22,9 @@ from .base import (
     has_active_g43,
     normalize_surface_normal,
     register_postprocessor,
+    restore_g94_if_g93,
     sanitize_comment,
+    sync_mill_feed_mode,
     tilted_plane_euler_zxz,
 )
 
@@ -316,6 +318,11 @@ class HaasPostProcessor(PostProcessor):
             return
 
         if m == MotionType.POLAR_OFF:
+            if ctx.tnrc_active or ctx.comp_3d_active:
+                ctx.lines.append("G40")
+                ctx.tnrc_active = False
+                ctx.comp_3d_active = False
+            restore_g94_if_g93(ctx)
             if ctx.polar_active:
                 ctx.lines.append("G113")
                 ctx.lines.append("G18")
@@ -421,27 +428,30 @@ class HaasPostProcessor(PostProcessor):
             words.append(ctx.wcs_code)
             ctx.wcs_emitted = True
 
-        if is_mill and b.feed_mode in ("G93", "G94") and m != MotionType.RAPID:
-            if b.feed_mode != ctx.modal_feed_mode:
-                words.append(b.feed_mode)
-                ctx.modal_feed_mode = b.feed_mode
-                ctx.modal_f = None
-        elif is_mill and m == MotionType.RAPID and ctx.modal_feed_mode == "G93":
-            words.append("G94")
-            ctx.modal_feed_mode = "G94"
-            ctx.modal_f = None
+        sync_mill_feed_mode(
+            ctx,
+            b.feed_mode,
+            is_mill=is_mill,
+            is_rapid=(m == MotionType.RAPID),
+            words=words,
+        )
 
         if g_code != ctx.modal_g or g_code == "G32":
             words.append(g_code)
             ctx.modal_g = g_code
 
         comp3d_norm = normalize_surface_normal(b.surface_normal)
+        if b.surface_normal is not None and comp3d_norm is None and (b.comp_3d_mode in ("left", "right") or ctx.comp_3d_active):
+            raise ValueError("3D cutter radius compensation surface_normal must be a non-zero finite vector")
         comp3d_d_reg: Optional[int] = None
         if b.comp_3d_mode in ("left", "right"):
-            if not ctx.comp_3d_active:
+            if comp3d_norm is None:
+                comp3d_norm = (0.0, 0.0, 1.0)
+            if not ctx.comp_3d_active or ctx.comp_3d_side != b.comp_3d_mode:
                 words.append("G41.2" if b.comp_3d_mode == "left" else "G42.2")
                 comp3d_d_reg = int(b.comp_3d_offset_register or b.tool_offset or b.tool_number or 1)
                 ctx.comp_3d_active = True
+                ctx.comp_3d_side = b.comp_3d_mode
                 ctx.tnrc_active = True
         elif b.comp_3d_mode == "off" and ctx.comp_3d_active:
             words.append("G40")

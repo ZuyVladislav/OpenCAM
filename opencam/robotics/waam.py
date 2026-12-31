@@ -21,7 +21,7 @@ from __future__ import annotations
 import math
 from typing import Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from opencam.postprocessors.iso_verifier import verify_iso6983
 
@@ -108,6 +108,8 @@ WAAM_ALLOYS: dict[str, WaamAlloyThermalProps] = {
 class WaamThermalOverhangSpec(BaseModel):
     """Input configuration for WAAM/DED thermal interpass control and 5X overhang compensation."""
 
+    model_config = ConfigDict(allow_inf_nan=False)
+
     name: str = "WAAM 5X Наплавка (тепловой контроль + нависания)"
     alloy: WaamAlloyKey = "steel_er70s6"
     layers: int = Field(default=8, ge=1, le=80)
@@ -143,6 +145,19 @@ class WaamThermalOverhangSpec(BaseModel):
     # 5X CNC G-code emission dialect
     cnc_dialect: WaamCncDialect = "fanuc"
     segments_per_layer: int = Field(default=16, ge=6, le=72)
+
+    @model_validator(mode="after")
+    def _validate_waam_overhang_profile(self) -> WaamThermalOverhangSpec:
+        if self.overhang_profile_deg is not None:
+            if len(self.overhang_profile_deg) > 200:
+                raise ValueError("overhang_profile_deg exceeds maximum length (200)")
+            for idx_a, ang in enumerate(self.overhang_profile_deg):
+                f_ang = float(ang)
+                if not math.isfinite(f_ang) or not (0.0 <= f_ang <= 75.0):
+                    raise ValueError(
+                        f"overhang_profile_deg[{idx_a}]={ang} must be a finite angle in [0.0, 75.0] deg"
+                    )
+        return self
 
 
 class WaamLayerThermalState(BaseModel):
@@ -226,9 +241,12 @@ def _cool_step(
         return -(q_conv + q_rad + q_cond) / max(c_eff_j_k, 1.0)
 
     k1 = _dT_dt(t_c)
-    t_mid = max(t_amb_c, t_c + 0.5 * dt_sec * k1)
+    floor_c = t_amb_c
+    if t_c <= floor_c:
+        return t_c
+    t_mid = min(t_c, max(floor_c, t_c + 0.5 * dt_sec * k1))
     k2 = _dT_dt(t_mid)
-    return max(t_amb_c, t_c + dt_sec * k2)
+    return min(t_c, max(floor_c, t_c + dt_sec * k2))
 
 
 def _simulate_cooling_duration(
@@ -256,13 +274,29 @@ def _solve_cooling_dwell_to_target(
     """Integrate radiative+convective+conductive cooling until T <= target_c; return (dwell_sec, T_final)."""
     if t_start_c <= target_c:
         return 0.0, t_start_c
+    t_amb_c = float(kwargs.get("t_amb_c", 25.0))
+    # Physical lower bound guard: passive ambient cooling can never cool below T_ambient!
+    if t_amb_c >= target_c and t_start_c <= t_amb_c + 1e-4:
+        return 0.0, t_start_c
+    eff_max_dwell = min(float(max_dwell_sec), 3600.0) if math.isfinite(max_dwell_sec) else 3600.0
+    if eff_max_dwell <= 1e-6:
+        return 0.0, t_start_c
     dt = 0.25
+    max_steps = int(math.ceil(eff_max_dwell / dt)) + 2
     elapsed = 0.0
     t = t_start_c
-    while t > target_c and elapsed < max_dwell_sec:
-        step = min(dt, max_dwell_sec - elapsed)
-        t = _cool_step(t, dt_sec=step, **kwargs)
+    for _ in range(max_steps):
+        if t <= target_c or elapsed >= eff_max_dwell - 1e-9:
+            break
+        step = min(dt, eff_max_dwell - elapsed)
+        if step <= 1e-9:
+            break
+        t_next = _cool_step(t, dt_sec=step, **kwargs)
         elapsed += step
+        stagnated = (t - t_next) <= 1e-6
+        t = t_next
+        if stagnated or (t_amb_c >= target_c and t <= t_amb_c + 1e-3):
+            break
     return round(elapsed, 2), t
 
 

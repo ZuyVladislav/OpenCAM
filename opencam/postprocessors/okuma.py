@@ -20,7 +20,9 @@ from .base import (
     apply_line_numbers,
     fmt_num,
     register_postprocessor,
+    restore_g94_if_g93,
     sanitize_comment,
+    sync_mill_feed_mode,
     tilted_plane_euler_zxz,
 )
 
@@ -119,6 +121,7 @@ class OkumaPostProcessor(PostProcessor):
             if ctx.tnrc_active:
                 ctx.lines.append("G40")
                 ctx.tnrc_active = False
+            restore_g94_if_g93(ctx)
             if ctx.polar_active:
                 ctx.lines.append("G136")
                 ctx.lines.append("G18")
@@ -220,6 +223,7 @@ class OkumaPostProcessor(PostProcessor):
                 if ctx.tnrc_active:
                     ctx.lines.append("G40")
                     ctx.tnrc_active = False
+                restore_g94_if_g93(ctx)
                 if ctx.polar_active:
                     ctx.lines.append("G136")
                     ctx.lines.append("G18")
@@ -384,6 +388,10 @@ class OkumaPostProcessor(PostProcessor):
             return
 
         if m == MotionType.POLAR_OFF:
+            if ctx.tnrc_active:
+                ctx.lines.append("G40")
+                ctx.tnrc_active = False
+            restore_g94_if_g93(ctx)
             if ctx.polar_active:
                 ctx.lines.append("G136")
                 ctx.lines.append("G18")
@@ -485,6 +493,14 @@ class OkumaPostProcessor(PostProcessor):
             # Okuma OSP-P300L turning uses ZERO SET instead of ISO G54..G59 (G15 Hxx is mill-only)
             ctx.wcs_emitted = True
 
+        sync_mill_feed_mode(
+            ctx,
+            b.feed_mode,
+            is_mill=is_mill,
+            is_rapid=(m == MotionType.RAPID),
+            words=words,
+        )
+
         if g_code != ctx.modal_g or g_code == "G33":
             words.append(g_code)
             ctx.modal_g = g_code
@@ -562,7 +578,7 @@ class OkumaPostProcessor(PostProcessor):
 
         if b.feed is not None and m != MotionType.RAPID:
             fv = round(b.feed, 3)
-            if ctx.modal_f is None or abs(fv - ctx.modal_f) > 1e-4 or m == MotionType.THREAD_PASS:
+            if ctx.modal_feed_mode == "G93" or ctx.modal_f is None or abs(fv - ctx.modal_f) > 1e-4 or m == MotionType.THREAD_PASS:
                 words.append(f"F{fmt_num(fv)}")
                 ctx.modal_f = fv
 

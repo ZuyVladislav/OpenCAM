@@ -21,7 +21,9 @@ from .base import (
     fmt_num,
     has_active_g43,
     register_postprocessor,
+    restore_g94_if_g93,
     sanitize_comment,
+    sync_mill_feed_mode,
     tilted_plane_euler_zxz,
 )
 
@@ -82,6 +84,7 @@ class MazakPostProcessor(PostProcessor):
             if ctx.tnrc_active:
                 ctx.lines.append("G40")
                 ctx.tnrc_active = False
+            restore_g94_if_g93(ctx)
             if ctx.polar_active:
                 ctx.lines.append("G13.1")
                 ctx.lines.append("G18")
@@ -170,6 +173,7 @@ class MazakPostProcessor(PostProcessor):
                 if ctx.tnrc_active:
                     ctx.lines.append("G40")
                     ctx.tnrc_active = False
+                restore_g94_if_g93(ctx)
                 if ctx.coolant_on:
                     ctx.lines.append("M09")
                     ctx.coolant_on = False
@@ -319,6 +323,10 @@ class MazakPostProcessor(PostProcessor):
             return
 
         if m == MotionType.POLAR_OFF:
+            if ctx.tnrc_active:
+                ctx.lines.append("G40")
+                ctx.tnrc_active = False
+            restore_g94_if_g93(ctx)
             if ctx.polar_active:
                 ctx.lines.append("G13.1")
                 ctx.lines.append("G18")
@@ -415,6 +423,14 @@ class MazakPostProcessor(PostProcessor):
             words.append(ctx.wcs_code)
             ctx.wcs_emitted = True
 
+        sync_mill_feed_mode(
+            ctx,
+            b.feed_mode,
+            is_mill=is_mill,
+            is_rapid=(m == MotionType.RAPID),
+            words=words,
+        )
+
         if g_code != ctx.modal_g or g_code == "G32":
             words.append(g_code)
             ctx.modal_g = g_code
@@ -492,7 +508,7 @@ class MazakPostProcessor(PostProcessor):
 
         if b.feed is not None and m != MotionType.RAPID:
             fv = round(b.feed, 3)
-            if ctx.modal_f is None or abs(fv - ctx.modal_f) > 1e-4 or m == MotionType.THREAD_PASS:
+            if ctx.modal_feed_mode == "G93" or ctx.modal_f is None or abs(fv - ctx.modal_f) > 1e-4 or m == MotionType.THREAD_PASS:
                 words.append(f"F{fmt_num(fv)}")
                 ctx.modal_f = fv
 

@@ -4063,6 +4063,8 @@ class OpenCAMService:
 
         data = dict(payload or {})
         mode = str(data.get("mode") or "3d_spiral").strip().lower()
+        if mode not in {"3d_spiral", "3d_steep_shallow", "5axis_flowline"}:
+            raise ValueError(f"Unsupported mode '{mode}'. Choose: 3d_spiral, 3d_steep_shallow, 5axis_flowline")
         dialect = str(data.get("dialect") or "fanuc").strip().lower()
         if dialect not in {"fanuc", "haas", "sinumerik", "heidenhain"}:
             raise ValueError(f"Unsupported 3D surface compensation dialect '{dialect}'. Choose: fanuc, haas, sinumerik, heidenhain")
@@ -4070,11 +4072,22 @@ class OpenCAMService:
         if comp_side not in {"left", "right"}:
             raise ValueError("comp_3d_side must be 'left' or 'right'")
 
-        tool_d = float(data.get("tool_diameter_mm", 10.0))
-        comp_r = float(data.get("comp_3d_radius_mm", tool_d * 0.5))
-        amp = float(data.get("surface_amplitude_mm", 8.0))
-        feed = float(data.get("feed_mm_min", 1200.0))
-        rpm = int(data.get("spindle_rpm", 9000))
+        def _req_finite(val: Any, name: str, lo: float, hi: float) -> float:
+            fval = float(val)
+            if not math.isfinite(fval) or not (lo <= fval <= hi):
+                raise ValueError(f"{name} must be a finite number in [{lo}, {hi}]")
+            return fval
+
+        tool_d = _req_finite(data.get("tool_diameter_mm", 10.0), "tool_diameter_mm", 0.5, 200.0)
+        comp_r_raw = data.get("comp_3d_radius_mm")
+        comp_r = (
+            tool_d * 0.5
+            if comp_r_raw is None
+            else _req_finite(comp_r_raw, "comp_3d_radius_mm", 0.0, 100.0)
+        )
+        amp = _req_finite(data.get("surface_amplitude_mm", 8.0), "surface_amplitude_mm", -60.0, 60.0)
+        feed = _req_finite(data.get("feed_mm_min", 1200.0), "feed_mm_min", 20.0, 30000.0)
+        rpm = int(_req_finite(data.get("spindle_rpm", 9000), "spindle_rpm", 100.0, 60000.0))
 
         def _dome_z(x: float, y: float) -> float:
             return -2.0 - amp * (1.0 - math.cos(x / 22.0) * math.cos(y / 22.0)) * 0.5
@@ -4085,9 +4098,11 @@ class OpenCAMService:
                 py = -20.0 + 40.0 * v
                 return (px, py, _dome_z(px, py))
 
+            u_steps = int(_req_finite(data.get("u_steps", 14), "u_steps", 2.0, 200.0))
+            v_passes = int(_req_finite(data.get("v_passes", 4), "v_passes", 1.0, 100.0))
             cfg5 = FiveAxisProConfig(
-                u_steps=int(data.get("u_steps", 14)),
-                v_passes=int(data.get("v_passes", 4)),
+                u_steps=u_steps,
+                v_passes=v_passes,
                 linear_feed_mm_min=feed,
                 spindle_rpm=rpm,
                 enable_3d_comp=True,
@@ -4096,13 +4111,15 @@ class OpenCAMService:
             op_tp, _stats = generate_flowline_5axis_toolpath(_param_dome, cfg5)
             machine = get_machine_profile("haas_umc750_5axis")
         elif mode == "3d_steep_shallow":
+            g_step = _req_finite(data.get("grid_step_mm", 5.5), "grid_step_mm", 0.5, 40.0)
+            s_over = _req_finite(data.get("stepover_mm", 6.0), "stepover_mm", 0.5, 40.0)
             cfg3 = Mold3DConfig(
                 x_min=-22.0,
                 x_max=22.0,
                 y_min=-18.0,
                 y_max=18.0,
-                grid_step_mm=float(data.get("grid_step_mm", 5.5)),
-                stepover_mm=float(data.get("stepover_mm", 6.0)),
+                grid_step_mm=g_step,
+                stepover_mm=s_over,
                 tool_radius_mm=tool_d * 0.5,
                 feed_mm_min=feed,
                 spindle_rpm=rpm,
@@ -4112,6 +4129,8 @@ class OpenCAMService:
             op_tp, _pts = generate_steep_and_shallow_toolpath(_dome_z, cfg3)
             machine = get_machine_profile("haas_vf2_mill")
         else:
+            turns = int(_req_finite(data.get("turns", 3), "turns", 1.0, 80.0))
+            pts_per_turn = int(_req_finite(data.get("points_per_turn", 16), "points_per_turn", 6.0, 240.0))
             cfg3 = Mold3DConfig(
                 x_min=-22.0,
                 x_max=22.0,
@@ -4126,8 +4145,8 @@ class OpenCAMService:
             op_tp = generate_spiral_morph_finish_toolpath(
                 _dome_z,
                 cfg3,
-                turns=int(data.get("turns", 3)),
-                points_per_turn=int(data.get("points_per_turn", 16)),
+                turns=turns,
+                points_per_turn=pts_per_turn,
             )
             machine = get_machine_profile("haas_vf2_mill")
 

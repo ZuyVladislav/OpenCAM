@@ -30,7 +30,7 @@ import math
 import re
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from opencam.simulation.backplotter import SUPPORTED_BACKPLOT_DIALECTS
 from opencam.simulation.engine import HAS_RUST_SIM, _rust_sim
@@ -155,10 +155,30 @@ class GCodeSimFrame(BaseModel):
     g_modes: list[str] = Field(default_factory=list)
 
 
+MAX_SIM_GCODE_CHARS = 8_000_000
+MAX_SIM_GCODE_LINES = 200_000
+
+_MULTILINE_C_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+_MULTILINE_PAREN_COMMENT_RE = re.compile(r"\([^)]*\)")
+
+
+def mask_multiline_nc_comments(gcode: str, dialect: str) -> str:
+    """Mask /* ... */ and multiline (...) comments while preserving exact 1-based line numbers."""
+    out = _MULTILINE_C_COMMENT_RE.sub(lambda m: "\n" * m.group(0).count("\n"), gcode)
+    if dialect not in {"sinumerik", "heidenhain"}:
+        out = _MULTILINE_PAREN_COMMENT_RE.sub(
+            lambda m: ("\n" * m.group(0).count("\n")) if "\n" in m.group(0) else m.group(0),
+            out,
+        )
+    return out
+
+
 class GCodeSimSpec(BaseModel):
     """Input configuration for G-code-driven kinematic + 5X Tri-Dexel IPW simulation."""
 
-    gcode: str = Field(min_length=1)
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    gcode: str = Field(min_length=1, max_length=MAX_SIM_GCODE_CHARS)
     dialect: GCodeDialect = "auto"
     stock_box: Optional[tuple[float, float, float, float, float, float]] = Field(
         default=None,
@@ -179,6 +199,22 @@ class GCodeSimSpec(BaseModel):
     target_vertices: Optional[list[float]] = None
     target_normals: Optional[list[float]] = None
     initial_variables: dict[int, float] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _validate_sim_bounds_and_limits(self) -> GCodeSimSpec:
+        if self.gcode.count("\n") + 1 > MAX_SIM_GCODE_LINES:
+            raise ValueError(f"G-code line count exceeds limit ({MAX_SIM_GCODE_LINES})")
+        rx, ry, rz = self.tri_dexel_resolution
+        if not (4 <= rx <= 256 and 4 <= ry <= 256 and 4 <= rz <= 256):
+            raise ValueError("tri_dexel_resolution dimensions must each be in [4, 256]")
+        if self.stock_box is not None:
+            if not all(math.isfinite(v) for v in self.stock_box):
+                raise ValueError("stock_box values must be finite numbers")
+        if len(self.initial_variables) > 2048:
+            raise ValueError("initial_variables exceeds maximum entry count (2048)")
+        if not all(math.isfinite(v) for v in self.initial_variables.values()):
+            raise ValueError("initial_variables values must be finite numbers")
+        return self
 
 
 class GCodeSimResult(BaseModel):
@@ -822,7 +858,7 @@ def _apply_cutter_comp_offset(
             if r_3d <= 1e-6:
                 out.append(fr)
                 continue
-            sign_3d = -1.0 if fr.comp_mode in ("G42.2", "CUT3DF_G42") else 1.0
+            sign_3d = -1.0 if fr.comp_mode in ("G42.2", "CUT3DF_G42", "LN_RR") else 1.0
             nx, ny, nz = fr.surface_normal
             out.append(
                 fr.model_copy(
@@ -973,10 +1009,11 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
     if dialect not in SUPPORTED_BACKPLOT_DIALECTS:
         raise ValueError(f"Unsupported dialect '{dialect}'. Allowed: {', '.join(SUPPORTED_BACKPLOT_DIALECTS)}")
 
+    masked_gcode = mask_multiline_nc_comments(spec.gcode, dialect)
     macro_used = bool(
-        re.search(r"(#\d+|WHILE\s*\[|IF\s*\[|GOTO\s*\d+|G65\s+P|M98\s+P)", spec.gcode, re.IGNORECASE)
+        re.search(r"(#\d+|WHILE\s*\[|IF\s*\[|GOTO\s*\d+|G65\s+P|M98\s+P)", masked_gcode, re.IGNORECASE)
     )
-    exp = expand_macro_b(spec.gcode, initial_variables=spec.initial_variables)
+    exp = expand_macro_b(masked_gcode, initial_variables=spec.initial_variables)
     issues: list[str] = list(exp.errors)
 
     # Modal kinematic machine state
@@ -1193,17 +1230,21 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
                 nx_m = re.search(r"\bNX([+-]?\d+(?:\.\d*)?)", hh_body)
                 ny_m = re.search(r"\bNY([+-]?\d+(?:\.\d*)?)", hh_body)
                 nz_m = re.search(r"\bNZ([+-]?\d+(?:\.\d*)?)", hh_body)
+                has_any_n = bool(nx_m or ny_m or nz_m)
                 n_vec = _normalize_normal_vec(
                     float(nx_m.group(1)) if nx_m else 0.0,
                     float(ny_m.group(1)) if ny_m else 0.0,
-                    float(nz_m.group(1)) if nz_m else 1.0,
+                    float(nz_m.group(1)) if nz_m else (0.0 if has_any_n else 1.0),
                 )
                 if n_vec is not None:
                     cur_surface_normal = n_vec
+                else:
+                    issues.append(f"Line {src_ln}: Zero-length 3D surface normal (NX,NY,NZ) in Heidenhain LN block.")
+                hh_toks = hh_body.split()
                 comp_3d_active = True
                 comp_3d_used = True
                 comp_used = True
-                comp_mode = "LN_3D"
+                comp_mode = "LN_RR" if "RR" in hh_toks else "LN_3D"
                 comp_3d_modes.add("LN")
                 _emit(src_ln, "linear", x, y, z, feed)
                 continue
@@ -1381,6 +1422,8 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
                     parse_line = parse_line[: m_n.start()] + " " + parse_line[m_n.end() :]
             if found_n:
                 sinu_normal_parsed = _normalize_normal_vec(vals_n[0], vals_n[1], vals_n[2])
+                if sinu_normal_parsed is None:
+                    issues.append(f"Line {src_ln}: Zero-length 3D surface normal (A4,B4,C4) in Sinumerik CUT3DF block.")
 
         # --- Standard ISO / Fanuc / Haas / Mazak / Okuma / Brother / Syntec / Balt-System ---
         words = [(w.upper(), float(v)) for w, v in _WORD_RE.findall(parse_line)]
@@ -1520,6 +1563,10 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
                 )
                 if n_vec is not None:
                     cur_surface_normal = n_vec
+                else:
+                    issues.append(f"Line {src_ln}: Zero-length 3D surface normal (I,J,K) in {comp_mode} block.")
+            elif any(abs(g - 41.2) < 0.05 or abs(g - 42.2) < 0.05 for g in g_codes) and cur_surface_normal is None:
+                issues.append(f"Line {src_ln}: {comp_mode} activated without 3D surface normal vector (I,J,K).")
 
         has_axis = any(k in word_map for k in ("X", "Y", "Z", "A", "B", "C"))
         has_arc_param = motion_mode in ("arc_cw", "arc_ccw") and any(k in word_map for k in ("I", "J", "K", "R"))
@@ -1540,6 +1587,11 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
             continue
 
         if has_axis or has_arc_param:
+            if feed_mode == "G93" and motion_mode != "rapid":
+                if "F" not in word_map:
+                    issues.append(f"Line {src_ln}: G93 inverse-time feed block missing mandatory non-modal F word.")
+                elif word_map["F"] <= 0.0:
+                    issues.append(f"Line {src_ln}: Non-positive inverse-time feedrate F{word_map['F']} in G93 mode.")
             prev_pt = (x, y, z)
             if "X" in word_map:
                 x = word_map["X"] if abs_mode else x + word_map["X"]
@@ -1563,8 +1615,21 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
                     ijk=(word_map.get("I"), word_map.get("J"), word_map.get("K")),
                     r_word=word_map.get("R"),
                 )
-                for ax_x, ax_y, ax_z in arc_pts:
-                    _emit(src_ln, motion_mode, ax_x, ax_y, ax_z, feed)
+                if feed_mode == "G93" and feed > 0.05 and len(arc_pts) > 1:
+                    chord_lens: list[float] = []
+                    cur_a = prev_pt
+                    for pt_a in arc_pts:
+                        chord_lens.append(
+                            math.sqrt((pt_a[0] - cur_a[0]) ** 2 + (pt_a[1] - cur_a[1]) ** 2 + (pt_a[2] - cur_a[2]) ** 2)
+                        )
+                        cur_a = pt_a
+                    total_arc_len = sum(chord_lens)
+                    for (ax_x, ax_y, ax_z), cl_k in zip(arc_pts, chord_lens):
+                        sub_f = (feed * total_arc_len / cl_k) if (total_arc_len > 1e-6 and cl_k > 1e-7) else (feed * len(arc_pts))
+                        _emit(src_ln, motion_mode, ax_x, ax_y, ax_z, sub_f)
+                else:
+                    for ax_x, ax_y, ax_z in arc_pts:
+                        _emit(src_ln, motion_mode, ax_x, ax_y, ax_z, feed)
             else:
                 _emit(src_ln, motion_mode, x, y, z, feed)
 

@@ -4522,7 +4522,9 @@ function _buildCimcoResultBoxDom(resultBox, state, onSelectSegment, scrollActive
       .slice(0, 4)
       .map(([k, v]) => `${k}=${Number(v).toFixed(1)}`)
       .join(" ");
-    row2.textContent = `F: ${seg.feed_mm_min.toFixed(0)} мм/мин | S: ${seg.rpm.toFixed(0)} об/мин | T${String(seg.tool_number).padStart(2, "0")} | t: ${seg.cumulative_time_sec.toFixed(2)} с${varsStr ? ` | ${varsStr}` : ""}`;
+    const isG93 = Array.isArray(seg.g_modes) && seg.g_modes.includes("G93");
+    const feedUnit = isG93 ? (isRu ? "1/мин" : "1/min") : (isRu ? "мм/мин" : "mm/min");
+    row2.textContent = `F: ${seg.feed_mm_min.toFixed(isG93 ? 1 : 0)} ${feedUnit} | S: ${seg.rpm.toFixed(0)} ${isRu ? "об/мин" : "rpm"} | T${String(seg.tool_number).padStart(2, "0")} | t: ${seg.cumulative_time_sec.toFixed(2)} с${varsStr ? ` | ${varsStr}` : ""}`;
     tel.appendChild(row2);
 
     const row3 = document.createElement("div");

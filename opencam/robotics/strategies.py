@@ -10,7 +10,7 @@ from __future__ import annotations
 import math
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .catalog import CustomRobotDHConfig, ExternalAxesConfig, RobotControllerDialect, get_robot_spec
 from .collision import ObstacleBoxSpec, RobotCollisionReport, check_robot_trajectory_collisions
@@ -39,6 +39,8 @@ RoboticsProcessKind = Literal[
 
 class RoboticsProcessSpec(BaseModel):
     """Unified specification for 6-8X industrial robotics CAM planning & postprocessing."""
+
+    model_config = ConfigDict(allow_inf_nan=False)
 
     name: str = "Роботизированная 6-8X обработка"
     robot_key: str = "kuka_kr60_3"
@@ -83,6 +85,14 @@ class RoboticsProcessSpec(BaseModel):
     optimize_redundancy: bool = True
     avoid_singularities: bool = True
     wrist_singularity_threshold_deg: float = Field(default=8.0, gt=0.5, le=25.0)
+
+    @model_validator(mode="after")
+    def _validate_workpiece_geometry(self) -> RoboticsProcessSpec:
+        if not all(math.isfinite(v) for v in self.workpiece_center_mm):
+            raise ValueError("workpiece_center_mm values must be finite numbers")
+        if not all(math.isfinite(v) and 1.0 <= v <= 10000.0 for v in self.workpiece_size_mm):
+            raise ValueError("workpiece_size_mm dimensions must be finite numbers in [1.0, 10000.0] mm")
+        return self
 
 
 class RoboticsProgramResult(BaseModel):

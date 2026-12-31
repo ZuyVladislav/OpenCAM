@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from typing import Callable, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from opencam.models.cldata import MotionType, OperationToolpath, SpindleMode, ToolpathBlock
 
@@ -14,6 +14,8 @@ ParamSurfaceFn = Callable[[float, float], Point3]
 
 
 class FiveAxisProConfig(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     u_steps: int = Field(default=24, ge=4, le=400)
     v_passes: int = Field(default=6, ge=1, le=80)
     lead_angle_deg: float = Field(default=5.0, ge=-30.0, le=30.0)
@@ -51,7 +53,7 @@ def _v_cross(a: Point3, b: Point3) -> Point3:
 
 def _v_norm(a: Point3) -> Point3:
     mag = math.sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2])
-    if mag < 1e-9:
+    if not math.isfinite(mag) or mag < 1e-9:
         return (0.0, 0.0, 1.0)
     return (a[0] / mag, a[1] / mag, a[2] / mag)
 

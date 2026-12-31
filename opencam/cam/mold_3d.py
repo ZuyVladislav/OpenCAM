@@ -12,7 +12,7 @@ from __future__ import annotations
 import math
 from typing import Callable, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from opencam.models.cldata import MotionType, OperationToolpath, SpindleMode, ToolpathBlock
 
@@ -20,6 +20,8 @@ SurfaceFn = Callable[[float, float], float]
 
 
 class Mold3DConfig(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     x_min: float = -30.0
     x_max: float = 30.0
     y_min: float = -24.0
@@ -55,20 +57,24 @@ def compute_surface_normal_3d(
     surface_fn: SurfaceFn, x: float, y: float, eps: float = 0.25
 ) -> tuple[float, float, float]:
     """Compute outward unit 3D surface normal (I, J, K) from central finite differences."""
-    dz_dx = (surface_fn(x + eps, y) - surface_fn(x - eps, y)) / (2.0 * eps)
-    dz_dy = (surface_fn(x, y + eps) - surface_fn(x, y - eps)) / (2.0 * eps)
+    h = max(abs(float(eps)), 1e-6)
+    dz_dx = (surface_fn(x + h, y) - surface_fn(x - h, y)) / (2.0 * h)
+    dz_dy = (surface_fn(x, y + h) - surface_fn(x, y - h)) / (2.0 * h)
+    if not (math.isfinite(dz_dx) and math.isfinite(dz_dy)):
+        return (0.0, 0.0, 1.0)
     nx, ny, nz = -dz_dx, -dz_dy, 1.0
     mag = math.sqrt(nx * nx + ny * ny + nz * nz)
-    if mag < 1e-9:
+    if not math.isfinite(mag) or mag < 1e-9:
         return (0.0, 0.0, 1.0)
     return (round(nx / mag, 5), round(ny / mag, 5), round(nz / mag, 5))
 
 
 def _estimate_normal_and_slope(fn: SurfaceFn, x: float, y: float, eps: float = 0.25) -> tuple[float, float]:
     """Return (z, slope_angle_deg) from central finite differences."""
+    h = max(abs(float(eps)), 1e-6)
     z = fn(x, y)
-    dz_dx = (fn(x + eps, y) - fn(x - eps, y)) / (2.0 * eps)
-    dz_dy = (fn(x, y + eps) - fn(x, y - eps)) / (2.0 * eps)
+    dz_dx = (fn(x + h, y) - fn(x - h, y)) / (2.0 * h)
+    dz_dy = (fn(x, y + h) - fn(x, y - h)) / (2.0 * h)
     grad = math.hypot(dz_dx, dz_dy)
     slope_deg = math.degrees(math.atan(grad))
     return z, slope_deg
