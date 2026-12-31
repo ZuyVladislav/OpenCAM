@@ -12,7 +12,7 @@ from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field
 
-from .catalog import ExternalAxesConfig, RobotControllerDialect, get_robot_spec
+from .catalog import CustomRobotDHConfig, ExternalAxesConfig, RobotControllerDialect, get_robot_spec
 from .collision import ObstacleBoxSpec, RobotCollisionReport, check_robot_trajectory_collisions
 from .kinematics import (
     ReachabilityMapResult,
@@ -62,12 +62,14 @@ class RoboticsProcessSpec(BaseModel):
     spray_width_mm: float = Field(default=110.0, gt=15.0, le=400.0)
     overlap_pct: float = Field(default=40.0, ge=10.0, le=75.0)
     overshoot_mm: float = Field(default=35.0, ge=0.0, le=150.0)
-    # External axes & options
+    # External axes, custom DH kinematics & options
+    custom_robot: Optional[CustomRobotDHConfig] = None
     external_axes: ExternalAxesConfig = Field(default_factory=ExternalAxesConfig)
     obstacle_boxes: list[ObstacleBoxSpec] = Field(default_factory=list)
     include_reachability_map: bool = False
     optimize_redundancy: bool = True
     avoid_singularities: bool = True
+    wrist_singularity_threshold_deg: float = Field(default=8.0, gt=0.5, le=25.0)
 
 
 class RoboticsProgramResult(BaseModel):
@@ -347,7 +349,8 @@ def _build_painting_poses(spec: RoboticsProcessSpec) -> tuple[list[RobotPose], d
 
 def plan_and_post_robotics(spec: RoboticsProcessSpec) -> RoboticsProgramResult:
     """End-to-end 6-8X Robotics CAM: Strategy -> IK/Singularity -> Rust BVH -> Post & Verify."""
-    robot = get_robot_spec(spec.robot_key)
+    custom_spec = spec.custom_robot.to_robot_spec() if spec.custom_robot is not None else None
+    robot = custom_spec if custom_spec is not None else get_robot_spec(spec.robot_key)
     # Adapt default workpiece center for compact cobots like UR10e when user leaves KR60 default
     eff_spec = spec
     if robot.reach_mm < 1500.0 and spec.workpiece_center_mm == (1050.0, 0.0, 620.0):
@@ -377,6 +380,8 @@ def plan_and_post_robotics(spec: RoboticsProcessSpec) -> RoboticsProgramResult:
         tool_length_mm=eff_spec.tool_length_mm,
         optimize_redundancy=eff_spec.optimize_redundancy,
         avoid_singularities=eff_spec.avoid_singularities,
+        custom_robot=custom_spec,
+        wrist_singularity_threshold_deg=eff_spec.wrist_singularity_threshold_deg,
     )
 
     col_rep = check_robot_trajectory_collisions(
@@ -387,6 +392,7 @@ def plan_and_post_robotics(spec: RoboticsProcessSpec) -> RoboticsProgramResult:
         tool_length_mm=eff_spec.tool_length_mm,
         tool_radius_mm=eff_spec.tool_radius_mm,
         obstacle_boxes=eff_spec.obstacle_boxes,
+        custom_robot=custom_spec,
     )
 
     post_out = postprocess_robot_trajectory(
@@ -397,6 +403,7 @@ def plan_and_post_robotics(spec: RoboticsProcessSpec) -> RoboticsProgramResult:
         program_name=f"OCAM_{eff_spec.process.upper()[:10]}",
         tool_length_mm=eff_spec.tool_length_mm,
         process_kind=eff_spec.process,
+        custom_robot=custom_spec,
     )
 
     reach_map: Optional[ReachabilityMapResult] = None

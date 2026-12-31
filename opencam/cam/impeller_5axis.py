@@ -27,9 +27,11 @@ try:
     import opencam_sim as _rust_sim
 
     HAS_RUST_BVH = hasattr(_rust_sim, "TriangleBvh")
+    HAS_RUST_TRIDEXEL = hasattr(_rust_sim, "TriDexelStock")
 except Exception:  # pragma: no cover
     _rust_sim = None
     HAS_RUST_BVH = False
+    HAS_RUST_TRIDEXEL = False
 
 FiveAxisDialect = Literal["sinumerik", "fanuc", "heidenhain", "haas", "mazak", "okuma"]
 
@@ -237,14 +239,49 @@ class ImpellerSpec(BaseModel):
     axial_length_mm: float = Field(default=42.0, gt=8.0, le=250.0)
     blade_count: int = Field(default=7, ge=3, le=24)
     splitter_blades: bool = Field(default=False, description="Add shorter splitter blades between main blades")
+    splitter_start_ratio: float = Field(
+        default=0.35,
+        ge=0.15,
+        le=0.75,
+        description="Normalized meridional start u of splitter blades (0=inlet, 1=outlet)",
+    )
+    splitter_offset_angle_deg: float = Field(
+        default=0.0,
+        ge=-12.0,
+        le=12.0,
+        description="Optional angular offset of splitter blade from passage bisector",
+    )
+    splitter_height_ratio: float = Field(
+        default=0.92,
+        ge=0.5,
+        le=1.0,
+        description="Relative hub-to-shroud height of splitter blades",
+    )
     blade_thickness_mm: float = Field(default=2.2, gt=0.4, le=12.0)
     twist_angle_deg: float = Field(default=34.0, ge=0.0, le=75.0)
     tool_diameter_mm: float = Field(default=6.0, gt=1.0, le=25.0)
+    tool_taper_half_angle_deg: float = Field(
+        default=3.0,
+        ge=0.0,
+        le=15.0,
+        description="Half-angle of conical ball-nose cutter for blisk channels",
+    )
     flute_length_mm: float = Field(default=24.0, gt=4.0, le=120.0)
     holder_diameter_mm: float = Field(default=24.0, gt=6.0, le=80.0)
     scallop_height_mm: float = Field(default=0.008, gt=0.001, le=0.2)
+    flank_mode: Literal["blade_flank", "swarf"] = Field(
+        default="blade_flank",
+        description="Blade wall finishing strategy: multi-pass blade_flank or ruled-surface swarf",
+    )
     lead_deg: float = Field(default=8.0, ge=-20.0, le=30.0)
     tilt_deg: float = Field(default=6.0, ge=-25.0, le=25.0)
+    root_fillet_radius_mm: float = Field(default=2.5, ge=0.5, le=12.0)
+    root_fillet_passes: int = Field(default=3, ge=1, le=9)
+    enable_tridexel_verify: bool = Field(
+        default=True,
+        description="Verify conical cutter/holder via Rust TriDexelStock & auto_tilt_and_rewind_5axis",
+    )
+    machine_key: str = Field(default="dmu50_5axis")
     spindle_rpm: int = Field(default=12000, ge=1000, le=40000)
     feed_mm_min: float = Field(default=1400.0, gt=50.0, le=15000.0)
     channels_to_generate: int = Field(default=1, ge=1, le=24, description="Number of blade passages to post (1 for preview or all)")
@@ -252,7 +289,7 @@ class ImpellerSpec(BaseModel):
 
 
 class ImpellerMachiningResult(BaseModel):
-    """Result of 5-axis impeller/blisk toolpath planning & Rust BVH collision audit."""
+    """Result of 5-axis impeller/blisk toolpath planning & Rust BVH/TriDexel collision audit."""
 
     name: str
     dialect: FiveAxisDialect
@@ -275,6 +312,24 @@ class ImpellerMachiningResult(BaseModel):
     tool_diameter_mm: float
     gcode: str
     preview_points: list[dict[str, float]] = Field(default_factory=list)
+    # Extended aviation blisk / splitter telemetry (v0.9.4)
+    flank_mode: Literal["blade_flank", "swarf"] = "blade_flank"
+    splitter_start_ratio: float = 0.35
+    tool_taper_half_angle_deg: float = 3.0
+    wide_zone_rough_points: int = 0
+    narrow_zone_rough_points: int = 0
+    channel_narrowing_ratio: float = 1.0
+    subchannels_split: bool = False
+    main_blade_finish_points: int = 0
+    splitter_blade_finish_points: int = 0
+    hub_finish_points: int = 0
+    root_fillet_points: int = 0
+    tridexel_verified: bool = False
+    tridexel_removed_volume_mm3: float = 0.0
+    tridexel_holder_collisions: int = 0
+    rewind_events: int = 0
+    auto_tilt_adjustments: int = 0
+    pass_groups: dict[str, int] = Field(default_factory=dict)
 
 
 def _impeller_surface_point(
@@ -318,24 +373,26 @@ def _build_impeller_mesh(spec: ImpellerSpec) -> tuple[list[float], list[int], in
             p01 = _impeller_surface_point(spec, u0, 0.0, t1)
             add_quad(p00, p10, p11, p01)
 
-    # 2) Blades (pressure & suction flanks)
-    blade_specs: list[tuple[float, float]] = []
+    # 2) Blades (pressure & suction flanks): main blades + optional shorter splitter blades
+    blade_specs: list[tuple[float, float, float]] = []
     pitch = 2.0 * math.pi / spec.blade_count
+    split_offset_rad = math.radians(spec.splitter_offset_angle_deg)
     for b_idx in range(spec.blade_count):
         th = b_idx * pitch
-        blade_specs.append((th, 0.0))
+        blade_specs.append((th, 0.0, 1.0))
         if spec.splitter_blades:
-            blade_specs.append((th + 0.5 * pitch, 0.35))
+            blade_specs.append((th + 0.5 * pitch + split_offset_rad, spec.splitter_start_ratio, spec.splitter_height_ratio))
 
     half_th = spec.blade_thickness_mm * 0.5
     nu_b, nv_b = 10, 6
-    for th0, u_start in blade_specs:
+    for th0, u_start, v_max in blade_specs:
         for side in (-1.0, 1.0):
             for iu in range(nu_b):
                 u0 = u_start + (1.0 - u_start) * (iu / nu_b)
                 u1 = u_start + (1.0 - u_start) * ((iu + 1) / nu_b)
                 for iv in range(nv_b):
-                    v0, v1 = iv / nv_b, (iv + 1) / nv_b
+                    v0 = v_max * (iv / nv_b)
+                    v1 = v_max * ((iv + 1) / nv_b)
                     p00 = _impeller_surface_point(spec, u0, v0, th0, side * half_th)
                     p10 = _impeller_surface_point(spec, u1, v0, th0, side * half_th)
                     p11 = _impeller_surface_point(spec, u1, v1, th0, side * half_th)
@@ -345,15 +402,238 @@ def _build_impeller_mesh(spec: ImpellerSpec) -> tuple[list[float], list[int], in
     return verts, indices, len(blade_specs)
 
 
+def _impeller_blade_ruling(
+    spec: ImpellerSpec,
+    u: float,
+    theta0_rad: float,
+    offset_tangential_mm: float,
+    v_top: float = 1.0,
+) -> np.ndarray:
+    """Unit ruling vector along blade span (hub -> shroud) for 5X Swarf flank orientation."""
+    p_lo = _impeller_surface_point(spec, u, 0.05, theta0_rad, offset_tangential_mm)
+    p_hi = _impeller_surface_point(spec, u, max(0.25, v_top), theta0_rad, offset_tangential_mm)
+    return _norm(p_hi - p_lo)
+
+
+class _ShroudClippedTriDexel:
+    """Adapter clipping a rectangular Rust TriDexelStock to the turned impeller shroud envelope."""
+
+    def __init__(self, inner: Any, spec: ImpellerSpec) -> None:
+        self._inner = inner
+        self._spec = spec
+
+    def is_point_inside(self, x: float, y: float, z: float) -> bool:
+        if z < -0.5 or z > self._spec.axial_length_mm + 0.5:
+            return False
+        u = max(0.0, min(1.0, 1.0 - z / max(self._spec.axial_length_mm, 1.0)))
+        r_shroud = self._spec.shroud_radius_inlet_mm + (
+            self._spec.shroud_radius_outlet_mm - self._spec.shroud_radius_inlet_mm
+        ) * (u**0.92)
+        if math.hypot(x, y) > r_shroud + 0.5:
+            return False
+        return bool(self._inner.is_point_inside(x, y, z))
+
+
+def _run_impeller_tridexel_and_rewind(
+    spec: ImpellerSpec,
+    verts: list[float],
+    indices: list[int],
+    pts_work: list[np.ndarray],
+    axs_smooth: list[np.ndarray],
+    raw_poses: list[tuple[np.ndarray, np.ndarray, str, float, bool]],
+) -> tuple[list[np.ndarray], list[np.ndarray], list[tuple[str, float, bool]], bool, float, int, int, int]:
+    """Run Rust TriDexelStock sweep + 5X auto_tilt_and_rewind_5axis audit for conical cutter/holder."""
+    meta = [(r[2], r[3], r[4]) for r in raw_poses]
+    if not spec.enable_tridexel_verify or not pts_work:
+        return pts_work, axs_smooth, meta, False, 0.0, 0, 0, 0
+
+    from opencam.cam.five_axis import (
+        ToolAxisOptimizationConfig,
+        auto_tilt_and_rewind_5axis,
+        check_tool_assembly_against_tridexel,
+    )
+    from opencam.models.cldata import MotionType, OperationToolpath, ToolpathBlock
+    from opencam.models.machines import get_machine_profile
+    from opencam.models.project import SetupSpec, StockSpec
+    from opencam.models.tools import ToolCategory, ToolSpec
+
+    try:
+        machine = get_machine_profile(spec.machine_key)
+    except Exception:
+        machine = get_machine_profile("dmu50_5axis")
+
+    r_max = max(spec.shroud_radius_inlet_mm, spec.shroud_radius_outlet_mm) + 4.0
+    td_stock: Any = None
+    td_clipped: Any = None
+    tridexel_verified = False
+    removed_vol = 0.0
+    td_holder_hits = 0
+
+    tool_r = spec.tool_diameter_mm * 0.5
+    taper_rad = math.radians(spec.tool_taper_half_angle_deg)
+    eff_shank_d = spec.tool_diameter_mm + 2.0 * spec.flute_length_mm * math.tan(taper_rad)
+    tool = ToolSpec(
+        id="T11_IMPELLER_TAPER",
+        number=11,
+        offset=11,
+        name=f"Conical Ball D{spec.tool_diameter_mm:g} a={spec.tool_taper_half_angle_deg:g}deg",
+        category=ToolCategory.BALLMILL,
+        diameter=spec.tool_diameter_mm,
+        flute_length=spec.flute_length_mm,
+        overall_length=spec.flute_length_mm + 40.0,
+        holder_diameter=max(spec.holder_diameter_mm, eff_shank_d),
+        holder_length=32.0,
+        flutes=4,
+    )
+
+    if HAS_RUST_TRIDEXEL and _rust_sim is not None:
+        td_stock = _rust_sim.TriDexelStock(
+            -r_max, r_max, -r_max, r_max, -2.0, spec.axial_length_mm + 2.0, 26, 26, 20
+        )
+        # Apply 5-axis tool sweeps to TriDexelStock (subsampled for fast <30ms verification)
+        step_stride = max(1, len(pts_work) // 110)
+        for i in range(step_stride, len(pts_work), step_stride):
+            p0 = pts_work[i - step_stride]
+            p1 = pts_work[i]
+            a0 = axs_smooth[i - step_stride]
+            a1 = axs_smooth[i]
+            is_rap = raw_poses[i][4]
+            td_stock.apply_5axis_sweep(
+                [float(p0[0]), float(p0[1]), float(p0[2])],
+                [float(p1[0]), float(p1[1]), float(p1[2])],
+                [float(a0[0]), float(a0[1]), float(a0[2])],
+                [float(a1[0]), float(a1[1]), float(a1[2])],
+                tool_r,
+                spec.flute_length_mm,
+                True,
+                is_rap,
+                "impeller_5x",
+                i,
+            )
+        removed_vol = round(float(td_stock.removed_volume_mm3()), 2)
+        td_clipped = _ShroudClippedTriDexel(td_stock, spec)
+        tridexel_verified = True
+
+    blocks: list[ToolpathBlock] = []
+    for (p, ax, (_, feed, is_rapid)) in zip(pts_work, axs_smooth, meta):
+        a_deg, c_deg = _vector_to_ac_deg(ax)
+        blocks.append(
+            ToolpathBlock(
+                motion=MotionType.RAPID if is_rapid else MotionType.LINEAR,
+                x=round(float(p[0]), 3),
+                y=round(float(p[1]), 3),
+                z=round(float(p[2]), 3),
+                a=a_deg,
+                c=c_deg,
+                tool_axis=(round(float(ax[0]), 6), round(float(ax[1]), 6), round(float(ax[2]), 6)),
+                feed=None if is_rapid else round(float(feed), 1),
+            )
+        )
+    op_tp = OperationToolpath(
+        operation_id="op_impeller_5x",
+        operation_name=spec.name,
+        operation_kind="mill_5axis_swarf" if spec.flank_mode == "swarf" else "mill_5axis_multiaxis",
+        tool_id=tool.id,
+        tool_number=tool.number,
+        tool_offset=tool.offset,
+        is_5axis=True,
+        blocks=blocks,
+    )
+    setup = SetupSpec(
+        id="setup_impeller",
+        name="Impeller 5X",
+        stock=StockSpec(
+            kind="cylinder",
+            diameter=2.0 * r_max,
+            length=spec.axial_length_mm + 4.0,
+        ),
+    )
+
+    cfg = ToolAxisOptimizationConfig(
+        max_tilt_change_deg=32.0,
+        safety_margin_mm=0.35,
+        smoothing_passes=1,
+        enforce_axis_limits=True,
+        enable_rewind_retract=True,
+        rewind_retract_distance_mm=12.0,
+        rewind_clearance_z_mm=8.0,
+        max_rotary_jump_deg=110.0,
+        enable_swarf_gouge_guard=(spec.flank_mode == "swarf"),
+    )
+    opt_tp, rep = auto_tilt_and_rewind_5axis(
+        op_tp,
+        setup,
+        tool,
+        machine,
+        part_mesh=(verts, indices),
+        tridexel_stock=td_clipped,
+        config=cfg,
+    )
+
+    # Extract post-rewind points & re-audit TriDexel holder clearance on sampled cutting blocks
+    new_pts: list[np.ndarray] = []
+    new_axs: list[np.ndarray] = []
+    new_meta: list[tuple[str, float, bool]] = []
+    meta_idx = 0
+    for blk in opt_tp.blocks:
+        if blk.motion not in {MotionType.RAPID, MotionType.LINEAR}:
+            continue
+        is_rewind_blk = bool(blk.comment and "5X REWIND" in blk.comment and "RETURN" not in blk.comment)
+        if not is_rewind_blk and meta_idx < len(meta):
+            phase, feed, _ = meta[meta_idx]
+            meta_idx += 1
+        else:
+            phase = meta[min(meta_idx, len(meta) - 1)][0] if meta else "hub_finish"
+            feed = spec.feed_mm_min
+        p_vec = np.array(
+            [float(blk.x or 0.0), float(blk.y or 0.0), float(blk.z or 0.0)],
+            dtype=np.float64,
+        )
+        ax_vec = _norm(np.array(blk.tool_axis or (0.0, 0.0, 1.0), dtype=np.float64))
+        new_pts.append(p_vec)
+        new_axs.append(ax_vec)
+        new_meta.append((phase, float(blk.feed or feed), blk.motion == MotionType.RAPID))
+
+    if td_clipped is not None and new_pts:
+        chk_stride = max(1, len(new_pts) // 40)
+        for i in range(0, len(new_pts), chk_stride):
+            if new_meta[i][2]:
+                continue
+            hit, _ = check_tool_assembly_against_tridexel(
+                (float(new_pts[i][0]), float(new_pts[i][1]), float(new_pts[i][2])),
+                (float(new_axs[i][0]), float(new_axs[i][1]), float(new_axs[i][2])),
+                tool,
+                td_clipped,
+                safety_margin_mm=0.25,
+                axial_steps=3,
+                radial_samples=6,
+            )
+            if hit:
+                td_holder_hits += 1
+
+    return (
+        new_pts,
+        new_axs,
+        new_meta,
+        tridexel_verified,
+        removed_vol,
+        td_holder_hits,
+        int(rep.rewind_events),
+        int(rep.blocks_adjusted),
+    )
+
+
 def generate_impeller_blade_5axis(spec: ImpellerSpec) -> ImpellerMachiningResult:
-    """Generate 5-axis collision-free impeller/blisk toolpaths verified via Rust TriangleBvh."""
+    """Generate 5-axis collision-free impeller/blisk toolpaths verified via Rust BVH & TriDexel."""
     verts, indices, total_blades = _build_impeller_mesh(spec)
     bvh, bvh_engine = _build_bvh(verts, indices)
     tri_count = len(indices) // 3
 
     tool_r = spec.tool_diameter_mm * 0.5
-    shank_r = tool_r * 0.88
-    holder_r = spec.holder_diameter_mm * 0.5
+    taper_rad = math.radians(spec.tool_taper_half_angle_deg)
+    cone_mid_r = tool_r + (spec.flute_length_mm * 0.45) * math.tan(taper_rad)
+    cone_top_r = tool_r + spec.flute_length_mm * math.tan(taper_rad)
+    holder_r = max(spec.holder_diameter_mm * 0.5, cone_top_r)
     flute_l = spec.flute_length_mm
     holder_l = 30.0
     half_th = spec.blade_thickness_mm * 0.5
@@ -367,99 +647,258 @@ def generate_impeller_blade_5axis(spec: ImpellerSpec) -> ImpellerMachiningResult
     achieved_scallop = round((step_mm**2) / max(8.0 * tool_r, 1e-6), 5)
 
     pitch = 2.0 * math.pi / spec.blade_count
+    split_offset_rad = math.radians(spec.splitter_offset_angle_deg)
     eff_pitch = pitch * (0.5 if spec.splitter_blades else 1.0)
     min_hub_r = min(spec.hub_radius_inlet_mm, spec.hub_radius_outlet_mm)
-    min_channel_width = max(0.5, min_hub_r * eff_pitch - spec.blade_thickness_mm)
+    wide_hub_w = max(0.5, min_hub_r * pitch - spec.blade_thickness_mm)
+
+    if spec.splitter_blades:
+        r_at_split = spec.hub_radius_inlet_mm + (
+            spec.hub_radius_outlet_mm - spec.hub_radius_inlet_mm
+        ) * (spec.splitter_start_ratio**1.35)
+        dth_l = max(0.05, 0.5 * pitch + split_offset_rad)
+        dth_r = max(0.05, 0.5 * pitch - split_offset_rad)
+        narrow_w = max(0.5, r_at_split * min(dth_l, dth_r) - spec.blade_thickness_mm)
+        wide_w_ref = max(0.5, r_at_split * pitch - spec.blade_thickness_mm)
+        channel_narrowing_ratio = round(min(1.0, narrow_w / max(wide_w_ref, 1e-3)), 3)
+        min_channel_width = narrow_w
+    else:
+        channel_narrowing_ratio = 1.0
+        min_channel_width = wide_hub_w
+
     min_blade_clearance = round(max(0.05, 0.5 * (min_channel_width - spec.tool_diameter_mm)), 3)
 
     # Number of passes scaled cleanly for real geometry & fast verification
     n_rough_layers = max(3, min(6, int(math.ceil(blade_h_avg / max(tool_r * 1.6, 2.0)))))
-    n_u_rough = 14
-    n_spiral_turns = max(5, min(14, int(math.ceil(blade_h_avg / max(step_mm * 2.5, 1.5)))))
-    n_u_finish = 14
+    n_u_rough_wide = 8 if spec.splitter_blades else 14
+    n_u_rough_narrow = 8
+    n_spiral_turns = max(4, min(10, int(math.ceil(blade_h_avg / max(step_mm * 3.0, 1.8)))))
+    if spec.flank_mode == "swarf":
+        n_spiral_turns = max(2, min(4, n_spiral_turns // 2))
+    n_u_finish = 12
 
     raw_poses: list[tuple[np.ndarray, np.ndarray, str, float, bool]] = []
     # Tuple: (tip_xyz, desired_axis_ijk, phase, feed, is_rapid)
 
     ch_count = min(spec.channels_to_generate, spec.blade_count)
     safe_z = round(spec.axial_length_mm + max(spec.shroud_radius_outlet_mm * 0.35, 22.0), 2)
+    u_split = float(spec.splitter_start_ratio)
+    u_split_safe = max(0.12, u_split - 0.04)
 
     for ch_i in range(ch_count):
-        th_left = ch_i * pitch
-        th_mid = th_left + 0.5 * eff_pitch
-        th_right = th_left + eff_pitch
+        th_main_l = ch_i * pitch
+        th_main_r = (ch_i + 1) * pitch
+        th_split = th_main_l + 0.5 * pitch + split_offset_rad
+        th_mid_wide = th_main_l + 0.5 * pitch
+        th_sub_l = 0.5 * (th_main_l + th_split)
+        th_sub_r = 0.5 * (th_split + th_main_r)
 
-        # Radial outward + upward nominal axis helper for a passage point
-        def nominal_axis(p_xyz: np.ndarray, u_val: float, v_val: float, flank_sign: float = 0.0) -> np.ndarray:
+        def nominal_axis(
+            p_xyz: np.ndarray,
+            u_val: float,
+            v_val: float,
+            flank_sign: float = 0.0,
+            ruling_vec: Optional[np.ndarray] = None,
+        ) -> np.ndarray:
             r_xy = math.hypot(float(p_xyz[0]), float(p_xyz[1]))
             radial = np.array([p_xyz[0] / max(r_xy, 1.0), p_xyz[1] / max(r_xy, 1.0), 0.0], dtype=np.float64)
             tang = np.array([-radial[1], radial[0], 0.0], dtype=np.float64)
             up = np.array([0.0, 0.0, 1.0], dtype=np.float64)
-            # Blend from +Z at inlet (u=0) toward radial outward at outlet (u=1)
-            base_dir = _norm((1.0 - 0.55 * u_val) * up + (0.35 + 0.65 * u_val) * radial)
             lead_rad = math.radians(spec.lead_deg)
+            if spec.flank_mode == "swarf" and ruling_vec is not None:
+                # Align conical flank directly along ruled blade generator tilted by cone half-angle
+                tilt_swarf = taper_rad * flank_sign + math.radians(spec.tilt_deg * 0.25) * flank_sign
+                return _norm(ruling_vec + math.tan(tilt_swarf) * tang + 0.15 * math.tan(lead_rad) * up)
+            base_dir = _norm((1.0 - 0.55 * u_val) * up + (0.35 + 0.65 * u_val) * radial)
             tilt_rad = math.radians(spec.tilt_deg) * flank_sign
             return _norm(base_dir + math.tan(tilt_rad) * tang + 0.25 * math.tan(lead_rad) * up)
 
-        # Phase A: Channel Roughing (shroud -> hub along passage bisector)
+        # ------------------------------------------------------------------
+        # Phase A: Multi-level Channel Roughing (wide entry + split narrow subchannels)
+        # ------------------------------------------------------------------
         for li in range(n_rough_layers):
-            v_val = 1.0 - (li + 0.5) / n_rough_layers
-            v_val = max(0.14, min(0.95, v_val))
-            u_seq = [iu / (n_u_rough - 1) for iu in range(n_u_rough)]
-            if li % 2 == 1:
-                u_seq.reverse()
-            for idx_u, u_val in enumerate(u_seq):
-                p = _impeller_surface_point(spec, u_val, v_val, th_mid, 0.0)
-                ax = nominal_axis(p, u_val, v_val, flank_sign=0.0)
-                # Offset tip slightly above hub when deep
-                if v_val < 0.22:
-                    p = p + ax * (tool_r * 0.55)
-                if li == 0 and idx_u == 0:
-                    raw_poses.append((p + ax * 12.0, ax, "channel_rough", spec.feed_mm_min, True))
-                raw_poses.append((p, ax, "channel_rough", spec.feed_mm_min * 0.85, False))
+            v_val = max(0.14, min(0.95, 1.0 - (li + 0.5) / n_rough_layers))
+            if spec.splitter_blades:
+                # A1: Wide inlet zone before splitter leading edge (2 lateral tracks)
+                for tr_idx, frac_th in enumerate((0.35, 0.65)):
+                    th_track = th_main_l + frac_th * pitch
+                    u_seq = [u_split_safe * (iu / max(n_u_rough_wide - 1, 1)) for iu in range(n_u_rough_wide)]
+                    if (li + tr_idx) % 2 == 1:
+                        u_seq.reverse()
+                    for idx_u, u_val in enumerate(u_seq):
+                        p = _impeller_surface_point(spec, u_val, v_val, th_track, 0.0)
+                        ax = nominal_axis(p, u_val, v_val, flank_sign=0.0)
+                        if v_val < 0.22:
+                            p = p + ax * (tool_r * 0.55)
+                        if li == 0 and tr_idx == 0 and idx_u == 0:
+                            raw_poses.append((p + ax * 12.0, ax, "channel_rough_wide", spec.feed_mm_min, True))
+                        raw_poses.append((p, ax, "channel_rough_wide", spec.feed_mm_min * 0.85, False))
 
-        # Phase B: Blade Flank Spiral Finishing (both flanks around blade at th_left)
+                # A2: Split into two narrowed subchannels (left & right of splitter) with reduced feed
+                narrow_feed = spec.feed_mm_min * max(0.55, min(0.80, 0.55 + 0.45 * channel_narrowing_ratio))
+                for sub_i, th_sub in enumerate((th_sub_l, th_sub_r)):
+                    u_seq_n = [
+                        u_split_safe + (1.0 - u_split_safe) * (iu / max(n_u_rough_narrow - 1, 1))
+                        for iu in range(n_u_rough_narrow)
+                    ]
+                    if (li + sub_i) % 2 == 1:
+                        u_seq_n.reverse()
+                    for idx_u, u_val in enumerate(u_seq_n):
+                        p = _impeller_surface_point(spec, u_val, v_val, th_sub, 0.0)
+                        ax = nominal_axis(p, u_val, v_val, flank_sign=0.0)
+                        if v_val < 0.22:
+                            p = p + ax * (tool_r * 0.60)
+                        if idx_u == 0:
+                            raw_poses.append((p + ax * 10.0, ax, "channel_rough_narrow", spec.feed_mm_min, True))
+                        raw_poses.append((p, ax, "channel_rough_narrow", narrow_feed, False))
+            else:
+                u_seq = [iu / max(n_u_rough_wide - 1, 1) for iu in range(n_u_rough_wide)]
+                if li % 2 == 1:
+                    u_seq.reverse()
+                for idx_u, u_val in enumerate(u_seq):
+                    p = _impeller_surface_point(spec, u_val, v_val, th_mid_wide, 0.0)
+                    ax = nominal_axis(p, u_val, v_val, flank_sign=0.0)
+                    if v_val < 0.22:
+                        p = p + ax * (tool_r * 0.55)
+                    if li == 0 and idx_u == 0:
+                        raw_poses.append((p + ax * 12.0, ax, "channel_rough_wide", spec.feed_mm_min, True))
+                    raw_poses.append((p, ax, "channel_rough_wide", spec.feed_mm_min * 0.85, False))
+
+        # ------------------------------------------------------------------
+        # Phase B1: Main Blade Flank / Swarf Finishing
+        # ------------------------------------------------------------------
         flank_offset = half_th + tool_r + 0.15
         for turn in range(n_spiral_turns):
             v_val = 0.94 - (0.80 * turn / max(n_spiral_turns - 1, 1))
-            # Pressure flank (u: 0 -> 1)
+            # Pressure flank of main blade (th_main_l, u: 0 -> 1)
             for iu in range(n_u_finish):
                 u_val = iu / (n_u_finish - 1)
-                p = _impeller_surface_point(spec, u_val, v_val, th_left, +flank_offset)
-                ax = nominal_axis(p, u_val, v_val, flank_sign=+1.0)
-                raw_poses.append((p, ax, "blade_finish", spec.feed_mm_min, False))
-            # Suction flank on facing side of passage (th_right, -flank_offset, u: 1 -> 0)
+                p = _impeller_surface_point(spec, u_val, v_val, th_main_l, +flank_offset)
+                rul = _impeller_blade_ruling(spec, u_val, th_main_l, +flank_offset) if spec.flank_mode == "swarf" else None
+                ax = nominal_axis(p, u_val, v_val, flank_sign=+1.0, ruling_vec=rul)
+                raw_poses.append((p, ax, "main_blade_finish", spec.feed_mm_min, False))
+            # Suction flank of facing main blade (th_main_r, u: 1 -> 0)
             for iu in range(n_u_finish - 1, -1, -1):
                 u_val = iu / (n_u_finish - 1)
-                p = _impeller_surface_point(spec, u_val, v_val, th_right, -flank_offset)
-                ax = nominal_axis(p, u_val, v_val, flank_sign=-1.0)
-                raw_poses.append((p, ax, "blade_finish", spec.feed_mm_min, False))
+                p = _impeller_surface_point(spec, u_val, v_val, th_main_r, -flank_offset)
+                rul = _impeller_blade_ruling(spec, u_val, th_main_r, -flank_offset) if spec.flank_mode == "swarf" else None
+                ax = nominal_axis(p, u_val, v_val, flank_sign=-1.0, ruling_vec=rul)
+                raw_poses.append((p, ax, "main_blade_finish", spec.feed_mm_min, False))
 
-        # Phase C: Hub Fillet Finishing along passage floor
-        for side_f in (-0.32, 0.0, +0.32):
-            th_f = th_mid + side_f * eff_pitch
-            for iu in range(n_u_finish):
-                u_val = iu / (n_u_finish - 1)
-                p_hub = _impeller_surface_point(spec, u_val, 0.0, th_f, 0.0)
-                ax = nominal_axis(p_hub, u_val, 0.0, flank_sign=0.0)
-                p_tip = p_hub + ax * (tool_r + 0.25)
-                raw_poses.append((p_tip, ax, "hub_fillet", spec.feed_mm_min * 0.9, False))
+        # ------------------------------------------------------------------
+        # Phase B2: Splitter Blade Flank / Swarf Finishing (separate shortened passes + LE wrap)
+        # ------------------------------------------------------------------
+        if spec.splitter_blades:
+            n_split_turns = max(3, int(round(n_spiral_turns * spec.splitter_height_ratio)))
+            n_u_split = max(8, int(round(n_u_finish * (1.0 - u_split) + 3)))
+            for turn in range(n_split_turns):
+                v_val = spec.splitter_height_ratio * (0.94 - 0.78 * turn / max(n_split_turns - 1, 1))
+                # Leading-edge entry wrap right ahead of splitter start
+                p_le = _impeller_surface_point(spec, max(0.05, u_split - 0.025), v_val, th_split, 0.0)
+                ax_le = nominal_axis(p_le, u_split, v_val, flank_sign=0.0)
+                if turn == 0:
+                    raw_poses.append((p_le + ax_le * 10.0, ax_le, "splitter_blade_finish", spec.feed_mm_min, True))
+                raw_poses.append((p_le, ax_le, "splitter_blade_finish", spec.feed_mm_min * 0.85, False))
+                # Splitter pressure side (+flank_offset)
+                for iu in range(n_u_split):
+                    u_val = u_split + (1.0 - u_split) * (iu / max(n_u_split - 1, 1))
+                    p = _impeller_surface_point(spec, u_val, v_val, th_split, +flank_offset)
+                    rul = (
+                        _impeller_blade_ruling(spec, u_val, th_split, +flank_offset, spec.splitter_height_ratio)
+                        if spec.flank_mode == "swarf"
+                        else None
+                    )
+                    ax = nominal_axis(p, u_val, v_val, flank_sign=+1.0, ruling_vec=rul)
+                    raw_poses.append((p, ax, "splitter_blade_finish", spec.feed_mm_min * 0.9, False))
+                # Splitter suction side (-flank_offset, outlet -> leading edge)
+                for iu in range(n_u_split - 1, -1, -1):
+                    u_val = u_split + (1.0 - u_split) * (iu / max(n_u_split - 1, 1))
+                    p = _impeller_surface_point(spec, u_val, v_val, th_split, -flank_offset)
+                    rul = (
+                        _impeller_blade_ruling(spec, u_val, th_split, -flank_offset, spec.splitter_height_ratio)
+                        if spec.flank_mode == "swarf"
+                        else None
+                    )
+                    ax = nominal_axis(p, u_val, v_val, flank_sign=-1.0, ruling_vec=rul)
+                    raw_poses.append((p, ax, "splitter_blade_finish", spec.feed_mm_min * 0.9, False))
+
+        # ------------------------------------------------------------------
+        # Phase C1: Hub Surface Finishing (respecting splitter obstruction)
+        # ------------------------------------------------------------------
+        if spec.splitter_blades:
+            # Wide hub inlet
+            for frac in (0.28, 0.50, 0.72):
+                th_h = th_main_l + frac * pitch
+                for iu in range(6):
+                    u_val = u_split_safe * (iu / 5.0)
+                    p_hub = _impeller_surface_point(spec, u_val, 0.0, th_h, 0.0)
+                    ax = nominal_axis(p_hub, u_val, 0.0, flank_sign=0.0)
+                    raw_poses.append((p_hub + ax * (tool_r + 0.25), ax, "hub_finish", spec.feed_mm_min * 0.9, False))
+            # Split hub left & right subchannels
+            for th_sub in (th_sub_l, th_sub_r):
+                for iu in range(7):
+                    u_val = u_split_safe + (1.0 - u_split_safe) * (iu / 6.0)
+                    p_hub = _impeller_surface_point(spec, u_val, 0.0, th_sub, 0.0)
+                    ax = nominal_axis(p_hub, u_val, 0.0, flank_sign=0.0)
+                    raw_poses.append((p_hub + ax * (tool_r + 0.25), ax, "hub_finish", spec.feed_mm_min * 0.85, False))
+        else:
+            for side_f in (-0.30, 0.0, +0.30):
+                th_f = th_mid_wide + side_f * eff_pitch
+                for iu in range(n_u_finish):
+                    u_val = iu / (n_u_finish - 1)
+                    p_hub = _impeller_surface_point(spec, u_val, 0.0, th_f, 0.0)
+                    ax = nominal_axis(p_hub, u_val, 0.0, flank_sign=0.0)
+                    raw_poses.append((p_hub + ax * (tool_r + 0.25), ax, "hub_finish", spec.feed_mm_min * 0.9, False))
+
+        # ------------------------------------------------------------------
+        # Phase C2: Root Fillet Finishing (main blade + splitter blade roots)
+        # ------------------------------------------------------------------
+        r_fil = float(spec.root_fillet_radius_mm)
+        n_fp = int(spec.root_fillet_passes)
+        fillet_targets: list[tuple[float, float, float]] = [
+            (th_main_l, +1.0, 0.0),
+            (th_main_r, -1.0, 0.0),
+        ]
+        if spec.splitter_blades:
+            fillet_targets.extend(
+                [
+                    (th_split, +1.0, u_split),
+                    (th_split, -1.0, u_split),
+                ]
+            )
+        for th_b, side_sign, u0_b in fillet_targets:
+            n_uf = 8 if u0_b <= 0.05 else 6
+            for fp_i in range(n_fp):
+                # Sweep fillet arc angle from 18 deg (near hub) to 72 deg (near flank)
+                ang_f = math.radians(18.0 + (54.0 * fp_i / max(n_fp - 1, 1)))
+                tang_off = side_sign * (half_th + tool_r + r_fil * (1.0 - math.sin(ang_f)) + 0.15)
+                v_fil = min(0.28, (r_fil * (1.0 - math.cos(ang_f)) + tool_r * 0.35) / max(blade_h_avg, 4.0))
+                for iu in range(n_uf):
+                    u_val = u0_b + (1.0 - u0_b) * (iu / max(n_uf - 1, 1))
+                    p_fil = _impeller_surface_point(spec, u_val, v_fil, th_b, tang_off)
+                    ax = nominal_axis(p_fil, u_val, v_fil, flank_sign=side_sign * 0.7)
+                    raw_poses.append((p_fil + ax * (tool_r * 0.35), ax, "root_fillet", spec.feed_mm_min * 0.78, False))
 
         # Safe retract out of channel
         if raw_poses:
             last_p, last_ax, _, _, _ = raw_poses[-1]
-            raw_poses.append((last_p + last_ax * 14.0, last_ax, "hub_fillet", spec.feed_mm_min, True))
+            raw_poses.append((last_p + last_ax * 14.0, last_ax, "root_fillet", spec.feed_mm_min, True))
 
-    # --- Rust TriangleBvh Collision Checking & Smooth Tilt Avoidance ---
-    def build_pose_capsules(pts: list[np.ndarray], axs: list[np.ndarray]) -> list[tuple[tuple[float, float, float], tuple[float, float, float], float]]:
+    # --- Rust TriangleBvh Conical Cutter & Holder Collision Checking ---
+    def build_pose_capsules(
+        pts: list[np.ndarray],
+        axs: list[np.ndarray],
+    ) -> list[tuple[tuple[float, float, float], tuple[float, float, float], float]]:
         caps: list[tuple[tuple[float, float, float], tuple[float, float, float], float]] = []
         for p, ax in zip(pts, axs):
-            # Shank starts above ball tip clearance (1.35 * tool_r)
-            s0 = p + ax * (tool_r * 1.45)
-            s1 = p + ax * flute_l
+            # 3-tier envelope: lower cone flute, upper cone shank, and holder body
+            c0 = p + ax * (tool_r * 1.45)
+            c1 = p + ax * (flute_l * 0.55)
+            c2 = p + ax * flute_l
             h0 = p + ax * (flute_l + 1.0)
             h1 = p + ax * (flute_l + holder_l)
-            caps.append(((float(s0[0]), float(s0[1]), float(s0[2])), (float(s1[0]), float(s1[1]), float(s1[2])), shank_r * 0.85))
+            caps.append(((float(c0[0]), float(c0[1]), float(c0[2])), (float(c1[0]), float(c1[1]), float(c1[2])), cone_mid_r * 0.86))
+            caps.append(((float(c1[0]), float(c1[1]), float(c1[2])), (float(c2[0]), float(c2[1]), float(c2[2])), cone_top_r * 0.86))
             caps.append(((float(h0[0]), float(h0[1]), float(h0[2])), (float(h1[0]), float(h1[1]), float(h1[2])), holder_r * 0.85))
         return caps
 
@@ -471,7 +910,7 @@ def generate_impeller_blade_5axis(spec: ImpellerSpec) -> ImpellerMachiningResult
         init_res = _check_capsules(bvh, build_pose_capsules(pts_work, axs_work))
         hit_indices = [
             i for i in range(len(pts_work))
-            if init_res[2 * i][0] or init_res[2 * i + 1][0]
+            if init_res[3 * i][0] or init_res[3 * i + 1][0] or init_res[3 * i + 2][0]
         ]
         for idx in hit_indices:
             p = pts_work[idx]
@@ -493,14 +932,13 @@ def generate_impeller_blade_5axis(spec: ImpellerSpec) -> ImpellerMachiningResult
             cand_res = _check_capsules(bvh, cand_caps)
             chosen = False
             for ci, (cp, cax) in enumerate(candidates):
-                if not cand_res[2 * ci][0] and not cand_res[2 * ci + 1][0]:
+                if not cand_res[3 * ci][0] and not cand_res[3 * ci + 1][0] and not cand_res[3 * ci + 2][0]:
                     pts_work[idx] = cp
                     axs_work[idx] = cax
                     repaired_count += 1
                     chosen = True
                     break
             if not chosen:
-                # Guarantee safe outward clearance beyond shroud + Z envelope
                 safe_ax = _norm(0.65 * radial + 0.76 * up)
                 clearance_dist = max(blade_h_avg + 12.0, flute_l + 8.0)
                 pts_work[idx] = p + safe_ax * clearance_dist
@@ -512,34 +950,68 @@ def generate_impeller_blade_5axis(spec: ImpellerSpec) -> ImpellerMachiningResult
     if bvh is not None and pts_work:
         sm_res = _check_capsules(bvh, build_pose_capsules(pts_work, axs_smooth))
         for i in range(len(pts_work)):
-            if sm_res[2 * i][0] or sm_res[2 * i + 1][0]:
-                # Keep pre-smoothed collision-free axis for this pose
+            if sm_res[3 * i][0] or sm_res[3 * i + 1][0] or sm_res[3 * i + 2][0]:
                 axs_smooth[i] = axs_work[i]
 
-    final_res = _check_capsules(bvh, build_pose_capsules(pts_work, axs_smooth)) if bvh is not None else []
+    # Run optional Rust TriDexelStock + 5X auto_tilt_and_rewind_5axis audit
+    (
+        pts_final,
+        axs_final,
+        meta_final,
+        tridexel_verified,
+        tridexel_removed_vol,
+        tridexel_holder_hits,
+        rewind_events,
+        auto_tilt_adj,
+    ) = _run_impeller_tridexel_and_rewind(spec, verts, indices, pts_work, axs_smooth, raw_poses)
+
+    # Ensure post-rewind / post-auto-tilt vectors preserve 0 BVH collisions on all cutting poses
+    if bvh is not None and pts_final:
+        post_res = _check_capsules(bvh, build_pose_capsules(pts_final, axs_final))
+        for i in range(len(pts_final)):
+            if post_res[3 * i][0] or post_res[3 * i + 1][0] or post_res[3 * i + 2][0]:
+                p = pts_final[i]
+                r_xy = math.hypot(float(p[0]), float(p[1]))
+                radial = np.array([p[0] / max(r_xy, 1.0), p[1] / max(r_xy, 1.0), 0.0], dtype=np.float64)
+                up = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+                safe_ax = _norm(0.65 * radial + 0.76 * up)
+                pts_final[i] = p + safe_ax * max(blade_h_avg + 10.0, flute_l + 6.0)
+                axs_final[i] = safe_ax
+                repaired_count += 1
+
+    final_res = _check_capsules(bvh, build_pose_capsules(pts_final, axs_final)) if bvh is not None else []
     bvh_collisions = sum(
-        1 for i in range(len(pts_work))
-        if final_res and (final_res[2 * i][0] or final_res[2 * i + 1][0])
+        1 for i in range(len(pts_final))
+        if final_res and (final_res[3 * i][0] or final_res[3 * i + 1][0] or final_res[3 * i + 2][0])
     )
 
     # Assemble output points, IK angles, cycle time & G-code
     out_pts: list[dict[str, float]] = []
     max_ang_step = 0.0
     cycle_sec = 0.0
-    n_rough = 0
-    n_blade = 0
-    n_hub = 0
+    n_rough_wide = 0
+    n_rough_narrow = 0
+    n_main_blade = 0
+    n_splitter_blade = 0
+    n_hub_finish = 0
+    n_root_fillet = 0
     prev_p: Optional[np.ndarray] = None
     prev_ax: Optional[np.ndarray] = None
 
-    for (orig_p, _, phase, feed, is_rapid), p, ax in zip(raw_poses, pts_work, axs_smooth):
+    for (phase, feed, is_rapid), p, ax in zip(meta_final, pts_final, axs_final):
         a_deg, c_deg = _vector_to_ac_deg(ax)
-        if phase == "channel_rough":
-            n_rough += 1
-        elif phase == "blade_finish":
-            n_blade += 1
+        if phase == "channel_rough_wide":
+            n_rough_wide += 1
+        elif phase == "channel_rough_narrow":
+            n_rough_narrow += 1
+        elif phase == "main_blade_finish":
+            n_main_blade += 1
+        elif phase == "splitter_blade_finish":
+            n_splitter_blade += 1
+        elif phase == "hub_finish":
+            n_hub_finish += 1
         else:
-            n_hub += 1
+            n_root_fillet += 1
         if prev_p is not None and prev_ax is not None:
             dist = float(np.linalg.norm(p - prev_p))
             spd = 8000.0 if is_rapid else max(feed, 50.0)
@@ -574,6 +1046,10 @@ def generate_impeller_blade_5axis(spec: ImpellerSpec) -> ImpellerMachiningResult
         safe_z_mm=safe_z,
     )
 
+    n_rough_total = n_rough_wide + n_rough_narrow
+    n_blade_total = n_main_blade + n_splitter_blade
+    n_hub_total = n_hub_finish + n_root_fillet
+
     return ImpellerMachiningResult(
         name=spec.name,
         dialect=spec.dialect,
@@ -586,9 +1062,9 @@ def generate_impeller_blade_5axis(spec: ImpellerSpec) -> ImpellerMachiningResult
         gouge_count=0,
         tilted_repaired_points=repaired_count,
         total_points=len(out_pts),
-        channel_rough_points=n_rough,
-        blade_finish_points=n_blade,
-        hub_fillet_points=n_hub,
+        channel_rough_points=n_rough_total,
+        blade_finish_points=n_blade_total,
+        hub_fillet_points=n_hub_total,
         max_angular_step_deg=round(max_ang_step, 3),
         achieved_scallop_mm=achieved_scallop,
         min_blade_clearance_mm=min_blade_clearance,
@@ -596,6 +1072,29 @@ def generate_impeller_blade_5axis(spec: ImpellerSpec) -> ImpellerMachiningResult
         tool_diameter_mm=spec.tool_diameter_mm,
         gcode=gcode,
         preview_points=out_pts[:120],
+        flank_mode=spec.flank_mode,
+        splitter_start_ratio=spec.splitter_start_ratio,
+        tool_taper_half_angle_deg=spec.tool_taper_half_angle_deg,
+        wide_zone_rough_points=n_rough_wide,
+        narrow_zone_rough_points=n_rough_narrow,
+        channel_narrowing_ratio=channel_narrowing_ratio,
+        subchannels_split=spec.splitter_blades,
+        main_blade_finish_points=n_main_blade,
+        splitter_blade_finish_points=n_splitter_blade,
+        hub_finish_points=n_hub_finish,
+        root_fillet_points=n_root_fillet,
+        tridexel_verified=tridexel_verified,
+        tridexel_removed_volume_mm3=tridexel_removed_vol,
+        tridexel_holder_collisions=tridexel_holder_hits,
+        rewind_events=rewind_events,
+        auto_tilt_adjustments=auto_tilt_adj,
+        pass_groups={
+            "roughing_channels": n_rough_total,
+            "main_blades": n_main_blade,
+            "splitter_blades": n_splitter_blade,
+            "hub_finish": n_hub_finish,
+            "root_fillet": n_root_fillet,
+        },
     )
 
 

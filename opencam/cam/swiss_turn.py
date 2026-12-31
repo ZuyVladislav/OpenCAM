@@ -21,6 +21,14 @@ from pydantic import BaseModel, Field
 
 from opencam.postprocessors.base import sanitize_comment
 
+try:
+    import opencam_sim as _rust_sim
+
+    HAS_RUST_LATHE_IPW = hasattr(_rust_sim, "LatheDexelStock")
+except Exception:  # pragma: no cover
+    _rust_sim = None
+    HAS_RUST_LATHE_IPW = False
+
 SwissDialect = Literal["citizen", "star", "tsugami", "sinumerik"]
 
 _RU_ASCII_MAP: dict[str, str] = {
@@ -134,6 +142,105 @@ class SwissSyncBarrier(BaseModel):
     matched: bool = True
 
 
+class SwissIpwProfileSample(BaseModel):
+    """Axial 1D cross-section sample of the 3D turned IPW (positive Z from active spindle face)."""
+
+    z_mm: float
+    outer_radius_mm: float
+    inner_radius_mm: float = 0.0
+
+
+class SwissSubSpindlePickoffState(BaseModel):
+    """Physical state of synchronized main->sub-spindle pickoff & 3D IPW coordinate handoff."""
+
+    sync_rpm: int
+    sync_on_code: str
+    approach_axis: str = "W"
+    approach_pos_mm: float
+    grip_z_mm: float
+    grip_length_mm: float
+    collet_clamp_code: str
+    part_off_z_mm: float
+    part_off_width_mm: float
+    ipw_engine: str = "rust_lathe_dexel"
+    ch1_ipw_volume_mm3: float = 0.0
+    ch2_ipw_volume_mm3: float = 0.0
+    ch2_final_volume_mm3: float = 0.0
+    ipw_volume_conservation_pct: float = 100.0
+    ipw_transferred: bool = True
+    coordinate_transform: str = "z_ch2 = part_length_mm - z_ch1"
+    ch1_profile: list[SwissIpwProfileSample] = Field(default_factory=list)
+    ch2_profile: list[SwissIpwProfileSample] = Field(default_factory=list)
+
+
+class GuideBushingZoneTelemetry(BaseModel):
+    """Single guide-bushing rechuck zone stickout & cantilever bending deflection audit."""
+
+    zone_index: int
+    z_start_mm: float
+    z_end_mm: float
+    stickout_mm: float
+    estimated_deflection_um: float
+    safe: bool = True
+
+
+class GuideBushingAudit(BaseModel):
+    """Physical guide-bushing stickout, deflection & bushing-face collision check."""
+
+    enabled: bool
+    bushing_z_face_mm: float
+    max_stickout_mm: float
+    max_observed_stickout_mm: float
+    min_bushing_clearance_mm: float
+    max_estimated_deflection_um: float
+    deflection_limit_um: float = 25.0
+    bushing_collision_risk: bool = False
+    deflection_warning: bool = False
+    auto_rechuck_split_applied: bool = False
+    zones: list[GuideBushingZoneTelemetry] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+
+
+class SwissDeadlockEvent(BaseModel):
+    """Detected multi-channel synchronization deadlock (WAITM / !L / M210)."""
+
+    kind: Literal["CYCLIC_DEADLOCK", "UNMATCHED_SYNC_MARK", "PARTNER_SET_MISMATCH"]
+    blocked_channels: dict[int, int]
+    message: str
+
+
+class SwissChannelCollisionEvent(BaseModel):
+    """Detected dynamic 3D interference between CH1/CH2/CH3 tools or sub-spindle on timeline."""
+
+    t_sec: float
+    t_end_sec: float
+    ch_a: int
+    ch_b: int
+    z_mm: float
+    clearance_mm: float
+    penetration_mm: float
+    op_a: str
+    op_b: str
+    message: str
+
+
+class SwissMultichannelSimReport(BaseModel):
+    """Independent 2-3CH timeline simulation, deadlock detection & channel-collision audit."""
+
+    channels: list[int]
+    dialect: SwissDialect
+    sync_marks_resolved: list[int] = Field(default_factory=list)
+    deadlock_free: bool = True
+    deadlocks: list[SwissDeadlockEvent] = Field(default_factory=list)
+    collision_free: bool = True
+    channel_collisions: list[SwissChannelCollisionEvent] = Field(default_factory=list)
+    timeline_duration_sec: float = 0.0
+    spindle_sync_verified: bool = False
+    sub_spindle_pickoff_verified: bool = False
+    guide_bushing_audit: GuideBushingAudit
+    warnings: list[str] = Field(default_factory=list)
+
+
 class SwissVerificationReport(BaseModel):
     """Independent safety & synchronization audit for multi-channel Swiss-type NC programs."""
 
@@ -141,6 +248,8 @@ class SwissVerificationReport(BaseModel):
     sync_balanced: bool
     spindle_sync_ok: bool
     guide_bushing_ok: bool
+    deadlock_free: bool = True
+    channel_collision_free: bool = True
     rechuck_zones: int
     channels_verified: list[int]
     errors: list[str] = Field(default_factory=list)
@@ -172,6 +281,9 @@ class SwissProgramResult(BaseModel):
     combined_gcode: str
     single_channel_iso_gcode: str = ""
     verification: SwissVerificationReport
+    pickoff_state: Optional[SwissSubSpindlePickoffState] = None
+    guide_bushing_audit: Optional[GuideBushingAudit] = None
+    multichannel_sim: Optional[SwissMultichannelSimReport] = None
 
 
 _SWISS_PRESETS: dict[str, SwissMachinePreset] = {
@@ -317,16 +429,18 @@ def get_swiss_preset(machine_key: str) -> SwissMachinePreset:
 
 def _format_sync_code(dialect: SwissDialect, sync_id: int, channels: list[int], current_ch: int) -> str:
     """Format controller-authentic multi-channel synchronization command."""
+    others = "".join(str(c) for c in channels if c != current_ch)
     if dialect == "citizen":
         # Citizen Cincom: !2L10 (ch1 waits for ch2 at label L10), !13L20 (ch2 waits for ch1 & ch3)
-        others = "".join(str(c) for c in channels if c != current_ch)
         return f"!{others}L{sync_id}" if others else f"!L{sync_id}"
     if dialect == "star":
         # Star Micronics (Fanuc 31i/32i): M200 + sync_id paired with !L label
-        return f"M{200 + sync_id} (!L{sync_id})"
+        lbl = f"!{others}L{sync_id}" if (others and len(channels) < 3) else f"!L{sync_id}"
+        return f"M{200 + sync_id} ({lbl})"
     if dialect == "tsugami":
-        # Tsugami Fanuc: M500 + sync_id
-        return f"M{500 + sync_id} (!L{sync_id})"
+        # Tsugami Fanuc: M500 + sync_id paired with channel-scoped !L label
+        lbl = f"!{others}L{sync_id}" if others else f"!L{sync_id}"
+        return f"M{500 + sync_id} ({lbl})"
     # Sinumerik 840D sl: WAITM(mark, ch1, ch2[, ch3])
     ch_csv = ",".join(str(c) for c in channels)
     return f"WAITM({sync_id},{ch_csv})"
@@ -530,6 +644,9 @@ def plan_and_post_swiss(
             f"G00 X{bar_d + 2.0:.2f}",
         ],
     )
+    if num_ch == 3 and part.front_drill_diameter_mm and part.front_drill_depth_mm > 0.5:
+        # Synchronize CH1 & CH3 so axial drill enters center only after CH1 facing tool retracts clear
+        add_sync(12, "Торец CH1 свободен -> старт осевого сверления CH3", [1, 3])
 
     for s_idx, (d_step, l_step) in enumerate(steps, start=1):
         d_clamped = max(2.0, min(bar_d - 0.2, float(d_step)))
@@ -667,7 +784,7 @@ def plan_and_post_swiss(
             ],
         )
 
-    # 1.5 Front axial drilling (in CH3 if 3-channel, else CH1)
+    # 1.5 Front axial drilling (in CH3 after barrier L12 clears CH1 face, else CH1)
     if part.front_drill_diameter_mm and part.front_drill_depth_mm > 0.5:
         fd_ch = 3 if num_ch == 3 else 1
         fd = float(part.front_drill_diameter_mm)
@@ -685,6 +802,7 @@ def plan_and_post_swiss(
                 "G00 X0.0 Z-2.0",
                 f"G83 Z{fdepth:.2f} Q3.0 F0.08",
                 "G80",
+                "G00 Z-25.0",
             ],
         )
 
@@ -725,6 +843,9 @@ def plan_and_post_swiss(
         )
     if part.back_chamfer_mm > 0.1:
         ch_target = 3 if num_ch == 3 else 2
+        if ch_target == 3:
+            # Wait for CH2 back-face/bore retract before CH3 enters sub-spindle face for chamfer
+            add_sync(16, "Задняя расточка CH2 завершена -> фаска CH3", [2, 3])
         add_op(
             ch_target,
             f"ch{ch_target}_back_chamfer",
@@ -736,8 +857,11 @@ def plan_and_post_swiss(
                 f"{'T3200' if ch_target == 3 else 'T2300'} (BACK CHAMFER)",
                 f"G00 X{max(2.0, bar_d - 2.0 * part.back_chamfer_mm):.2f} Z-0.5",
                 f"G01 X{bar_d:.2f} Z{part.back_chamfer_mm:.2f} F0.06",
+                f"G00 X{bar_d + 4.0:.2f} Z-20.0",
             ],
         )
+        if ch_target == 3:
+            add_sync(18, "Фаска CH3 завершена -> выгрузка CH2", [2, 3])
 
     add_op(
         2,
@@ -764,11 +888,22 @@ def plan_and_post_swiss(
         if dialect == "citizen"
         else ("M72 (SPINDLE SYNC ON)" if dialect in {"star", "tsugami"} else "COUPON(S2,S1,0)")
     )
+    sync_rpm_cmd = "COUPON(S2,S1,0)" if dialect == "sinumerik" else f"M203 S{pick_rpm} (SYNC RPM S1=S2)"
     sync_off_cmd = (
         "G811 (SPINDLE SYNC OFF)"
         if dialect == "citizen"
         else ("M73 (SPINDLE SYNC OFF)" if dialect in {"star", "tsugami"} else "COUPOF(S2,S1)")
     )
+    approach_axis = "B" if ("B-Axis" in preset.name and dialect == "citizen") else "W"
+    approach_pos = round(part_l + 5.0, 2)
+    grip_len = round(min(12.0, max(4.0, part_l * 0.2)), 2)
+    grip_z = round(max(1.0, part_l - grip_len), 2)
+    clamp_cmd = "M15 (SUB COLLET CLAMP)"
+
+    ch1_pick_lines = [f"M03 S{pick_rpm}"]
+    if dialect != "sinumerik":
+        ch1_pick_lines.append(sync_rpm_cmd)
+    ch1_pick_lines.append(sync_on_cmd)
     add_op(
         1,
         "ch1_pickoff_lock",
@@ -776,10 +911,23 @@ def plan_and_post_swiss(
         "pickoff",
         dur=1.6,
         tool_st="S1=S2",
-        lines=[f"M03 S{pick_rpm}", sync_on_cmd],
+        lines=ch1_pick_lines,
     )
     pick_f_min = "G94" if dialect == "sinumerik" else "G98"
     pick_f_rev = "G95" if dialect == "sinumerik" else "G99"
+    ch2_pick_lines = [f"M23 S{pick_rpm}"]
+    if dialect != "sinumerik":
+        ch2_pick_lines.append(sync_rpm_cmd)
+    ch2_pick_lines.extend(
+        [
+            sync_on_cmd,
+            f"G00 {approach_axis}{approach_pos:.2f} Z{approach_pos:.2f}",
+            f"{pick_f_min} (FEED MM/MIN FOR SUB APPROACH)",
+            f"G01 {approach_axis}{grip_z:.2f} Z{grip_z:.2f} F1500.",
+            clamp_cmd,
+            f"{pick_f_rev} (RESTORE FEED MM/REV)",
+        ]
+    )
     add_op(
         2,
         "ch2_pickoff_clamp",
@@ -787,15 +935,7 @@ def plan_and_post_swiss(
         "pickoff",
         dur=2.1,
         tool_st="SUB",
-        lines=[
-            f"M23 S{pick_rpm}",
-            sync_on_cmd,
-            f"G00 Z{part_l + 5.0:.2f}",
-            f"{pick_f_min} (FEED MM/MIN FOR SUB APPROACH)",
-            f"G01 Z{part_l - 8.0:.2f} F1500.",
-            "M15 (SUB COLLET CLAMP)",
-            f"{pick_f_rev} (RESTORE FEED MM/REV)",
-        ],
+        lines=ch2_pick_lines,
     )
     if num_ch == 3:
         add_op(
@@ -873,7 +1013,7 @@ def plan_and_post_swiss(
         ):
             iso_lines.append(f"({st.replace('(', '[').replace(')', ']')})")
             continue
-        if st.startswith(("G810", "G811", "M72", "M73", "M58", "M60", "M18", "M20", "M07", "M06")):
+        if st.startswith(("G810", "G811", "M203", "M205", "M72", "M73", "M58", "M60", "M18", "M20", "M07", "M06")):
             iso_lines.append(f"({st.replace('(', '[').replace(')', ']')})")
             continue
         if st.startswith("G00 W"):
@@ -899,16 +1039,50 @@ def plan_and_post_swiss(
     iso_lines.append("%")
     single_channel_iso = "\n".join(iso_lines) + "\n"
 
-    # Independent verification of synchronization balance, spindle lock & guide bushing limits
+    # Physical 3D IPW transfer CH1 -> CH2 (sub-spindle pickoff) & guide-bushing / timeline sim
+    pickoff_state = _simulate_sub_spindle_ipw_transfer(
+        part,
+        bar_d=bar_d,
+        part_l=part_l,
+        pick_rpm=pick_rpm,
+        sync_on_code=sync_rpm_cmd if dialect != "sinumerik" else sync_on_cmd,
+        approach_axis=approach_axis,
+        approach_pos_mm=approach_pos,
+        grip_z_mm=grip_z,
+        grip_length_mm=grip_len,
+        collet_clamp_code=clamp_cmd,
+    )
+    sim_report = simulate_swiss_multichannel(
+        channel_programs,
+        dialect=dialect,
+        bar_diameter_mm=bar_d,
+        part_length_mm=part_l,
+        guide_bushing_enabled=part.guide_bushing_enabled,
+        guide_bushing_z_mm=preset.guide_bushing_z_mm,
+        max_stickout_mm=max_stickout,
+        material=part.material,
+        rechuck_count_hint=rechuck_count,
+    )
+    gb_audit = sim_report.guide_bushing_audit
+
+    # Independent verification of synchronization balance, spindle lock, deadlocks & guide bushing
     ver_errors: list[str] = []
-    ver_warnings: list[str] = []
-    ref_sync = sync_emitted_by_ch[1]
-    sync_balanced = all(sync_emitted_by_ch[c] == ref_sync for c in channels)
+    ver_warnings: list[str] = list(gb_audit.warnings)
+    # Every barrier's participating channels must match (including pairwise [1,3] or [2,3] syncs on 3CH)
+    sync_balanced = all(
+        all(b.sync_id in sync_emitted_by_ch[c] for c in b.channels) for b in barriers
+    ) and sim_report.deadlock_free
     if not sync_balanced:
-        ver_errors.append(f"Sync mismatch across channels: {sync_emitted_by_ch}")
+        ver_errors.append(f"Sync mismatch or deadlock across channels: {sync_emitted_by_ch}")
     spindle_sync_ok = (sync_on_cmd in channel_programs["$1"]) and (sync_on_cmd in channel_programs["$2"])
     if not spindle_sync_ok:
         ver_errors.append("Missing synchronized spindle lock on CH1/CH2 before parting")
+    if not sim_report.deadlock_free:
+        for dl in sim_report.deadlocks:
+            ver_errors.append(f"Deadlock ({dl.kind}): {dl.message}")
+    if not sim_report.collision_free:
+        for col in sim_report.channel_collisions:
+            ver_errors.append(f"Channel collision CH{col.ch_a}/CH{col.ch_b} @ t={col.t_sec}s: {col.message}")
     guide_bushing_ok = True
     if bar_d > preset.max_bar_diameter_mm + 0.05:
         ver_warnings.append(
@@ -917,12 +1091,17 @@ def plan_and_post_swiss(
     if not part.guide_bushing_enabled and part_l > max_stickout * 1.5:
         guide_bushing_ok = False
         ver_errors.append("Long part requires guide bushing enabled to avoid chatter/deflection")
+    if gb_audit.bushing_collision_risk:
+        guide_bushing_ok = False
+        ver_errors.append("Tool enters guide-bushing face zone (bushing collision risk)")
 
     verification = SwissVerificationReport(
         valid=len(ver_errors) == 0,
         sync_balanced=sync_balanced,
         spindle_sync_ok=spindle_sync_ok,
         guide_bushing_ok=guide_bushing_ok,
+        deadlock_free=sim_report.deadlock_free,
+        channel_collision_free=sim_report.collision_free,
         rechuck_zones=rechuck_count + 1,
         channels_verified=channels,
         errors=ver_errors,
@@ -952,18 +1131,652 @@ def plan_and_post_swiss(
         combined_gcode=combined,
         single_channel_iso_gcode=single_channel_iso,
         verification=verification,
+        pickoff_state=pickoff_state,
+        guide_bushing_audit=gb_audit,
+        multichannel_sim=sim_report,
+    )
+
+
+# =============================================================================
+# Physical Sub-Spindle IPW Transfer, Guide-Bushing Deflection & 2-3CH Simulator
+# =============================================================================
+
+_MAT_YOUNGS_GPA: dict[str, float] = {
+    "steel_45": 210.0,
+    "steel_40x": 210.0,
+    "stainless_12x18": 195.0,
+    "aluminum_d16t": 72.0,
+    "brass_ls59": 100.0,
+    "titanium_vt6": 112.0,
+}
+
+_MAT_KC_N_MM2: dict[str, float] = {
+    "steel_45": 2100.0,
+    "steel_40x": 2250.0,
+    "stainless_12x18": 2450.0,
+    "aluminum_d16t": 850.0,
+    "brass_ls59": 950.0,
+    "titanium_vt6": 1950.0,
+}
+
+
+def _estimate_cantilever_deflection_um(
+    bar_diameter_mm: float,
+    stickout_mm: float,
+    material: str = "steel_45",
+    ap_mm: float = 1.0,
+    feed_mm_rev: float = 0.10,
+) -> float:
+    """Euler-Bernoulli cantilever deflection delta = F_r * L^3 / (3 * E * I) in micrometers."""
+    d = max(2.0, float(bar_diameter_mm))
+    L = max(0.0, float(stickout_mm))
+    e_mpa = _MAT_YOUNGS_GPA.get(material.lower(), 205.0) * 1000.0
+    kc = _MAT_KC_N_MM2.get(material.lower(), 2100.0)
+    f_radial_n = 0.42 * kc * max(0.15, ap_mm) * max(0.03, feed_mm_rev)
+    inertia_mm4 = (math.pi * (d**4)) / 64.0
+    delta_mm = (f_radial_n * (L**3)) / max(3.0 * e_mpa * inertia_mm4, 1e-9)
+    return round(delta_mm * 1000.0, 3)
+
+
+def _simulate_sub_spindle_ipw_transfer(
+    part: SwissPartSpec,
+    *,
+    bar_d: float,
+    part_l: float,
+    pick_rpm: int,
+    sync_on_code: str,
+    approach_axis: str,
+    approach_pos_mm: float,
+    grip_z_mm: float,
+    grip_length_mm: float,
+    collet_clamp_code: str,
+) -> SwissSubSpindlePickoffState:
+    """Build 3D turned IPW in CH1, part-off, flip/transfer axial frame to CH2, and run CH2 back-work."""
+    steps = part.turned_steps or [(round(bar_d * 0.8, 2), round(part_l * 0.65, 2))]
+    bar_r = bar_d * 0.5
+    ch1_profile: list[SwissIpwProfileSample] = []
+    ch2_profile: list[SwissIpwProfileSample] = []
+
+    if HAS_RUST_LATHE_IPW and _rust_sim is not None:
+        engine = "rust_lathe_dexel"
+        # In LatheDexelStock: Z in [-part_l, 0], where Z=0 is front face and Z=-part_l is parting plane
+        stock_ch1 = _rust_sim.LatheDexelStock(-part_l, 0.0, bar_r, 0.0, False, 160, 48)
+        z_cur = 0.0
+        for d_step, l_step in steps:
+            r_tgt = max(1.0, min(bar_r - 0.1, float(d_step) * 0.5))
+            z_end = min(part_l, z_cur + max(0.5, float(l_step)))
+            stock_ch1.apply_turning_segment(r_tgt, -z_cur, r_tgt, -z_end, 0.4, False, False, -part_l - 20.0, "ch1_turn", 0)
+            z_cur = z_end
+            if z_cur >= part_l:
+                break
+        if part.front_drill_diameter_mm and part.front_drill_depth_mm > 0.5:
+            fdepth = min(part_l * 0.85, float(part.front_drill_depth_mm))
+            stock_ch1.apply_drill(0.2, -fdepth, float(part.front_drill_diameter_mm) * 0.5, 118.0)
+
+        ch1_vol = float(stock_ch1.current_volume_mm3())
+        raw_p1 = stock_ch1.radial_profile()
+        stride1 = max(1, len(raw_p1) // 24)
+        for z_lathe, r_out, r_in in raw_p1[::stride1]:
+            ch1_profile.append(
+                SwissIpwProfileSample(
+                    z_mm=round(max(0.0, min(part_l, -float(z_lathe))), 3),
+                    outer_radius_mm=round(float(r_out), 3),
+                    inner_radius_mm=round(float(r_in), 3),
+                )
+            )
+        ch1_profile.sort(key=lambda s: s.z_mm)
+
+        # Clone & physically flip 3D IPW into CH2 sub-spindle coordinate frame: z_ch2 = part_l - z_ch1
+        stock_ch2 = stock_ch1.clone_stock()
+        stock_ch2.flip_for_setup2(part_l)
+        ch2_vol_pre = float(stock_ch2.current_volume_mm3())
+        raw_p2 = stock_ch2.radial_profile()
+        stride2 = max(1, len(raw_p2) // 24)
+        for z_lathe, r_out, r_in in raw_p2[::stride2]:
+            ch2_profile.append(
+                SwissIpwProfileSample(
+                    z_mm=round(max(0.0, min(part_l, -float(z_lathe))), 3),
+                    outer_radius_mm=round(float(r_out), 3),
+                    inner_radius_mm=round(float(r_in), 3),
+                )
+            )
+        ch2_profile.sort(key=lambda s: s.z_mm)
+
+        # Execute CH2 back-working operations directly on transferred IPW
+        if part.back_bore_diameter_mm and part.back_bore_depth_mm > 0.5:
+            bdepth = min(part_l * 0.7, float(part.back_bore_depth_mm))
+            stock_ch2.apply_drill(0.2, -bdepth, float(part.back_bore_diameter_mm) * 0.5, 118.0)
+        if part.back_chamfer_mm > 0.1:
+            chf = min(bar_r * 0.4, float(part.back_chamfer_mm))
+            stock_ch2.apply_turning_segment(bar_r - chf, 0.0, bar_r, -chf, 0.2, False, False, -part_l - 20.0, "ch2_chamfer", 0)
+        ch2_vol_final = float(stock_ch2.current_volume_mm3())
+    else:
+        engine = "analytic_profile"
+        n_samp = 24
+        ch1_vol = 0.0
+        dz = part_l / n_samp
+        for i in range(n_samp + 1):
+            z_mm = round(i * dz, 3)
+            r_out = bar_r
+            acc = 0.0
+            for d_s, l_s in steps:
+                if z_mm <= acc + l_s + 1e-6:
+                    r_out = min(bar_r, float(d_s) * 0.5)
+                    break
+                acc += l_s
+            r_in = (
+                float(part.front_drill_diameter_mm) * 0.5
+                if (part.front_drill_diameter_mm and z_mm <= part.front_drill_depth_mm)
+                else 0.0
+            )
+            ch1_profile.append(SwissIpwProfileSample(z_mm=z_mm, outer_radius_mm=round(r_out, 3), inner_radius_mm=round(r_in, 3)))
+            if i < n_samp:
+                ch1_vol += math.pi * max(0.0, r_out * r_out - r_in * r_in) * dz
+        ch2_vol_pre = ch1_vol
+        for s in reversed(ch1_profile):
+            ch2_profile.append(
+                SwissIpwProfileSample(
+                    z_mm=round(max(0.0, part_l - s.z_mm), 3),
+                    outer_radius_mm=s.outer_radius_mm,
+                    inner_radius_mm=s.inner_radius_mm,
+                )
+            )
+        ch2_vol_final = max(0.0, ch2_vol_pre - math.pi * ((part.back_bore_diameter_mm or 0.0) * 0.5) ** 2 * part.back_bore_depth_mm)
+
+    cons_pct = round(100.0 * ch2_vol_pre / max(ch1_vol, 1e-6), 2) if ch1_vol > 0 else 100.0
+    return SwissSubSpindlePickoffState(
+        sync_rpm=pick_rpm,
+        sync_on_code=sync_on_code,
+        approach_axis=approach_axis,
+        approach_pos_mm=approach_pos_mm,
+        grip_z_mm=grip_z_mm,
+        grip_length_mm=grip_length_mm,
+        collet_clamp_code=collet_clamp_code,
+        part_off_z_mm=round(part_l + part.parting_width_mm, 3),
+        part_off_width_mm=part.parting_width_mm,
+        ipw_engine=engine,
+        ch1_ipw_volume_mm3=round(ch1_vol, 2),
+        ch2_ipw_volume_mm3=round(ch2_vol_pre, 2),
+        ch2_final_volume_mm3=round(ch2_vol_final, 2),
+        ipw_volume_conservation_pct=cons_pct,
+        ipw_transferred=True,
+        coordinate_transform="z_ch2 = part_length_mm - z_ch1",
+        ch1_profile=ch1_profile,
+        ch2_profile=ch2_profile,
+    )
+
+
+_RE_WAITM = re.compile(r"\bWAITM\s*\(\s*(\d+)\s*,\s*([0-9,\s]+)\)", re.IGNORECASE)
+_RE_BANG_SYNC = re.compile(r"!([123]*)L(\d+)\b", re.IGNORECASE)
+_RE_M_SYNC = re.compile(r"\bM([25]\d{2})\b", re.IGNORECASE)
+_RE_WORD = re.compile(r"\b([XYZWBFCSTGM])([-+]?\d+(?:\.\d*)?)", re.IGNORECASE)
+
+
+def _parse_channel_program(
+    ch: int,
+    code: str,
+    all_channels: list[int],
+    bar_d: float,
+    part_l: float,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Parse one Swiss CNC channel program into sync barriers and timed motion primitives."""
+    ops: list[dict[str, Any]] = []
+    meta = {
+        "has_spindle_sync": False,
+        "has_sub_clamp": False,
+        "has_part_off": False,
+        "rechuck_shifts": 0,
+        "min_z_cut": 1e9,
+        "max_z_cut": 0.0,
+        "zone_z_ranges": [],
+    }
+    cur_x = bar_d + 10.0
+    cur_z = -25.0 if ch == 3 else (part_l + 90.0 if ch == 2 else 0.0)
+    cur_w = part_l + 90.0
+    cur_tool = f"T{ch}000"
+    cur_zone_z_start = 0.0
+    cur_zone_z_max = 0.0
+    in_pickoff_sync = False
+    is_back_work = (ch == 2)
+
+    for line_no, raw in enumerate(code.splitlines(), start=1):
+        st = raw.strip()
+        if not st or st.startswith((";", "%", "$")):
+            continue
+        upper = st.upper()
+        pre_semi = upper.split(";")[0].strip()
+
+        # 1) Sync marks: WAITM(id, 1, 2[, 3]) must be matched BEFORE stripping ISO (...) comments!
+        m_waitm = _RE_WAITM.search(pre_semi)
+        if m_waitm:
+            sid = int(m_waitm.group(1))
+            partners = sorted({int(tok.strip()) for tok in m_waitm.group(2).split(",") if tok.strip().isdigit()})
+            ops.append({"kind": "sync", "sync_id": sid, "partners": partners or list(all_channels), "line": line_no})
+            continue
+
+        # Strip ISO (...) comments for remaining motion/sync parsing
+        no_comment = re.sub(r"\([^)]*\)", " ", pre_semi).strip()
+
+        m_bang = _RE_BANG_SYNC.search(no_comment)
+        if m_bang:
+            targets_str = m_bang.group(1)
+            sid = int(m_bang.group(2))
+            if targets_str:
+                partners = sorted({ch} | {int(d) for d in targets_str})
+            else:
+                partners = list(all_channels)
+            ops.append({"kind": "sync", "sync_id": sid, "partners": partners, "line": line_no})
+            continue
+
+        m_msync = _RE_M_SYNC.search(no_comment)
+        if m_msync:
+            m_val = int(m_msync.group(1))
+            # M203/M204/M205 are spindle speed sync commands, NOT channel sync barriers
+            if m_val in {203, 204}:
+                meta["has_spindle_sync"] = True
+                in_pickoff_sync = True
+                ops.append({"kind": "motion", "dur": 0.6, "x0": cur_x, "x1": cur_x, "z0": cur_z, "z1": cur_z, "tool": cur_tool, "is_cut": False, "in_pickoff": True, "is_back": is_back_work, "line": line_no})
+                continue
+            if m_val == 205:
+                in_pickoff_sync = False
+                continue
+            if (210 <= m_val <= 299) or (510 <= m_val <= 599) or ("!L" in upper):
+                sid = m_val - 200 if m_val < 500 else m_val - 500
+                m_sub_bang = _RE_BANG_SYNC.search(upper)
+                if m_sub_bang and m_sub_bang.group(1):
+                    partners = sorted({ch} | {int(d) for d in m_sub_bang.group(1)})
+                else:
+                    partners = list(all_channels)
+                ops.append({"kind": "sync", "sync_id": sid, "partners": partners, "line": line_no})
+                continue
+
+        # 2) Spindle sync / pickoff / collet / rechuck markers
+        if any(tok in no_comment for tok in ("COUPON", "G810", "M72")):
+            meta["has_spindle_sync"] = True
+            in_pickoff_sync = True
+            ops.append({"kind": "motion", "dur": 0.6, "x0": cur_x, "x1": cur_x, "z0": cur_z, "z1": cur_z, "tool": cur_tool, "is_cut": False, "in_pickoff": True, "is_back": is_back_work, "line": line_no})
+            continue
+        if any(tok in no_comment for tok in ("COUPOF", "G811", "M73")):
+            in_pickoff_sync = False
+            continue
+        if re.search(r"\bM(10|15|110)\b", no_comment):
+            meta["has_sub_clamp"] = True
+            ops.append({"kind": "motion", "dur": 0.5, "x0": cur_x, "x1": cur_x, "z0": cur_z, "z1": cur_z, "tool": cur_tool, "is_cut": False, "in_pickoff": True, "is_back": False, "line": line_no})
+            continue
+        if "RECHUCK" in upper or (ch == 1 and re.search(r"\bW-\d", no_comment)):
+            if cur_zone_z_max > cur_zone_z_start:
+                meta["zone_z_ranges"].append((cur_zone_z_start, cur_zone_z_max))
+                cur_zone_z_start = cur_zone_z_max
+            meta["rechuck_shifts"] += 1
+            ops.append({"kind": "motion", "dur": 1.8, "x0": bar_d + 10.0, "x1": bar_d + 10.0, "z0": cur_z, "z1": cur_z, "tool": "GB", "is_cut": False, "in_pickoff": False, "is_back": False, "line": line_no})
+            continue
+
+        # 3) Tool selection and motions
+        t_m = re.search(r"\b(T\d{2,4})\b", no_comment)
+        if t_m:
+            cur_tool = t_m.group(1)
+            if "PARTING" in upper or cur_tool == "T0500":
+                meta["has_part_off"] = True
+            if "BACK" in upper or cur_tool.startswith("T2") or cur_tool == "T3200":
+                is_back_work = True
+            elif ch == 3 and (cur_tool.startswith("T31") or "FRONT" in upper):
+                is_back_work = False
+
+        words = {m.group(1).upper(): float(m.group(2)) for m in _RE_WORD.finditer(no_comment)}
+        has_g = "G" in words
+        g_code = int(round(words["G"])) if has_g else -1
+        if g_code in {0, 1, 83, 87, 92} or any(ax in words for ax in ("X", "Z", "W", "B")):
+            nx = words.get("X", cur_x)
+            nz = words.get("Z", cur_z)
+            nw = words.get("W", words.get("B", cur_w))
+            if ch == 2 and ("W" in words or "B" in words):
+                # Sub-spindle W/B approach directly moves CH2 into main-spindle Z coordinates
+                is_back_work = nw > part_l + 40.0
+                nz = nw
+            elif ch == 2 and "Z" in words and nz >= 180.0:
+                is_back_work = True
+
+            is_cut = g_code in {1, 83, 87, 92}
+            if ch == 1 and is_cut:
+                meta["min_z_cut"] = min(meta["min_z_cut"], nz)
+                meta["max_z_cut"] = max(meta["max_z_cut"], nz)
+                # Part-off under sub-spindle support (in_pickoff=True) is dual-supported, not cantilevered stickout
+                if not in_pickoff_sync:
+                    cur_zone_z_max = max(cur_zone_z_max, nz)
+            if ch == 1 and is_cut and nx <= 0.0 and nz >= part_l - 0.5:
+                meta["has_part_off"] = True
+
+            dist = math.hypot((nx - cur_x) * 0.5, nz - cur_z)
+            dur = max(0.15, (dist / 150.0) if g_code == 0 else (dist / 18.0 + 0.35))
+            ops.append(
+                {
+                    "kind": "motion",
+                    "dur": round(dur, 3),
+                    "x0": cur_x,
+                    "x1": nx,
+                    "z0": cur_z,
+                    "z1": nz,
+                    "tool": cur_tool,
+                    "is_cut": is_cut,
+                    "in_pickoff": in_pickoff_sync,
+                    "is_back": is_back_work,
+                    "line": line_no,
+                }
+            )
+            cur_x, cur_z, cur_w = nx, nz, nw
+
+    if cur_zone_z_max > cur_zone_z_start:
+        meta["zone_z_ranges"].append((cur_zone_z_start, cur_zone_z_max))
+    return ops, meta
+
+
+def simulate_swiss_multichannel(
+    channel_programs: dict[str, str],
+    *,
+    dialect: SwissDialect = "citizen",
+    bar_diameter_mm: float = 16.0,
+    part_length_mm: float = 58.0,
+    guide_bushing_enabled: bool = True,
+    guide_bushing_z_mm: float = 2.0,
+    max_stickout_mm: Optional[float] = None,
+    material: str = "steel_45",
+    rechuck_count_hint: int = 0,
+    safety_clearance_mm: float = 2.0,
+) -> SwissMultichannelSimReport:
+    """Simulate 2-3CH Swiss NC programs: sync marks (WAITM/!L/M210), deadlocks, channel collisions & guide bushing."""
+    # Normalize channel map keys ("$1"/"1"/1 -> int channel)
+    ch_code_map: dict[int, str] = {}
+    for raw_k, code in channel_programs.items():
+        digits = re.sub(r"\D+", "", str(raw_k))
+        if digits:
+            ch_id = int(digits)
+            if 1 <= ch_id <= 3:
+                ch_code_map[ch_id] = code
+    channels = sorted(ch_code_map.keys())
+    if not channels:
+        channels = [1]
+
+    eff_max_stickout = (
+        float(max_stickout_mm)
+        if max_stickout_mm is not None
+        else round(max(18.0, bar_diameter_mm * 2.5), 1)
+    )
+
+    parsed_ops: dict[int, list[dict[str, Any]]] = {}
+    parsed_meta: dict[int, dict[str, Any]] = {}
+    for c in channels:
+        ops_c, meta_c = _parse_channel_program(c, ch_code_map[c], channels, bar_diameter_mm, part_length_mm)
+        parsed_ops[c] = ops_c
+        parsed_meta[c] = meta_c
+
+    # --- Discrete-event multi-channel sync barrier & deadlock simulation ---
+    pc: dict[int, int] = {c: 0 for c in channels}
+    t_ch: dict[int, float] = {c: 0.0 for c in channels}
+    timeline_segs: list[dict[str, Any]] = []
+    resolved_syncs: list[int] = []
+    deadlocks: list[SwissDeadlockEvent] = []
+
+    def advance_channel_to_sync(c: int) -> Optional[dict[str, Any]]:
+        ops_c = parsed_ops[c]
+        while pc[c] < len(ops_c):
+            op = ops_c[pc[c]]
+            if op["kind"] == "sync":
+                return op
+            t0 = t_ch[c]
+            t1 = round(t0 + float(op["dur"]), 3)
+            t_ch[c] = t1
+            timeline_segs.append(
+                {
+                    "ch": c,
+                    "t0": t0,
+                    "t1": t1,
+                    "x0": op["x0"],
+                    "x1": op["x1"],
+                    "z0": op["z0"],
+                    "z1": op["z1"],
+                    "tool": op["tool"],
+                    "is_cut": op["is_cut"],
+                    "in_pickoff": op["in_pickoff"],
+                    "is_back": op["is_back"],
+                    "line": op["line"],
+                }
+            )
+            pc[c] += 1
+        return None
+
+    max_iters = sum(len(v) for v in parsed_ops.values()) + 20
+    for _ in range(max_iters):
+        waiting: dict[int, dict[str, Any]] = {}
+        for c in channels:
+            w = advance_channel_to_sync(c)
+            if w is not None:
+                waiting[c] = w
+        if not waiting:
+            break
+
+        # Find any sync group whose required channels are all waiting on the exact same sync_id
+        released = False
+        for c_lead, w_op in list(waiting.items()):
+            sid = int(w_op["sync_id"])
+            req_partners = sorted(set(w_op["partners"]) & set(channels))
+            if not req_partners:
+                req_partners = [c_lead]
+            if all(p in waiting and int(waiting[p]["sync_id"]) == sid for p in req_partners):
+                # Check partner-set agreement
+                mismatch = False
+                for p in req_partners:
+                    p_req = sorted(set(waiting[p]["partners"]) & set(channels))
+                    if p_req != req_partners:
+                        mismatch = True
+                        break
+                if mismatch:
+                    deadlocks.append(
+                        SwissDeadlockEvent(
+                            kind="PARTNER_SET_MISMATCH",
+                            blocked_channels={p: int(waiting[p]["sync_id"]) for p in waiting},
+                            message=(
+                                f"Sync mark L{sid} has mismatched partner sets across channels "
+                                f"{ {p: waiting[p]['partners'] for p in req_partners} }"
+                            ),
+                        )
+                    )
+                    released = False
+                    break
+                t_rel = max(t_ch[p] for p in req_partners)
+                for p in req_partners:
+                    t_ch[p] = t_rel
+                    pc[p] += 1
+                resolved_syncs.append(sid)
+                released = True
+                break
+
+        if not released:
+            if not deadlocks:
+                # Classify deadlock: cyclic cross-order vs unmatched missing mark
+                blocked = {c: int(w["sync_id"]) for c, w in waiting.items()}
+                future_syncs = {
+                    c: {int(op["sync_id"]) for op in parsed_ops[c][pc[c] + 1 :] if op["kind"] == "sync"}
+                    for c in channels
+                }
+                is_cyclic = len(waiting) >= 2 and all(
+                    any(sid in future_syncs[other] for other in channels if other != c)
+                    for c, sid in blocked.items()
+                )
+                if is_cyclic:
+                    deadlocks.append(
+                        SwissDeadlockEvent(
+                            kind="CYCLIC_DEADLOCK",
+                            blocked_channels=blocked,
+                            message=f"Cyclic sync wait deadlock: channels blocked on reversed sync order {blocked}",
+                        )
+                    )
+                else:
+                    deadlocks.append(
+                        SwissDeadlockEvent(
+                            kind="UNMATCHED_SYNC_MARK",
+                            blocked_channels=blocked,
+                            message=f"Unmatched or missing partner sync mark: blocked channels {blocked}",
+                        )
+                    )
+            break
+
+    # --- Dynamic 3D Channel-to-Channel Collision Detection along Timeline ---
+    collisions: list[SwissChannelCollisionEvent] = []
+    # Filter to active cutting/approach segments in main-spindle workspace (back-working in sub home is separated by >90mm)
+    active_segs = [s for s in timeline_segs if s["is_cut"] or (s["ch"] == 2 and not s["is_back"])]
+    for i in range(len(active_segs)):
+        sa = active_segs[i]
+        for j in range(i + 1, len(active_segs)):
+            sb = active_segs[j]
+            if sa["ch"] == sb["ch"]:
+                continue
+            ov_start = max(sa["t0"], sb["t0"])
+            ov_end = min(sa["t1"], sb["t1"])
+            if ov_end - ov_start <= 1e-3:
+                continue
+            # Synchronized pickoff/parting intentionally brings CH2 sub-spindle collet onto workpiece end while CH1 parts
+            if sa["in_pickoff"] and sb["in_pickoff"] and {sa["ch"], sb["ch"]} == {1, 2}:
+                continue
+            # If one channel is working in isolated rear sub-spindle zone while the other is at main spindle
+            if sa["is_back"] != sb["is_back"]:
+                continue
+
+            # Compare machine-space Z intervals and radial envelopes
+            za_min, za_max = min(sa["z0"], sa["z1"]), max(sa["z0"], sa["z1"])
+            zb_min, zb_max = min(sb["z0"], sb["z1"]), max(sb["z0"], sb["z1"])
+            # Effective tool holder axial half-width = 4.0 mm
+            z_gap = max(za_min - zb_max, zb_min - za_max) - 8.0
+
+            ra_min, ra_max = min(abs(sa["x0"]), abs(sa["x1"])) * 0.5, max(abs(sa["x0"]), abs(sa["x1"])) * 0.5
+            rb_min, rb_max = min(abs(sb["x0"]), abs(sb["x1"])) * 0.5, max(abs(sb["x0"]), abs(sb["x1"])) * 0.5
+            # Tool radial clearance envelope = 3.0 mm
+            r_gap = max(ra_min - rb_max, rb_min - ra_max) - 3.0
+
+            if z_gap < safety_clearance_mm and r_gap < safety_clearance_mm:
+                pen = round(max(safety_clearance_mm - z_gap, safety_clearance_mm - r_gap), 2)
+                z_mid = round(0.5 * (max(za_min, zb_min) + min(za_max, zb_max)), 2)
+                collisions.append(
+                    SwissChannelCollisionEvent(
+                        t_sec=round(ov_start, 2),
+                        t_end_sec=round(ov_end, 2),
+                        ch_a=min(sa["ch"], sb["ch"]),
+                        ch_b=max(sa["ch"], sb["ch"]),
+                        z_mm=z_mid,
+                        clearance_mm=round(min(z_gap, r_gap), 2),
+                        penetration_mm=pen,
+                        op_a=f"{sa['tool']}@L{sa['line']}",
+                        op_b=f"{sb['tool']}@L{sb['line']}",
+                        message=(
+                            f"Concurrent tool interference CH{sa['ch']}({sa['tool']}) vs CH{sb['ch']}({sb['tool']}) "
+                            f"at Z={z_mid:.1f}mm (t={ov_start:.2f}..{ov_end:.2f}s)"
+                        ),
+                    )
+                )
+                if len(collisions) >= 20:
+                    break
+        if len(collisions) >= 20:
+            break
+
+    # --- Physical Guide-Bushing Stickout, Deflection & Collision Audit ---
+    m1 = parsed_meta.get(1, {})
+    zone_ranges: list[tuple[float, float]] = list(m1.get("zone_z_ranges") or [])
+    if not zone_ranges:
+        max_z_seen = float(m1.get("max_z_cut") or part_length_mm)
+        zone_ranges = [(0.0, max_z_seen)]
+
+    zones: list[GuideBushingZoneTelemetry] = []
+    max_obs_stickout = 0.0
+    max_deflection_um = 0.0
+    deflection_limit_um = 25.0
+    gb_warnings: list[str] = []
+
+    for z_idx, (zs, ze) in enumerate(zone_ranges):
+        stickout = round(max(0.0, (ze - zs) if guide_bushing_enabled else ze), 2)
+        defl = _estimate_cantilever_deflection_um(bar_diameter_mm, stickout, material)
+        safe = (stickout <= eff_max_stickout + 0.5) and (defl <= deflection_limit_um)
+        max_obs_stickout = max(max_obs_stickout, stickout)
+        max_deflection_um = max(max_deflection_um, defl)
+        zones.append(
+            GuideBushingZoneTelemetry(
+                zone_index=z_idx + 1,
+                z_start_mm=round(zs, 2),
+                z_end_mm=round(ze, 2),
+                stickout_mm=stickout,
+                estimated_deflection_um=defl,
+                safe=safe,
+            )
+        )
+
+    min_z_cut = float(m1.get("min_z_cut", 0.0))
+    if min_z_cut > 1e8:
+        min_z_cut = 0.0
+    # Guide bushing face sits at Z = -guide_bushing_z_mm behind part Z0 datum
+    min_bushing_clearance = round(min_z_cut + guide_bushing_z_mm, 3)
+    bushing_col_risk = bool(guide_bushing_enabled and min_bushing_clearance < 0.0)
+    deflection_warn = bool(max_obs_stickout > eff_max_stickout + 0.5 or max_deflection_um > deflection_limit_um)
+
+    if bushing_col_risk:
+        gb_warnings.append(
+            f"Guide-bushing collision risk: CH1 cut reaches Z={min_z_cut:.2f}mm (bushing clearance {min_bushing_clearance:.2f}mm < 0)"
+        )
+    if deflection_warn:
+        gb_warnings.append(
+            f"Unsupported stickout {max_obs_stickout:.1f}mm > limit {eff_max_stickout:.1f}mm "
+            f"(est. deflection {max_deflection_um:.1f} um > {deflection_limit_um:.1f} um): split into rechuck zones"
+        )
+
+    gb_audit = GuideBushingAudit(
+        enabled=guide_bushing_enabled,
+        bushing_z_face_mm=round(guide_bushing_z_mm, 2),
+        max_stickout_mm=round(eff_max_stickout, 2),
+        max_observed_stickout_mm=round(max_obs_stickout, 2),
+        min_bushing_clearance_mm=min_bushing_clearance,
+        max_estimated_deflection_um=round(max_deflection_um, 3),
+        deflection_limit_um=deflection_limit_um,
+        bushing_collision_risk=bushing_col_risk,
+        deflection_warning=deflection_warn,
+        auto_rechuck_split_applied=(rechuck_count_hint > 0 or int(m1.get("rechuck_shifts", 0)) > 0),
+        zones=zones,
+        warnings=gb_warnings,
+    )
+
+    spindle_sync_ver = bool(parsed_meta.get(1, {}).get("has_spindle_sync") and parsed_meta.get(2, {}).get("has_spindle_sync"))
+    pickoff_ver = bool(spindle_sync_ver and parsed_meta.get(2, {}).get("has_sub_clamp") and parsed_meta.get(1, {}).get("has_part_off"))
+
+    return SwissMultichannelSimReport(
+        channels=channels,
+        dialect=dialect,
+        sync_marks_resolved=resolved_syncs,
+        deadlock_free=len(deadlocks) == 0,
+        deadlocks=deadlocks,
+        collision_free=len(collisions) == 0,
+        channel_collisions=collisions,
+        timeline_duration_sec=round(max(t_ch.values()) if t_ch else 0.0, 2),
+        spindle_sync_verified=spindle_sync_ver,
+        sub_spindle_pickoff_verified=pickoff_ver,
+        guide_bushing_audit=gb_audit,
+        warnings=gb_warnings,
     )
 
 
 __all__ = [
+    "GuideBushingAudit",
+    "GuideBushingZoneTelemetry",
+    "HAS_RUST_LATHE_IPW",
+    "SwissChannelCollisionEvent",
+    "SwissDeadlockEvent",
     "SwissDialect",
     "SwissGanttSegment",
+    "SwissIpwProfileSample",
     "SwissMachinePreset",
+    "SwissMultichannelSimReport",
     "SwissPartSpec",
     "SwissProgramResult",
+    "SwissSubSpindlePickoffState",
     "SwissSyncBarrier",
     "SwissVerificationReport",
     "get_swiss_preset",
     "list_swiss_presets",
     "plan_and_post_swiss",
+    "simulate_swiss_multichannel",
 ]

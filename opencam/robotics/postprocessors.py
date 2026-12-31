@@ -458,9 +458,10 @@ def postprocess_robot_trajectory(
     program_name: str = "OPENCAM_ROBOT",
     tool_length_mm: float = 140.0,
     process_kind: str = "milling_6_8x",
+    custom_robot: Optional[RobotSpec] = None,
 ) -> RobotPostOutput:
     """Postprocess solved 6-8X robot trajectory into native controller files + verify."""
-    robot = get_robot_spec(robot_key)
+    robot = custom_robot if custom_robot is not None else get_robot_spec(robot_key)
     dial: RobotControllerDialect = dialect or robot.controller
     pname = _sanitize_prog_name(program_name)
 
