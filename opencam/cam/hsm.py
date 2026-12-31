@@ -355,10 +355,230 @@ def _smooth_corner_ring(
     return out
 
 
+def _carve_mesh_islands_from_pocket(
+    pocket_poly: Polygon,
+    mesh: Optional[trimesh.Trimesh],
+    z_top: float,
+    z_bottom: float,
+) -> Polygon | MultiPolygon:
+    """Subtract 3D CAD islands/bosses protruding above pocket floor from a 2.5D pocket polygon."""
+    if mesh is None or not hasattr(mesh, "faces") or len(mesh.faces) == 0 or pocket_poly.is_empty:
+        return pocket_poly
+    from shapely.geometry import MultiPoint
+
+    minx, miny, maxx, maxy = pocket_poly.bounds
+    span = max(maxx - minx, maxy - miny, 1.0)
+    step = max(0.7, min(1.5, span / 64.0))
+    xs = np.arange(minx + 0.5 * step, maxx, step)
+    ys = np.arange(miny + 0.5 * step, maxy, step)
+    grid_pts: list[tuple[float, float]] = [
+        (float(gx), float(gy))
+        for gy in ys
+        for gx in xs
+        if pocket_poly.covers(Point(float(gx), float(gy)))
+    ]
+    if not grid_pts:
+        return pocket_poly
+    dummy_probe = ToolSpec(
+        id="_prb",
+        number=1,
+        offset=1,
+        name="Probe",
+        category="endmill",
+        diameter=0.4,
+    )
+    zs = _drop_cutter_guard_z(mesh, grid_pts, dummy_probe, z_bottom)
+    z_island_thresh = z_bottom + max(0.6, 0.35 * max(0.0, z_top - z_bottom))
+    high_pts = [pt for pt, zv in zip(grid_pts, zs) if zv > z_island_thresh]
+    if not high_pts or len(high_pts) >= len(grid_pts):
+        return pocket_poly
+    island_mask = MultiPoint(high_pts).buffer(step * 0.85 + 0.35, join_style=1)
+    carved = pocket_poly.difference(island_mask)
+    return carved if not carved.is_empty else pocket_poly
+
+
+def _guard_25d_linear_blocks_against_mesh(
+    blocks: list[ToolpathBlock],
+    mesh: Optional[trimesh.Trimesh],
+    tool: ToolSpec,
+    z_floor: float,
+    margin_mm: float = 0.06,
+) -> list[ToolpathBlock]:
+    """Subdivide and clamp 2.5D cutting moves above 3D target mesh via BatchDropCutter."""
+    if mesh is None or not hasattr(mesh, "faces") or len(mesh.faces) == 0 or not blocks:
+        return blocks
+    guard_tool = tool.model_copy(update={"diameter": float(tool.diameter) + 2.0 * max(0.05, margin_mm)})
+    dense: list[ToolpathBlock] = []
+    cx, cy, cz = 0.0, 0.0, 50.0
+    have_xy = False
+    for b in blocks:
+        nx = cx if b.x is None else float(b.x)
+        ny = cy if b.y is None else float(b.y)
+        nz = cz if b.z is None else float(b.z)
+        if b.motion == MotionType.LINEAR and have_xy:
+            d_xy = math.hypot(nx - cx, ny - cy)
+            if d_xy > 1.4:
+                n_s = min(96, int(math.ceil(d_xy / 1.2)))
+                for k_s in range(1, n_s):
+                    t_s = k_s / n_s
+                    dense.append(
+                        ToolpathBlock(
+                            motion=MotionType.LINEAR,
+                            x=round(cx + t_s * (nx - cx), 3),
+                            y=round(cy + t_s * (ny - cy), 3),
+                            z=round(cz + t_s * (nz - cz), 3),
+                            feed=b.feed if k_s == 1 else None,
+                            coolant=b.coolant if k_s == 1 else None,
+                            live_tool=b.live_tool,
+                        )
+                    )
+                dense.append(
+                    b.model_copy(
+                        update={
+                            "x": round(nx, 3),
+                            "y": round(ny, 3),
+                            "z": round(nz, 3),
+                            "feed": None,
+                            "coolant": None,
+                        }
+                    )
+                )
+            else:
+                dense.append(b.model_copy(update={"x": round(nx, 3), "y": round(ny, 3), "z": round(nz, 3)}))
+        elif b.motion in {MotionType.ARC_CW, MotionType.ARC_CCW} and have_xy and (b.i is not None or b.j is not None):
+            # Sample 12 points around helical/circular arc to verify full arc circumference against 3D mesh
+            acx = cx + float(b.i or 0.0)
+            acy = cy + float(b.j or 0.0)
+            arad = math.hypot(cx - acx, cy - acy)
+            if arad > 1e-4:
+                a0 = math.atan2(cy - acy, cx - acx)
+                a1 = math.atan2(ny - acy, nx - acx)
+                if b.motion == MotionType.ARC_CCW:
+                    da = (a1 - a0) % math.tau
+                    if da < 1e-5:
+                        da = math.tau
+                else:
+                    da = -((a0 - a1) % math.tau)
+                    if abs(da) < 1e-5:
+                        da = -math.tau
+                arc_ring = [
+                    (acx + arad * math.cos(a0 + da * (k_a / 12.0)), acy + arad * math.sin(a0 + da * (k_a / 12.0)))
+                    for k_a in range(13)
+                ]
+                arc_cl = max(_drop_cutter_guard_z(mesh, arc_ring, guard_tool, z_floor)) + 0.04
+                if min(cz, nz) < arc_cl:
+                    safe_az = round(max(cz, nz, arc_cl), 3)
+                    if cz < safe_az - 1e-4:
+                        dense.append(
+                            ToolpathBlock(
+                                motion=MotionType.LINEAR,
+                                x=round(cx, 3),
+                                y=round(cy, 3),
+                                z=safe_az,
+                                feed=b.feed,
+                                coolant=b.coolant,
+                                live_tool=b.live_tool,
+                            )
+                        )
+                    for k_a in range(1, 13):
+                        ax_k, ay_k = arc_ring[k_a]
+                        dense.append(
+                            ToolpathBlock(
+                                motion=MotionType.LINEAR,
+                                x=round(nx if k_a == 12 else ax_k, 3),
+                                y=round(ny if k_a == 12 else ay_k, 3),
+                                z=safe_az,
+                                feed=b.feed if (k_a == 1 and cz >= safe_az - 1e-4) else None,
+                                coolant=b.coolant if (k_a == 1 and cz >= safe_az - 1e-4) else None,
+                                live_tool=b.live_tool,
+                            )
+                        )
+                    nz = safe_az
+                else:
+                    dense.append(b.model_copy(update={"z": round(nz, 3)}))
+            else:
+                dense.append(b.model_copy(update={"z": round(nz, 3)}))
+        else:
+            dense.append(b)
+        if b.x is not None or b.y is not None:
+            have_xy = True
+        cx, cy, cz = nx, ny, nz
+
+    query_xy: list[tuple[float, float]] = []
+    query_idx: list[int] = []
+    cx, cy, cz = 0.0, 0.0, 50.0
+    for i, b in enumerate(dense):
+        cx = cx if b.x is None else float(b.x)
+        cy = cy if b.y is None else float(b.y)
+        cz = cz if b.z is None else float(b.z)
+        if b.motion in {MotionType.LINEAR, MotionType.ARC_CW, MotionType.ARC_CCW}:
+            query_xy.append((cx, cy))
+            query_idx.append(i)
+    if not query_xy:
+        return dense
+    cl_zs = _drop_cutter_guard_z(mesh, query_xy, guard_tool, z_floor)
+    raised_flags = [False] * len(dense)
+    for b_i, cl_z in zip(query_idx, cl_zs):
+        blk = dense[b_i]
+        cur_bz = blk.z
+        min_safe = round(float(cl_z) + 0.04, 3)
+        if cur_bz is not None and cur_bz < min_safe:
+            dense[b_i] = blk.model_copy(update={"z": min_safe})
+            raised_flags[b_i] = True
+
+    # Convert diagonal obstacle climb/descent ramps into step-safe L-moves so cutter flank cannot clip island rims
+    safe_out: list[ToolpathBlock] = []
+    px, py, pz = 0.0, 0.0, 50.0
+    prev_have_xy = False
+    prev_raised = False
+    for idx, blk in enumerate(dense):
+        nx = px if blk.x is None else float(blk.x)
+        ny = py if blk.y is None else float(blk.y)
+        nz = pz if blk.z is None else float(blk.z)
+        cur_raised = raised_flags[idx]
+        if blk.motion == MotionType.LINEAR and prev_have_xy and math.hypot(nx - px, ny - py) > 1e-4:
+            if cur_raised and nz > pz + 0.25:
+                safe_out.append(
+                    ToolpathBlock(
+                        motion=MotionType.LINEAR,
+                        x=round(px, 3),
+                        y=round(py, 3),
+                        z=round(nz, 3),
+                        feed=blk.feed,
+                        coolant=blk.coolant,
+                        live_tool=blk.live_tool,
+                    )
+                )
+                safe_out.append(blk.model_copy(update={"feed": None, "coolant": None}))
+            elif prev_raised and pz > nz + 0.25:
+                safe_out.append(
+                    ToolpathBlock(
+                        motion=MotionType.LINEAR,
+                        x=round(nx, 3),
+                        y=round(ny, 3),
+                        z=round(pz, 3),
+                        feed=blk.feed,
+                        coolant=blk.coolant,
+                        live_tool=blk.live_tool,
+                    )
+                )
+                safe_out.append(blk.model_copy(update={"feed": None, "coolant": None}))
+            else:
+                safe_out.append(blk)
+        else:
+            safe_out.append(blk)
+        if blk.x is not None or blk.y is not None:
+            prev_have_xy = True
+        px, py, pz = nx, ny, nz
+        prev_raised = cur_raised if blk.motion in {MotionType.LINEAR, MotionType.ARC_CW, MotionType.ARC_CCW} else False
+    return safe_out
+
+
 def generate_hsm_adaptive_pocket_toolpath(
     op: OperationSpec,
     setup: SetupSpec,
     tool: ToolSpec,
+    mesh: Optional[trimesh.Trimesh] = None,
     same_tool_as_prev: bool = False,
 ) -> OperationToolpath:
     """Constant-engagement HSM adaptive/trochoidal pocket clearing with helical ramp entry & arc fitting."""
@@ -387,7 +607,8 @@ def generate_hsm_adaptive_pocket_toolpath(
     pocket_poly = Polygon(boundary, islands)
     if not pocket_poly.is_valid:
         pocket_poly = pocket_poly.buffer(0.0)
-    machinable = pocket_poly.buffer(-(tool_r + stock_to_leave), join_style=2)
+    carved_pocket = _carve_mesh_islands_from_pocket(pocket_poly, mesh, z_top, z_bottom)
+    machinable = carved_pocket.buffer(-(tool_r + stock_to_leave), join_style=2)
     outer_polys = _extract_polygons(machinable)
 
     # Build concentric inward-to-outward offset loops for climb HSM clearing
@@ -499,6 +720,10 @@ def generate_hsm_adaptive_pocket_toolpath(
             blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=round(z_safe, 3), live_tool=True))
         prev_z = zl
 
+    if mesh is not None:
+        blocks = _guard_25d_linear_blocks_against_mesh(
+            blocks, mesh, tool, z_bottom, margin_mm=max(0.04, stock_to_leave * 0.5)
+        )
     blocks.append(ToolpathBlock(motion=MotionType.SMOOTHING_OFF))
     if fit_arcs:
         blocks = fit_arcs_to_blocks(blocks, arc_tolerance_mm=max(0.008, smoothing_tol))
@@ -550,6 +775,7 @@ def generate_rest_machining_toolpath(
     op: OperationSpec,
     setup: SetupSpec,
     tool: ToolSpec,
+    mesh: Optional[trimesh.Trimesh] = None,
     same_tool_as_prev: bool = False,
 ) -> OperationToolpath:
     """Rest machining of uncut corners and narrow channels left behind by a larger roughing cutter."""
@@ -656,6 +882,8 @@ def generate_rest_machining_toolpath(
                     )
             blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=round(z_safe, 3), live_tool=True))
 
+    if mesh is not None:
+        blocks = _guard_25d_linear_blocks_against_mesh(blocks, mesh, tool, z_bottom, margin_mm=0.05)
     blocks.append(ToolpathBlock(motion=MotionType.SMOOTHING_OFF))
     if fit_arcs:
         blocks = fit_arcs_to_blocks(blocks, arc_tolerance_mm=max(0.008, smoothing_tol))
@@ -679,6 +907,7 @@ def generate_plunge_roughing_toolpath(
     op: OperationSpec,
     setup: SetupSpec,
     tool: ToolSpec,
+    mesh: Optional[trimesh.Trimesh] = None,
     same_tool_as_prev: bool = False,
 ) -> OperationToolpath:
     """Adaptive vertical Plunge Roughing for deep pockets (axial cutting load for high L/D > 4 overhangs)."""
@@ -695,7 +924,11 @@ def generate_plunge_roughing_toolpath(
     step_in_row = float(params.get("step_in_row", stepover))
     step_in_row = max(0.5, min(tool.diameter * 0.85, step_in_row))
     retract_shift = max(0.0, min(tool_r * 0.4, float(params.get("retract_shift_mm", 0.5))))
-    z_retract = round(float(params.get("z_retract_clearance", z_top + 2.0)), 3)
+    stock_top_z = float(setup.wcs.origin_z) + float(setup.stock.height or 0.0)
+    raw_z_retract = float(params.get("z_retract_clearance", z_top + 2.0))
+    if mesh is not None and raw_z_retract < stock_top_z + 1.5:
+        raw_z_retract = stock_top_z + 2.0
+    z_retract = round(raw_z_retract, 3)
 
     pocket_depth = max(0.5, abs(z_top - z_bottom))
     effective_len = max(float(tool.overall_length), pocket_depth + 8.0)
@@ -708,7 +941,8 @@ def generate_plunge_roughing_toolpath(
     pocket_poly = Polygon(boundary, islands)
     if not pocket_poly.is_valid:
         pocket_poly = pocket_poly.buffer(0.0)
-    machinable = pocket_poly.buffer(-(tool_r + stock_to_leave), join_style=2)
+    carved_pocket = _carve_mesh_islands_from_pocket(pocket_poly, mesh, z_top, z_bottom)
+    machinable = carved_pocket.buffer(-(tool_r + stock_to_leave), join_style=2)
     polys = _extract_polygons(machinable)
 
     warnings: list[str] = []
@@ -776,10 +1010,22 @@ def generate_plunge_roughing_toolpath(
             rp = poly.representative_point()
             pts.append((round(float(rp.x), 3), round(float(rp.y), 3)))
 
+        plunge_z_targets: Optional[list[float]] = None
+        if mesh is not None and hasattr(mesh, "faces") and len(mesh.faces) > 0:
+            p_guard_tool = tool.model_copy(
+                update={"diameter": float(tool.diameter) + 2.0 * max(0.06, stock_to_leave * 0.5 + retract_shift)}
+            )
+            cl_p = _drop_cutter_guard_z(mesh, pts, p_guard_tool, z_bottom)
+            plunge_z_targets = [round(max(z_bottom, float(zv) + 0.05), 3) for zv in cl_p]
+
         blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=round(z_safe, 3), live_tool=True))
         prev_pt: Optional[tuple[float, float]] = None
+        emitted_in_poly = 0
         for idx, (px, py) in enumerate(pts):
-            if idx == 0:
+            z_tgt_i = plunge_z_targets[idx] if plunge_z_targets is not None else round(z_bottom, 3)
+            if plunge_z_targets is not None and z_tgt_i >= z_top - 0.05:
+                continue
+            if emitted_in_poly == 0:
                 blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=px, y=py, live_tool=True))
                 blocks.append(
                     ToolpathBlock(
@@ -791,12 +1037,13 @@ def generate_plunge_roughing_toolpath(
                 )
             else:
                 blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=px, y=py, live_tool=True))
+            emitted_in_poly += 1
             blocks.append(
                 ToolpathBlock(
                     motion=MotionType.LINEAR,
                     x=px,
                     y=py,
-                    z=round(z_bottom, 3),
+                    z=z_tgt_i,
                     feed=plunge_feed if first_cut else None,
                     live_tool=True,
                 )
@@ -811,12 +1058,16 @@ def generate_plunge_roughing_toolpath(
                     rx = round(px + (dx / dist) * retract_shift, 3)
                     ry = round(py + (dy / dist) * retract_shift, 3)
                     if poly.covers(Point(rx, ry)):
-                        blocks.append(ToolpathBlock(motion=MotionType.LINEAR, x=rx, y=ry, live_tool=True))
+                        blocks.append(ToolpathBlock(motion=MotionType.LINEAR, x=rx, y=ry, z=z_tgt_i, live_tool=True))
             blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=z_retract, live_tool=True))
             prev_pt = (px, py)
 
         blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=round(z_safe, 3), live_tool=True))
 
+    if mesh is not None:
+        blocks = _guard_25d_linear_blocks_against_mesh(
+            blocks, mesh, tool, z_bottom, margin_mm=max(0.05, stock_to_leave * 0.5)
+        )
     tp = OperationToolpath(
         operation_id=op.id,
         operation_name=op.name,

@@ -1079,6 +1079,130 @@ def generate_impeller_blade_5axis(spec: ImpellerSpec) -> ImpellerMachiningResult
                 axs_final[i] = cax
                 repaired_count += 1
 
+        # Continuous inter-frame swept BVH verification & automatic 5-axis safe sky-bridge insertion
+        def _segment_has_swept_hit(
+            p_a: np.ndarray,
+            ax_a: np.ndarray,
+            p_b: np.ndarray,
+            ax_b: np.ndarray,
+            clr_mm: float = 0.03,
+        ) -> bool:
+            pa_r = np.round(p_a, 3)
+            pb_r = np.round(p_b, 3)
+            aa_d, ca_d = _vector_to_ac_deg(ax_a)
+            ab_d, cb_d = _vector_to_ac_deg(ax_b)
+            # Unwrap C from ca_d to cb_d exactly as _unwrap_c_angles does
+            dc = cb_d - ca_d
+            while dc > 180.0:
+                dc -= 360.0
+            while dc < -180.0:
+                dc += 360.0
+            cb_u = ca_d + dc
+            dist_ab = float(np.linalg.norm(pb_r - pa_r))
+            ang_ab = max(abs(ab_d - aa_d), abs(dc))
+            step_l = max(0.45, tool_r * 0.35)
+            n_sub = max(1, min(96, max(int(math.ceil(dist_ab / step_l)), int(math.ceil(ang_ab / 6.0)))))
+            if n_sub <= 1 and dist_ab < 1e-4 and ang_ab < 1e-3:
+                return False
+            s_pts: list[np.ndarray] = []
+            s_axs: list[np.ndarray] = []
+            for s_i in range(1, n_sub):
+                t_s = s_i / n_sub
+                s_pts.append(pa_r + t_s * (pb_r - pa_r))
+                s_axs.append(_ac_deg_to_vector(aa_d + t_s * (ab_d - aa_d), ca_d + t_s * (cb_u - ca_d)))
+            if not s_pts:
+                s_pts.append(0.5 * (pa_r + pb_r))
+                s_axs.append(_ac_deg_to_vector(0.5 * (aa_d + ab_d), 0.5 * (ca_d + cb_u)))
+            seg_res = _check_capsules(bvh, build_pose_capsules(s_pts, s_axs, clearance_mm=clr_mm))
+            return any(_any_4hit(seg_res, k_s) for k_s in range(len(s_pts)))
+
+        r_shroud_max = max(spec.shroud_radius_inlet_mm, spec.shroud_radius_outlet_mm)
+        z_sky = round(max(safe_z + 6.0, spec.axial_length_mm + tool_r * 2.0 + 22.0), 3)
+        s_withdraw = max(blade_h_avg * 1.45 + 12.0, flute_l + 8.0)
+
+        def _safe_exit_pose(p_base: np.ndarray, ax_base: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            # Withdraw strictly along verified tool axis; fallback to radial+upward outer clearance if needed
+            cand_out = p_base + ax_base * s_withdraw
+            if float(cand_out[2]) < spec.axial_length_mm + tool_r + 6.0:
+                r_c = math.hypot(float(cand_out[0]), float(cand_out[1]))
+                r_need = r_shroud_max + holder_r + tool_r + 8.0
+                if r_c < r_need:
+                    rad_u = np.array([p_base[0], p_base[1], 0.0], dtype=np.float64)
+                    rn = float(np.linalg.norm(rad_u))
+                    rad_u = (rad_u / rn) if rn > 1e-6 else np.array([1.0, 0.0, 0.0], dtype=np.float64)
+                    cand_out = p_base + ax_base * max(s_withdraw, r_need - math.hypot(float(p_base[0]), float(p_base[1])))
+                    if math.hypot(float(cand_out[0]), float(cand_out[1])) < r_need and float(cand_out[2]) < spec.axial_length_mm + tool_r + 6.0:
+                        cand_out = np.array([rad_u[0] * r_need, rad_u[1] * r_need, max(float(cand_out[2]), float(p_base[2]) + 8.0)], dtype=np.float64)
+            chk_out = _check_capsules(bvh, build_pose_capsules([cand_out], [ax_base], clearance_mm=0.10))
+            if _any_4hit(chk_out, 0) or _segment_has_swept_hit(p_base, ax_base, cand_out, ax_base, clr_mm=0.02):
+                # Lift directly along verified axis until completely above or outside impeller envelope
+                for mult in (1.35, 1.75, 2.25, 3.0):
+                    c2 = p_base + ax_base * (s_withdraw * mult)
+                    chk2 = _check_capsules(bvh, build_pose_capsules([c2], [ax_base], clearance_mm=0.10))
+                    if not _any_4hit(chk2, 0) and not _segment_has_swept_hit(p_base, ax_base, c2, ax_base, clr_mm=0.02):
+                        return c2, ax_base
+                cp_fb, cax_fb = _repair_single_pose(cand_out, ax_base, clearance_mm=0.15)
+                return cp_fb, cax_fb
+            return cand_out, ax_base
+
+        pts_swept: list[np.ndarray] = [pts_final[0]]
+        axs_swept: list[np.ndarray] = [axs_final[0]]
+        meta_swept: list[tuple[str, float, bool]] = [meta_final[0]]
+
+        for i in range(1, len(pts_final)):
+            p0, ax0 = pts_swept[-1], axs_swept[-1]
+            p1, ax1 = pts_final[i], axs_final[i]
+            m0 = meta_swept[-1]
+            m1 = meta_final[i]
+            if _segment_has_swept_hit(p0, ax0, p1, ax1, clr_mm=0.03):
+                dist_seg = float(np.linalg.norm(p1 - p0))
+                resolved_local = False
+                if (not m0[2]) and (not m1[2]) and m0[0] == m1[0] and dist_seg <= tool_r * 5.0:
+                    pm_try = 0.5 * (p0 + p1)
+                    axm_try = _norm(0.5 * (ax0 + ax1))
+                    pm_rep, axm_rep = _repair_single_pose(pm_try, axm_try, clearance_mm=0.10)
+                    if (
+                        not _segment_has_swept_hit(p0, ax0, pm_rep, axm_rep, clr_mm=0.02)
+                        and not _segment_has_swept_hit(pm_rep, axm_rep, p1, ax1, clr_mm=0.02)
+                    ):
+                        pts_swept.append(pm_rep)
+                        axs_swept.append(axm_rep)
+                        meta_swept.append((m1[0], m1[1], False))
+                        repaired_count += 1
+                        resolved_local = True
+                if not resolved_local:
+                    p0_exit, ax0_exit = _safe_exit_pose(p0, ax0)
+                    p1_exit, ax1_exit = _safe_exit_pose(p1, ax1)
+                    z_hi = max(z_sky, float(p0_exit[2]) + 6.0, float(p1_exit[2]) + 6.0)
+                    p0_sky = np.array([float(p0_exit[0]), float(p0_exit[1]), z_hi], dtype=np.float64)
+                    p1_sky = np.array([float(p1_exit[0]), float(p1_exit[1]), z_hi], dtype=np.float64)
+                    up_ax = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+                    ax0_sky = ax0_exit if float(ax0_exit[2]) >= 0.25 else _norm(0.5 * ax0_exit + 0.8 * up_ax)
+                    ax1_sky = ax1_exit if float(ax1_exit[2]) >= 0.25 else _norm(0.5 * ax1_exit + 0.8 * up_ax)
+                    for bp_pt, bp_ax in (
+                        (p0_exit, ax0_exit),
+                        (p0_sky, ax0_sky),
+                        (p1_sky, ax1_sky),
+                        (p1_exit, ax1_exit),
+                    ):
+                        pts_swept.append(bp_pt)
+                        axs_swept.append(bp_ax)
+                        meta_swept.append((m1[0], m1[1], True))
+                    # Re-enter target pose on rapid/plunge safely along verified axis
+                    pts_swept.append(p1)
+                    axs_swept.append(ax1)
+                    meta_swept.append((m1[0], m1[1], True if m1[2] else False))
+                    repaired_count += 1
+                    continue
+
+            pts_swept.append(p1)
+            axs_swept.append(ax1)
+            meta_swept.append(m1)
+
+        pts_final = pts_swept
+        axs_final = axs_swept
+        meta_final = meta_swept
+
     # Assemble output points, IK angles, cycle time & G-code
     out_pts: list[dict[str, float]] = []
     emitted_pts: list[np.ndarray] = []
@@ -1135,7 +1259,7 @@ def generate_impeller_blade_5axis(spec: ImpellerSpec) -> ImpellerMachiningResult
             }
         )
 
-    # Real, un-hardcoded gouge & full-envelope collision measurement on the emitted NC coordinates
+    # Real, un-hardcoded gouge & full-envelope collision measurement on emitted NC poses AND inter-frame sweeps
     gouge_verified = bvh is not None
     gouge_count = 0
     max_gouge_mm = 0.0
@@ -1160,6 +1284,42 @@ def generate_impeller_blade_5axis(spec: ImpellerSpec) -> ImpellerMachiningResult
                     max_gouge_mm = pose_gouge
             if any_hit or vert_pen > 1e-4:
                 bvh_collisions += 1
+
+        # Inter-frame swept verification matching emitted G-code linear + unwrapped A/C interpolation
+        c_unw_audit = _unwrap_c_angles([float(pt["c"]) for pt in out_pts])
+        a_audit = [float(pt["a"]) for pt in out_pts]
+        swept_pts_audit: list[np.ndarray] = []
+        swept_axs_audit: list[np.ndarray] = []
+        swept_seg_owner: list[int] = []
+        step_audit = max(0.5, tool_r * 0.4)
+        for i in range(1, len(emitted_pts)):
+            p0_e, p1_e = emitted_pts[i - 1], emitted_pts[i]
+            d_e = float(np.linalg.norm(p1_e - p0_e))
+            ang_e = max(abs(a_audit[i] - a_audit[i - 1]), abs(c_unw_audit[i] - c_unw_audit[i - 1]))
+            n_s = max(1, min(64, max(int(math.ceil(d_e / step_audit)), int(math.ceil(ang_e / 8.0)))))
+            for s_i in range(1, n_s):
+                t_s = s_i / n_s
+                swept_pts_audit.append(p0_e + t_s * (p1_e - p0_e))
+                swept_axs_audit.append(
+                    _ac_deg_to_vector(
+                        a_audit[i - 1] + t_s * (a_audit[i] - a_audit[i - 1]),
+                        c_unw_audit[i - 1] + t_s * (c_unw_audit[i] - c_unw_audit[i - 1]),
+                    )
+                )
+                swept_seg_owner.append(i)
+        if swept_pts_audit:
+            sw_res = _check_capsules(bvh, build_pose_capsules(swept_pts_audit, swept_axs_audit, clearance_mm=0.0))
+            hit_segs_gouge: set[int] = set()
+            hit_segs_coll: set[int] = set()
+            for k_s, seg_i in enumerate(swept_seg_owner):
+                s_hit, s_pen = sw_res[4 * k_s]
+                if s_hit and s_pen > 0.02:
+                    hit_segs_gouge.add(seg_i)
+                    max_gouge_mm = max(max_gouge_mm, float(s_pen))
+                if any(sw_res[4 * k_s + c_j][0] and sw_res[4 * k_s + c_j][1] > 0.02 for c_j in range(4)):
+                    hit_segs_coll.add(seg_i)
+            gouge_count += len(hit_segs_gouge)
+            bvh_collisions += len(hit_segs_coll)
 
     release_gate = (
         "NOT_VERIFIED"
@@ -1401,10 +1561,35 @@ def generate_port_machining_5axis(spec: PortMachiningSpec) -> PortMachiningResul
         ax_to_portal = _norm(inlet_portal_target - p_center)
         ax_blend = _norm(0.65 * ax_to_portal + 0.35 * (-tang))
         raw_poses.append((p_center, ax_blend, "inlet", False))
+    # Withdraw cleanly along curved inlet spine centerline before leaving portal (never chord through bend wall!)
+    for s_ret in (s_inlet_end * 0.72, s_inlet_end * 0.40, 0.03):
+        c_ret, t_ret, _ = _eval_port_spine(spec, s_ret)
+        ax_ret = _norm(0.75 * _norm(inlet_portal_target - c_ret) + 0.25 * (-t_ret))
+        raw_poses.append((c_ret, ax_ret, "inlet", True))
     raw_poses.append((inlet_entry, _norm(-t_inlet), "inlet", True))
 
-    # --- Half 2: Outlet side (s: 0.98 -> s_outlet_start) ---
+    # Safe exterior rapid transfer around cylinder-head block (+Y lateral clearance outside Y=0 tubular port)
     outlet_entry = outlet_portal_target.copy()
+    max_port_r = max(spec.inlet_radius_mm, spec.throat_radius_mm, spec.outlet_radius_mm)
+    y_exterior_clear = max_port_r + tool_r + reach * 0.25 + 24.0
+    raw_poses.append(
+        (
+            np.array([float(inlet_entry[0]), y_exterior_clear, float(inlet_entry[2])], dtype=np.float64),
+            _norm(-t_inlet),
+            "inlet",
+            True,
+        )
+    )
+    raw_poses.append(
+        (
+            np.array([float(outlet_entry[0]), y_exterior_clear, float(outlet_entry[2])], dtype=np.float64),
+            _norm(t_outlet),
+            "outlet",
+            True,
+        )
+    )
+
+    # --- Half 2: Outlet side (s: 0.98 -> s_outlet_start) ---
     raw_poses.append((outlet_entry, _norm(t_outlet), "outlet", True))
     total_out = n_turns_half * n_pts_turn
     for k in range(total_out + 1):
@@ -1418,6 +1603,12 @@ def generate_port_machining_5axis(spec: PortMachiningSpec) -> PortMachiningResul
         ax_to_portal = _norm(outlet_portal_target - p_center)
         ax_blend = _norm(0.65 * ax_to_portal + 0.35 * tang)
         raw_poses.append((p_center, ax_blend, "outlet", False))
+    # Withdraw cleanly along curved outlet spine centerline back to outlet_entry
+    for frac_ret in (0.30, 0.65, 0.94):
+        s_ret = s_outlet_start + (0.98 - s_outlet_start) * frac_ret
+        c_ret, t_ret, _ = _eval_port_spine(spec, s_ret)
+        ax_ret = _norm(0.75 * _norm(outlet_portal_target - c_ret) + 0.25 * t_ret)
+        raw_poses.append((c_ret, ax_ret, "outlet", True))
     raw_poses.append((outlet_entry, _norm(t_outlet), "outlet", True))
 
     # --- Rust TriangleBvh Full Ball + Shank Collision & Gouge Verification ---
@@ -1537,6 +1728,42 @@ def generate_port_machining_5axis(spec: PortMachiningSpec) -> PortMachiningResul
                 shank_collisions += 1
             if (sph_hit and sph_pen > 1e-4) or shk_hit:
                 bvh_collisions += 1
+
+        # Inter-frame swept verification on emitted port coordinates
+        p_c_unw = _unwrap_c_angles([float(pt["c"]) for pt in out_pts])
+        p_a_aud = [float(pt["a"]) for pt in out_pts]
+        p_sw_pts: list[np.ndarray] = []
+        p_sw_axs: list[np.ndarray] = []
+        p_sw_seg: list[int] = []
+        for i in range(1, len(emitted_pts)):
+            p0_e, p1_e = emitted_pts[i - 1], emitted_pts[i]
+            d_e = float(np.linalg.norm(p1_e - p0_e))
+            n_s = max(1, min(64, int(math.ceil(d_e / 1.0))))
+            for s_i in range(1, n_s):
+                t_s = s_i / n_s
+                p_sw_pts.append(p0_e + t_s * (p1_e - p0_e))
+                p_sw_axs.append(
+                    _ac_deg_to_vector(
+                        p_a_aud[i - 1] + t_s * (p_a_aud[i] - p_a_aud[i - 1]),
+                        p_c_unw[i - 1] + t_s * (p_c_unw[i] - p_c_unw[i - 1]),
+                    )
+                )
+                p_sw_seg.append(i)
+        if p_sw_pts:
+            psw_hits = _check_capsules(bvh, build_port_capsules(p_sw_pts, p_sw_axs, clearance_mm=0.0))
+            sw_g_segs: set[int] = set()
+            sw_s_segs: set[int] = set()
+            for k_s, seg_i in enumerate(p_sw_seg):
+                sh_h, sh_p = psw_hits[2 * k_s]
+                sk_h, sk_p = psw_hits[2 * k_s + 1]
+                if sh_h and sh_p > 0.03:
+                    sw_g_segs.add(seg_i)
+                    max_gouge_mm = max(max_gouge_mm, float(sh_p))
+                if sk_h and sk_p > 0.03:
+                    sw_s_segs.add(seg_i)
+            gouge_count += len(sw_g_segs)
+            shank_collisions += len(sw_s_segs)
+            bvh_collisions += len(sw_g_segs | sw_s_segs)
 
     release_gate = (
         "NOT_VERIFIED"

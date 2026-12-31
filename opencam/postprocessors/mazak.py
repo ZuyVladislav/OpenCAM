@@ -233,14 +233,17 @@ class MazakPostProcessor(PostProcessor):
                 ctx.live_spindle_on = True
             elif b.spindle_mode == SpindleMode.RPM or (b.spindle_mode == SpindleMode.LIVE and is_mill):
                 mcode = "M03" if (b.spindle_dir or "CW") == "CW" else "M04"
+                rpm_val = int(round(b.spindle_speed or (2000 if is_mill else 1000)))
                 if is_mill:
-                    ctx.lines.append(f"S{int(round(b.spindle_speed or 2000))} {mcode}")
+                    ctx.lines.append(f"S{rpm_val} {mcode}")
                 else:
-                    ctx.lines.append(f"G97 S{int(round(b.spindle_speed or 1000))} {mcode}")
+                    ctx.lines.append(f"G97 S{rpm_val} {mcode}")
                 ctx.spindle_on = True
+                ctx.spindle_rpm = float(rpm_val)
             elif b.spindle_mode == SpindleMode.STOP:
                 ctx.lines.append("M05")
                 ctx.spindle_on = False
+                ctx.spindle_rpm = 0.0
             return
 
         if m == MotionType.RTCP_ON:
@@ -362,7 +365,8 @@ class MazakPostProcessor(PostProcessor):
                 ctx.lines.append(b.feed_mode)
                 ctx.modal_feed_mode = b.feed_mode
                 ctx.modal_f = None
-            ctx.lines.append(f"M29 S{tc.rpm}")
+            eff_tap_rpm = int(round(tc.rpm if (tc.rpm and tc.rpm > 0) else (ctx.spindle_rpm or 400)))
+            ctx.lines.append(f"M29 S{eff_tap_rpm}")
             g_tap = "G84" if tc.right_hand else "G74"
             parts = [g_tap]
             if (is_mill or ctx.tilted_plane_active) and b.x is not None:

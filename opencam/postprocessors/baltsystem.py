@@ -225,17 +225,22 @@ class BaltSystemPostProcessor(PostProcessor):
                 ctx.lines.append("M05")
                 ctx.spindle_on = False
                 ctx.live_spindle_on = False
+                ctx.spindle_rpm = 0.0
             elif b.spindle_mode == SpindleMode.CSS:
                 if b.max_rpm:
                     ctx.lines.append(f"G92 S{int(b.max_rpm)}")
                 ctx.lines.append(f"G96 S{int(round(b.spindle_speed or 180))} {mcode}")
                 ctx.spindle_on = True
             elif b.spindle_mode == SpindleMode.LIVE and not is_mill:
-                ctx.lines.append(f"G97 S{int(round(b.spindle_speed or 2500))} {mcode}")
+                rpm_val = int(round(b.spindle_speed or 2500))
+                ctx.lines.append(f"G97 S{rpm_val} {mcode}")
                 ctx.live_spindle_on = True
+                ctx.spindle_rpm = float(rpm_val)
             elif b.spindle_mode == SpindleMode.RPM or (b.spindle_mode == SpindleMode.LIVE and is_mill):
-                ctx.lines.append(f"G97 S{int(round(b.spindle_speed or 1000))} {mcode}")
+                rpm_val = int(round(b.spindle_speed or 1000))
+                ctx.lines.append(f"G97 S{rpm_val} {mcode}")
                 ctx.spindle_on = True
+                ctx.spindle_rpm = float(rpm_val)
             return
 
         if m == MotionType.COOLANT:

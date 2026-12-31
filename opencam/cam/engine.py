@@ -132,11 +132,17 @@ def _calculate_operation_raw(
     if k == OperationKind.MILL_CHAMFER:
         return _generate_chamfer_operation(op, setup, tool, same_tool_as_prev=same_tool_as_prev)
     if k == OperationKind.MILL_HSM_ADAPTIVE:
-        return generate_hsm_adaptive_pocket_toolpath(op, setup, tool, same_tool_as_prev=same_tool_as_prev)
+        return generate_hsm_adaptive_pocket_toolpath(
+            op, setup, tool, mesh=mesh, same_tool_as_prev=same_tool_as_prev
+        )
     if k == OperationKind.MILL_REST_MACHINING:
-        return generate_rest_machining_toolpath(op, setup, tool, same_tool_as_prev=same_tool_as_prev)
+        return generate_rest_machining_toolpath(
+            op, setup, tool, mesh=mesh, same_tool_as_prev=same_tool_as_prev
+        )
     if k == OperationKind.MILL_PLUNGE_ROUGH:
-        return generate_plunge_roughing_toolpath(op, setup, tool, same_tool_as_prev=same_tool_as_prev)
+        return generate_plunge_roughing_toolpath(
+            op, setup, tool, mesh=mesh, same_tool_as_prev=same_tool_as_prev
+        )
     if k == OperationKind.MILL_TROCHOIDAL_SLOT:
         return generate_trochoidal_slot_toolpath(op, setup, tool, same_tool_as_prev=same_tool_as_prev)
     if k == OperationKind.MILL_3D_PENCIL:

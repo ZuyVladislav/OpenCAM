@@ -170,19 +170,20 @@ def test_stress_robotics_all_8_robots_5_strategies_5_posts() -> None:
         rep = verify_robot_program(res.post.primary_code, res.post.dialect)
         assert rep.valid is True, f"Robot post invalid for {rkey}/{res.post.dialect}: {rep.errors}"
 
-    # 2. All 5 processes x 5 post dialects matrix on KUKA KR60-3
+    # 2. Full 5 processes x 5 post dialects = 25-combination matrix on KUKA KR60-3
     kuka_key = robots[0]["key"] if isinstance(robots[0], dict) else robots[0].key
-    for proc, dial in zip(processes, dialects):
-        res = plan_and_post_robotics(
-            RoboticsProcessSpec(
-                robot_key=kuka_key,
-                process=proc,
-                dialect=dial,
-                include_reachability_map=False,
+    for proc in processes:
+        for dial in dialects:
+            res = plan_and_post_robotics(
+                RoboticsProcessSpec(
+                    robot_key=kuka_key,
+                    process=proc,
+                    dialect=dial,
+                    include_reachability_map=False,
+                )
             )
-        )
-        assert res.collisions.collision_free is True
-        assert verify_robot_program(res.post.primary_code, res.post.dialect).valid is True
+            assert res.collisions.collision_free is True
+            assert verify_robot_program(res.post.primary_code, res.post.dialect).valid is True
 
 
 def test_stress_cad_all_presets_export_cam_and_iso6983(tmp_path: Path) -> None:

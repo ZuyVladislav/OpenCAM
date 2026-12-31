@@ -146,6 +146,173 @@ class SimulationResult(BaseModel):
         return self.deviation_map.max_rest_mm if self.deviation_map else None
 
 
+def _interior_triangle_sample_points(
+    part_mesh: tuple[list[float], list[int]],
+    max_edge_mm: float = 5.0,
+    max_extra_points: int = 2500,
+) -> list[float]:
+    """Generate interior barycentric sample points for coarse flat CAD triangles so mid-face gouges are caught."""
+    verts_flat, idxs_flat = part_mesh
+    n_v = len(verts_flat) // 3
+    n_t = len(idxs_flat) // 3
+    if n_v == 0 or n_t == 0 or n_v > 6000:
+        return []
+    v_arr = np.asarray(verts_flat, dtype=np.float64).reshape(-1, 3)
+    f_arr = np.asarray(idxs_flat, dtype=np.int64).reshape(-1, 3)
+    if np.any(f_arr < 0) or np.any(f_arr >= n_v):
+        return []
+    p0 = v_arr[f_arr[:, 0]]
+    p1 = v_arr[f_arr[:, 1]]
+    p2 = v_arr[f_arr[:, 2]]
+    e_max = np.maximum(
+        np.linalg.norm(p1 - p0, axis=1),
+        np.maximum(np.linalg.norm(p2 - p1, axis=1), np.linalg.norm(p0 - p2, axis=1)),
+    )
+    large_mask = e_max > max_edge_mm
+    if not np.any(large_mask):
+        return []
+    extra: list[np.ndarray] = []
+    budget = max_extra_points
+    for tri_p0, tri_p1, tri_p2, edge_l in zip(p0[large_mask], p1[large_mask], p2[large_mask], e_max[large_mask]):
+        n_div = min(10, max(2, int(math.ceil(float(edge_l) / max_edge_mm))))
+        pts_tri = []
+        for i_b in range(1, n_div):
+            for j_b in range(1, n_div - i_b + 1):
+                # Strict interior + mid-edge points
+                u_b = i_b / (n_div + 1)
+                v_b = j_b / (n_div + 1)
+                w_b = 1.0 - u_b - v_b
+                if w_b > 1e-4:
+                    pts_tri.append(w_b * tri_p0 + u_b * tri_p1 + v_b * tri_p2)
+        if not pts_tri:
+            pts_tri.append((tri_p0 + tri_p1 + tri_p2) / 3.0)
+        arr_t = np.asarray(pts_tri, dtype=np.float64)
+        extra.append(arr_t[:budget])
+        budget -= len(extra[-1])
+        if budget <= 0:
+            break
+    if not extra:
+        return []
+    return np.vstack(extra).ravel().tolist()
+
+
+def _verify_analytic_mill_gouges(
+    frames: list[SimulationFrame],
+    part_mesh: tuple[list[float], list[int]],
+    tolerance_mm: float = 0.08,
+    flute_length_mm: float = 40.0,
+) -> tuple[int, float]:
+    """Exact analytical cutter-sweep gouge check against target CAD vertices + coarse-triangle interiors.
+
+    Eliminates coarse Z-Dexel grid pixelation false positives (~0.45 mm stair-steps on curved walls)
+    while catching true physical cutter over-cuts down to sub-0.01 mm precision (even with include_mesh=False).
+    """
+    if len(frames) < 2 or not part_mesh[0]:
+        return 0, 0.0
+    tol = max(float(tolerance_mm), 0.005)
+    base_v = np.asarray(part_mesh[0], dtype=np.float64).reshape(-1, 3)
+    extra_flat = _interior_triangle_sample_points(part_mesh)
+    if extra_flat:
+        pts = np.vstack([base_v, np.asarray(extra_flat, dtype=np.float64).reshape(-1, 3)])
+    else:
+        pts = base_v
+    if len(pts) == 0:
+        return 0, 0.0
+
+    max_pen_per_pt = np.zeros(len(pts), dtype=np.float64)
+    flute_l = max(float(flute_length_mm), 15.0)
+
+    for i in range(1, len(frames)):
+        f1 = frames[i]
+        if f1.motion in {"rapid", "drill"}:
+            continue
+        f0 = frames[i - 1]
+        r = float(f1.tool_radius)
+        if r <= 1e-4:
+            continue
+        p0 = np.array([float(f0.x), float(f0.y), float(f0.z)], dtype=np.float64)
+        p1 = np.array([float(f1.x), float(f1.y), float(f1.z)], dtype=np.float64)
+        u = np.array([float(f1.ax), float(f1.ay), float(f1.az)], dtype=np.float64)
+        un = float(np.linalg.norm(u))
+        u = (u / un) if un > 1e-9 else np.array([0.0, 0.0, 1.0], dtype=np.float64)
+
+        top0 = p0 + u * flute_l
+        top1 = p1 + u * flute_l
+        bmin = np.minimum(np.minimum(p0, p1), np.minimum(top0, top1)) - r
+        bmax = np.maximum(np.maximum(p0, p1), np.maximum(top0, top1)) + r
+        mask = (
+            (pts[:, 0] >= bmin[0] + tol)
+            & (pts[:, 0] <= bmax[0] - tol)
+            & (pts[:, 1] >= bmin[1] + tol)
+            & (pts[:, 1] <= bmax[1] - tol)
+            & (pts[:, 2] >= bmin[2] + tol)
+            & (pts[:, 2] <= bmax[2] - tol)
+        )
+        idx_cand = np.flatnonzero(mask)
+        if idx_cand.size == 0:
+            continue
+        q = pts[idx_cand]
+        d = p1 - p0
+        du = float(np.dot(d, u))
+        d_perp = d - du * u
+        dp_len2 = float(np.dot(d_perp, d_perp))
+        q_rel0 = q - p0
+        h0 = q_rel0 @ u
+        w0 = q_rel0 - h0[:, None] * u[None, :]
+        if dp_len2 > 1e-9:
+            t_star = np.clip((w0 @ d_perp) / dp_len2, 0.0, 1.0)
+        else:
+            d_len2 = float(np.dot(d, d))
+            t_star = np.clip((q_rel0 @ d) / d_len2, 0.0, 1.0) if d_len2 > 1e-9 else np.zeros(len(q), dtype=np.float64)
+
+        t_trials = (
+            (t_star,)
+            if abs(du) < 1e-5
+            else (
+                t_star,
+                np.zeros_like(t_star),
+                np.ones_like(t_star),
+                0.5 * t_star,
+                0.5 * (t_star + 1.0),
+            )
+        )
+        best_seg_pen = np.zeros(len(q), dtype=np.float64)
+        for t_vec in t_trials:
+            pt_t = p0[None, :] + t_vec[:, None] * d[None, :]
+            diff = q - pt_t
+            h = diff @ u
+            perp_v = diff - h[:, None] * u[None, :]
+            r_perp = np.linalg.norm(perp_v, axis=1)
+            if f1.is_ball:
+                in_ball = (h > 0.0) & (h < r)
+                in_cyl = (h >= r) & (h < flute_l)
+                pen = np.zeros(len(q), dtype=np.float64)
+                if np.any(in_ball):
+                    d_sph = np.hypot(r_perp[in_ball], r - h[in_ball])
+                    pen[in_ball] = np.maximum(0.0, r - d_sph)
+                if np.any(in_cyl):
+                    pen[in_cyl] = np.maximum(0.0, np.minimum(flute_l - h[in_cyl], r - r_perp[in_cyl]))
+            else:
+                valid_h = (h > 0.0) & (h < flute_l) & (r_perp < r)
+                pen = np.zeros(len(q), dtype=np.float64)
+                if np.any(valid_h):
+                    pen[valid_h] = np.minimum(
+                        np.minimum(h[valid_h], flute_l - h[valid_h]),
+                        r - r_perp[valid_h],
+                    )
+            best_seg_pen = np.maximum(best_seg_pen, pen)
+
+        cur_max = max_pen_per_pt[idx_cand]
+        upd = best_seg_pen > cur_max
+        if np.any(upd):
+            max_pen_per_pt[idx_cand[upd]] = best_seg_pen[upd]
+
+    gouged_mask = max_pen_per_pt > tol
+    g_cnt = int(np.count_nonzero(gouged_mask))
+    g_max = round(float(np.max(max_pen_per_pt[gouged_mask])), 4) if g_cnt > 0 else 0.0
+    return g_cnt, g_max
+
+
 def _setup_has_nominal_step_undercut_ops(setup_tp: SetupToolpath) -> bool:
     """Return True when setup contains thread/drill operations whose real cut profile
     (thread troughs, 118-deg drill point cones) intentionally penetrates smooth ISO STEP cylinders."""
@@ -1219,6 +1386,13 @@ def _simulate_turnmill(
     if is_voxel and local_part_mesh is not None and local_part_mesh[0]:
         dev_raw = json.loads(stock.compute_deviation_json(local_part_mesh[0], deviation_tolerance_mm))
         dev_map = DeviationMapSummary(**dev_raw)
+        extra_pts = _interior_triangle_sample_points(local_part_mesh)
+        if extra_pts:
+            ex_raw = json.loads(stock.compute_deviation_json(extra_pts, deviation_tolerance_mm))
+            ex_g = int(ex_raw.get("gouge_count", 0))
+            if ex_g > 0:
+                dev_map.gouge_count += ex_g
+                dev_map.max_gouge_mm = max(dev_map.max_gouge_mm, float(ex_raw.get("max_gouge_mm", 0.0)))
     elif (
         include_mesh
         and local_part_mesh is not None
@@ -1552,19 +1726,39 @@ def _simulate_mill_3axis(
         verts, idxs = [], []
 
     dev_map: Optional[DeviationMapSummary] = None
-    if (
-        include_mesh
-        and part_mesh is not None
-        and part_mesh[0]
-        and verts
-        and idxs
-        and HAS_RUST_SIM
-        and hasattr(_rust_sim, "compute_mesh_deviation_json")
-    ):
-        dev_raw = json.loads(
-            _rust_sim.compute_mesh_deviation_json(verts, idxs, part_mesh[0], deviation_tolerance_mm)
+    if part_mesh is not None and part_mesh[0]:
+        an_gouge_cnt, an_max_gouge = _verify_analytic_mill_gouges(
+            frames,
+            part_mesh,
+            tolerance_mm=deviation_tolerance_mm,
+            flute_length_mm=max(setup.stock.height + 10.0, 30.0),
         )
-        dev_map = DeviationMapSummary(**dev_raw)
+        if (
+            include_mesh
+            and verts
+            and idxs
+            and HAS_RUST_SIM
+            and hasattr(_rust_sim, "compute_mesh_deviation_json")
+        ):
+            dev_raw = json.loads(
+                _rust_sim.compute_mesh_deviation_json(verts, idxs, part_mesh[0], deviation_tolerance_mm)
+            )
+            dev_map = DeviationMapSummary(**dev_raw)
+            # Replace coarse Z-Dexel stair-step false positives with exact analytical cutter-sweep gouge count
+            dev_map.gouge_count = an_gouge_cnt
+            dev_map.max_gouge_mm = an_max_gouge
+        elif an_gouge_cnt > 0:
+            n_pv = len(part_mesh[0]) // 3
+            dev_map = DeviationMapSummary(
+                tolerance_mm=deviation_tolerance_mm,
+                vertex_count=n_pv,
+                in_tolerance_count=max(0, n_pv - an_gouge_cnt),
+                in_tolerance_percent=round(100.0 * max(0, n_pv - an_gouge_cnt) / max(1, n_pv), 2),
+                gouge_count=an_gouge_cnt,
+                rest_count=0,
+                max_gouge_mm=an_max_gouge,
+                max_rest_mm=0.0,
+            )
 
     pct = round(100.0 * rem_v / max(init_v, 1.0), 2)
     g_free, sim_valid, sim_gate, sim_reasons = _evaluate_sim_release_gate(
@@ -1937,6 +2131,13 @@ def _simulate_5axis_volumetric(
     if part_mesh is not None and part_mesh[0]:
         dev_raw = json.loads(ipw.compute_deviation_json(part_mesh[0], deviation_tolerance_mm))
         dev_map = DeviationMapSummary(**dev_raw)
+        extra_pts = _interior_triangle_sample_points(part_mesh)
+        if extra_pts:
+            ex_raw = json.loads(ipw.compute_deviation_json(extra_pts, deviation_tolerance_mm))
+            ex_g = int(ex_raw.get("gouge_count", 0))
+            if ex_g > 0:
+                dev_map.gouge_count += ex_g
+                dev_map.max_gouge_mm = max(dev_map.max_gouge_mm, float(ex_raw.get("max_gouge_mm", 0.0)))
 
     engine_5x = "Rust opencam-sim (Volumetric 3D SDF/Voxel IPW + BVH)"
     g_free, sim_valid, sim_gate, sim_reasons = _evaluate_sim_release_gate(

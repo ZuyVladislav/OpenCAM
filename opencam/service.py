@@ -3644,7 +3644,7 @@ class OpenCAMService:
                 extra_fail_reasons=extra_fail,
             )
 
-            if setup_gate in {"FAIL", "UNSUPPORTED", "INCOMPLETE"}:
+            if setup_gate != "PASS":
                 all_valid = False
             if gate_priority[setup_gate] > gate_priority[overall_gate]:
                 overall_gate = setup_gate
@@ -3657,7 +3657,7 @@ class OpenCAMService:
                 )
 
             out_file: Optional[str] = None
-            if out_dir is not None and (setup_gate != "FAIL" or allow_draft):
+            if out_dir is not None and (setup_gate == "PASS" or allow_draft):
                 p = Path(out_dir) / f"{project_id}_{setup.id}{post.file_extension}"
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_text(gcode, encoding="utf-8")
@@ -5630,21 +5630,38 @@ class OpenCAMService:
                             op_hl = max(10.0, float(op_tool.holder_length))
                     except Exception:
                         pass
+                    from opencam.simulation.kinematics import forward_tool_axis
+
+                    mach_fx = self._resolve_machine(sess.project.machine_key)
+                    ca, cb, cc = 0.0, 0.0, 0.0
+                    cta: tuple[float, float, float] = (0.0, 0.0, 1.0)
                     for b in op_tp.blocks:
+                        if b.motion == MotionType.TOOL_CHANGE:
+                            ca, cb, cc = 0.0, 0.0, 0.0
+                            cta = (0.0, 0.0, 1.0)
+                            continue
                         if b.motion not in {MotionType.RAPID, MotionType.LINEAR, MotionType.ARC_CW, MotionType.ARC_CCW}:
                             continue
                         cx = cx if b.x is None else float(b.x)
                         cy = cy if b.y is None else float(b.y)
                         cz = cz if b.z is None else float(b.z)
-                        ta = b.tool_axis or (0.0, 0.0, 1.0)
+                        rot_updated = (b.a is not None) or (b.b is not None) or (b.c is not None)
+                        ca = ca if b.a is None else float(b.a)
+                        cb = cb if b.b is None else float(b.b)
+                        cc = cc if b.c is None else float(b.c)
+                        if b.tool_axis is not None:
+                            cta = (float(b.tool_axis[0]), float(b.tool_axis[1]), float(b.tool_axis[2]))
+                        elif rot_updated or abs(ca) > 1e-4 or abs(cb) > 1e-4 or abs(cc) > 1e-4:
+                            cta = forward_tool_axis(ca, cb, cc, kinematics=mach_fx.five_axis_kinematics)
+                        ta = cta
                         frames.append(
                             {
                                 "x": cx,
                                 "y": cy,
                                 "z": cz,
-                                "a": float(b.a or 0.0),
-                                "b": float(b.b or 0.0),
-                                "c": float(b.c or 0.0),
+                                "a": ca,
+                                "b": cb,
+                                "c": cc,
                                 "ax": float(ta[0]),
                                 "ay": float(ta[1]),
                                 "az": float(ta[2]),
@@ -5669,12 +5686,14 @@ class OpenCAMService:
             except Exception:
                 pass
 
+        mach_kin = self._resolve_machine(sess.project.machine_key).five_axis_kinematics
         rep = check_fixture_assembly_collisions(
             asm,
             frames,
             tool_radius_mm=eff_tool_r,
             holder_radius_mm=eff_holder_r,
             safety_margin_mm=float(safety_margin_mm),
+            kinematics=mach_kin,
         )
         sess.fixture_collision_reports[setup.id] = rep
         out = rep.model_dump()
