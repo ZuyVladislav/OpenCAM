@@ -750,15 +750,26 @@ def generate_2d_pocket_toolpath(
     z_step = float(params.get("z_step", 2.5))
     z_safe = float(params.get("z_safe", 15.0))
 
-    # Build concentric inward offset rings via Clipper2
+    # Build concentric inward offset rings via Clipper2 with adaptive span-based ring limit (P1-11)
     rings: list[list[tuple[float, float]]] = []
+    pocket_warnings: list[str] = []
+    eff_stepover = max(stepover, 0.05)
+    b_xs = [p[0] for p in boundary]
+    b_ys = [p[1] for p in boundary]
+    b_span = max((max(b_xs) - min(b_xs)) if b_xs else 0.0, (max(b_ys) - min(b_ys)) if b_ys else 0.0, 1.0)
+    max_rings = int(params.get("max_rings", max(200, min(2000, int(math.ceil((b_span * 0.6) / eff_stepover)) + 20))))
     cur_off = -(tool.diameter / 2.0)
-    for _ in range(40):
+    for _ in range(max_rings):
         res = _clipper_offset_polygon(boundary, cur_off)
         if not res:
             break
         rings.extend(res)
-        cur_off -= stepover
+        cur_off -= eff_stepover
+    else:
+        if _clipper_offset_polygon(boundary, cur_off):
+            pocket_warnings.append(
+                f"INCOMPLETE_POCKET_RING_LIMIT: pocket clearing hit max_rings={max_rings} with unmachined core remaining"
+            )
     # Machine inside-out
     rings.reverse()
 
@@ -945,6 +956,7 @@ def generate_2d_pocket_toolpath(
         tool_comment=tool.comment or tool.name,
         live_tool=True,
         blocks=blocks,
+        warnings=pocket_warnings,
     )
     tp.recompute_metrics()
     return tp
@@ -1125,7 +1137,7 @@ def generate_3d_dropcutter_toolpath(
     bmin, bmax = mesh.bounds
     xmin, ymin, zmin = float(bmin[0]), float(bmin[1]), float(bmin[2])
     xmax, ymax = float(bmax[0]), float(bmax[1])
-    z_floor = float(params.get("z_floor", max(zmin, float(setup.wcs.origin_z))))
+    z_floor = float(params.get("z_floor", zmin))
 
     surf = _mesh_to_ocl_surf(mesh)
     guard_d = float(tool.diameter) + (0.20 if tool.category.value == "ballmill" else 0.14)

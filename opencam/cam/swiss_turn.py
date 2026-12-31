@@ -706,6 +706,29 @@ def plan_and_post_swiss(
                     rechuck_zone=zone_idx,
                 )
 
+    # Ensure every planned guide-bushing rechuck zone is actually emitted in CH1 NC code
+    # even when OD turned_steps cover only a prefix of part_l before bar advance to parting
+    if part.guide_bushing_enabled and rechuck_count > zone_idx:
+        while zone_idx < rechuck_count:
+            zone_idx += 1
+            add_op(
+                1,
+                f"ch1_rechuck_{zone_idx}",
+                f"Перехват прутка втулкой (зона {zone_idx + 1})",
+                "bar_feed",
+                dur=2.4,
+                tool_st="GB",
+                lines=[
+                    f"(GUIDE BUSHING RECHUCK ZONE {zone_idx + 1})",
+                    "M05",
+                    "M07 (MAIN COLLET OPEN)",
+                    f"G00 W-{max_stickout:.2f}",
+                    "M06 (MAIN COLLET CLOSE)",
+                    f"M03 S{rpm_main}",
+                ],
+                rechuck_zone=zone_idx,
+            )
+
     # 1.2 Threading on gang station T0300
     if part.thread_pitch_mm and part.thread_length_mm > 0.5:
         th_d = min(bar_d, steps[0][0]) if steps else bar_d
@@ -951,7 +974,7 @@ def plan_and_post_swiss(
         )
 
     # =========================================================================
-    # Barrier 30: Parting Cut-off on Gang Station T0500
+    # Barrier 30: Parting Cut-off on Gang Station T0500 (under active spindle sync)
     # =========================================================================
     add_sync(30, "Отрезка детали под поддержкой противошпинделя", channels)
 
@@ -967,19 +990,43 @@ def plan_and_post_swiss(
             f"T0500 (GANG PARTING W={part.parting_width_mm:g})",
             f"G00 X{bar_d + 2.0:.2f} Z{part_l + part.parting_width_mm:.2f}",
             "G01 X-0.8 F0.045",
-            sync_off_cmd,
+            f"G00 X{bar_d + 2.0:.2f}",
         ],
     )
     add_op(
         2,
-        "ch2_retract_after_part",
-        "Удержание и отвод противошпинделя",
+        "ch2_hold_during_part",
+        "Удержание детали противошпинделем при отрезке",
         "pickoff",
         dur=part_dur,
         tool_st="SUB",
         lines=[
-            "(HOLD PART DURING CUTOFF)",
-            "G04 P500",
+            "(HOLD PART UNDER SPINDLE SYNC DURING CUTOFF)",
+        ],
+    )
+
+    # =========================================================================
+    # Barrier 35: Parting Confirmed Complete -> Release Spindle Sync & Retract CH2
+    # =========================================================================
+    add_sync(35, "Отрезка завершена -> снятие синхронизации и отвод противошпинделя", channels)
+
+    add_op(
+        1,
+        "ch1_sync_release",
+        "Снятие синхронизации S1 после отрезки",
+        "pickoff",
+        dur=0.4,
+        tool_st="S1",
+        lines=[sync_off_cmd],
+    )
+    add_op(
+        2,
+        "ch2_retract_after_part",
+        "Снятие синхронизации и отвод противошпинделя",
+        "pickoff",
+        dur=1.2,
+        tool_st="SUB",
+        lines=[
             sync_off_cmd,
             "G00 Z220.0 (SUB HOME)",
         ],
@@ -1076,9 +1123,14 @@ def plan_and_post_swiss(
     ) and sim_report.deadlock_free
     if not sync_balanced:
         ver_errors.append(f"Sync mismatch or deadlock across channels: {sync_emitted_by_ch}")
-    spindle_sync_ok = (sync_on_cmd in channel_programs["$1"]) and (sync_on_cmd in channel_programs["$2"])
+    spindle_sync_ok = (
+        (sync_on_cmd in channel_programs["$1"])
+        and (sync_on_cmd in channel_programs["$2"])
+        and sim_report.spindle_sync_verified
+        and sim_report.sub_spindle_pickoff_verified
+    )
     if not spindle_sync_ok:
-        ver_errors.append("Missing synchronized spindle lock on CH1/CH2 before parting")
+        ver_errors.append("Missing synchronized spindle lock or unsafe sync release before parting completion")
     if not sim_report.deadlock_free:
         for dl in sim_report.deadlocks:
             ver_errors.append(f"Deadlock ({dl.kind}): {dl.message}")
@@ -1096,6 +1148,13 @@ def plan_and_post_swiss(
     if gb_audit.bushing_collision_risk:
         guide_bushing_ok = False
         ver_errors.append("Tool enters guide-bushing face zone (bushing collision risk)")
+    actual_rechuck_cmds = len(re.findall(r"\bW-\d", channel_programs["$1"]))
+    if part.guide_bushing_enabled and rechuck_count > 0 and actual_rechuck_cmds < rechuck_count:
+        guide_bushing_ok = False
+        ver_errors.append(
+            f"Guide bushing rechuck mismatch: planned {rechuck_count} W-shifts for L={part_l:.1f}mm, "
+            f"but only {actual_rechuck_cmds} emitted in CH1 NC code"
+        )
 
     verification = SwissVerificationReport(
         valid=len(ver_errors) == 0,
@@ -1393,6 +1452,7 @@ def _parse_channel_program(
                 continue
             if m_val == 205:
                 in_pickoff_sync = False
+                ops.append({"kind": "sync_off", "dur": 0.05, "line": line_no})
                 continue
             m_sub_bang = _RE_BANG_SYNC.search(upper)
             if (200 <= m_val <= 299) or (500 <= m_val <= 599) or (m_sub_bang is not None):
@@ -1412,6 +1472,7 @@ def _parse_channel_program(
             continue
         if any(tok in no_comment for tok in ("COUPOF", "G811", "M73")):
             in_pickoff_sync = False
+            ops.append({"kind": "sync_off", "dur": 0.05, "line": line_no})
             continue
         if re.search(r"\bM(10|15|110)\b", no_comment):
             meta["has_sub_clamp"] = True
@@ -1425,12 +1486,10 @@ def _parse_channel_program(
             ops.append({"kind": "motion", "dur": 1.8, "x0": bar_d + 10.0, "x1": bar_d + 10.0, "z0": cur_z, "z1": cur_z, "tool": "GB", "is_cut": False, "in_pickoff": False, "is_back": False, "line": line_no})
             continue
 
-        # 3) Tool selection and motions
+        # 3) Tool selection and motions (never mark has_part_off from tool call alone!)
         t_m = re.search(r"\b(T\d{2,4})\b", no_comment)
         if t_m:
             cur_tool = t_m.group(1)
-            if "PARTING" in upper or cur_tool == "T0500":
-                meta["has_part_off"] = True
             if "BACK" in upper or cur_tool.startswith("T2") or cur_tool == "T3200":
                 is_back_work = True
             elif ch == 3 and (cur_tool.startswith("T31") or "FRONT" in upper):
@@ -1448,14 +1507,18 @@ def _parse_channel_program(
             nx = words.get("X", cur_x)
             nz = words.get("Z", cur_z)
             nw = words.get("W", words.get("B", cur_w))
+            is_sub_retract = False
             if ch == 2 and ("W" in words or "B" in words):
                 # Sub-spindle W/B approach directly moves CH2 into main-spindle Z coordinates
                 is_back_work = nw > part_l + 40.0
                 nz = nw
             elif ch == 2 and "Z" in words and nz >= 180.0:
                 is_back_work = True
+                if meta["has_sub_clamp"]:
+                    is_sub_retract = True
 
             is_cut = g_code in _CUT_G_CODES
+            is_part_off_cut = False
             if ch == 1 and is_cut:
                 meta["has_cut"] = True
                 meta["min_z_cut"] = min(meta["min_z_cut"], nz)
@@ -1465,6 +1528,7 @@ def _parse_channel_program(
                     cur_zone_z_max = max(cur_zone_z_max, nz)
             if ch == 1 and is_cut and nx <= 0.0 and nz >= part_l - 0.5:
                 meta["has_part_off"] = True
+                is_part_off_cut = True
 
             dist = math.hypot((nx - cur_x) * 0.5, nz - cur_z)
             dur = max(0.15, (dist / 150.0) if g_code == 0 else (dist / 18.0 + 0.35))
@@ -1480,6 +1544,8 @@ def _parse_channel_program(
                     "is_cut": is_cut,
                     "in_pickoff": in_pickoff_sync,
                     "is_back": is_back_work,
+                    "is_part_off_cut": is_part_off_cut,
+                    "is_sub_retract": is_sub_retract,
                     "line": line_no,
                 }
             )
@@ -1556,8 +1622,12 @@ def simulate_swiss_multichannel(
     timeline_segs: list[dict[str, Any]] = []
     resolved_syncs: list[int] = []
     deadlocks: list[SwissDeadlockEvent] = []
+    part_off_end_t: Optional[float] = None
+    sync_off_t_by_ch: dict[int, float] = {}
+    sub_retract_t: Optional[float] = None
 
     def advance_channel_to_sync(c: int) -> Optional[dict[str, Any]]:
+        nonlocal part_off_end_t, sub_retract_t
         ops_c = parsed_ops[c]
         while pc[c] < len(ops_c):
             op = ops_c[pc[c]]
@@ -1566,6 +1636,15 @@ def simulate_swiss_multichannel(
             t0 = t_ch[c]
             t1 = round(t0 + float(op["dur"]), 3)
             t_ch[c] = t1
+            if op["kind"] == "sync_off":
+                if c not in sync_off_t_by_ch:
+                    sync_off_t_by_ch[c] = t0
+                pc[c] += 1
+                continue
+            if op.get("is_part_off_cut"):
+                part_off_end_t = max(part_off_end_t, t1) if part_off_end_t is not None else t1
+            if op.get("is_sub_retract") and sub_retract_t is None:
+                sub_retract_t = t0
             timeline_segs.append(
                 {
                     "ch": c,
@@ -1790,7 +1869,40 @@ def simulate_swiss_multichannel(
     )
 
     spindle_sync_ver = bool(parsed_meta.get(1, {}).get("has_spindle_sync") and parsed_meta.get(2, {}).get("has_spindle_sync"))
-    pickoff_ver = bool(spindle_sync_ver and parsed_meta.get(2, {}).get("has_sub_clamp") and parsed_meta.get(1, {}).get("has_part_off"))
+    part_off_confirmed = bool(parsed_meta.get(1, {}).get("has_part_off") and part_off_end_t is not None)
+    ch1_sync_off_t = sync_off_t_by_ch.get(1)
+    ch2_sync_off_t = sync_off_t_by_ch.get(2)
+    sync_off_after_part_off = (
+        part_off_confirmed
+        and (ch1_sync_off_t is None or ch1_sync_off_t >= float(part_off_end_t) - 1e-3)
+        and (ch2_sync_off_t is None or ch2_sync_off_t >= float(part_off_end_t) - 1e-3)
+    )
+    retract_after_part_off = (
+        part_off_confirmed
+        and (sub_retract_t is None or sub_retract_t >= float(part_off_end_t) - 1e-3)
+    )
+    if spindle_sync_ver and parsed_meta.get(2, {}).get("has_sub_clamp"):
+        if not part_off_confirmed:
+            gb_warnings.append(
+                "Sub-spindle pickoff unsafe: CH1 has no confirmed part-off cutting move before sync release"
+            )
+        elif not sync_off_after_part_off:
+            gb_warnings.append(
+                f"Sub-spindle sync-off occurs BEFORE CH1 part-off finishes "
+                f"(part_off_end={part_off_end_t:.2f}s, ch1_off={ch1_sync_off_t}, ch2_off={ch2_sync_off_t})"
+            )
+        elif not retract_after_part_off:
+            gb_warnings.append(
+                f"Sub-spindle retract occurs BEFORE CH1 part-off finishes "
+                f"(part_off_end={part_off_end_t:.2f}s, sub_retract={sub_retract_t})"
+            )
+    pickoff_ver = bool(
+        spindle_sync_ver
+        and parsed_meta.get(2, {}).get("has_sub_clamp")
+        and part_off_confirmed
+        and sync_off_after_part_off
+        and retract_after_part_off
+    )
 
     return SwissMultichannelSimReport(
         channels=channels,

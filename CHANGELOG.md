@@ -5,6 +5,48 @@ All notable changes to **OpenCAM Studio** are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 While OpenCAM is in active pre-1.0 engineering development and shop-floor validation, releases follow the `0.x.y` series.
 
+## [0.9.6] - 2026-12-31 (Pre-1.0 Beta / Release Candidate — CNC Safety Hardening)
+
+### Added
+- **Unified Machine-Verifiable NC Release Gate (`opencam/postprocessors/verifier.py`, `service.py`, `api/server.py`):**
+  - Added typed `ReleaseGateStatus` (`PASS`, `FAIL`, `NOT_VERIFIED`, `UNSUPPORTED`, `INCOMPLETE`) and `evaluate_release_gate(...)` across postprocessing and NC export.
+  - Industrial G-code download (`GET /api/projects/{id}/gcode/{setup_id}/download`) now blocks with `HTTP 422` whenever ISO errors (including geometrically impossible arcs), `RAPID_IN_STOCK`, collisions, or gouges fail verification; draft preview download requires explicit `?allow_draft=true` (emitting `X-OpenCAM-Draft-Export: true`) (#178).
+- **Comprehensive Negative Safety Regression Suites (`tests/test_milestone60_astra_p0_geometry_gate.py`, `tests/test_milestone60_astra_p0_posts_robots_p1.py`):**
+  - Added 42 targeted negative tests proving closure of all 16 P0 safety defects and 19 P1 fidelity defects across 5-axis geometry, Rust IPW simulators, ISO postprocessors, Swiss-Type, 6–8X robotics, turning, CAD/DXF/AFR, Wire EDM, and WAAM.
+
+### Fixed
+- **5-Axis Geometric Safety Core & Rust IPW Simulators (`P0-01`..`P0-08`, `P1-19`, #178):**
+  - `impeller_5axis.py`: removed hardcoded `gouge_count=0` in impeller and port strategies; enforced full 4-capsule `1.0*R` tool/shank/holder collision checks and true vertex/mesh gouge counting on rounded NC coordinates + FK (`0` model vertices inside ball cutter sphere).
+  - `five_axis.py`: added continuous post-rewind collision audit (`_audit_5axis_continuous_trajectory`) with automatic safe-Z lift over fixtures after `insert_5axis_rewind_retract_moves`.
+  - `fixture_assembly.py`, `service.py`, `crates/opencam-sim/src/machine_tree.rs`: implemented adaptive continuous swept subdivision (`<= 0.5*R` linear, `<= 3 deg` rotary) between adjacent toolpath blocks and per-operation tool/holder assembly geometry.
+  - `crates/opencam-sim/src/tri_dexel.rs`, `voxel_ipw.rs`, `dexel.rs`, `gcode_simulator.py`: full cutter + shank + holder cross-section rapid checking along entire `G00` travel (`0.1–3.0 mm` lateral stock entry caught in both `TriDexelStock` and `VoxelIpwStock`), plus removed `0.45 mm` dead zone in `LatheDexelStock` (catches `0.4 mm` rapid penetration).
+  - `gcode_simulator.py`, `simulation/engine.py`: `gouge_count > 0` now forces `valid=False` and `release_gate="FAIL"`; fixed missing `cur_ax = nax` update in `_simulate_5axis_volumetric`.
+  - `mold_3d.py`: exact analytical tangent-plane + multi-ring zoom contact height in `_ball_env_z` (`4.4e-16 mm` error on `Z=X`, `0` gouge).
+  - `shopfloor_edit.py`: guaranteed preservation/insertion of safe retracts when trimming rapid/final segments plus arc-AABB intersection checks.
+- **Postprocessors, 5X, Swiss-Type, Robotics & Turning (`P0-09`..`P0-16`):**
+  - `postprocessors/haas.py`, `fanuc.py`, `mazak.py`, `okuma.py`, `syntec.py`, `baltsystem.py`, `base.py`: fixed `G84` rigid tapping feed (`pitch * RPM` in `G94` vs `pitch` in `G95`/`G99`), preserved hole `(X, Y)` coordinates, and emitted explicit `G43 H..` / `G49` on Haas mill setups.
+  - All 8 ISO postprocessors (`fanuc`, `haas`, `sinumerik`, `mazak`, `okuma`, `brother`, `syntec`, `baltsystem`): enforced `G93 -> G94` feed-mode restoration before every canned drilling/tapping cycle.
+  - `five_axis_pro.py`: restricted C-axis damping strictly to the polar singularity cone (`|B| < threshold`) and FK-synchronized `tool_axis` on damped blocks.
+  - `swiss_turn.py`: inserted mandatory post-parting channel sync barrier (`L35`) before sub-spindle sync release (`COUPOF`/`G811`/`M73`) and CH2 retract; required confirmed parting cutting motion in `simulate_swiss_multichannel`; emitted all planned guide-bushing `W-` rechuck moves on long parts.
+  - `robotics/kinematics.py`, `robotics/postprocessors.py`: replaced cross-product orientation error with exact `SO(3)` logarithm (`matrix_to_rotvec` with numerically stable 180-deg pivot), enforced full orientation error check (`<= 2.0 deg`) in J5 singularity damping, emitted 2-axis positioner `E1`/`E2` coordinates in all 5 robot dialects (`KRL`, `RAPID`, `Fanuc LS`, `INFORM`, `URScript`), and strictly rejected unreachable trajectories (`ValueError`).
+  - `turning.py`: defaulted `strict_boring_clearance=True`, used real boring bar diameter as default shank diameter, and blocked bore interference (`D12` in `D10`) and insufficient radial clearance with `ValueError`.
+- **Simulators, CAD/AFR, Milling, Wire EDM & WAAM Fidelity (`P1-01`..`P1-18`):**
+  - `gcode_simulator.py`, `cimco_light.py`: rejected geometrically impossible arcs instead of clamping radius; ran `verify_iso6983` on expanded Macro B NC code without suppressing errors; added `kinematics`/`machine_key` profile support (`BC_TABLE`), `G91` incremental rotary axes, `G20` inch scaling (`* 25.4`), explicit `G53`/`G28` modeling, `G91 G81..G85` `L`-repeats, and Fanuc 1/2-line `G76` threading passes.
+  - `simulation/engine.py`: modeled multi-pass `G71` roughing steps (`depth_of_cut`) and `U`/`W` finishing allowances.
+  - `service.py`: persisted `trim_toolpath_segments` edits in project operation params across save/regenerate and invalidated stale simulation/fixture/G-code caches immediately.
+  - `cam/milling.py`: replaced hardcoded 40-ring pocket limit with adaptive span-based limit + `INCOMPLETE_POCKET_RING_LIMIT` warning; fixed DropCutter default `z_floor` to `zmin` for negative-Z geometry.
+  - `geometry/analyzer.py`: topological 3D gauge check (`BRepClass3d_SolidClassifier`) for `is_through` (distinguishing deep blind holes and stepped counterbores) and preserved measured hole `(x, y)` coordinates.
+  - `cad/step_doctor.py`: placed hole caps on actual open entry faces for horizontal through holes and bottom-opening blind holes.
+  - `geometry/loader.py`: applied DXF `$INSUNITS` scaling to mm and tessellated `LWPOLYLINE`/`POLYLINE` bulge arcs.
+  - `cam/wire_edm.py`: shared arc-length glue-tab intervals between executable NC passes (`M00` tab cutoffs) and 3D simulation.
+  - `robotics/waam.py`: added geometric bead-overlap stability check (`lh * tan(eff_ov) <= 0.65 * bw`) and distinct positioner (`A`) vs head (`B`) tilt NC output.
+- **Packaging, Metadata & Clean Binaries (`v0.9.6`):**
+  - Included `data/tooling/*.yaml` (`iso1832_catalog.yaml`) in `pyproject.toml` package-data; set classifier to `Development Status :: 4 - Beta`; updated `THIRD_PARTY_LICENSES.md` and `README.md` with transparent third-party runtime license disclosures.
+  - Rebuilt `opencam_sim.wasm`, PyO3 `opencam_sim`, and `opencam-desktop.exe` (`--verify` exits non-zero on invalid NC) with `--remap-path-prefix` + symbol stripping (`0` developer/local path strings in WASM and EXE).
+
+### Verified (`v0.9.6`)
+- `pytest -q --tb=short`: **`856 passed, 1 skipped, 0 failed`**; `cargo test --features wasm --locked` **`20/20 PASS`**, `clippy -D warnings` (native + wasm32 + desktop) **`0` warnings**; `ruff` & `node --check` **`0` errors**; **`133/133` (`100%`) REST ↔ MCP parity (`134` MCP tools)**; `CIMCO Light` **`36/36 PASS`** (`0` collisions); `AFR 988` **`99.19%`** (`0` regressions); `hard988` **`988/988`** + `web1000` **`991/991`** (**`17,811/17,811`** NC programs PASS, `col_files=0`, `gouge_files=0`); `opencam-desktop.exe --smoke-test` **`9/9 PASS`**, **`0`** local path strings in WASM/EXE; Chrome `1440×900` (`--headless=new`, `v0.9.6`, `346` DOM IDs, `0` console errors, `0` horizontal overflow) verified.
+
 ## [0.9.5] - 2026-12-31 (Pre-1.0 Release Candidate)
 
 ### Added

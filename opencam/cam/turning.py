@@ -136,7 +136,11 @@ def check_boring_bar_clearance(
         raw_shank = getattr(tool, "shank_diameter", None)
     if raw_shank is None or float(raw_shank) <= 0.0:
         d_tool = max(2.0, float(tool.diameter or 8.0))
-        d_shank = min(d_tool * 0.65, max(2.0, d_bore - 2.0)) if d_bore > 6.0 else d_tool * 0.6
+        if getattr(getattr(tool, "category", None), "value", "") == "boring":
+            # Never fabricate a smaller shank to fit the bore: a D12 boring bar has a 12 mm shank!
+            d_shank = d_tool
+        else:
+            d_shank = d_tool * 0.65
     else:
         d_shank = float(raw_shank)
 
@@ -989,8 +993,15 @@ def generate_id_bore_toolpath(
             retract_radial_mm=0.5,
         )
         bore_warnings.extend(bb_rep["warnings"])
-        if params.get("strict_boring_clearance", False) and bb_rep["collision"]:
-            raise ValueError("; ".join(bb_rep["warnings"]) or "Boring bar shank collision detected.")
+        if params.get("strict_boring_clearance", True) and (
+            bb_rep["collision"]
+            or bb_rep["insufficient_clearance"]
+            or float(bb_rep.get("retract_clearance_mm", 0.0)) < 0.0
+        ):
+            raise ValueError(
+                "; ".join(bb_rep["warnings"])
+                or f"BORING_BAR_COLLISION: shank D{bb_rep['shank_diameter_mm']:.2f} mm cannot safely enter bore D{min_bore_d:.2f} mm."
+            )
 
     cond = op.cutting or compute_cutting_conditions(tool, setup.stock.material, target_r * 2.0)
     blocks = _turning_header_blocks(op, tool, cond, same_tool_as_prev=same_tool_as_prev)

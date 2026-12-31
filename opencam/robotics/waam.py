@@ -311,14 +311,17 @@ def _emit_waam_5axis_gcode(
     n_seg = spec.segments_per_layer
     lines: list[str] = []
 
+    tilt_axis_lbl = "A" if spec.use_positioner_tilt else "B"
+    tilt_mode_tag = "POSITIONER_TILT" if spec.use_positioner_tilt else "HEAD_TILT"
+
     if d == "sinumerik":
         lines.extend(
             [
-                f"; WAAM 5X DED THERMAL+OVERHANG ({spec.alloy.upper()})",
+                f"; WAAM 5X DED THERMAL+OVERHANG ({spec.alloy.upper()} {tilt_mode_tag})",
                 "G54 G71 G90 G40 G94",
                 "T1 D1",
                 "M6",
-                f"G0 X{spec.base_radius_mm:.3f} Y0.000 Z{safe_z:.3f} B0.000 C0.000",
+                f"G0 X{spec.base_radius_mm:.3f} Y0.000 Z{safe_z:.3f} {tilt_axis_lbl}0.000 C0.000",
                 "TRAORI",
             ]
         )
@@ -327,10 +330,10 @@ def _emit_waam_5axis_gcode(
         lines.extend(
             [
                 "%",
-                f"O5850 (WAAM 5X DED THERMAL OVERHANG {spec.alloy.upper()})",
+                f"O5850 (WAAM 5X DED THERMAL OVERHANG {spec.alloy.upper()} {tilt_mode_tag})",
                 "G17 G21 G90 G40 G49 G80 G54",
                 "T01 M06",
-                f"G00 X{spec.base_radius_mm:.3f} Y0.000 Z{safe_z:.3f} B0.000 C0.000",
+                f"G00 X{spec.base_radius_mm:.3f} Y0.000 Z{safe_z:.3f} {tilt_axis_lbl}0.000 C0.000",
                 f"{rtcp_on} Z{safe_z:.3f}",
             ]
         )
@@ -338,17 +341,17 @@ def _emit_waam_5axis_gcode(
     for st in layer_states:
         r = st.radius_mm
         z = st.z_mm
-        b_tilt = round(st.tilt_applied_deg, 3)
+        tilt_deg = round(st.positioner_tilt_deg if spec.use_positioner_tilt else st.tilt_applied_deg, 3)
         lines.append(
-            f"; LAYER {st.layer_index} Z={z:.2f} T_INTERPASS={st.t_interpass_c:.1f}C OVERHANG={st.overhang_deg:.1f}DEG TILT={b_tilt:.1f}DEG"
+            f"; LAYER {st.layer_index} Z={z:.2f} T_INTERPASS={st.t_interpass_c:.1f}C OVERHANG={st.overhang_deg:.1f}DEG {tilt_mode_tag}={tilt_deg:.1f}DEG"
             if d == "sinumerik"
-            else f"(LAYER {st.layer_index} Z={z:.2f} T_INTERPASS={st.t_interpass_c:.1f}C OVERHANG={st.overhang_deg:.1f}DEG TILT={b_tilt:.1f}DEG)"
+            else f"(LAYER {st.layer_index} Z={z:.2f} T_INTERPASS={st.t_interpass_c:.1f}C OVERHANG={st.overhang_deg:.1f}DEG {tilt_mode_tag}={tilt_deg:.1f}DEG)"
         )
         # Rapid approach above layer start
         x0, y0 = r, 0.0
         g0 = "G0" if d == "sinumerik" else "G00"
         g1 = "G1" if d == "sinumerik" else "G01"
-        lines.append(f"{g0} X{x0:.3f} Y{y0:.3f} Z{z + 8.0:.3f} B{b_tilt:.3f} C0.000")
+        lines.append(f"{g0} X{x0:.3f} Y{y0:.3f} Z{z + 8.0:.3f} {tilt_axis_lbl}{tilt_deg:.3f} C0.000")
         lines.append(f"{g1} Z{z:.3f} F{min(feed_mm_min, 360.0):.1f}")
         lines.append("M08" if d != "sinumerik" else "M8")  # Shielding gas / arc enable proxy
         # Alternate CW / CCW deposition direction each layer
@@ -358,7 +361,7 @@ def _emit_waam_5axis_gcode(
             px = r * math.cos(ang)
             py = r * math.sin(ang)
             c_deg = round(math.degrees(ang) % 360.0, 3)
-            lines.append(f"{g1} X{px:.3f} Y{py:.3f} Z{z:.3f} B{b_tilt:.3f} C{c_deg:.3f} F{feed_mm_min:.1f}")
+            lines.append(f"{g1} X{px:.3f} Y{py:.3f} Z{z:.3f} {tilt_axis_lbl}{tilt_deg:.3f} C{c_deg:.3f} F{feed_mm_min:.1f}")
         lines.append("M09" if d != "sinumerik" else "M9")  # Arc / shielding gas off
         lines.append(f"{g0} Z{z + 18.0:.3f}")
 
@@ -369,9 +372,9 @@ def _emit_waam_5axis_gcode(
                 lines.append(f"G04 P{st.dwell_inserted_sec:.2f} (INTERPASS COOLING TO {st.t_interpass_c:.1f}C)")
 
     if d == "sinumerik":
-        lines.extend([f"G0 Z{safe_z:.3f} B0.000 C0.000", "TRAFOOF", "M30"])
+        lines.extend([f"G0 Z{safe_z:.3f} {tilt_axis_lbl}0.000 C0.000", "TRAFOOF", "M30"])
     else:
-        lines.extend([f"G00 Z{safe_z:.3f} B0.000 C0.000", "G49", "M30", "%"])
+        lines.extend([f"G00 Z{safe_z:.3f} {tilt_axis_lbl}0.000 C0.000", "G49", "M30", "%"])
     return "\n".join(lines) + "\n"
 
 
@@ -502,7 +505,11 @@ def plan_waam_thermal_and_overhang(spec: WaamThermalOverhangSpec) -> WaamThermal
                     max_tilt_applied = max(max_tilt_applied, tilt_applied)
 
         eff_ov = max(0.0, ov_deg - tilt_applied)
-        layer_support_free = eff_ov <= spec.max_overhang_deg + 1e-4
+        # Geometric bead-overlap check (P1-17): lateral layer step must not exceed 65% of bead width
+        # (prevents physically detached beads such as lh=2.2 mm, bw=1.0 mm, ov=45 deg -> step=2.2 mm!)
+        step_r_eff_mm = lh * math.tan(math.radians(eff_ov)) if li > 0 else 0.0
+        bead_overlap_ok = step_r_eff_mm <= bw * 0.65 + 1e-6
+        layer_support_free = (eff_ov <= spec.max_overhang_deg + 1e-4) and bead_overlap_ok
 
         layer_states.append(
             WaamLayerThermalState(

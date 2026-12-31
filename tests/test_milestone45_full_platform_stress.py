@@ -59,10 +59,12 @@ def test_stress_impeller_and_port_5axis_zero_collisions() -> None:
             ImpellerSpec(
                 blade_count=6,
                 splitter_blades=splitter,
-                hub_radius_mm=24.0,
-                shroud_radius_mm=56.0,
-                blade_height_mm=32.0,
-                hub_twist_deg=28.0,
+                hub_radius_inlet_mm=18.0,
+                hub_radius_outlet_mm=24.0,
+                shroud_radius_inlet_mm=44.0,
+                shroud_radius_outlet_mm=56.0,
+                axial_length_mm=32.0,
+                twist_angle_deg=28.0,
             )
         )
         assert imp.bvh_collisions == 0, f"Impeller collision (splitter={splitter}): {imp.bvh_collisions}"

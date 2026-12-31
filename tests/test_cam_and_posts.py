@@ -124,18 +124,18 @@ def test_hex_bar_stock_skips_hex_milling_and_id_boring(tmp_path: Path) -> None:
     assert OperationKind.MILLTURN_HEX_C_AXIS not in u2_kinds
     assert OperationKind.MILLTURN_ENGRAVE_C_AXIS in u2_kinds
 
-    # Explicit ID boring operation test
+    # Explicit ID boring operation test (physically feasible D12 boring bar in D14 -> D22 bore)
     bore_op = OperationSpec(
         id="bore_18",
-        name="Internal Boring D18 + Cone 70deg",
+        name="Internal Boring D22 + Cone 70deg",
         kind=OperationKind.LATHE_ID_BORE,
         tool_id="T09_BORING_12",
         params={
-            "pilot_diameter": 10.0,
-            "target_diameter": 18.0,
+            "pilot_diameter": 14.0,
+            "target_diameter": 22.0,
             "z_start": 0.0,
             "z_end": -15.5,
-            "cone_bottom_diameter": 5.0,
+            "cone_bottom_diameter": 14.0,
             "cone_z_end": -24.7,
         },
     )

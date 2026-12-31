@@ -285,12 +285,19 @@ def matrix_to_rotvec(R: np.ndarray) -> tuple[float, float, float]:
     if angle < 1e-7:
         return (0.0, 0.0, 0.0)
     if abs(math.pi - angle) < 1e-5:
-        diag = np.clip((np.diag(R) + 1.0) * 0.5, 0.0, 1.0)
-        axis = np.sqrt(diag)
-        if R[0, 1] < 0:
-            axis[1] = -axis[1]
-        if R[0, 2] < 0:
-            axis[2] = -axis[2]
+        # Numerically stable 180-deg extraction using largest diagonal pivot of R_sym = 2*u*u^T - I
+        R_sym = 0.5 * (R + R.T)
+        diag = np.array([R_sym[0, 0], R_sym[1, 1], R_sym[2, 2]], dtype=np.float64)
+        i_max = int(np.argmax(diag))
+        axis = np.zeros(3, dtype=np.float64)
+        u_max = math.sqrt(max(0.0, 0.5 * (float(diag[i_max]) + 1.0)))
+        if u_max < 1e-12:
+            axis[0] = 1.0
+        else:
+            axis[i_max] = u_max
+            for j in range(3):
+                if j != i_max:
+                    axis[j] = float(R_sym[i_max, j]) / (2.0 * u_max)
         n = max(float(np.linalg.norm(axis)), 1e-12)
         v = (axis / n) * angle
         return (float(v[0]), float(v[1]), float(v[2]))
@@ -742,15 +749,10 @@ def _solve_ur_offset_wrist_ik(
 
 
 def _pose_error_vec6(T_cur: np.ndarray, T_tgt: np.ndarray) -> np.ndarray:
-    """6D task-space error vector: [dp_meters (3), orientation_rotvec_rad (3)] in base frame."""
+    """6D task-space error vector: [dp_meters (3), SO(3) log orientation_rotvec_rad (3)] in base frame."""
     dp_m = (T_tgt[:3, 3] - T_cur[:3, 3]) * 0.001
-    R_c = T_cur[:3, :3]
-    R_t = T_tgt[:3, :3]
-    e_ori = 0.5 * (
-        np.cross(R_c[:, 0], R_t[:, 0])
-        + np.cross(R_c[:, 1], R_t[:, 1])
-        + np.cross(R_c[:, 2], R_t[:, 2])
-    )
+    R_err = T_tgt[:3, :3] @ T_cur[:3, :3].T
+    e_ori = np.array(matrix_to_rotvec(R_err), dtype=np.float64)
     return np.concatenate([dp_m, e_ori])
 
 
@@ -1066,7 +1068,8 @@ def _damped_wrist_singularity_step(
 
     T_fin, _ = forward_kinematics(robot, q.tolist(), external_axes=ext, e1_mm=e1_mm, tool_length_mm=tool_length_mm)
     pos_err = float(np.linalg.norm(T_fin[:3, 3] - T_world_tcp[:3, 3]))
-    if pos_err > 1.5:
+    ori_err = _rotation_error_deg(T_fin[:3, :3], T_world_tcp[:3, :3])
+    if pos_err > 1.5 or ori_err > 2.0:
         return None
     return [round(float(v), 4) for v in q]
 

@@ -1188,17 +1188,73 @@ def _analyze_brep_faces(
 
     # Extract circular holes from internal axial cylinders (require >= 200 deg summed span to exclude 90/180 deg corner fillets & slot ends)
     holes: list[DetectedHole] = []
-    total_len = max(z_max - z_min, 1e-3)
+    try:
+        from OCP.BRepClass3d import BRepClass3d_SolidClassifier
+        from OCP.gp import gp_Pnt
+        from OCP.TopAbs import TopAbs_OUT
+
+        _has_classifier = True
+    except Exception:
+        _has_classifier = False
+
+    def _pt_is_open_air(px: float, py: float, pz: float) -> bool:
+        if pz < z_min - 0.05 or pz > z_max + 0.05:
+            return True
+        if not _has_classifier:
+            return False
+        try:
+            clf = BRepClass3d_SolidClassifier(shape, gp_Pnt(px, py, pz), 1e-4)
+            return clf.State() == TopAbs_OUT
+        except Exception:
+            return False
+
     for grp in sorted(axial_int_cyl_groups, key=lambda g: (g["z_start"], g["axis_offset"])):
         depth = round(grp["z_end"] - grp["z_start"], 3)
         if grp["span_sum"] < 200.0 or depth < 0.3:
             continue
-        is_through = depth >= total_len - 1.5
+        lx_f, ly_f = float(grp["lx"]), float(grp["ly"])
+        r_f = float(grp["r"])
+        probe_d = min(0.25, max(0.08, depth * 0.1))
+        if _has_classifier:
+            lo_open = _pt_is_open_air(lx_f, ly_f, float(grp["z_start"]) - probe_d)
+            hi_open = _pt_is_open_air(lx_f, ly_f, float(grp["z_end"]) + probe_d)
+            is_through = bool(lo_open and hi_open)
+            if is_through:
+                # Gauge check: a true through-hole of radius r must never hit solid material
+                # at radius 0.92*r or on-axis anywhere between [z_min, z_start] and [z_end, z_max]
+                # (prevents stepped counterbores like D18->D5 from being treated as through-D18!)
+                r_probe = r_f * 0.92
+                check_zs: list[float] = []
+                z_lo_g = float(grp["z_start"])
+                z_hi_g = float(grp["z_end"])
+                if z_lo_g > z_min + 0.15:
+                    span_lo = z_lo_g - z_min
+                    check_zs.append(max(z_min + 0.1, z_lo_g - min(0.5, span_lo * 0.25)))
+                    check_zs.append(max(z_min + 0.1, z_lo_g - min(2.0, span_lo * 0.5)))
+                    for k_s in range(6):
+                        frac = (k_s + 0.5) / 6.0
+                        check_zs.append(z_min + frac * span_lo)
+                if z_hi_g < z_max - 0.15:
+                    span_hi = z_max - z_hi_g
+                    check_zs.append(min(z_max - 0.1, z_hi_g + min(0.5, span_hi * 0.25)))
+                    check_zs.append(min(z_max - 0.1, z_hi_g + min(2.0, span_hi * 0.5)))
+                    for k_s in range(6):
+                        frac = (k_s + 0.5) / 6.0
+                        check_zs.append(z_hi_g + frac * span_hi)
+                for cz in check_zs:
+                    for ox, oy in ((0.0, 0.0), (r_probe, 0.0), (-r_probe, 0.0), (0.0, r_probe), (0.0, -r_probe)):
+                        if not _pt_is_open_air(lx_f + ox, ly_f + oy, cz):
+                            is_through = False
+                            break
+                    if not is_through:
+                        break
+        else:
+            is_through = (grp["z_start"] <= z_min + 0.15) and (grp["z_end"] >= z_max - 0.15)
         holes.append(
             DetectedHole(
                 diameter=round(2.0 * grp["r"], 3),
-                x=round(grp["lx"], 3) if grp["axis_offset"] >= 0.25 else 0.0,
-                y=round(grp["ly"], 3) if grp["axis_offset"] >= 0.25 else 0.0,
+                x=0.0 if abs(lx_f) < 1e-3 else round(lx_f, 3),
+                y=0.0 if abs(ly_f) < 1e-3 else round(ly_f, 3),
                 z_start=round(grp["z_start"], 3),
                 z_end=round(grp["z_end"], 3),
                 depth=depth,

@@ -113,7 +113,16 @@ def _post_kuka_krl(
         # KUKA ZYX Euler convention: A = Rz, B = Ry, C = Rx
         st = _kuka_status_from_label(wp.config_label)
         tn = _kuka_turn_bits(wp.joints_deg)
-        ext_dat = f", E1 {wp.e1_mm:.2f}, E2 {wp.e2_deg:.2f}" if (ext.track_enabled or ext.turntable_enabled) else ""
+        if ext.positioner_enabled and ext.track_enabled:
+            e_tilt = wp.e1_tilt_deg if wp.e1_tilt_deg is not None else 0.0
+            ext_dat = f", E1 {wp.e1_mm:.2f}, E2 {e_tilt:.2f}, E3 {wp.e2_deg:.2f}"
+        elif ext.positioner_enabled:
+            e_tilt = wp.e1_tilt_deg if wp.e1_tilt_deg is not None else 0.0
+            ext_dat = f", E1 {e_tilt:.2f}, E2 {wp.e2_deg:.2f}"
+        elif ext.track_enabled or ext.turntable_enabled:
+            ext_dat = f", E1 {wp.e1_mm:.2f}, E2 {wp.e2_deg:.2f}"
+        else:
+            ext_dat = ""
         dat.append(
             f"  DECL E6POS XP{idx}={{X {x:.3f}, Y {y:.3f}, Z {z:.3f}, A {rz:.3f}, B {ry:.3f}, C {rx:.3f}, S {st}, T {tn}{ext_dat}}}"
         )
@@ -164,12 +173,24 @@ def _post_abb_rapid(
         cf4 = _abb_quadrant(wp.joints_deg[3])
         cf6 = _abb_quadrant(wp.joints_deg[5])
         cfx = _kuka_status_from_label(wp.config_label)
-        e1_tok = f"{wp.e1_mm:.2f}" if ext.track_enabled else "9E9"
-        e2_tok = f"{wp.e2_deg:.2f}" if ext.turntable_enabled else "9E9"
+        if ext.positioner_enabled and ext.track_enabled:
+            e_tilt = wp.e1_tilt_deg if wp.e1_tilt_deg is not None else 0.0
+            e1_tok = f"{wp.e1_mm:.2f}"
+            e2_tok = f"{e_tilt:.2f}"
+            e3_tok = f"{wp.e2_deg:.2f}"
+        elif ext.positioner_enabled:
+            e_tilt = wp.e1_tilt_deg if wp.e1_tilt_deg is not None else 0.0
+            e1_tok = f"{e_tilt:.2f}"
+            e2_tok = f"{wp.e2_deg:.2f}"
+            e3_tok = "9E9"
+        else:
+            e1_tok = f"{wp.e1_mm:.2f}" if ext.track_enabled else "9E9"
+            e2_tok = f"{wp.e2_deg:.2f}" if ext.turntable_enabled else "9E9"
+            e3_tok = "9E9"
         lines.append(
             f"  CONST robtarget p{idx} := [[{x:.3f},{y:.3f},{z:.3f}],"
             f"[{q1:.6f},{q2:.6f},{q3:.6f},{q4:.6f}],"
-            f"[{cf1},{cf4},{cf6},{cfx}],[{e1_tok},{e2_tok},9E9,9E9,9E9,9E9]];"
+            f"[{cf1},{cf4},{cf6},{cfx}],[{e1_tok},{e2_tok},{e3_tok},9E9,9E9,9E9]];"
         )
 
     lines.append("  PROC main()")
@@ -229,7 +250,13 @@ def _post_fanuc_ls(
         cfg_f = "F" if wp.config_label.startswith("F") else "N"
         cfg_u = "U" if len(wp.config_label) > 1 and wp.config_label[1] == "U" else "D"
         ext_block = ""
-        if ext.track_enabled or ext.turntable_enabled:
+        if ext.positioner_enabled and ext.track_enabled:
+            e_tilt = wp.e1_tilt_deg if wp.e1_tilt_deg is not None else 0.0
+            ext_block = f"\n\tE1 = {wp.e1_mm:8.3f} mm, E2 = {e_tilt:8.3f} deg, E3 = {wp.e2_deg:8.3f} deg"
+        elif ext.positioner_enabled:
+            e_tilt = wp.e1_tilt_deg if wp.e1_tilt_deg is not None else 0.0
+            ext_block = f"\n\tE1 = {e_tilt:8.3f} deg, E2 = {wp.e2_deg:8.3f} deg"
+        elif ext.track_enabled or ext.turntable_enabled:
             ext_block = f"\n\tE1 = {wp.e1_mm:8.3f} mm, E2 = {wp.e2_deg:8.3f} deg"
         pos_lines.append(
             f"P[{idx}]{{\n"
@@ -263,7 +290,7 @@ def _post_yaskawa_inform(
     process_kind: str,
 ) -> dict[str, str]:
     ext = traj.external_axes
-    has_ext = ext.track_enabled or ext.turntable_enabled
+    has_ext = ext.track_enabled or ext.turntable_enabled or ext.positioner_enabled
     n = len(traj.waypoints)
     lines: list[str] = [
         "/JOB",
@@ -280,7 +307,14 @@ def _post_yaskawa_inform(
         lines.append(f"C{idx:05d}={x:.3f},{y:.3f},{z:.3f},{rx:.3f},{ry:.3f},{rz:.3f}")
     if has_ext:
         for idx, wp in enumerate(traj.waypoints):
-            lines.append(f"EC{idx:05d}={wp.e1_mm:.2f},{wp.e2_deg:.2f}")
+            if ext.positioner_enabled and ext.track_enabled:
+                e_tilt = wp.e1_tilt_deg if wp.e1_tilt_deg is not None else 0.0
+                lines.append(f"EC{idx:05d}={wp.e1_mm:.2f},{e_tilt:.2f},{wp.e2_deg:.2f}")
+            elif ext.positioner_enabled:
+                e_tilt = wp.e1_tilt_deg if wp.e1_tilt_deg is not None else 0.0
+                lines.append(f"EC{idx:05d}={e_tilt:.2f},{wp.e2_deg:.2f}")
+            else:
+                lines.append(f"EC{idx:05d}={wp.e1_mm:.2f},{wp.e2_deg:.2f}")
 
     lines.extend(
         [
@@ -325,6 +359,8 @@ def _post_urscript(
     tool_length_mm: float,
     process_kind: str,
 ) -> dict[str, str]:
+    ext = traj.external_axes
+    has_ext = ext.track_enabled or ext.turntable_enabled or ext.positioner_enabled
     fn_name = prog_name.lower()
     lines: list[str] = [
         f"# OpenCAM Robotics ({robot.name} / {process_kind})",
@@ -332,10 +368,26 @@ def _post_urscript(
         f"  set_tcp(p[0.0, 0.0, {tool_length_mm * 0.001:.5f}, 0.0, 0.0, 0.0])",
         "  set_payload(3.5)",
     ]
+    if has_ext:
+        lines.extend(
+            [
+                "  def set_ext_positioner(e1_val, e2_val):",
+                "    write_output_float_register(0, e1_val)",
+                "    write_output_float_register(1, e2_val)",
+                "    sync()",
+                "  end",
+            ]
+        )
     for idx, (wp, pose) in enumerate(zip(traj.waypoints, poses), start=1):
         x, y, z, rx, ry, rz = wp.pose_world
         rvx, rvy, rvz = matrix_to_rotvec(euler_zyx_to_matrix(rx, ry, rz))
         v_m_s = max(0.005, min(1.0, pose.feed_mm_min / 60000.0))
+        if has_ext:
+            if ext.positioner_enabled:
+                e1_v = wp.e1_tilt_deg if wp.e1_tilt_deg is not None else 0.0
+                lines.append(f"  set_ext_positioner({e1_v:.3f}, {wp.e2_deg:.3f})  # E1={e1_v:.2f} deg, E2={wp.e2_deg:.2f} deg")
+            else:
+                lines.append(f"  set_ext_positioner({wp.e1_mm:.3f}, {wp.e2_deg:.3f})  # E1={wp.e1_mm:.2f} mm, E2={wp.e2_deg:.2f} deg")
         if pose.process_flag in ("ARC_ON", "SPINDLE_ON", "SPRAY_ON"):
             lines.append(f"  set_standard_digital_out(0, True)  # {pose.process_flag}")
         if pose.process_flag.startswith("DWELL:"):
@@ -464,6 +516,18 @@ def postprocess_robot_trajectory(
     robot = custom_robot if custom_robot is not None else get_robot_spec(robot_key)
     dial: RobotControllerDialect = dialect or robot.controller
     pname = _sanitize_prog_name(program_name)
+
+    unreachable_indices = [
+        wp.index
+        for wp in traj.waypoints
+        if wp.config_label == "ERR" or "UNREACHABLE" in (wp.singularities or [])
+    ]
+    if (not traj.all_reachable) or unreachable_indices or (traj.reachable_count < traj.waypoint_count):
+        raise ValueError(
+            f"Cannot postprocess unreachable robot trajectory for '{robot.key}' ({dial}): "
+            f"{traj.reachable_count}/{traj.waypoint_count} reachable, "
+            f"unreachable waypoints={unreachable_indices[:10]}"
+        )
 
     if dial == "krl":
         files = _post_kuka_krl(robot, pname, traj, poses, tool_length_mm, process_kind)

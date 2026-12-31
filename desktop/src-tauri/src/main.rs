@@ -254,8 +254,13 @@ fn main() {
         let dialect = args.get(3).map(String::as_str).unwrap_or("haas");
         match fs::read_to_string(&args[2]) {
             Ok(content) => {
-                println!("{}", verify_gcode_json(&content, dialect));
-                return;
+                let report_json = verify_gcode_json(&content, dialect);
+                println!("{report_json}");
+                let is_valid = serde_json::from_str::<serde_json::Value>(&report_json)
+                    .ok()
+                    .and_then(|v| v.get("valid").and_then(|b| b.as_bool()))
+                    .unwrap_or(false);
+                std::process::exit(if is_valid { 0 } else { 2 });
             }
             Err(e) => {
                 eprintln!("Failed to read '{}': {e}", args[2]);
@@ -269,7 +274,7 @@ fn main() {
     }
 
     if args.len() >= 2 && (args[1] == "--version" || args[1] == "-V") {
-        println!("OpenCAM Studio Desktop v0.9.5 (Apache-2.0)");
+        println!("OpenCAM Studio Desktop v0.9.6 (Apache-2.0)");
         return;
     }
 
@@ -284,7 +289,7 @@ fn main() {
     };
     let url = format!("http://127.0.0.1:{port}");
 
-    println!("Starting OpenCAM Studio Desktop v0.9.5 on {url} ...");
+    println!("Starting OpenCAM Studio Desktop v0.9.6 on {url} ...");
     let mut server_child = if !wait_for_port(port, 1) {
         match spawn_backend(port) {
             Ok((child, mode)) => {

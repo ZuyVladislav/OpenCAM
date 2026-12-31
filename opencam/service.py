@@ -3094,12 +3094,40 @@ class OpenCAMService:
         mach = self._resolve_machine(sess.project.machine_key)
 
         tps = calculate_project(sess.project, mesh=mesh, machine_profile=mach)
-        from opencam.cam.shopfloor_edit import apply_shopfloor_overrides_to_project
+        from opencam.cam.shopfloor_edit import (
+            ToolpathTrimSpec,
+            apply_shopfloor_overrides_to_project,
+            trim_toolpath_segments,
+        )
 
         override_summary = apply_shopfloor_overrides_to_project(sess.project, tps)
         if override_summary.get("entry_points_applied") or override_summary.get("keep_out_reports"):
             sess.project.metadata["shopfloor_overrides_last"] = override_summary
+
+        # Re-apply persisted manual toolpath trim edits stored in operation params
+        for setup in sess.project.setups:
+            stp_cur = tps.get(setup.id)
+            if stp_cur is None:
+                continue
+            fallback_z = max(35.0, float(setup.stock.height) + 15.0)
+            for op_spec in setup.operations:
+                saved_trims = op_spec.params.get("trim_specs")
+                if not saved_trims or not isinstance(saved_trims, list):
+                    continue
+                op_idx = next((i for i, o in enumerate(stp_cur.operations) if o.operation_id == op_spec.id), None)
+                if op_idx is None:
+                    continue
+                cur_op_tp = stp_cur.operations[op_idx]
+                for raw_ts in saved_trims:
+                    ts = ToolpathTrimSpec.model_validate(raw_ts)
+                    cur_op_tp, _ = trim_toolpath_segments(cur_op_tp, ts, fallback_safe_z=fallback_z)
+                stp_cur.operations[op_idx] = cur_op_tp
+
         sess.toolpaths = tps
+        # Invalidate all derived simulation, fixture collision, and G-code caches on toolpath regeneration
+        sess.simulations.clear()
+        sess.fixture_collision_reports.clear()
+        sess.gcodes.clear()
 
         summaries: list[SetupToolpathSummary] = []
         for sid, stp in tps.items():
@@ -5269,6 +5297,20 @@ class OpenCAMService:
         fallback_z = max(35.0, float(setup.stock.height) + 15.0)
         trimmed, stats = trim_toolpath_segments(stp.operations[op_idx], spec, fallback_safe_z=fallback_z)
         stp.operations[op_idx] = trimmed
+
+        # Persist trim edit in project operation params so save_project() & generate_toolpath() retain it
+        op_spec = next((o for o in setup.operations if o.id == op_id), None)
+        if op_spec is not None:
+            saved_trims = op_spec.params.get("trim_specs")
+            if not isinstance(saved_trims, list):
+                saved_trims = []
+            saved_trims.append(spec.model_dump())
+            op_spec.params["trim_specs"] = saved_trims
+
+        # Invalidate stale derived simulation, fixture-collision & G-code caches for this setup
+        sess.simulations.pop(setup_id, None)
+        sess.fixture_collision_reports.pop(setup_id, None)
+        sess.gcodes.pop(setup_id, None)
         return {
             "project_id": project_id,
             "setup_id": setup_id,

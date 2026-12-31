@@ -276,12 +276,13 @@ def test_boring_bar_clearance_detection_and_strict_mode() -> None:
             "boring_bar_shank_diameter_mm": 12.0,
         },
     )
-    tp_warn = generate_id_bore_toolpath(op_warn, setup, bar)
-    assert any("BORING_BAR_COLLISION" in w for w in tp_warn.warnings)
-
-    op_strict = op_warn.model_copy(update={"params": {**op_warn.params, "strict_boring_clearance": True}})
+    # P0-16: default strict_boring_clearance=True MUST reject shank D12 entering bore D11
     with pytest.raises(ValueError, match="BORING_BAR_COLLISION"):
-        generate_id_bore_toolpath(op_strict, setup, bar)
+        generate_id_bore_toolpath(op_warn, setup, bar)
+
+    op_non_strict = op_warn.model_copy(update={"params": {**op_warn.params, "strict_boring_clearance": False}})
+    tp_warn = generate_id_bore_toolpath(op_non_strict, setup, bar)
+    assert any("BORING_BAR_COLLISION" in w for w in tp_warn.warnings)
 
 
 def test_step_hole_cap_detection_and_mesh_overlay(tmp_path: Path) -> None:

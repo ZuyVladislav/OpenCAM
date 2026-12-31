@@ -190,6 +190,22 @@ class GCodeSimSpec(BaseModel):
     tool_shank_length_mm: float = Field(default=0.0, ge=0.0, le=300.0)
     tool_holder_diameter_mm: Optional[float] = Field(default=None, gt=1.0, le=250.0)
     tool_holder_length_mm: float = Field(default=0.0, ge=0.0, le=300.0)
+    kinematics: str = Field(
+        default="auto",
+        description="5-axis machine kinematics: auto | AC_TABLE | BC_TABLE | BC_HEAD_TABLE | B_HEAD_TURNMILL",
+    )
+    machine_key: Optional[str] = Field(
+        default=None,
+        description="Optional machine profile key to inherit 5-axis kinematics (e.g. dmu50_5axis, mazak_integrex_i200)",
+    )
+    machine_home_xyz: Optional[tuple[float, float, float]] = Field(
+        default=None,
+        description="Optional machine home position (X, Y, Z) in workpiece coordinates for G28/G53 modeling",
+    )
+    wcs_machine_offset: Optional[tuple[float, float, float]] = Field(
+        default=None,
+        description="Optional WCS (G54) origin in machine coordinates for exact G53 transformation",
+    )
     comp_3d_radius_mm: Optional[float] = Field(
         default=None,
         ge=0.0,
@@ -953,11 +969,18 @@ def _interpolate_arc_points(
     if has_ij:
         cu, cv = u0 + du_c, v0 + dv_c
         rad = math.hypot(u0 - cu, v0 - cv)
+        r_end = math.hypot(u1 - cu, v1 - cv)
+        if rad > 1e-6 and abs(r_end - rad) > max(0.05, 0.02 * rad):
+            raise ValueError(
+                f"Inconsistent arc center IJK: start radius {rad:.3f} mm != end radius {r_end:.3f} mm"
+            )
     elif r_word is not None and abs(r_word) > 1e-6 and chord > 1e-6:
         rad = abs(r_word)
         half_c = chord * 0.5
-        if rad < half_c:
-            rad = half_c
+        if rad < half_c - 1e-3:
+            raise ValueError(
+                f"Impossible arc radius R{r_word:.3f} for chord {chord:.3f} mm (minimum required R={half_c:.3f} mm)"
+            )
         h = math.sqrt(max(0.0, rad * rad - half_c * half_c))
         mx, my = 0.5 * (u0 + u1), 0.5 * (v0 + v1)
         # Left normal to chord (u0->u1)
@@ -1028,6 +1051,7 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
     x, y, z = 0.0, 0.0, 50.0
     a_deg, b_deg, c_deg = 0.0, 0.0, 0.0
     abs_mode = True
+    unit_scale = 1.0  # 1.0 = mm (G21/G71), 25.4 = inch (G20/G70)
     plane_mode = "G17"
     motion_mode = "rapid"
     feed_mode = "G94"
@@ -1052,6 +1076,28 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
     cycle_z = -10.0
     retract_mode = "G98"
     initial_z = 50.0
+    g76_spring_passes = 2
+
+    # Resolve 5-axis kinematics from explicit kinematics or machine_key
+    resolved_kinematics = (spec.kinematics or "auto").strip()
+    if resolved_kinematics == "auto" and spec.machine_key:
+        try:
+            from opencam.models.machines import get_machine_profile
+
+            resolved_kinematics = get_machine_profile(spec.machine_key).five_axis_kinematics
+        except Exception:
+            resolved_kinematics = "auto"
+
+    if spec.machine_home_xyz is not None:
+        home_x, home_y, home_z = (
+            float(spec.machine_home_xyz[0]),
+            float(spec.machine_home_xyz[1]),
+            float(spec.machine_home_xyz[2]),
+        )
+    elif spec.stock_box is not None:
+        home_x, home_y, home_z = 0.0, 0.0, max(float(spec.stock_box[5]) + 80.0, 150.0)
+    else:
+        home_x, home_y, home_z = 0.0, 0.0, 150.0
 
     # Heidenhain CYCL DEF 200/207 Q-parameters, datum shift & CC circle center
     hh_q: dict[int, float] = {}
@@ -1087,7 +1133,10 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
         if tilted_active and tilted_basis is not None:
             return tilted_basis[2]
         if abs(a_deg) > 1e-4 or abs(b_deg) > 1e-4 or abs(c_deg) > 1e-4:
-            ax = forward_tool_axis(a_deg, b_deg, c_deg)
+            eff_kin = resolved_kinematics
+            if eff_kin == "auto":
+                eff_kin = "BC_TABLE" if (abs(b_deg) > 1e-4 and abs(a_deg) < 1e-4) else "AC_TABLE"
+            ax = forward_tool_axis(a_deg, b_deg, c_deg, kinematics=eff_kin)
             return (round(ax[0], 6), round(ax[1], 6), round(ax[2], 6))
         return (0.0, 0.0, 1.0)
 
@@ -1502,6 +1551,14 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
                 plane_mode = "G18"
             elif abs(g - 19.0) < 0.05:
                 plane_mode = "G19"
+            elif abs(g - 20.0) < 0.05:
+                unit_scale = 25.4
+            elif abs(g - 21.0) < 0.05:
+                unit_scale = 1.0
+            elif abs(g - 70.0) < 0.05 and ("P" not in word_map and "Q" not in word_map):
+                unit_scale = 25.4
+            elif abs(g - 71.0) < 0.05 and ("P" not in word_map and "Q" not in word_map and "U" not in word_map):
+                unit_scale = 1.0
             elif abs(g - 90.0) < 0.05:
                 abs_mode = True
             elif abs(g - 91.0) < 0.05:
@@ -1533,7 +1590,11 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
         if any(abs(g - 68.2) < 0.05 for g in g_codes):
             tilted_active = True
             active_tilted_code = "G68.2"
-            tilted_origin = (word_map.get("X", 0.0), word_map.get("Y", 0.0), word_map.get("Z", 0.0))
+            tilted_origin = (
+                word_map.get("X", 0.0) * unit_scale,
+                word_map.get("Y", 0.0) * unit_scale,
+                word_map.get("Z", 0.0) * unit_scale,
+            )
             rx, ry, rz = word_map.get("I", 0.0), word_map.get("J", 0.0), word_map.get("K", 0.0)
             tilted_basis = _euler_zxz_basis(rx, ry, rz)
             a_deg, b_deg, c_deg = rx, ry, rz
@@ -1553,10 +1614,91 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
         if "S" in word_map:
             rpm = word_map["S"]
         if "F" in word_map:
-            feed = word_map["F"]
+            feed = word_map["F"] if feed_mode == "G93" else word_map["F"] * unit_scale
 
-        # Skip machine-home safe retract G53 / G28
-        if any(abs(g - 53.0) < 0.05 or abs(g - 28.0) < 0.05 for g in g_codes):
+        # Fanuc / Haas G76 multi-pass threading canned cycle (1-line or 2-line)
+        if any(abs(g - 76.0) < 0.05 for g in g_codes):
+            canned_cycles.add("G76")
+            if "X" not in word_map and "Z" not in word_map:
+                # First line of 2-line Fanuc G76: P<mm><rr><aa> Q<dmin> R<finish>
+                if "P" in word_map:
+                    p_str = f"{int(round(abs(word_map['P']))):06d}"
+                    g76_spring_passes = max(0, min(10, int(p_str[:2])))
+                continue
+            x_tgt = (word_map["X"] * unit_scale if abs_mode else x + word_map["X"] * unit_scale) if "X" in word_map else x
+            z_tgt = (word_map["Z"] * unit_scale if abs_mode else z + word_map["Z"] * unit_scale) if "Z" in word_map else z
+            if "K" in word_map:
+                th_depth = abs(word_map["K"]) * unit_scale
+            elif "P" in word_map:
+                p_raw = abs(word_map["P"])
+                th_depth = (p_raw / 1000.0 if p_raw > 50.0 else p_raw) * unit_scale
+            else:
+                th_depth = max(0.5, abs(x - x_tgt) * 0.5)
+            if "D" in word_map:
+                d_first = abs(word_map["D"]) * unit_scale
+            elif "Q" in word_map:
+                q_raw = abs(word_map["Q"])
+                d_first = (q_raw / 1000.0 if q_raw > 50.0 else q_raw) * unit_scale
+            else:
+                d_first = max(0.15, th_depth / 4.0)
+            th_depth = max(0.1, th_depth)
+            d_first = max(0.05, min(th_depth, d_first))
+            n_rough = max(2, min(16, int(math.ceil((th_depth / d_first) ** 1.3))))
+            is_internal = x_tgt > x
+            sign = -1.0 if is_internal else 1.0
+            x_start_th = x_tgt + sign * 2.0 * th_depth
+            x_clear = x_start_th + sign * 1.5
+            z_start_th = z
+            th_feed = max(feed, 50.0)
+            for p_i in range(1, n_rough + 1):
+                frac = math.sqrt(p_i / n_rough)
+                xp = x_start_th - sign * 2.0 * th_depth * frac
+                _emit(src_ln, "rapid", xp, y, z_start_th, th_feed)
+                _emit(src_ln, "linear", xp, y, z_tgt, th_feed)
+                _emit(src_ln, "rapid", x_clear, y, z_tgt, th_feed)
+                _emit(src_ln, "rapid", x_clear, y, z_start_th, th_feed)
+            for _sp in range(max(1, g76_spring_passes)):
+                _emit(src_ln, "rapid", x_tgt, y, z_start_th, th_feed)
+                _emit(src_ln, "linear", x_tgt, y, z_tgt, th_feed)
+                _emit(src_ln, "rapid", x_clear, y, z_tgt, th_feed)
+                _emit(src_ln, "rapid", x_clear, y, z_start_th, th_feed)
+            x, z = x_clear, z_start_th
+            continue
+
+        # Model G53 (machine coordinates) and G28 (intermediate point -> machine home) explicitly
+        if any(abs(g - 53.0) < 0.05 for g in g_codes):
+            wcs_off = spec.wcs_machine_offset
+            if wcs_off is not None:
+                nx = (word_map["X"] * unit_scale - wcs_off[0]) if "X" in word_map else x
+                ny = (word_map["Y"] * unit_scale - wcs_off[1]) if "Y" in word_map else y
+                nz = (word_map["Z"] * unit_scale - wcs_off[2]) if "Z" in word_map else z
+            else:
+                nx = word_map["X"] * unit_scale if "X" in word_map else x
+                ny = word_map["Y"] * unit_scale if "Y" in word_map else y
+                if "Z" in word_map:
+                    zm = word_map["Z"] * unit_scale
+                    # Standard mill retract 'G53 G00 Z0.' moves spindle to machine top home_z;
+                    # explicit non-zero machine Z (e.g. Z-5 or Z-120) moves to exact Z coordinate for collision check
+                    nz = home_z if (abs(zm) < 1e-6 and "X" not in word_map and "Y" not in word_map) else zm
+                else:
+                    nz = z
+            x, y, z = nx, ny, nz
+            _emit(src_ln, "rapid", x, y, z, feed)
+            continue
+
+        if any(abs(g - 28.0) < 0.05 for g in g_codes):
+            # ISO 6983 G28: Step 1 move to intermediate point (respecting G90/G91), Step 2 move named axes to machine home
+            ix = (word_map["X"] * unit_scale if abs_mode else x + word_map["X"] * unit_scale) if "X" in word_map else x
+            iy = (word_map["Y"] * unit_scale if abs_mode else y + word_map["Y"] * unit_scale) if "Y" in word_map else y
+            iz = (word_map["Z"] * unit_scale if abs_mode else z + word_map["Z"] * unit_scale) if "Z" in word_map else z
+            if abs(ix - x) > 1e-6 or abs(iy - y) > 1e-6 or abs(iz - z) > 1e-6:
+                x, y, z = ix, iy, iz
+                _emit(src_ln, "rapid", x, y, z, feed)
+            hx = home_x if "X" in word_map else x
+            hy = home_y if "Y" in word_map else y
+            hz = home_z if "Z" in word_map else z
+            x, y, z = hx, hy, hz
+            _emit(src_ln, "rapid", x, y, z, feed)
             continue
 
         # Update 3D surface normal vector for G41.2/G42.2 (I,J,K) or Sinumerik CUT3DF (A4,B4,C4)
@@ -1578,20 +1720,37 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
 
         has_axis = any(k in word_map for k in ("X", "Y", "Z", "A", "B", "C"))
         has_arc_param = motion_mode in ("arc_cw", "arc_ccw") and any(k in word_map for k in ("I", "J", "K", "R"))
-        if active_cycle is not None and has_axis:
-            if "X" in word_map:
-                x = word_map["X"] if abs_mode else x + word_map["X"]
-            if "Y" in word_map:
-                y = word_map["Y"] if abs_mode else y + word_map["Y"]
-            if "Z" in word_map:
-                cycle_z = word_map["Z"] if abs_mode else z + word_map["Z"]
+        if active_cycle is not None and (has_axis or "L" in word_map or "R" in word_map):
             if "R" in word_map:
-                cycle_r = word_map["R"]
+                r_scaled = word_map["R"] * unit_scale
+                cycle_r = r_scaled if abs_mode else (initial_z + r_scaled)
+            if "Z" in word_map:
+                z_scaled = word_map["Z"] * unit_scale
+                cycle_z = z_scaled if abs_mode else (cycle_r + z_scaled)
             if "Q" in word_map:
                 q_val = abs(word_map["Q"])
-                cycle_q = q_val / 1000.0 if q_val > 100.0 else q_val
-            _expand_canned_cycle(src_ln, active_cycle, x, y, cycle_z, cycle_r, cycle_q)
-            z = initial_z if retract_mode == "G98" else cycle_r
+                cycle_q = (q_val / 1000.0 if (unit_scale == 1.0 and q_val > 100.0) else q_val) * unit_scale
+            l_count = max(0, min(500, int(round(word_map["L"])))) if "L" in word_map else 1
+            if l_count == 0:
+                if "X" in word_map:
+                    x = word_map["X"] * unit_scale if abs_mode else x + word_map["X"] * unit_scale
+                if "Y" in word_map:
+                    y = word_map["Y"] * unit_scale if abs_mode else y + word_map["Y"] * unit_scale
+                continue
+            dx_inc = (word_map["X"] * unit_scale) if (not abs_mode and "X" in word_map) else 0.0
+            dy_inc = (word_map["Y"] * unit_scale) if (not abs_mode and "Y" in word_map) else 0.0
+            for rep_i in range(l_count):
+                if abs_mode:
+                    if rep_i == 0:
+                        if "X" in word_map:
+                            x = word_map["X"] * unit_scale
+                        if "Y" in word_map:
+                            y = word_map["Y"] * unit_scale
+                else:
+                    x += dx_inc
+                    y += dy_inc
+                _expand_canned_cycle(src_ln, active_cycle, x, y, cycle_z, cycle_r, cycle_q)
+                z = initial_z if retract_mode == "G98" else cycle_r
             continue
 
         if has_axis or has_arc_param:
@@ -1602,27 +1761,37 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
                     issues.append(f"Line {src_ln}: Non-positive inverse-time feedrate F{word_map['F']} in G93 mode.")
             prev_pt = (x, y, z)
             if "X" in word_map:
-                x = word_map["X"] if abs_mode else x + word_map["X"]
+                x = word_map["X"] * unit_scale if abs_mode else x + word_map["X"] * unit_scale
             if "Y" in word_map:
-                y = word_map["Y"] if abs_mode else y + word_map["Y"]
+                y = word_map["Y"] * unit_scale if abs_mode else y + word_map["Y"] * unit_scale
             if "Z" in word_map:
-                z = word_map["Z"] if abs_mode else z + word_map["Z"]
+                z = word_map["Z"] * unit_scale if abs_mode else z + word_map["Z"] * unit_scale
             if "A" in word_map:
-                a_deg = word_map["A"]
+                a_deg = word_map["A"] if abs_mode else a_deg + word_map["A"]
             if "B" in word_map:
-                b_deg = word_map["B"]
+                b_deg = word_map["B"] if abs_mode else b_deg + word_map["B"]
             if "C" in word_map:
-                c_deg = word_map["C"]
+                c_deg = word_map["C"] if abs_mode else c_deg + word_map["C"]
             if motion_mode in ("arc_cw", "arc_ccw"):
                 arcs_count += 1
-                arc_pts = _interpolate_arc_points(
-                    prev_pt,
-                    (x, y, z),
-                    is_cw=(motion_mode == "arc_cw"),
-                    plane=plane_mode,
-                    ijk=(word_map.get("I"), word_map.get("J"), word_map.get("K")),
-                    r_word=word_map.get("R"),
+                ijk_scaled = (
+                    word_map["I"] * unit_scale if "I" in word_map else None,
+                    word_map["J"] * unit_scale if "J" in word_map else None,
+                    word_map["K"] * unit_scale if "K" in word_map else None,
                 )
+                r_scaled = word_map["R"] * unit_scale if "R" in word_map else None
+                try:
+                    arc_pts = _interpolate_arc_points(
+                        prev_pt,
+                        (x, y, z),
+                        is_cw=(motion_mode == "arc_cw"),
+                        plane=plane_mode,
+                        ijk=ijk_scaled,
+                        r_word=r_scaled,
+                    )
+                except ValueError as arc_exc:
+                    issues.append(f"Line {src_ln}: {arc_exc}")
+                    continue
                 if feed_mode == "G93" and feed > 0.05 and len(arc_pts) > 1:
                     chord_lens: list[float] = []
                     cur_a = prev_pt

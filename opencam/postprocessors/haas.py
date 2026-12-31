@@ -18,6 +18,7 @@ from .base import (
     PostProcessor,
     PostProcessorConfig,
     apply_line_numbers,
+    compute_tap_feed,
     fmt_num,
     has_active_g43,
     normalize_surface_normal,
@@ -109,6 +110,9 @@ class HaasPostProcessor(PostProcessor):
         if ctx.spindle_on:
             ctx.lines.append("M05")
             ctx.spindle_on = False
+            ctx.spindle_rpm = 0.0
+        if is_mill and has_active_g43(ctx.lines):
+            ctx.lines.append("G49")
 
         if is_mill:
             if cfg.retract_mode == "G53":
@@ -148,7 +152,15 @@ class HaasPostProcessor(PostProcessor):
             ctx.wcs_code = b.wcs_code
             if b.comment:
                 ctx.lines.append(f"({sanitize_comment(b.comment)})")
-            if not (not b.comment and ctx.lines and ctx.lines[-1] == f"G90 {b.wcs_code}"):
+            already_emitted = (
+                not b.comment
+                and bool(ctx.lines)
+                and (
+                    ctx.lines[-1] == f"G90 {b.wcs_code}"
+                    or (len(ctx.lines) >= 2 and ctx.lines[-1].startswith("G43 ") and ctx.lines[-2] == f"G90 {b.wcs_code}")
+                )
+            )
+            if not already_emitted:
                 ctx.lines.append(f"G90 {b.wcs_code}")
             ctx.reset_motion_modals()
             return
@@ -181,10 +193,14 @@ class HaasPostProcessor(PostProcessor):
             tnum = b.tool_number or 1
             toff = b.tool_offset or tnum
             if is_mill:
+                if not is_first_tool and has_active_g43(ctx.lines):
+                    ctx.lines.append("G49")
+                    ctx.rtcp_active = False
                 ctx.lines.append(f"T{tnum} M06")
                 if b.comment:
                     ctx.lines.append(f"({sanitize_comment(b.comment)})")
                 ctx.lines.append(f"G90 {ctx.wcs_code}")
+                ctx.lines.append(f"G43 H{toff:02d}")
             else:
                 if ctx.config.retract_mode == "G53":
                     ctx.lines.append("G53 G00 X0.")
@@ -219,14 +235,17 @@ class HaasPostProcessor(PostProcessor):
                 ctx.live_spindle_on = True
             elif b.spindle_mode == SpindleMode.RPM or (b.spindle_mode == SpindleMode.LIVE and is_mill):
                 mcode = "M03" if (b.spindle_dir or "CW") == "CW" else "M04"
+                rpm_val = int(round(b.spindle_speed or (2000 if is_mill else 1000)))
                 if is_mill:
-                    ctx.lines.append(f"S{int(round(b.spindle_speed or 2000))} {mcode}")
+                    ctx.lines.append(f"S{rpm_val} {mcode}")
                 else:
-                    ctx.lines.append(f"G97 S{int(round(b.spindle_speed or 1000))} {mcode}")
+                    ctx.lines.append(f"G97 S{rpm_val} {mcode}")
                 ctx.spindle_on = True
+                ctx.spindle_rpm = float(rpm_val)
             elif b.spindle_mode == SpindleMode.STOP:
                 ctx.lines.append("M05")
                 ctx.spindle_on = False
+                ctx.spindle_rpm = 0.0
             return
 
         if m == MotionType.RTCP_ON:
@@ -331,6 +350,7 @@ class HaasPostProcessor(PostProcessor):
             return
 
         if m == MotionType.DRILL_CYCLE and b.drill_cycle:
+            restore_g94_if_g93(ctx)
             dc = b.drill_cycle
             g_cyc = "G83" if dc.retract_mode == "chip_breaking" else "G81"
             parts = [g_cyc]
@@ -350,9 +370,20 @@ class HaasPostProcessor(PostProcessor):
             return
 
         if m == MotionType.TAP_CYCLE and b.tap_cycle:
+            restore_g94_if_g93(ctx)
             tc = b.tap_cycle
+            if is_mill and b.feed_mode in {"G94", "G95"} and ctx.modal_feed_mode != b.feed_mode:
+                ctx.lines.append(b.feed_mode)
+                ctx.modal_feed_mode = b.feed_mode
+                ctx.modal_f = None
             g_tap = "G84" if tc.right_hand else "G74"
-            parts = [g_tap, f"Z{fmt_num(tc.z_bottom)}", f"R{fmt_num(tc.r_plane)}", f"F{fmt_num(tc.pitch)}"]
+            parts = [g_tap]
+            if (is_mill or ctx.tilted_plane_active) and b.x is not None:
+                parts.append(f"X{fmt_num(b.x)}")
+            if (is_mill or ctx.tilted_plane_active) and b.y is not None:
+                parts.append(f"Y{fmt_num(b.y)}")
+            tap_feed = compute_tap_feed(tc.pitch, tc.rpm, ctx, is_mill=is_mill, block_feed_mode=b.feed_mode)
+            parts.extend([f"Z{fmt_num(tc.z_bottom)}", f"R{fmt_num(tc.r_plane)}", f"F{fmt_num(tap_feed)}"])
             if b.coolant == CoolantMode.FLOOD and not ctx.coolant_on:
                 parts.append("M08")
                 ctx.coolant_on = True
