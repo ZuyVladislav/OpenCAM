@@ -322,7 +322,15 @@ def inspect_external_nc(spec: CimcoInspectSpec) -> CimcoInspectResult:
     if spec.comp_3d_radius_mm is not None:
         sim_kwargs["comp_3d_radius_mm"] = spec.comp_3d_radius_mm
     sim = simulate_gcode_kinematic(GCodeSimSpec(**sim_kwargs))
-    iso_rep = verify_iso6983(spec.gcode, dialect=sim.dialect)
+    if sim.macro_b_used:
+        from opencam.simulation.gcode_simulator import expand_macro_b, mask_multiline_nc_comments
+
+        masked = mask_multiline_nc_comments(spec.gcode, sim.dialect)
+        exp_iso = expand_macro_b(masked, initial_variables=spec.initial_variables)
+        iso_source = "\n".join(exp_iso.expanded_lines)
+        iso_rep = verify_iso6983(iso_source, dialect=sim.dialect)
+    else:
+        iso_rep = verify_iso6983(spec.gcode, dialect=sim.dialect)
     iso_errors = [f"L{i.line}: {i.message}" for i in iso_rep.issues if i.severity.lower() == "error"]
 
     raw_lines = spec.gcode.splitlines()
@@ -388,7 +396,12 @@ def inspect_external_nc(spec: CimcoInspectSpec) -> CimcoInspectResult:
 
         src_ln = max(1, min(len(raw_lines), f1.source_line)) if raw_lines else 1
         src_txt = raw_lines[src_ln - 1].strip() if 1 <= src_ln <= len(raw_lines) else ""
-        var_snap = dict(sim.final_variables) if sim.macro_b_used else line_var_cache.get(src_ln, {})
+        if src_ln in line_var_cache:
+            var_snap = dict(line_var_cache[src_ln])
+        elif sim.macro_b_used:
+            var_snap = dict(sim.final_variables)
+        else:
+            var_snap = {}
         if len(var_snap) > 12:
             var_snap = dict(list(var_snap.items())[:12])
 
@@ -432,11 +445,11 @@ def inspect_external_nc(spec: CimcoInspectSpec) -> CimcoInspectResult:
     rapid_segs = sum(1 for s in segments if s.motion == "rapid")
     avg_kw = (sum(cut_powers) / len(cut_powers)) if cut_powers else 0.0
 
-    # Keep ISO validity informative without false-failing Macro B unexpanded blocks (which ISO-6983 flags on #100)
-    effective_iso_valid = iso_rep.valid or (sim.macro_b_used and sim.valid)
+    # Never suppress ISO errors when Macro B is used: iso_rep was already run on expanded NC lines
+    effective_iso_valid = iso_rep.valid
 
     return CimcoInspectResult(
-        valid=sim.valid and len(sim.collisions) == 0,
+        valid=sim.valid and effective_iso_valid and len(sim.collisions) == 0,
         filename=spec.filename,
         dialect=sim.dialect,
         source_line_count=len(raw_lines),

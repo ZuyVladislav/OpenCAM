@@ -21,6 +21,7 @@ from .base import (
     fmt_num,
     normalize_surface_normal,
     register_postprocessor,
+    restore_g94_if_g93,
     sanitize_comment,
     sync_mill_feed_mode,
     tilted_plane_zyx_angles,
@@ -344,6 +345,7 @@ class SinumerikPostProcessor(PostProcessor):
             return
 
         if m == MotionType.DRILL_CYCLE and b.drill_cycle:
+            restore_g94_if_g93(ctx)
             dc = b.drill_cycle
             if b.coolant == CoolantMode.FLOOD and not ctx.coolant_on:
                 ctx.lines.append("M8")
@@ -370,6 +372,7 @@ class SinumerikPostProcessor(PostProcessor):
             return
 
         if m == MotionType.TAP_CYCLE and b.tap_cycle:
+            restore_g94_if_g93(ctx)
             tc = b.tap_cycle
             if b.coolant == CoolantMode.FLOOD and not ctx.coolant_on:
                 ctx.lines.append("M8")

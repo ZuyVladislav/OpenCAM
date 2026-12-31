@@ -899,28 +899,109 @@ def _simulate_turnmill(
             if b.motion == MotionType.ROUGH_CYCLE and b.rough_cycle:
                 rc = b.rough_cycle
                 pts = rc.profile_points
-                for i in range(len(pts) - 1):
-                    r0, pz0 = pts[i]
-                    r1, pz1 = pts[i + 1]
-                    stock.apply_turning_segment(
-                        r0, pz0, r1, pz1, tool.nose_radius, False, False, chuck_limit, op_tp.operation_id, b_idx
-                    )
+                if len(pts) >= 2:
+                    allow_r = max(0.0, float(rc.allowance_x)) * 0.5
+                    allow_z = max(0.0, float(rc.allowance_z))
+                    ap = max(0.1, float(rc.depth_of_cut))
+                    ret = max(0.2, float(rc.retract))
+                    offset_pts = [(r + allow_r, pz + allow_z) for (r, pz) in pts]
+                    r_min_prof = min(r for r, _ in offset_pts)
+                    r_max_prof = max(r for r, _ in offset_pts)
+                    r_start = max(stock_r, r_max_prof)
+                    z_front = max(pz for _, pz in offset_pts)
+                    z_back = min(pz for _, pz in offset_pts)
+                    z_approach = z_front + 0.5
+
                     block_to_frame.setdefault((op_tp.operation_id, b_idx), len(frames))
-                    frames.append(
-                        SimulationFrame(
-                            op_id=op_tp.operation_id,
-                            op_name=op_tp.operation_name,
-                            tool_number=op_tp.tool_number,
-                            motion="linear",
-                            x=r1,
-                            y=0.0,
-                            z=pz1,
-                            feed=rc.feed,
-                            spindle_rpm=cur_rpm,
-                            channel=b.channel,
-                            block_index=b_idx,
+
+                    # Emit genuine radial roughing passes stepping by rc.depth_of_cut down to r_min_prof
+                    pass_radii: list[float] = []
+                    r_cur = r_start - ap
+                    guard_passes = 0
+                    while r_cur > r_min_prof + 1e-3 and guard_passes < 200:
+                        pass_radii.append(round(r_cur, 4))
+                        r_cur -= ap
+                        guard_passes += 1
+                    if not pass_radii or abs(pass_radii[-1] - r_min_prof) > 1e-3:
+                        pass_radii.append(round(r_min_prof, 4))
+
+                    for r_pass in pass_radii:
+                        # Determine furthest Z reachable at radius r_pass before hitting offset profile
+                        z_stop = z_front
+                        for i in range(len(offset_pts) - 1):
+                            ra, za = offset_pts[i]
+                            rb, zb = offset_pts[i + 1]
+                            if ra <= r_pass + 1e-6 and rb <= r_pass + 1e-6:
+                                z_stop = min(z_stop, za, zb)
+                            elif (ra <= r_pass < rb) or (rb <= r_pass < ra):
+                                denom = rb - ra
+                                t_hit = (r_pass - ra) / denom if abs(denom) > 1e-9 else 0.0
+                                z_hit = za + t_hit * (zb - za)
+                                if ra <= r_pass:
+                                    z_stop = min(z_stop, za, z_hit)
+                                    break
+                                z_stop = min(z_stop, z_hit)
+                            elif ra > r_pass + 1e-6:
+                                break
+                        z_stop = max(z_back, min(z_front, z_stop))
+                        if z_stop < z_front - 1e-4:
+                            stock.apply_turning_segment(
+                                r_pass,
+                                z_approach,
+                                r_pass,
+                                z_stop,
+                                tool.nose_radius,
+                                False,
+                                False,
+                                chuck_limit,
+                                op_tp.operation_id,
+                                b_idx,
+                            )
+                            r_ret = round(min(r_start + 1.0, r_pass + ret), 3)
+                            for m_lbl, fx, fz in (
+                                ("rapid", r_pass, round(z_approach, 3)),
+                                ("linear", r_pass, round(z_stop, 3)),
+                                ("linear", r_ret, round(min(z_approach, z_stop + ret), 3)),
+                                ("rapid", r_ret, round(z_approach, 3)),
+                            ):
+                                frames.append(
+                                    SimulationFrame(
+                                        op_id=op_tp.operation_id,
+                                        op_name=op_tp.operation_name,
+                                        tool_number=op_tp.tool_number,
+                                        motion=m_lbl,
+                                        x=fx,
+                                        y=0.0,
+                                        z=fz,
+                                        feed=rc.feed,
+                                        spindle_rpm=cur_rpm,
+                                        channel=b.channel,
+                                        block_index=b_idx,
+                                    )
+                                )
+
+                    # Semi-finish contour trace along allowance-offset profile (preserves U/W finishing stock)
+                    for i in range(len(offset_pts) - 1):
+                        r0, pz0 = offset_pts[i]
+                        r1, pz1 = offset_pts[i + 1]
+                        stock.apply_turning_segment(
+                            r0, pz0, r1, pz1, tool.nose_radius, False, False, chuck_limit, op_tp.operation_id, b_idx
                         )
-                    )
+                        frames.append(
+                            SimulationFrame(
+                                op_id=op_tp.operation_id,
+                                op_name=op_tp.operation_name,
+                                tool_number=op_tp.tool_number,
+                                motion="linear",
+                                x=round(r1, 3),
+                                y=0.0,
+                                z=round(pz1, 3),
+                                feed=rc.feed,
+                                spindle_rpm=cur_rpm,
+                                channel=b.channel,
+                                block_index=b_idx,
+                            )
+                        )
                 continue
 
             if b.motion == MotionType.THREAD_PASS and b.thread_cycle and b.thread_cycle.use_g76:

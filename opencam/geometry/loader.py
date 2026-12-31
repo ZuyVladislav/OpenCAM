@@ -1748,16 +1748,65 @@ def load_part(path: str | Path, linear_deflection: float = 0.08) -> LoadedPart:
     raise ValueError(f"Unsupported 3D part format '{ext}'. Supported: .step, .stp, .stl, .obj, .ply")
 
 
+_DXF_INSUNITS_TO_MM: dict[int, float] = {
+    0: 1.0,       # Unitless (assume mm)
+    1: 25.4,      # Inches
+    2: 304.8,     # Feet
+    4: 1.0,       # Millimeters
+    5: 10.0,      # Centimeters
+    6: 1000.0,    # Meters
+    10: 914.4,    # Yards
+}
+
+
+def _tessellate_dxf_bulge(
+    p0: tuple[float, float],
+    p1: tuple[float, float],
+    bulge: float,
+    arc_step_deg: float,
+) -> list[tuple[float, float]]:
+    """Tessellate a DXF polyline segment with non-zero bulge into XY arc points (excluding p0, including p1)."""
+    if abs(bulge) < 1e-9:
+        return [p1]
+    dx = p1[0] - p0[0]
+    dy = p1[1] - p0[1]
+    chord = math.hypot(dx, dy)
+    if chord < 1e-9:
+        return [p1]
+    theta = 4.0 * math.atan(bulge)  # signed sweep angle in radians (+ = CCW, - = CW)
+    half_theta = 0.5 * theta
+    sin_half = math.sin(abs(half_theta))
+    if sin_half < 1e-9:
+        return [p1]
+    radius = chord / (2.0 * sin_half)
+    # Signed sagitta offset from chord midpoint along left unit normal
+    cot_half = math.cos(half_theta) / math.sin(half_theta)
+    h = 0.5 * chord * cot_half
+    mx, my = 0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1])
+    nx, ny = -dy / chord, dx / chord
+    cx, cy = mx + h * nx, my + h * ny
+    a0 = math.atan2(p0[1] - cy, p0[0] - cx)
+    n_seg = max(4, int(math.ceil(math.degrees(abs(theta)) / max(1.0, arc_step_deg))))
+    pts: list[tuple[float, float]] = []
+    for k in range(1, n_seg):
+        ang = a0 + theta * (k / n_seg)
+        pts.append((float(cx + radius * math.cos(ang)), float(cy + radius * math.sin(ang))))
+    pts.append(p1)
+    return pts
+
+
 def load_dxf_contours(
     path: str | Path,
     arc_step_deg: float = 5.0,
     layer: Optional[str] = None,
 ) -> list[list[tuple[float, float]]]:
-    """Import 2D polylines/lines/arcs/circles/splines from a DXF file as XY point chains."""
+    """Import 2D polylines/lines/arcs/circles/splines from a DXF file as XY point chains in mm."""
     p = Path(path)
     if not p.exists():
         raise FileNotFoundError(f"DXF file not found: {p}")
     doc = ezdxf.readfile(str(p))
+    insunits = int(doc.header.get("$INSUNITS", 4))
+    scale = _DXF_INSUNITS_TO_MM.get(insunits, 1.0)
     msp = doc.modelspace()
     chains: list[list[tuple[float, float]]] = []
 
@@ -1768,34 +1817,59 @@ def load_dxf_contours(
         if etype == "LINE":
             s = ent.dxf.start
             e = ent.dxf.end
-            chains.append([(float(s.x), float(s.y)), (float(e.x), float(e.y))])
+            chains.append([(float(s.x) * scale, float(s.y) * scale), (float(e.x) * scale, float(e.y) * scale)])
         elif etype == "LWPOLYLINE":
-            pts = [(float(pt[0]), float(pt[1])) for pt in ent.get_points("xy")]
-            if ent.closed and len(pts) >= 2 and pts[0] != pts[-1]:
-                pts.append(pts[0])
-            if len(pts) >= 2:
-                chains.append(pts)
+            raw_pts = [(float(pt[0]) * scale, float(pt[1]) * scale, float(pt[2])) for pt in ent.get_points("xyb")]
+            if len(raw_pts) >= 2:
+                pts: list[tuple[float, float]] = [(raw_pts[0][0], raw_pts[0][1])]
+                for idx in range(len(raw_pts) - 1):
+                    p0 = (raw_pts[idx][0], raw_pts[idx][1])
+                    p1 = (raw_pts[idx + 1][0], raw_pts[idx + 1][1])
+                    pts.extend(_tessellate_dxf_bulge(p0, p1, raw_pts[idx][2], arc_step_deg))
+                if ent.closed:
+                    p_last = (raw_pts[-1][0], raw_pts[-1][1])
+                    p_first = (raw_pts[0][0], raw_pts[0][1])
+                    if abs(p_last[0] - p_first[0]) > 1e-9 or abs(p_last[1] - p_first[1]) > 1e-9 or abs(raw_pts[-1][2]) > 1e-9:
+                        pts.extend(_tessellate_dxf_bulge(p_last, p_first, raw_pts[-1][2], arc_step_deg))
+                if len(pts) >= 2:
+                    chains.append(pts)
         elif etype == "POLYLINE":
-            pts = [(float(v.dxf.location.x), float(v.dxf.location.y)) for v in ent.vertices]
-            if ent.is_closed and len(pts) >= 2 and pts[0] != pts[-1]:
-                pts.append(pts[0])
-            if len(pts) >= 2:
-                chains.append(pts)
+            raw_v = [
+                (
+                    float(v.dxf.location.x) * scale,
+                    float(v.dxf.location.y) * scale,
+                    float(getattr(v.dxf, "bulge", 0.0) or 0.0),
+                )
+                for v in ent.vertices
+            ]
+            if len(raw_v) >= 2:
+                pts = [(raw_v[0][0], raw_v[0][1])]
+                for idx in range(len(raw_v) - 1):
+                    pts.extend(_tessellate_dxf_bulge((raw_v[idx][0], raw_v[idx][1]), (raw_v[idx + 1][0], raw_v[idx + 1][1]), raw_v[idx][2], arc_step_deg))
+                if ent.is_closed:
+                    p_last = (raw_v[-1][0], raw_v[-1][1])
+                    p_first = (raw_v[0][0], raw_v[0][1])
+                    if abs(p_last[0] - p_first[0]) > 1e-9 or abs(p_last[1] - p_first[1]) > 1e-9 or abs(raw_v[-1][2]) > 1e-9:
+                        pts.extend(_tessellate_dxf_bulge(p_last, p_first, raw_v[-1][2], arc_step_deg))
+                if len(pts) >= 2:
+                    chains.append(pts)
         elif etype == "CIRCLE":
             c = ent.dxf.center
-            r = float(ent.dxf.radius)
+            r = float(ent.dxf.radius) * scale
+            cx, cy = float(c.x) * scale, float(c.y) * scale
             n = max(16, int(math.ceil(360.0 / arc_step_deg)))
             pts = [
                 (
-                    float(c.x + r * math.cos(2.0 * math.pi * k / n)),
-                    float(c.y + r * math.sin(2.0 * math.pi * k / n)),
+                    float(cx + r * math.cos(2.0 * math.pi * k / n)),
+                    float(cy + r * math.sin(2.0 * math.pi * k / n)),
                 )
                 for k in range(n + 1)
             ]
             chains.append(pts)
         elif etype == "ARC":
             c = ent.dxf.center
-            r = float(ent.dxf.radius)
+            r = float(ent.dxf.radius) * scale
+            cx, cy = float(c.x) * scale, float(c.y) * scale
             a0 = float(ent.dxf.start_angle)
             a1 = float(ent.dxf.end_angle)
             if a1 < a0:
@@ -1803,14 +1877,14 @@ def load_dxf_contours(
             n = max(6, int(math.ceil((a1 - a0) / arc_step_deg)))
             pts = [
                 (
-                    float(c.x + r * math.cos(math.radians(a0 + (a1 - a0) * k / n))),
-                    float(c.y + r * math.sin(math.radians(a0 + (a1 - a0) * k / n))),
+                    float(cx + r * math.cos(math.radians(a0 + (a1 - a0) * k / n))),
+                    float(cy + r * math.sin(math.radians(a0 + (a1 - a0) * k / n))),
                 )
                 for k in range(n + 1)
             ]
             chains.append(pts)
         elif etype == "SPLINE":
-            pts = [(float(v.x), float(v.y)) for v in ent.flattening(0.05)]
+            pts = [(float(v.x) * scale, float(v.y) * scale) for v in ent.flattening(0.05)]
             if len(pts) >= 2:
                 chains.append(pts)
 

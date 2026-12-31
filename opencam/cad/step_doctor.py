@@ -1184,10 +1184,6 @@ def detect_and_cap_holes_step(
     from OCP.TopoDS import TopoDS_Compound
 
     shape = _read_step_shape(src)
-    global_box = Bnd_Box()
-    BRepBndLib.Add_s(shape, global_box)
-    gx0, gy0, gz0, gx1, gy1, gz1 = _bbox_minmax(global_box)
-    part_z_span = max(0.0, gz1 - gz0)
 
     grouped: list[dict[str, Any]] = []
     exp = TopExp_Explorer(shape, TopAbs_FACE)
@@ -1210,23 +1206,30 @@ def detect_and_cap_holes_step(
             loc = ax.Location()
             d_vec = ax.Direction()
             dx, dy, dz = float(d_vec.X()), float(d_vec.Y()), float(d_vec.Z())
-            if dz < 0.0:
+            if dz < -1e-6 or (abs(dz) <= 1e-6 and (dx < -1e-6 or (abs(dx) <= 1e-6 and dy < 0.0))):
                 dx, dy, dz = -dx, -dy, -dz
             if axis_filter == "z_only" and abs(dz) < 0.96:
                 continue
             fb = Bnd_Box()
             BRepBndLib.Add_s(face, fb)
             fx0, fy0, fz0, fx1, fy1, fz1 = _bbox_minmax(fb)
-            # Filter out small partial fillets whose axial span is tiny compared to radius
+            # Compute exact axial extent [t_lo, t_hi] along cylinder axis from face UV bounds
+            u0, u1 = surf.FirstUParameter(), surf.LastUParameter()
+            v0, v1 = surf.FirstVParameter(), surf.LastVParameter()
+            p_v0 = surf.Value(0.5 * (u0 + u1), v0)
+            p_v1 = surf.Value(0.5 * (u0 + u1), v1)
+            lx0, ly0, lz0 = float(loc.X()), float(loc.Y()), float(loc.Z())
+            t0 = (float(p_v0.X()) - lx0) * dx + (float(p_v0.Y()) - ly0) * dy + (float(p_v0.Z()) - lz0) * dz
+            t1 = (float(p_v1.X()) - lx0) * dx + (float(p_v1.Y()) - ly0) * dy + (float(p_v1.Z()) - lz0) * dz
+            t_lo_f, t_hi_f = min(t0, t1), max(t0, t1)
             depth_span = max(
+                t_hi_f - t_lo_f,
                 abs((fx1 - fx0) * dx + (fy1 - fy0) * dy + (fz1 - fz0) * dz),
                 abs(fz1 - fz0) if abs(dz) > 0.7 else 0.0,
             )
             if depth_span < max(0.3, 0.25 * radius):
                 continue
-            cx = float(loc.X())
-            cy = float(loc.Y())
-            cz = 0.5 * (fz0 + fz1)
+            cx, cy, cz = lx0, ly0, lz0
             # Project onto plane perpendicular to axis to group coaxial split half-cylinders
             matched = None
             for g in grouped:
@@ -1236,12 +1239,19 @@ def detect_and_cap_holes_step(
                 if abs(g["diam"] - diam) > 0.25:
                     continue
                 vx, vy, vz = cx - g["loc"][0], cy - g["loc"][1], cz - g["loc"][2]
-                proj = vx * dx + vy * dy + vz * dz
+                proj = vx * g["axis"][0] + vy * g["axis"][1] + vz * g["axis"][2]
                 perp = math.sqrt(max(0.0, vx * vx + vy * vy + vz * vz - proj * proj))
                 if perp < 0.35:
                     matched = g
                     break
             if matched is not None:
+                gx, gy, gz = matched["axis"]
+                p_a = (lx0 + t_lo_f * dx, ly0 + t_lo_f * dy, lz0 + t_lo_f * dz)
+                p_b = (lx0 + t_hi_f * dx, ly0 + t_hi_f * dy, lz0 + t_hi_f * dz)
+                ta = (p_a[0] - matched["loc"][0]) * gx + (p_a[1] - matched["loc"][1]) * gy + (p_a[2] - matched["loc"][2]) * gz
+                tb = (p_b[0] - matched["loc"][0]) * gx + (p_b[1] - matched["loc"][1]) * gy + (p_b[2] - matched["loc"][2]) * gz
+                matched["t_min"] = min(matched["t_min"], ta, tb)
+                matched["t_max"] = max(matched["t_max"], ta, tb)
                 matched["z_min"] = min(matched["z_min"], fz0)
                 matched["z_max"] = max(matched["z_max"], fz1)
                 matched["bmin"] = (min(matched["bmin"][0], fx0), min(matched["bmin"][1], fy0), min(matched["bmin"][2], fz0))
@@ -1254,6 +1264,8 @@ def detect_and_cap_holes_step(
                         "axis": (dx, dy, dz),
                         "diam": diam,
                         "radius": radius,
+                        "t_min": t_lo_f,
+                        "t_max": t_hi_f,
                         "z_min": fz0,
                         "z_max": fz1,
                         "bmin": (fx0, fy0, fz0),
@@ -1270,34 +1282,56 @@ def detect_and_cap_holes_step(
     rec = max(0.0, float(recess_mm))
     notes: list[str] = []
 
+    try:
+        from OCP.BRepClass3d import BRepClass3d_SolidClassifier
+        from OCP.TopAbs import TopAbs_OUT
+
+        _has_clf = True
+    except Exception:
+        _has_clf = False
+
+    def _end_is_open(pt: tuple[float, float, float]) -> bool:
+        if not _has_clf:
+            return True
+        try:
+            clf = BRepClass3d_SolidClassifier(shape, gp_Pnt(pt[0], pt[1], pt[2]), 1e-4)
+            return clf.State() == TopAbs_OUT
+        except Exception:
+            return True
+
     for idx, g in enumerate(grouped, 1):
         ax = g["axis"]
-        bmin, bmax = g["bmin"], g["bmax"]
-        depth = max(
-            0.5,
-            math.sqrt((bmax[0] - bmin[0]) ** 2 + (bmax[1] - bmin[1]) ** 2 + (bmax[2] - bmin[2]) ** 2)
-            if abs(ax[2]) < 0.7
-            else (g["z_max"] - g["z_min"]),
-        )
-        is_through = abs(ax[2]) > 0.9 and part_z_span > 0.1 and (g["z_max"] - g["z_min"]) >= part_z_span - 0.6
+        loc_g = g["loc"]
+        t_min_g, t_max_g = float(g["t_min"]), float(g["t_max"])
+        depth = max(0.5, t_max_g - t_min_g)
+        p_lo = (loc_g[0] + t_min_g * ax[0], loc_g[1] + t_min_g * ax[1], loc_g[2] + t_min_g * ax[2])
+        p_hi = (loc_g[0] + t_max_g * ax[0], loc_g[1] + t_max_g * ax[1], loc_g[2] + t_max_g * ax[2])
+
+        probe_step = min(0.25, max(0.08, depth * 0.1))
+        lo_open = _end_is_open((p_lo[0] - probe_step * ax[0], p_lo[1] - probe_step * ax[1], p_lo[2] - probe_step * ax[2]))
+        hi_open = _end_is_open((p_hi[0] + probe_step * ax[0], p_hi[1] + probe_step * ax[1], p_hi[2] + probe_step * ax[2]))
+        is_through = bool(lo_open and hi_open)
         kind: Literal["through", "blind"] = "through" if is_through else "blind"
-        z_top = float(g["z_max"])
-        # Compute cap top center along cylinder axis
-        if abs(ax[2]) >= 0.7:
-            t_param = (z_top - g["loc"][2]) / max(ax[2], 1e-6)
-            top_x = g["loc"][0] + t_param * ax[0]
-            top_y = g["loc"][1] + t_param * ax[1]
-            top_z = z_top - rec
+
+        # Place cap on the actual open entry end (never at the blind bottom or mid-axis!)
+        if lo_open and not hi_open:
+            # Entry is at p_lo (e.g. bottom-opening blind hole); outward entry normal is -ax
+            entry_pt = p_lo
+            out_dir = (-ax[0], -ax[1], -ax[2])
         else:
-            top_x = 0.5 * (bmin[0] + bmax[0])
-            top_y = 0.5 * (bmin[1] + bmax[1])
-            top_z = 0.5 * (bmin[2] + bmax[2])
+            # Entry is at p_hi (top-opening blind hole or through hole along +ax)
+            entry_pt = p_hi
+            out_dir = (ax[0], ax[1], ax[2])
 
-        base_x = top_x - cap_t * ax[0]
-        base_y = top_y - cap_t * ax[1]
-        base_z = top_z - cap_t * ax[2]
+        top_x = entry_pt[0] - rec * out_dir[0]
+        top_y = entry_pt[1] - rec * out_dir[1]
+        top_z = entry_pt[2] - rec * out_dir[2]
 
-        cap_ax2 = gp_Ax2(gp_Pnt(base_x, base_y, base_z), gp_Dir(ax[0], ax[1], ax[2]))
+        base_x = top_x - cap_t * out_dir[0]
+        base_y = top_y - cap_t * out_dir[1]
+        base_z = top_z - cap_t * out_dir[2]
+
+        cap_ax2 = gp_Ax2(gp_Pnt(base_x, base_y, base_z), gp_Dir(out_dir[0], out_dir[1], out_dir[2]))
         cap_solid = BRepPrimAPI_MakeCylinder(cap_ax2, float(g["radius"]), cap_t).Shape()
         cap_shapes.append(cap_solid)
 
@@ -1305,7 +1339,7 @@ def detect_and_cap_holes_step(
             HoleCapSpec(
                 hole_id=f"hole_cap_{idx}",
                 center=(round(top_x, 3), round(top_y, 3), round(top_z, 3)),
-                axis=(round(ax[0], 5), round(ax[1], 5), round(ax[2], 5)),
+                axis=(round(out_dir[0], 5), round(out_dir[1], 5), round(out_dir[2], 5)),
                 diameter_mm=round(float(g["diam"]), 3),
                 depth_mm=round(float(depth), 3),
                 kind=kind,

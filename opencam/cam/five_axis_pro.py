@@ -65,6 +65,22 @@ def _axis_to_bc_deg(axis: Point3) -> tuple[float, float]:
     return b_deg, c_deg
 
 
+def _bc_deg_to_axis(b_deg: float, c_deg: float) -> Point3:
+    """Exact forward kinematics for BC rotary pair matching _axis_to_bc_deg."""
+    br = math.radians(b_deg)
+    cr = math.radians(c_deg)
+    sb, cb = math.sin(br), math.cos(br)
+    return _v_norm((sb * math.cos(cr), sb * math.sin(cr), cb))
+
+
+def _ac_deg_to_axis(a_deg: float, c_deg: float) -> Point3:
+    """Exact forward kinematics for AC trunnion rotary pair."""
+    ar = math.radians(a_deg)
+    cr = math.radians(c_deg)
+    sa, ca = math.sin(ar), math.cos(ar)
+    return _v_norm((sa * math.sin(cr), -sa * math.cos(cr), ca))
+
+
 def _rotate_axis(normal: Point3, tangent: Point3, lead_deg: float, tilt_deg: float) -> Point3:
     n = _v_norm(normal)
     t = _v_norm(tangent)
@@ -113,17 +129,29 @@ def apply_singularity_avoidance(
             delta += 360.0
             stats.c_unwraps += 1
 
-        near_pole = bl.b is not None and abs(float(bl.b)) < singularity_cone_deg
+        near_pole = (
+            (bl.b is not None and abs(float(bl.b)) < singularity_cone_deg)
+            or (bl.b is None and bl.a is not None and abs(float(bl.a)) < singularity_cone_deg)
+        )
+        c_damped = False
         if near_pole and abs(delta) > max_c_step_deg:
-            # Smoothly clamp C rotation inside polar singularity cone
+            # Smoothly clamp C rotation ONLY inside polar singularity cone (|B| or |A| < singularity_cone_deg)
             delta = math.copysign(max_c_step_deg, delta)
             stats.singular_points_smoothed += 1
-        elif abs(delta) > max_c_step_deg * 3.0 and abs(raw_delta) > 90.0:
-            delta = math.copysign(max_c_step_deg * 2.0, delta)
-            stats.singular_points_smoothed += 1
+            c_damped = True
 
         new_c = prev_c + delta
         bl.c = round(new_c, 4)
+        # Keep stored tool_axis strictly consistent with forward kinematics whenever C is damped
+        if c_damped:
+            if bl.b is not None:
+                fk_axis = _bc_deg_to_axis(float(bl.b), bl.c)
+            elif bl.a is not None:
+                fk_axis = _ac_deg_to_axis(float(bl.a), bl.c)
+            else:
+                fk_axis = None
+            if fk_axis is not None:
+                bl.tool_axis = (round(fk_axis[0], 6), round(fk_axis[1], 6), round(fk_axis[2], 6))
         stats.max_c_step_after_deg = max(stats.max_c_step_after_deg, abs(new_c - prev_c))
         prev_c = new_c
         prev_raw_c = raw_c

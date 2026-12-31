@@ -74,13 +74,18 @@ def sync_mill_feed_mode(
     is_rapid: bool,
     words: list[str],
 ) -> None:
-    """Emit modal G93 / G94 transitions on milling blocks and restore G94 before normal feeds or rapids."""
+    """Emit modal G93 / G94 / G95 transitions on milling blocks and restore G94 before normal feeds or rapids."""
     if not is_mill:
         return
     if not is_rapid and feed_mode == "G93":
         if ctx.modal_feed_mode != "G93":
             words.append("G93")
             ctx.modal_feed_mode = "G93"
+            ctx.modal_f = None
+    elif not is_rapid and feed_mode == "G95":
+        if ctx.modal_feed_mode != "G95":
+            words.append("G95")
+            ctx.modal_feed_mode = "G95"
             ctx.modal_f = None
     elif not is_rapid and feed_mode == "G94":
         if ctx.modal_feed_mode != "G94":
@@ -94,11 +99,29 @@ def sync_mill_feed_mode(
 
 
 def restore_g94_if_g93(ctx: PostContext) -> None:
-    """Ensure active G93 inverse-time mode is cancelled back to G94 at tool change / polar off / op end."""
+    """Ensure active G93 inverse-time mode is cancelled back to G94 before cycles, tool change, polar off or op end."""
     if ctx.modal_feed_mode == "G93":
         ctx.lines.append("G94")
         ctx.modal_feed_mode = "G94"
         ctx.modal_f = None
+
+
+def compute_tap_feed(
+    pitch: float,
+    tap_rpm: int | float,
+    ctx: PostContext,
+    *,
+    is_mill: bool,
+    block_feed_mode: Optional[str] = None,
+) -> float:
+    """Compute rigid tapping feed rate respecting modal G94 (mm/min = pitch*RPM) vs G95/G99 (mm/rev = pitch)."""
+    active_mode = (block_feed_mode or ctx.modal_feed_mode or "").upper()
+    if (not is_mill) or active_mode in {"G95", "G99"}:
+        return float(pitch)
+    rpm = float(tap_rpm) if (tap_rpm and tap_rpm > 0) else float(ctx.spindle_rpm or 0.0)
+    if rpm > 0.0:
+        return float(pitch) * rpm
+    return float(pitch)
 
 
 def has_active_g43(lines: list[str]) -> bool:
@@ -523,6 +546,7 @@ class PostContext:
     modal_w: Optional[float] = None
     modal_f: Optional[float] = None
     modal_feed_mode: Optional[str] = None
+    spindle_rpm: float = 0.0
     coolant_on: bool = False
     spindle_on: bool = False
     live_spindle_on: bool = False

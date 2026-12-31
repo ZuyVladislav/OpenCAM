@@ -12,7 +12,7 @@ Supports:
 from __future__ import annotations
 
 import math
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -348,6 +348,84 @@ def _sync_upper_lower(
     return synced
 
 
+def _compute_glue_tab_intervals(
+    synced: list[WireEdmSyncedPoint],
+    glue_tabs_count: int,
+    tab_width_mm: float,
+) -> list[dict[str, Any]]:
+    """Compute exact arc-length intervals along synced XYUV contour shared by both NC emission & 3D viz."""
+    if tab_width_mm <= 0.05 or glue_tabs_count <= 0 or len(synced) < 3:
+        return []
+    cum_s: list[float] = [0.0]
+    for i in range(1, len(synced)):
+        ds = math.hypot(synced[i].x - synced[i - 1].x, synced[i].y - synced[i - 1].y)
+        cum_s.append(cum_s[-1] + ds)
+    perim = cum_s[-1]
+    if perim < 0.2:
+        return []
+
+    def _sample_at(s_val: float) -> tuple[int, WireEdmSyncedPoint]:
+        s_clamped = max(0.0, min(perim, s_val))
+        for i in range(1, len(cum_s)):
+            if cum_s[i] >= s_clamped - 1e-9 or i == len(cum_s) - 1:
+                seg_l = cum_s[i] - cum_s[i - 1]
+                t = ((s_clamped - cum_s[i - 1]) / seg_l) if seg_l > 1e-9 else 0.0
+                t = max(0.0, min(1.0, t))
+                a, b = synced[i - 1], synced[i]
+                pt = WireEdmSyncedPoint(
+                    x=round(a.x + t * (b.x - a.x), 4),
+                    y=round(a.y + t * (b.y - a.y), 4),
+                    x_upper=round(a.x_upper + t * (b.x_upper - a.x_upper), 4),
+                    y_upper=round(a.y_upper + t * (b.y_upper - a.y_upper), 4),
+                    u=round(a.u + t * (b.u - a.u), 4),
+                    v=round(a.v + t * (b.v - a.v), 4),
+                    taper_deg=round(a.taper_deg + t * (b.taper_deg - a.taper_deg), 3),
+                )
+                return i - 1, pt
+        return len(synced) - 2, synced[-1]
+
+    cnt = min(int(glue_tabs_count), max(1, int(perim / max(tab_width_mm * 1.5, 0.5))))
+    eff_w = min(float(tab_width_mm), perim / (cnt * 2.0))
+    intervals: list[dict[str, Any]] = []
+    for ti in range(cnt):
+        s_end = perim * ((ti + 1) / cnt)
+        s_start = max(0.05 if ti == 0 else intervals[-1]["s_end"] + 0.05, s_end - eff_w)
+        if s_end <= s_start + 1e-4:
+            continue
+        i_s, pt_s = _sample_at(s_start)
+        i_e, pt_e = _sample_at(s_end)
+        _, pt_m = _sample_at(0.5 * (s_start + s_end))
+        intervals.append(
+            {
+                "index": len(intervals) + 1,
+                "s_start": round(s_start, 4),
+                "s_end": round(s_end, 4),
+                "width_mm": round(s_end - s_start, 3),
+                "seg_start_idx": i_s,
+                "seg_end_idx": min(len(synced) - 1, max(i_s + 1, i_e)),
+                "pt_start": pt_s,
+                "pt_end": pt_e,
+                "pt_mid": pt_m,
+            }
+        )
+    return intervals
+
+
+def _collect_arc_subpath(
+    synced: list[WireEdmSyncedPoint],
+    cum_s: list[float],
+    s_from: float,
+    s_to: float,
+    pt_to: WireEdmSyncedPoint,
+) -> list[WireEdmSyncedPoint]:
+    pts: list[WireEdmSyncedPoint] = []
+    for i, s_i in enumerate(cum_s):
+        if s_from + 1e-5 < s_i < s_to - 1e-5:
+            pts.append(synced[i])
+    pts.append(pt_to)
+    return pts
+
+
 def _emit_wire_edm_gcode(
     spec: WireEdm4AxisSpec,
     synced: list[WireEdmSyncedPoint],
@@ -402,10 +480,11 @@ def _emit_wire_edm_gcode(
             ]
         )
 
-    # Emit rough + skim passes
-    n_pts = len(synced)
-    # Reserve last point span for tab on rough pass when tab_width_mm > 0
-    tab_stop_idx = max(2, n_pts - 2) if has_tab else n_pts
+    # Emit rough + skim passes with exact arc-length glue-tab intervals (P1-16)
+    cum_s: list[float] = [0.0]
+    for i in range(1, len(synced)):
+        cum_s.append(cum_s[-1] + math.hypot(synced[i].x - synced[i - 1].x, synced[i].y - synced[i - 1].y))
+    tab_intervals = _compute_glue_tab_intervals(synced, spec.glue_tabs_count, spec.tab_width_mm) if has_tab else []
 
     for p_idx, off_mm in enumerate(offsets, start=1):
         is_rough = p_idx == 1
@@ -428,22 +507,43 @@ def _emit_wire_edm_gcode(
             comp_on = f"G41 H00{p_idx}"
 
         first = synced[0]
-        # Lead-in from start hole with XYUV synchronization
-        lines.append(
-            f"G01 {comp_on} X{first.x:.4f} Y{first.y:.4f} U{first.u:.4f} V{first.v:.4f}"
-        )
-        end_idx = tab_stop_idx if is_rough else n_pts
-        for pt in synced[1:end_idx]:
-            lines.append(f"G01 X{pt.x:.4f} Y{pt.y:.4f} U{pt.u:.4f} V{pt.v:.4f}")
-
-        if is_rough and has_tab:
-            lines.append(f"(SLUG RETENTION TAB {spec.tab_width_mm:.2f} MM)")
+        if is_rough and tab_intervals:
+            s_cur = 0.0
+            lines.append(f"G01 {comp_on} X{first.x:.4f} Y{first.y:.4f} U{first.u:.4f} V{first.v:.4f}")
+            for t_iv in tab_intervals:
+                seg_pts = _collect_arc_subpath(synced, cum_s, s_cur, t_iv["s_start"], t_iv["pt_start"])
+                for pt in seg_pts:
+                    lines.append(f"G01 X{pt.x:.4f} Y{pt.y:.4f} U{pt.u:.4f} V{pt.v:.4f}")
+                lines.append(
+                    f"(HOLD GLUE TAB {t_iv['index']} W={t_iv['width_mm']:.2f} MM S={t_iv['s_start']:.2f}..{t_iv['s_end']:.2f})"
+                )
+                if t_iv["s_end"] < cum_s[-1] - 1e-4:
+                    lines.append(f"G01 G40 X{sx:.4f} Y{sy:.4f} U0.0000 V0.0000")
+                    nxt_pt = t_iv["pt_end"]
+                    lines.append(f"G00 X{nxt_pt.x:.4f} Y{nxt_pt.y:.4f} U{nxt_pt.u:.4f} V{nxt_pt.v:.4f}")
+                    lines.append(f"G01 {comp_on} X{nxt_pt.x:.4f} Y{nxt_pt.y:.4f} U{nxt_pt.u:.4f} V{nxt_pt.v:.4f}")
+                s_cur = t_iv["s_end"]
+            if s_cur < cum_s[-1] - 1e-4:
+                tail_pts = _collect_arc_subpath(synced, cum_s, s_cur, cum_s[-1], synced[-1])
+                for pt in tail_pts:
+                    lines.append(f"G01 X{pt.x:.4f} Y{pt.y:.4f} U{pt.u:.4f} V{pt.v:.4f}")
+            lines.append(f"G01 G40 X{sx:.4f} Y{sy:.4f} U0.0000 V0.0000")
+            lines.append(f"(SLUG RETENTION TAB {spec.tab_width_mm:.2f} MM x {len(tab_intervals)})")
             lines.append("M00 (STOP: SECURE SLUG BEFORE TAB CUTOFF)")
-            for pt in synced[tab_stop_idx:]:
+            for t_iv in tab_intervals:
+                ps = t_iv["pt_start"]
+                pe = t_iv["pt_end"]
+                lines.append(f"G00 X{ps.x:.4f} Y{ps.y:.4f} U{ps.u:.4f} V{ps.v:.4f}")
+                lines.append(f"G01 {comp_on} X{ps.x:.4f} Y{ps.y:.4f} U{ps.u:.4f} V{ps.v:.4f}")
+                tab_pts = _collect_arc_subpath(synced, cum_s, t_iv["s_start"], t_iv["s_end"], pe)
+                for pt in tab_pts:
+                    lines.append(f"G01 X{pt.x:.4f} Y{pt.y:.4f} U{pt.u:.4f} V{pt.v:.4f}")
+                lines.append(f"G01 G40 X{sx:.4f} Y{sy:.4f} U0.0000 V0.0000")
+        else:
+            lines.append(f"G01 {comp_on} X{first.x:.4f} Y{first.y:.4f} U{first.u:.4f} V{first.v:.4f}")
+            for pt in synced[1:]:
                 lines.append(f"G01 X{pt.x:.4f} Y{pt.y:.4f} U{pt.u:.4f} V{pt.v:.4f}")
-
-        # Cancel compensation and return to start hole
-        lines.append(f"G01 G40 X{sx:.4f} Y{sy:.4f} U0.0000 V0.0000")
+            lines.append(f"G01 G40 X{sx:.4f} Y{sy:.4f} U0.0000 V0.0000")
 
     # Wire cut & program end
     if dialect == "fanuc" or dialect == "agiecharmilles":
@@ -922,31 +1022,22 @@ def simulate_wire_edm_3d(
     kerf_vol = ruled_area * kerf_width
     rem_vol = max(0.0, stock_vol - slug_vol - kerf_vol)
 
-    # Glue tabs placement & slug retention vs detachment
+    # Glue tabs placement using the exact same arc-length intervals as NC emission (P1-16)
     tabs: list[WireEdmGlueTab] = []
-    n_pts = len(synced)
-    has_tabs = spec.tab_width_mm > 0.05 and spec.glue_tabs_count > 0 and n_pts >= 4
-    if has_tabs:
-        cnt = min(spec.glue_tabs_count, max(1, n_pts // 4))
-        for ti in range(cnt):
-            if ti == 0:
-                s_idx = max(1, n_pts - 2)
-                e_idx = n_pts - 1
-            else:
-                s_idx = max(1, int(round((ti / cnt) * (n_pts - 2))))
-                e_idx = min(n_pts - 1, s_idx + 1)
-            p0, p1 = synced[s_idx], synced[e_idx]
-            tabs.append(
-                WireEdmGlueTab(
-                    index=ti + 1,
-                    segment_start_idx=s_idx,
-                    segment_end_idx=e_idx,
-                    width_mm=round(spec.tab_width_mm, 3),
-                    center_lower=(round(0.5 * (p0.x + p1.x), 3), round(0.5 * (p0.y + p1.y), 3), round(spec.z_lower_mm, 3)),
-                    center_upper=(round(0.5 * (p0.x_upper + p1.x_upper), 3), round(0.5 * (p0.y_upper + p1.y_upper), 3), round(spec.z_upper_mm, 3)),
-                    intact=not cut_tabs,
-                )
+    tab_intervals = _compute_glue_tab_intervals(synced, spec.glue_tabs_count, spec.tab_width_mm)
+    for t_iv in tab_intervals:
+        pm = t_iv["pt_mid"]
+        tabs.append(
+            WireEdmGlueTab(
+                index=t_iv["index"],
+                segment_start_idx=t_iv["seg_start_idx"],
+                segment_end_idx=t_iv["seg_end_idx"],
+                width_mm=t_iv["width_mm"],
+                center_lower=(round(pm.x, 3), round(pm.y, 3), round(spec.z_lower_mm, 3)),
+                center_upper=(round(pm.x_upper, 3), round(pm.y_upper, 3), round(spec.z_upper_mm, 3)),
+                intact=not cut_tabs,
             )
+        )
 
     any_intact = any(t.intact for t in tabs)
     slug_detached = not any_intact

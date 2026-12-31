@@ -1,7 +1,7 @@
 # Third-Party Open-Source Licenses & Attribution
 
-OpenCAM builds on top of battle-tested open-source geometry, CAM, and visualization engines.
-All third-party libraries are consumed via standard package dependencies (`pip` / `npm` / ES modules) without vendoring proprietary or GPL-incompatible source code.
+**OpenCAM** original source code (Python, Rust `opencam-sim`, WebGL Studio UI, clean-room postprocessors, and packaging scripts) is licensed under **Apache-2.0**.
+Third-party geometry, numerical, and packaging dependencies are consumed as external packages (`pip` / `npm` / `cargo`) under their respective open-source licenses:
 
 | Library / Project | Role in OpenCAM | License | Upstream |
 |---|---|---|---|
@@ -11,7 +11,8 @@ All third-party libraries are consumed via standard package dependencies (`pip` 
 | **Trimesh** | STL/OBJ/PLY mesh I/O, mesh validation, collision bounding helpers | MIT | https://github.com/mikedh/trimesh |
 | **Shapely** | 2D computational geometry, turning profile analysis, boolean clipping | BSD-3-Clause | https://github.com/shapely/shapely |
 | **ezdxf** | DXF 2D contour and engraving vector import/export | MIT | https://github.com/mozman/ezdxf |
-| **NumPy / SciPy** | Numerical kinematics, splines, profile sampling, voxel grids | BSD-3-Clause | https://numpy.org |
+| **NumPy / SciPy (incl. bundled OpenBLAS / `libgfortran` runtime in wheels)** | Numerical kinematics, splines, profile sampling, voxel grids | BSD-3-Clause (wheels include OpenBLAS / GCC runtime under `GPL-3.0-or-later WITH GCC-exception-3.1`) | https://numpy.org |
+| **PyInstaller** *(optional standalone desktop bundle only)* | Packaging standalone `opencam-server` sidecar executable | GPL-2.0-or-later WITH Bootloader-exception | https://github.com/pyinstaller/pyinstaller |
 | **Matplotlib / Pillow** | Headless PNG snapshot rendering for batch CAM reports | PSF / HPND | https://matplotlib.org |
 | **FastAPI / Uvicorn / Pydantic / PyYAML** | REST API, MCP JSON-RPC host, schema validation (`.ocam.json`), YAML catalogs | MIT | https://fastapi.tiangolo.com |
 | **Three.js** | Interactive WebGL 3D machine/stock/toolpath simulator | MIT | https://threejs.org |

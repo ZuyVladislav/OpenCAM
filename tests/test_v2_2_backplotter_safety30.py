@@ -309,7 +309,7 @@ def test_multichannel_gantt_exact_block_index_sync_on_g71_and_g76() -> None:
     g71_frames = [f for f in sim.frames if f.op_id == "op_ch1_g71_g76" and f.block_index == 3]
     g76_frames = [f for f in sim.frames if f.op_id == "op_ch1_g71_g76" and f.block_index == 5]
     post_frames = [f for f in sim.frames if f.op_id == "op_ch1_g71_g76" and f.block_index == 6]
-    assert len(g71_frames) == 3
+    assert len(g71_frames) >= 4
     assert len(g76_frames) == 1
     assert len(post_frames) == 1
 

@@ -321,6 +321,7 @@ class BrotherPostProcessor(PostProcessor):
             return
 
         if m == MotionType.DRILL_CYCLE and b.drill_cycle:
+            restore_g94_if_g93(ctx)
             dc = b.drill_cycle
             g_cyc = "G83" if dc.retract_mode == "chip_breaking" else "G81"
             parts = [g_cyc]
@@ -343,6 +344,7 @@ class BrotherPostProcessor(PostProcessor):
             return
 
         if m == MotionType.TAP_CYCLE and b.tap_cycle:
+            restore_g94_if_g93(ctx)
             # Brother Speedio high-speed synchronous rigid tapping: G77 (RH) / G78 (LH) with pitch I & speed S
             tc = b.tap_cycle
             g_tap = "G77" if tc.right_hand else "G78"

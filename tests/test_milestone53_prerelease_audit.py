@@ -353,16 +353,17 @@ M30
 """
     sim = simulate_gcode_kinematic(GCodeSimSpec(gcode=nc_fanuc, dialect="fanuc", run_tri_dexel=False))
     assert sim.valid, sim.issues
-    assert len(sim.frames) == 3
+    # Frame 0 is the explicit G91 G28 Z0. home retract (P1-06); frames 1..3 are the tilted-plane & G69 moves
+    assert len(sim.frames) == 4
     # At I=90, J=90, K=0: uz = (sin90*sin90, -cos90*sin90, cos90) = (1, 0, 0)
     # Local (0, 0, 15) -> World (50 + 15, 10, 20) = (65, 10, 20)
     # Local (0, 0, 5)  -> World (50 + 5,  10, 20) = (55, 10, 20) (proves G90 was honored, NOT G91 15+5=20!)
-    assert abs(sim.frames[0].x - 65.0) < 1e-3
-    assert abs(sim.frames[1].x - 55.0) < 1e-3
-    # After G69, modal 'G00 Z80.0' must stay at world X=55.0, Y=10.0 (not jump back to local X=0, Y=0!)
+    assert abs(sim.frames[1].x - 65.0) < 1e-3
     assert abs(sim.frames[2].x - 55.0) < 1e-3
-    assert abs(sim.frames[2].y - 10.0) < 1e-3
-    assert abs(sim.frames[2].z - 80.0) < 1e-3
+    # After G69, modal 'G00 Z80.0' must stay at world X=55.0, Y=10.0 (not jump back to local X=0, Y=0!)
+    assert abs(sim.frames[3].x - 55.0) < 1e-3
+    assert abs(sim.frames[3].y - 10.0) < 1e-3
+    assert abs(sim.frames[3].z - 80.0) < 1e-3
 
     # 2. Sinumerik CYCLE800 MODE=57 uses Z-Y-X order: args (7, 8, 9) = (rotZ=90, rotY=45, rotX=0)
     nc_siem = """

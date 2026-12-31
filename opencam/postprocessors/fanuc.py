@@ -18,10 +18,12 @@ from .base import (
     PostProcessor,
     PostProcessorConfig,
     apply_line_numbers,
+    compute_tap_feed,
     fmt_num,
     has_active_g43,
     normalize_surface_normal,
     register_postprocessor,
+    restore_g94_if_g93,
     sanitize_comment,
     sync_mill_feed_mode,
     tilted_plane_euler_zxz,
@@ -339,6 +341,7 @@ class FanucPostProcessor(PostProcessor):
             return
 
         if m == MotionType.DRILL_CYCLE and b.drill_cycle:
+            restore_g94_if_g93(ctx)
             dc = b.drill_cycle
             g_cyc = "G83" if dc.retract_mode == "chip_breaking" else "G81"
             parts = [g_cyc]
@@ -361,10 +364,21 @@ class FanucPostProcessor(PostProcessor):
             return
 
         if m == MotionType.TAP_CYCLE and b.tap_cycle:
+            restore_g94_if_g93(ctx)
             tc = b.tap_cycle
+            if is_mill and b.feed_mode in {"G94", "G95"} and ctx.modal_feed_mode != b.feed_mode:
+                ctx.lines.append(b.feed_mode)
+                ctx.modal_feed_mode = b.feed_mode
+                ctx.modal_f = None
             ctx.lines.append(f"M29 S{tc.rpm}")
             g_tap = "G84" if tc.right_hand else "G74"
-            parts = [g_tap, f"Z{fmt_num(tc.z_bottom)}", f"R{fmt_num(tc.r_plane)}", f"F{fmt_num(tc.pitch)}"]
+            parts = [g_tap]
+            if (is_mill or ctx.tilted_plane_active) and b.x is not None:
+                parts.append(f"X{fmt_num(b.x)}")
+            if (is_mill or ctx.tilted_plane_active) and b.y is not None:
+                parts.append(f"Y{fmt_num(b.y)}")
+            tap_feed = compute_tap_feed(tc.pitch, tc.rpm, ctx, is_mill=is_mill, block_feed_mode=b.feed_mode)
+            parts.extend([f"Z{fmt_num(tc.z_bottom)}", f"R{fmt_num(tc.r_plane)}", f"F{fmt_num(tap_feed)}"])
             if b.coolant == CoolantMode.FLOOD and not ctx.coolant_on:
                 parts.append("M08")
                 ctx.coolant_on = True

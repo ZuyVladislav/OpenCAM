@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "opencam"
-version = "0.9.5"
+version = "0.9.6"
 description = "Open-Source Turning, Milling, Mill-Turn, 5-Axis & Multi-Channel CNC CAM Platform (OpenCASCADE + OpenCAMLib + Clipper2 + Rust + Three.js)"
 readme = "README.md"
 license = "Apache-2.0"
@@ -26,7 +26,7 @@ keywords = [
     "step",
 ]
 classifiers = [
-    "Development Status :: 5 - Production/Stable",
+    "Development Status :: 4 - Beta",
     "Intended Audience :: Manufacturing",
     "Intended Audience :: Science/Research",
     "Operating System :: OS Independent",
@@ -78,7 +78,7 @@ where = ["."]
 include = ["opencam*"]
 
 [tool.setuptools.package-data]
-opencam = ["data/machines/*.yaml", "data/robots/*.yaml"]
+opencam = ["data/machines/*.yaml", "data/robots/*.yaml", "data/tooling/*.yaml"]
 
 [tool.ruff]
 line-length = 100

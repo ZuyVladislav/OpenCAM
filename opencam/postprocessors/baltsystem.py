@@ -31,6 +31,7 @@ from .base import (
     PostProcessor,
     PostProcessorConfig,
     apply_line_numbers,
+    compute_tap_feed,
     fmt_num,
     register_postprocessor,
     restore_g94_if_g93,
@@ -377,6 +378,7 @@ class BaltSystemPostProcessor(PostProcessor):
                 return
 
         if m == MotionType.DRILL_CYCLE and b.drill_cycle is not None:
+            restore_g94_if_g93(ctx)
             dc = b.drill_cycle
             g_cyc = "G83" if (dc.retract_mode == "chip_breaking" and dc.peck_q > 0.0) else "G81"
             parts = [g_cyc]
@@ -396,16 +398,22 @@ class BaltSystemPostProcessor(PostProcessor):
             return
 
         if m == MotionType.TAP_CYCLE and b.tap_cycle is not None:
+            restore_g94_if_g93(ctx)
             tc = b.tap_cycle
+            if is_mill and b.feed_mode in {"G94", "G95"} and ctx.modal_feed_mode != b.feed_mode:
+                ctx.lines.append(b.feed_mode)
+                ctx.modal_feed_mode = b.feed_mode
+                ctx.modal_f = None
             parts = ["G84"]
             if b.x is not None:
                 x_out = b.x if (is_mill or ctx.polar_active) else b.x * diam_mult
                 parts.append(f"X{fmt_num(x_out)}")
             if b.y is not None:
                 parts.append(f"Y{fmt_num(b.y)}")
+            tap_feed = compute_tap_feed(tc.pitch, tc.rpm, ctx, is_mill=is_mill, block_feed_mode=b.feed_mode)
             parts.append(f"Z{fmt_num(tc.z_bottom)}")
             parts.append(f"R{fmt_num(tc.r_plane)}")
-            parts.append(f"F{fmt_num(tc.pitch, 3)}")
+            parts.append(f"F{fmt_num(tap_feed, 3)}")
             ctx.lines.append(" ".join(parts))
             ctx.lines.append("G80")
             ctx.reset_motion_modals()
