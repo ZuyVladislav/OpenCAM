@@ -32,6 +32,7 @@ from opencam.cam import (
     NestingResult,
     PortMachiningResult,
     PortMachiningSpec,
+    SwissMultichannelSimReport,
     SwissPartSpec,
     SwissProgramResult,
     WireEdm4AxisResult,
@@ -50,6 +51,7 @@ from opencam.cam import (
     nest_setup_toolpath,
     optimize_operation_feedrates,
     plan_and_post_swiss,
+    simulate_swiss_multichannel,
 )
 from opencam.compat import StcpInspectionReport, inspect_stcp, stcp_to_ocam_project
 from opencam.geometry import (
@@ -3805,6 +3807,35 @@ class OpenCAMService:
             channels_override=channels_override,
         )
 
+    def simulate_swiss_multichannel(
+        self,
+        channel_programs: dict[str, str],
+        *,
+        dialect: str = "citizen",
+        bar_diameter_mm: float = 16.0,
+        part_length_mm: float = 58.0,
+        guide_bushing_enabled: bool = True,
+        guide_bushing_z_mm: float = 2.0,
+        max_stickout_mm: Optional[float] = None,
+        material: str = "steel_45",
+        safety_clearance_mm: float = 2.0,
+    ) -> SwissMultichannelSimReport:
+        """Simulate 2-3CH Swiss NC programs for sync deadlocks, channel collisions & guide bushing audit."""
+        dial = dialect.strip().lower()
+        if dial not in {"citizen", "star", "tsugami", "sinumerik"}:
+            raise ValueError(f"Unsupported Swiss dialect '{dialect}'. Choose: citizen, star, tsugami, sinumerik")
+        return simulate_swiss_multichannel(
+            channel_programs,
+            dialect=dial,  # type: ignore[arg-type]
+            bar_diameter_mm=float(bar_diameter_mm),
+            part_length_mm=float(part_length_mm),
+            guide_bushing_enabled=bool(guide_bushing_enabled),
+            guide_bushing_z_mm=float(guide_bushing_z_mm),
+            max_stickout_mm=float(max_stickout_mm) if max_stickout_mm is not None else None,
+            material=material,
+            safety_clearance_mm=float(safety_clearance_mm),
+        )
+
     # ------------------------------------------------------------------
     # 5-Axis Impeller / Blisk & Internal Curved Port Machining
     # ------------------------------------------------------------------
@@ -3874,12 +3905,20 @@ class OpenCAMService:
         tool_length_mm: float = 140.0,
         optimize_redundancy: bool = True,
         avoid_singularities: bool = True,
+        custom_robot: Optional[dict[str, Any]] = None,
+        wrist_singularity_threshold_deg: float = 8.0,
     ) -> dict[str, Any]:
-        """Solve 6-8X robot FK/IK trajectory with singularity & windup avoidance."""
-        from opencam.robotics import ExternalAxesConfig, RobotPose, plan_robot_joint_trajectory
+        """Solve 6-8X robot FK/IK trajectory with E1+E2 positioner, custom DH & damped singularity avoidance."""
+        from opencam.robotics import (
+            CustomRobotDHConfig,
+            ExternalAxesConfig,
+            RobotPose,
+            plan_robot_joint_trajectory,
+        )
 
         ext = ExternalAxesConfig.model_validate(external_axes) if external_axes else None
         pose_objs = [RobotPose.model_validate(p) for p in poses]
+        custom_spec = CustomRobotDHConfig.model_validate(custom_robot).to_robot_spec() if custom_robot else None
         return plan_robot_joint_trajectory(
             robot_key,
             pose_objs,
@@ -3887,7 +3926,65 @@ class OpenCAMService:
             tool_length_mm=tool_length_mm,
             optimize_redundancy=optimize_redundancy,
             avoid_singularities=avoid_singularities,
+            custom_robot=custom_spec,
+            wrist_singularity_threshold_deg=wrist_singularity_threshold_deg,
         ).model_dump()
+
+    def solve_robotics_custom_dh(
+        self,
+        custom_robot: dict[str, Any],
+        poses: list[dict[str, Any]],
+        *,
+        external_axes: Optional[dict[str, Any]] = None,
+        tool_length_mm: float = 140.0,
+        tool_radius_mm: float = 24.0,
+        obstacle_boxes: Optional[list[dict[str, Any]]] = None,
+        optimize_redundancy: bool = True,
+        avoid_singularities: bool = True,
+        wrist_singularity_threshold_deg: float = 8.0,
+        check_collisions: bool = True,
+    ) -> dict[str, Any]:
+        """Solve custom 6-8X DH kinematics (non-ortho / offset wrist + E1/E2 positioner) + Rust BVH audit."""
+        from opencam.robotics import (
+            CustomRobotDHConfig,
+            ExternalAxesConfig,
+            ObstacleBoxSpec,
+            RobotPose,
+            check_robot_trajectory_collisions,
+            plan_robot_joint_trajectory,
+        )
+
+        spec = CustomRobotDHConfig.model_validate(custom_robot).to_robot_spec()
+        ext = ExternalAxesConfig.model_validate(external_axes) if external_axes else None
+        pose_objs = [RobotPose.model_validate(p) for p in poses]
+        traj = plan_robot_joint_trajectory(
+            spec.key,
+            pose_objs,
+            external_axes=ext,
+            tool_length_mm=tool_length_mm,
+            optimize_redundancy=optimize_redundancy,
+            avoid_singularities=avoid_singularities,
+            custom_robot=spec,
+            wrist_singularity_threshold_deg=wrist_singularity_threshold_deg,
+        )
+        col_rep = None
+        if check_collisions and traj.waypoints:
+            boxes = [ObstacleBoxSpec.model_validate(b) for b in (obstacle_boxes or [])]
+            col_rep = check_robot_trajectory_collisions(
+                spec.key,
+                [w.joints_deg for w in traj.waypoints],
+                e1_trajectory_mm=[w.e1_mm for w in traj.waypoints],
+                external_axes=ext,
+                tool_length_mm=tool_length_mm,
+                tool_radius_mm=tool_radius_mm,
+                obstacle_boxes=boxes,
+                custom_robot=spec,
+            ).model_dump()
+        return {
+            "robot_spec": spec.model_dump(),
+            "trajectory": traj.model_dump(),
+            "collisions": col_rep,
+        }
 
     def compute_robotics_reachability(
         self,
@@ -3925,9 +4022,11 @@ class OpenCAMService:
         tool_radius_mm: float = 24.0,
         obstacle_boxes: Optional[list[dict[str, Any]]] = None,
         check_self_collision: bool = True,
+        custom_robot: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
-        """Audit robot link capsules against cell fixtures and self via native Rust TriangleBvh."""
+        """Audit robot link capsules against cell fixtures, E1+E2 positioner & self via native Rust TriangleBvh."""
         from opencam.robotics import (
+            CustomRobotDHConfig,
             ExternalAxesConfig,
             ObstacleBoxSpec,
             check_robot_trajectory_collisions,
@@ -3935,6 +4034,7 @@ class OpenCAMService:
 
         ext = ExternalAxesConfig.model_validate(external_axes) if external_axes else None
         boxes = [ObstacleBoxSpec.model_validate(b) for b in (obstacle_boxes or [])]
+        custom_spec = CustomRobotDHConfig.model_validate(custom_robot).to_robot_spec() if custom_robot else None
         return check_robot_trajectory_collisions(
             robot_key,
             joint_trajectory,
@@ -3944,6 +4044,7 @@ class OpenCAMService:
             tool_radius_mm=tool_radius_mm,
             obstacle_boxes=boxes,
             check_self_collision=check_self_collision,
+            custom_robot=custom_spec,
         ).model_dump()
 
     def plan_and_post_robotics(self, spec: dict[str, Any] | None = None) -> dict[str, Any]:

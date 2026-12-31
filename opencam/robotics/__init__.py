@@ -1,6 +1,8 @@
 """OpenCAM Industrial Robotics CAM package (6-8 Axis DH Kinematics, Collision, Strategies & Posts)."""
 
 from .catalog import (
+    CustomRobotDHConfig,
+    DHConvention,
     ExternalAxesConfig,
     RobotControllerDialect,
     RobotDHParams,
@@ -36,6 +38,7 @@ from .kinematics import (
     matrix_to_rotvec,
     plan_robot_joint_trajectory,
     pose_to_matrix,
+    solve_tilt_rotary_positioner_angles,
 )
 from .postprocessors import (
     RobotPostOutput,
@@ -51,6 +54,8 @@ from .strategies import (
 )
 
 __all__ = [
+    "CustomRobotDHConfig",
+    "DHConvention",
     "ExternalAxesConfig",
     "HAS_RUST_MACHINE_TREE",
     "HAS_RUST_ROBOT_COLLISION",
@@ -89,5 +94,6 @@ __all__ = [
     "plan_robot_joint_trajectory",
     "pose_to_matrix",
     "postprocess_robot_trajectory",
+    "solve_tilt_rotary_positioner_angles",
     "verify_robot_program",
 ]

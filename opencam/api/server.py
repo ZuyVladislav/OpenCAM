@@ -1179,6 +1179,23 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
         except (ValueError, TypeError, ValidationError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    @app.post("/api/swiss/simulate")
+    def api_swiss_simulate(req: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+        try:
+            return svc.simulate_swiss_multichannel(
+                dict(req.get("channel_programs") or {}),
+                dialect=str(req.get("dialect") or "citizen"),
+                bar_diameter_mm=float(req.get("bar_diameter_mm", 16.0)),
+                part_length_mm=float(req.get("part_length_mm", 58.0)),
+                guide_bushing_enabled=bool(req.get("guide_bushing_enabled", True)),
+                guide_bushing_z_mm=float(req.get("guide_bushing_z_mm", 2.0)),
+                max_stickout_mm=float(req["max_stickout_mm"]) if req.get("max_stickout_mm") is not None else None,
+                material=str(req.get("material") or "steel_45"),
+                safety_clearance_mm=float(req.get("safety_clearance_mm", 2.0)),
+            ).model_dump()
+        except (ValueError, TypeError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     @app.post("/api/cam/impeller-5axis")
     def api_impeller_5axis(req: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
         try:
@@ -1233,6 +1250,30 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
                 tool_length_mm=float(req.get("tool_length_mm", 140.0)),
                 optimize_redundancy=bool(req.get("optimize_redundancy", True)),
                 avoid_singularities=bool(req.get("avoid_singularities", True)),
+                custom_robot=req.get("custom_robot"),
+                wrist_singularity_threshold_deg=float(req.get("wrist_singularity_threshold_deg", 8.0)),
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, TypeError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/robotics/custom-kinematics/solve")
+    def api_robotics_custom_kinematics_solve(req: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+        try:
+            custom_robot = dict(req.get("custom_robot") or {})
+            poses = list(req.get("poses") or [])
+            return svc.solve_robotics_custom_dh(
+                custom_robot,
+                poses,
+                external_axes=req.get("external_axes"),
+                tool_length_mm=float(req.get("tool_length_mm", 140.0)),
+                tool_radius_mm=float(req.get("tool_radius_mm", 24.0)),
+                obstacle_boxes=req.get("obstacle_boxes"),
+                optimize_redundancy=bool(req.get("optimize_redundancy", True)),
+                avoid_singularities=bool(req.get("avoid_singularities", True)),
+                wrist_singularity_threshold_deg=float(req.get("wrist_singularity_threshold_deg", 8.0)),
+                check_collisions=bool(req.get("check_collisions", True)),
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -1275,6 +1316,7 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
                 tool_radius_mm=float(req.get("tool_radius_mm", 24.0)),
                 obstacle_boxes=req.get("obstacle_boxes"),
                 check_self_collision=bool(req.get("check_self_collision", True)),
+                custom_robot=req.get("custom_robot"),
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc

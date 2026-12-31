@@ -57,6 +57,7 @@ class RobotCollisionReport(BaseModel):
     collision_count: int
     part_collisions: int
     fixture_collisions: int
+    positioner_collisions: int = 0
     self_collisions: int
     events: list[RobotCollisionEvent] = Field(default_factory=list)
 
@@ -179,6 +180,26 @@ def _build_link_capsules(
     return caps
 
 
+def _build_positioner_pedestal_boxes(ext: ExternalAxesConfig) -> list[ObstacleBoxSpec]:
+    """Build 3D bounding volumes for a 2-axis Tilt-Rotary Positioner (trunnion base + platen)."""
+    cx, cy, cz = ext.positioner_center_mm
+    r = float(ext.positioner_table_radius_mm)
+    th = float(ext.positioner_table_thickness_mm)
+    # Platen sits below workpiece datum cz by thickness th; pedestal legs reach floor z=0
+    return [
+        ObstacleBoxSpec(
+            name="positioner_platen",
+            bmin=(cx - r * 0.85, cy - r * 0.85, cz - th - 15.0),
+            bmax=(cx + r * 0.85, cy + r * 0.85, cz - 15.0),
+        ),
+        ObstacleBoxSpec(
+            name="positioner_trunnion_base",
+            bmin=(cx - r * 0.55, cy - r * 0.55, 0.0),
+            bmax=(cx + r * 0.55, cy + r * 0.55, max(20.0, cz - th - 15.0)),
+        ),
+    ]
+
+
 def check_robot_trajectory_collisions(
     robot_key: str,
     joint_trajectory: list[list[float]],
@@ -189,22 +210,38 @@ def check_robot_trajectory_collisions(
     tool_radius_mm: float = 24.0,
     obstacle_boxes: Optional[list[ObstacleBoxSpec]] = None,
     part_mesh: Optional[tuple[list[float], list[int]]] = None,
+    fixture_mesh: Optional[tuple[list[float], list[int]]] = None,
     check_self_collision: bool = True,
+    custom_robot: Optional[RobotSpec] = None,
 ) -> RobotCollisionReport:
-    """Check robot arm links against workpiece mesh, cell obstacles, and self via Rust BVH/Tree."""
-    robot = get_robot_spec(robot_key)
+    """Check robot arm links against workpiece mesh, cell obstacles, positioner & self via Rust TriangleBvh."""
+    robot = custom_robot if custom_robot is not None else get_robot_spec(robot_key)
     ext = external_axes or ExternalAxesConfig()
-    obs_list = obstacle_boxes or []
+    obs_list = list(obstacle_boxes or [])
+    pos_boxes = _build_positioner_pedestal_boxes(ext) if ext.positioner_enabled else []
 
     fix_bvh: Any = None
+    pos_bvh: Any = None
     part_bvh: Any = None
     engine = "analytic_fallback"
 
     if HAS_RUST_ROBOT_COLLISION and _rust_sim is not None:
+        fix_v: list[float] = []
+        fix_i: list[int] = []
         if obs_list:
-            fv, fi = _boxes_to_mesh(obs_list)
-            if fi:
-                fix_bvh = _rust_sim.TriangleBvh(fv, fi)
+            bv, bi = _boxes_to_mesh(obs_list)
+            fix_v.extend(bv)
+            fix_i.extend(bi)
+        if fixture_mesh and fixture_mesh[0] and fixture_mesh[1]:
+            base_v = len(fix_v) // 3
+            fix_v.extend(float(v) for v in fixture_mesh[0])
+            fix_i.extend(int(idx) + base_v for idx in fixture_mesh[1])
+        if fix_i:
+            fix_bvh = _rust_sim.TriangleBvh(fix_v, fix_i)
+        if pos_boxes:
+            pv, pi = _boxes_to_mesh(pos_boxes)
+            if pi:
+                pos_bvh = _rust_sim.TriangleBvh(pv, pi)
         if part_mesh and part_mesh[0] and part_mesh[1]:
             part_bvh = _rust_sim.TriangleBvh(part_mesh[0], part_mesh[1])
         engine = "rust_machine_tree_bvh" if HAS_RUST_MACHINE_TREE else "rust_triangle_bvh"
@@ -245,6 +282,7 @@ def check_robot_trajectory_collisions(
 
     part_cnt = 0
     fix_cnt = 0
+    pos_cnt = 0
 
     if part_bvh is not None and batch_caps:
         part_res = part_bvh.check_capsules_batch(batch_caps)
@@ -261,6 +299,40 @@ def check_robot_trajectory_collisions(
                         contact_point_mm=(round(float(cp[0]), 2), round(float(cp[1]), 2), round(float(cp[2]), 2)),
                     )
                 )
+
+    if pos_bvh is not None and batch_caps:
+        pos_res = pos_bvh.check_capsules_batch(batch_caps)
+        for (wp_idx, lname), (hit, pen, cp) in zip(batch_meta, pos_res):
+            if hit and float(pen) > 0.5 and lname != "link1_base":
+                pos_cnt += 1
+                events.append(
+                    RobotCollisionEvent(
+                        waypoint_index=wp_idx,
+                        link_name=lname,
+                        obstacle_name="tilt_rotary_positioner",
+                        kind="ROBOT_POSITIONER_COLLISION",
+                        penetration_mm=round(float(pen), 3),
+                        contact_point_mm=(round(float(cp[0]), 2), round(float(cp[1]), 2), round(float(cp[2]), 2)),
+                    )
+                )
+    elif pos_boxes and batch_caps:
+        for (wp_idx, lname), (p0, p1, rad) in zip(batch_meta, batch_caps):
+            if lname == "link1_base":
+                continue
+            for box in pos_boxes:
+                hit, pen, cp = _capsule_hits_aabb_fallback(p0, p1, rad, box)
+                if hit and pen > 0.5:
+                    pos_cnt += 1
+                    events.append(
+                        RobotCollisionEvent(
+                            waypoint_index=wp_idx,
+                            link_name=lname,
+                            obstacle_name=box.name,
+                            kind="ROBOT_POSITIONER_COLLISION",
+                            penetration_mm=round(pen, 3),
+                            contact_point_mm=(round(cp[0], 2), round(cp[1], 2), round(cp[2], 2)),
+                        )
+                    )
 
     if fix_bvh is not None and batch_caps:
         fix_res = fix_bvh.check_capsules_batch(batch_caps)
@@ -304,6 +376,7 @@ def check_robot_trajectory_collisions(
         collision_count=len(events),
         part_collisions=part_cnt,
         fixture_collisions=fix_cnt,
+        positioner_collisions=pos_cnt,
         self_collisions=self_cnt,
         events=events[:50],
     )

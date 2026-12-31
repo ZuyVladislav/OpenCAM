@@ -115,6 +115,7 @@ REST_TO_MCP_MAP: dict[tuple[str, str], str] = {
     ("GET", "/api/projects/{project_id}/tools/export"): "cam_export_project_tools",
     ("GET", "/api/swiss/presets"): "cam_swiss_presets",
     ("POST", "/api/swiss/plan-and-post"): "cam_swiss_plan_and_post",
+    ("POST", "/api/swiss/simulate"): "cam_swiss_simulate",
     ("POST", "/api/cam/impeller-5axis"): "cam_generate_impeller_5axis",
     ("POST", "/api/cam/port-5axis"): "cam_generate_port_5axis",
     ("POST", "/api/cam/wire-edm-4axis"): "cam_generate_wire_edm_4axis",
@@ -145,6 +146,7 @@ REST_TO_MCP_MAP: dict[tuple[str, str], str] = {
     ("POST", "/api/projects/{project_id}/setups/{setup_id}/operations/{op_id}/trim-segments"): "cam_trim_toolpath_segments",
     ("GET", "/api/robotics/catalog"): "cam_robotics_catalog",
     ("POST", "/api/robotics/kinematics/solve"): "cam_robotics_solve_kinematics",
+    ("POST", "/api/robotics/custom-kinematics/solve"): "cam_robotics_custom_kinematics_solve",
     ("POST", "/api/robotics/reachability"): "cam_robotics_reachability",
     ("POST", "/api/robotics/check-collisions"): "cam_robotics_check_collisions",
     ("POST", "/api/robotics/plan-and-post"): "cam_robotics_plan_and_post",
@@ -975,7 +977,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "cam_swiss_plan_and_post",
-            "description": "Plan 2- or 3-channel Swiss-Type turning with guide bushing, gang tool post, sub-spindle pickoff/parting, synchronization Gantt, and verified multi-channel NC programs ($1/$2/$3).",
+            "description": "Plan 2- or 3-channel Swiss-Type turning with guide bushing, gang tool post, sub-spindle pickoff & 3D IPW transfer CH1->CH2, synchronization Gantt, and verified multi-channel NC programs ($1/$2/$3).",
             "inputSchema": _schema(
                 {
                     "machine_key": {"type": "string", "default": "citizen_l20_xii"},
@@ -985,13 +987,31 @@ def _tool_definitions() -> list[dict[str, Any]]:
                 }
             ),
         },
+        {
+            "name": "cam_swiss_simulate",
+            "description": "Simulate 2-3CH Swiss-Type NC programs ($1/$2/$3) for sync marks (WAITM/!L/M210), deadlocks, dynamic channel-to-channel collisions, and physical guide-bushing deflection/clearance.",
+            "inputSchema": _schema(
+                {
+                    "channel_programs": {"type": "object", "description": "Map of channel keys ('$1', '$2', '$3') to NC program strings"},
+                    "dialect": {"type": "string", "enum": ["citizen", "star", "tsugami", "sinumerik"], "default": "citizen"},
+                    "bar_diameter_mm": {"type": "number", "default": 16.0},
+                    "part_length_mm": {"type": "number", "default": 58.0},
+                    "guide_bushing_enabled": {"type": "boolean", "default": True},
+                    "guide_bushing_z_mm": {"type": "number", "default": 2.0},
+                    "max_stickout_mm": {"type": "number"},
+                    "material": {"type": "string", "default": "steel_45"},
+                    "safety_clearance_mm": {"type": "number", "default": 2.0},
+                },
+                required=["channel_programs"],
+            ),
+        },
         # --- 5-Axis Impeller / Blisk & Port Machining ---
         {
             "name": "cam_generate_impeller_5axis",
-            "description": "Generate collision-free 5-axis impeller/blisk/turbine blade toolpaths (channel roughing, spiral blade flank finishing, hub fillet) verified against hub and adjacent blades with Rust TriangleBvh.",
+            "description": "Generate collision-free 5-axis impeller/blisk toolpaths with main & splitter blades, narrowed subchannel roughing, blade_flank/swarf finishing, hub finish & root fillet verified via Rust TriangleBvh, TriDexelStock & 5X auto-tilt/rewind.",
             "inputSchema": _schema(
                 {
-                    "spec": {"type": "object", "description": "ImpellerSpec JSON fields (blade_count, splitter_blades, hub/shroud radii, axial_length_mm, twist_angle_deg, tool_diameter_mm, scallop_height_mm, dialect)"},
+                    "spec": {"type": "object", "description": "ImpellerSpec JSON fields (blade_count, splitter_blades, splitter_start_ratio, flank_mode, tool_taper_half_angle_deg, root_fillet_radius_mm, enable_tridexel_verify, dialect, etc.)"},
                 }
             ),
         },
@@ -1045,15 +1065,36 @@ def _tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "cam_robotics_solve_kinematics",
-            "description": "Solve 6-8X robot DH inverse kinematics (up to 8 configurations + E1 linear rail / E2 rotary table) with automatic singularity and windup avoidance.",
+            "description": "Solve 6-8X robot DH inverse kinematics (standard/custom DH, E1/E2 rail/turntable or 2-axis Tilt-Rotary Positioner) with damped wrist singularity avoidance.",
             "inputSchema": _schema(
                 {
                     "robot_key": {"type": "string", "default": "kuka_kr60_3"},
                     "poses": {"type": "array", "items": {"type": "object"}},
                     "external_axes": {"type": "object"},
+                    "custom_robot": {"type": "object"},
                     "tool_length_mm": {"type": "number", "default": 140.0},
                     "optimize_redundancy": {"type": "boolean", "default": True},
                     "avoid_singularities": {"type": "boolean", "default": True},
+                    "wrist_singularity_threshold_deg": {"type": "number", "default": 8.0},
+                },
+                required=["poses"],
+            ),
+        },
+        {
+            "name": "cam_robotics_custom_kinematics_solve",
+            "description": "Solve non-standard 6-8X DH robot kinematics (non-orthogonal axes, offset wrists, custom base/tool frames, 2-axis E1+E2 tilt-rotary positioner) with damped singularity redistribution & Rust TriangleBvh collision audit.",
+            "inputSchema": _schema(
+                {
+                    "custom_robot": {"type": "object", "description": "CustomRobotDHConfig JSON fields (dh, base_frame_pose, tool_frame_pose, joint_limits_deg, link_radii_mm)"},
+                    "poses": {"type": "array", "items": {"type": "object"}},
+                    "external_axes": {"type": "object"},
+                    "tool_length_mm": {"type": "number", "default": 140.0},
+                    "tool_radius_mm": {"type": "number", "default": 24.0},
+                    "obstacle_boxes": {"type": "array", "items": {"type": "object"}},
+                    "optimize_redundancy": {"type": "boolean", "default": True},
+                    "avoid_singularities": {"type": "boolean", "default": True},
+                    "wrist_singularity_threshold_deg": {"type": "number", "default": 8.0},
+                    "check_collisions": {"type": "boolean", "default": True},
                 },
                 required=["poses"],
             ),
@@ -2423,6 +2464,18 @@ class OpenCAMMCPServer:
                 dialect_override=args.get("dialect_override"),
                 channels_override=int(ch_ov) if ch_ov is not None else None,
             ).model_dump()
+        if name == "cam_swiss_simulate":
+            return s.simulate_swiss_multichannel(
+                dict(args.get("channel_programs") or {}),
+                dialect=self._opt_str(args, "dialect", "citizen"),
+                bar_diameter_mm=float(args.get("bar_diameter_mm", 16.0)),
+                part_length_mm=float(args.get("part_length_mm", 58.0)),
+                guide_bushing_enabled=self._opt_bool(args, "guide_bushing_enabled", True),
+                guide_bushing_z_mm=float(args.get("guide_bushing_z_mm", 2.0)),
+                max_stickout_mm=float(args["max_stickout_mm"]) if args.get("max_stickout_mm") is not None else None,
+                material=self._opt_str(args, "material", "steel_45"),
+                safety_clearance_mm=float(args.get("safety_clearance_mm", 2.0)),
+            ).model_dump()
 
         # --- 5-Axis Impeller / Port Machining ---
         if name == "cam_generate_impeller_5axis":
@@ -2454,6 +2507,21 @@ class OpenCAMMCPServer:
                 tool_length_mm=float(args.get("tool_length_mm", 140.0)),
                 optimize_redundancy=self._opt_bool(args, "optimize_redundancy", True),
                 avoid_singularities=self._opt_bool(args, "avoid_singularities", True),
+                custom_robot=args.get("custom_robot"),
+                wrist_singularity_threshold_deg=float(args.get("wrist_singularity_threshold_deg", 8.0)),
+            )
+        if name == "cam_robotics_custom_kinematics_solve":
+            return s.solve_robotics_custom_dh(
+                dict(args.get("custom_robot") or {}),
+                list(args.get("poses") or []),
+                external_axes=args.get("external_axes"),
+                tool_length_mm=float(args.get("tool_length_mm", 140.0)),
+                tool_radius_mm=float(args.get("tool_radius_mm", 24.0)),
+                obstacle_boxes=args.get("obstacle_boxes"),
+                optimize_redundancy=self._opt_bool(args, "optimize_redundancy", True),
+                avoid_singularities=self._opt_bool(args, "avoid_singularities", True),
+                wrist_singularity_threshold_deg=float(args.get("wrist_singularity_threshold_deg", 8.0)),
+                check_collisions=self._opt_bool(args, "check_collisions", True),
             )
         if name == "cam_robotics_reachability":
             center = tuple(float(v) for v in args.get("center_mm", [1100.0, 0.0, 650.0]))
@@ -2479,6 +2547,7 @@ class OpenCAMMCPServer:
                 tool_radius_mm=float(args.get("tool_radius_mm", 24.0)),
                 obstacle_boxes=args.get("obstacle_boxes"),
                 check_self_collision=self._opt_bool(args, "check_self_collision", True),
+                custom_robot=args.get("custom_robot"),
             )
 
         if name == "cam_robotics_plan_and_post":
