@@ -5,6 +5,28 @@ All notable changes to **OpenCAM Studio** are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 While OpenCAM is in active pre-1.0 engineering development and shop-floor validation, releases follow the `0.x.y` series.
 
+## [0.9.4] - 2026-12-31 (Pre-1.0 Release Candidate)
+
+### Added
+- **Aerospace 5-Axis Impellers with Splitter Blades (`opencam/cam/impeller_5axis.py`):**
+  - Split full-blade (`main_blades`) and shortened splitter-blade (`splitter_blades`) toolpath planning with automatic sub-channel splitting where splitter blades narrow the passage (`roughing_channels`, `subchannels_split`, `channel_narrowing_ratio`), flank/swarf finishing with lead/tilt angle control (`blade_flank`/`swarf`), hub finishing (`hub_finish`), and root fillet passes (`root_fillet`).
+  - Added tapered cutter & holder collision checking via Rust `TriangleBvh`, shroud-clipped `TriDexelStock` verification (`0` collisions), and `auto_tilt_and_rewind_5axis` integration (#172).
+- **2–3-Channel Swiss-Type Synchronous Simulation, Sub-Spindle Pick-Off & Guide Bushing Physics (`opencam/cam/swiss_turn.py`):**
+  - Added `sub_spindle_pickoff` (`M203`/`COUPON` speed sync, `W/B` approach, collet clamp, part-off) with real 3D IPW transfer from `CH1` to `CH2` via Rust `LatheDexelStock` (`100%` volume preservation & axial coordinate flip).
+  - Added physical guide bushing cantilever deflection & clearance audit (`guide_bushing` max `Z_stickout` with automatic zone re-splitting) and multi-channel sync-mark simulator (`WAITM`/`!1L10`/`!2L10`/`M210`) with cyclic deadlock and `CH1/CH2/CH3` timeline collision detection (`POST /api/swiss/simulate`, `cam_swiss_simulate`, #172).
+- **Custom 6–8X Non-Orthogonal Robotics & 2-Axis `E1+E2` Tilt-Rotary Positioner (`opencam/robotics/`):**
+  - Added `CustomRobotDHConfig` supporting non-orthogonal `alpha_deg`, spherically offset wrists, standard & Craig modified DH conventions, arbitrary 6-DOF `base_frame_pose`/`tool_frame_pose`, and multi-start DLS IK (`< 0.001 mm`).
+  - Added coordinated 2-axis `E1+E2` tilt-rotary positioner (`solve_tilt_rotary_positioner_angles`), damped wrist-singularity avoidance (`|J5| < threshold` redistributed smoothly onto `E1/E2` and `J4/J6`), and Rust `TriangleBvh` link/positioner collision checks (`POST /api/robotics/custom-kinematics/solve`, `cam_robotics_custom_kinematics_solve`, #172).
+- **Interactive 3D B-Rep Face/Edge/Tangent-Chain/Loop Picking (`opencam/geometry/loader.py`, `viewport3d.js`, `index.html`):**
+  - Extended B-Rep topology map (`GET /api/parts/{id}/topology`) with per-face triangle ranges, surface types, normals, areas, edge polylines, endpoint tangents, and full face↔edge adjacency.
+  - Added tangent edge chain (`select_tangent_chain`) and closed contour loop (`select_loop`) algorithms (`POST /api/parts/{id}/topology/select-chain`), multi-face `Shift+Click` & edge-chain binding (`face_ids`/`edge_chain_ids`) directly into CAM operations, plus 3D highlight & face/edge mode toggle in RU UI v6.
+- **Multi-STEP 3D Fixture Assembly, X/Y/Z Drag Gizmo & Rust `MachineCollisionTree` Guard (`opencam/models/fixture_assembly.py`, `viewport3d.js`, `panels.js`):**
+  - Added multi-component 3D fixture assembly with 7 built-in presets (vises, fixed/movable jaws, 3-jaw chuck, strap clamp, jig plate, step block), multi-STEP import, 6-DOF transforms (`pos_mm` + `rot_deg`), geometric snaps (`mate_to_table`, `clamp_to_stock`, `snap_to_part_face`), project persistence, and automatic compilation into a unified Rust `MachineCollisionTree` guard layer.
+  - Added 100% RU UI v6 card «3D-Сборка оснастки» with interactive 3D X/Y/Z axis drag gizmo (`setPointerCapture`) and 8 new REST routes mirrored 1:1 to MCP (`129/129` REST ↔ MCP parity, `130` MCP tools).
+
+### Verified (`v0.9.4`)
+- `pytest -q --tb=short`: **`781 passed, 1 skipped, 0 failed`**; `cargo test --features wasm` **`17/17 PASS`**, `clippy -D warnings` `0` warnings; `ruff` & `node --check` OK; **`129/129` (`100%`) REST ↔ MCP parity**; `CIMCO Light` **`36/36 PASS`** (`0` collisions); `AFR 988` **`99.19%`** (`0` regressions); `hard988` **`988/988`** + `web1000` **`991/991`** (**`17,811/17,811`** NC programs PASS, `col_files=0`, `gouge_files=0`); Chrome `1440×900` (`--headless=new`, `v0.9.4`, `349` DOM IDs, `0` errors/overflow) verified.
+
 ## [0.9.3] - 2026-12-31 (Pre-1.0 Release Candidate)
 
 ### Added

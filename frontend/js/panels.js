@@ -28,10 +28,12 @@ import {
   buildMachineTreeVisual,
   clearCadPreview3D,
   clearCimcoToolpath3D,
+  clearFixtureAssembly3D,
   clearRoboticsCell3D,
   clearShopfloorEditOverlay3D,
   renderCadPreview3D,
   renderCimcoToolpath3D,
+  renderFixtureAssembly3D,
   renderRoboticsCell3D,
   renderShopfloorEditOverlay3D,
 } from "./viewport3d.js";
@@ -2316,6 +2318,7 @@ export function renderSimReport() {
     : "";
 
   const ganttHtml = _renderMultichannelGantt(state.ganttPayload || sim.multichannel_gantt);
+  const fixtureAsmHtml = _renderFixtureAssemblyCard(state);
   const shopfloor3dHtml = _renderShopfloor3dEditCard(state);
   const cimcoLightHtml = _renderCimcoLightCard(state);
   const iso1832Html = _renderIso1832ToolingCard(state);
@@ -2341,6 +2344,7 @@ export function renderSimReport() {
       <div><strong>${pt("finalPart")}:</strong> ${(sim.final_volume_mm3 / 1000).toFixed(2)} см³</div>
       <div><strong>${pt("simFrames")}:</strong> ${frames.length}</div>
     </div>
+    ${fixtureAsmHtml}
     ${shopfloor3dHtml}
     ${cimcoLightHtml}
     ${iso1832Html}
@@ -2412,6 +2416,7 @@ export function renderSimReport() {
     });
   });
 
+  _wireFixtureAssemblyCardEvents(box, state);
   _wireShopfloor3dEditCardEvents(box, state);
   _wireCimcoLightCardEvents(box, state);
   _wireIso1832ToolingCardEvents(box, state);
@@ -5161,6 +5166,382 @@ function _wireShopfloor3dEditCardEvents(box, state) {
         renderSimReport(state);
       } else {
         state.shopfloorHoleCapStatus = "Добавьте STEP-модель для постановки заглушек";
+        renderSimReport(state);
+      }
+    } finally {
+      btn.disabled = false;
+    }
+  });
+}
+
+// =============================================================================
+// 3D Multi-STEP Fixture Assembly Card (Presets + STEP Import + Gizmo + Snaps + Rust Collision)
+// =============================================================================
+
+let _fixtureSelectListenerBound = false;
+
+function _renderFixtureAssemblyCard(state) {
+  const isRu = getLang() !== "en";
+  const activeSetup = state.project?.setups?.find((s) => s.id === (state.activeSetupId || "setup_1"));
+  if (
+    activeSetup?.fixture_assembly?.components?.length &&
+    (!state.fixtureAssembly?.components?.length || state.fixtureAssembly.setup_id !== activeSetup.id)
+  ) {
+    state.fixtureAssembly = activeSetup.fixture_assembly;
+  }
+  const asm = state.fixtureAssembly || { setup_id: state.activeSetupId || "setup_1", table_z_mm: 0, components: [] };
+  const comps = Array.isArray(asm.components) ? asm.components : [];
+  if (comps.length && !comps.some((c) => c.id === state.selectedFixtureId)) {
+    state.selectedFixtureId = comps[0].id;
+  }
+  const active = comps.find((c) => c.id === state.selectedFixtureId) || null;
+  const col = state.fixtureCollisionReport;
+
+  const listHtml = comps.length
+    ? comps
+        .map((c) => {
+          const isSel = active && c.id === active.id;
+          const pos = c.pos_mm || [0, 0, 0];
+          const srcTag = c.source === "preset" ? (isRu ? "пресет" : "preset") : "STEP";
+          return `
+            <div class="swiss-row" data-fix-select="${escAttr(c.id)}" style="justify-content:space-between;align-items:center;padding:3px 5px;border-radius:3px;cursor:pointer;border:1px solid ${isSel ? "#d97706" : "var(--border)"};background:${isSel ? "rgba(217,119,6,0.10)" : "transparent"}">
+              <span class="mono" style="font-size:10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1" title="${escAttr(c.name)}">${escAttr(c.name)} [${srcTag}] (${Number(pos[0]).toFixed(0)}, ${Number(pos[1]).toFixed(0)}, ${Number(pos[2]).toFixed(0)})</span>
+              <button type="button" class="mini-btn" data-fix-del="${escAttr(c.id)}" title="${isRu ? "Удалить узел оснастки" : "Delete component"}">×</button>
+            </div>
+          `;
+        })
+        .join("")
+    : `<div class="muted-note">${isRu ? "Узлы оснастки не добавлены. Выберите пресет или загрузите .step." : "No fixture components yet. Add a preset or import STEP files."}</div>`;
+
+  const pos = active?.pos_mm || [0, 0, 0];
+  const rot = active?.rot_deg || [0, 0, 0];
+  const gizmoOn = Boolean(state.fixtureGizmoEnabled);
+
+  const transformHtml = active
+    ? `
+      <div class="cad-section-lbl" style="margin-top:6px">${isRu ? `Положение узла «${escAttr(active.name)}» (мм / °)` : `Transform "${escAttr(active.name)}" (mm / deg)`}</div>
+      <div class="swiss-row" style="gap:3px">
+        <label class="mono" style="font-size:10px;flex:1">X <input id="fixPosX" type="number" step="1" class="swiss-select mono" style="width:100%" value="${Number(pos[0]).toFixed(1)}" /></label>
+        <label class="mono" style="font-size:10px;flex:1">Y <input id="fixPosY" type="number" step="1" class="swiss-select mono" style="width:100%" value="${Number(pos[1]).toFixed(1)}" /></label>
+        <label class="mono" style="font-size:10px;flex:1">Z <input id="fixPosZ" type="number" step="1" class="swiss-select mono" style="width:100%" value="${Number(pos[2]).toFixed(1)}" /></label>
+      </div>
+      <div class="swiss-row" style="gap:3px">
+        <label class="mono" style="font-size:10px;flex:1">RX <input id="fixRotX" type="number" step="5" class="swiss-select mono" style="width:100%" value="${Number(rot[0]).toFixed(0)}" /></label>
+        <label class="mono" style="font-size:10px;flex:1">RY <input id="fixRotY" type="number" step="5" class="swiss-select mono" style="width:100%" value="${Number(rot[1]).toFixed(0)}" /></label>
+        <label class="mono" style="font-size:10px;flex:1">RZ <input id="fixRotZ" type="number" step="5" class="swiss-select mono" style="width:100%" value="${Number(rot[2]).toFixed(0)}" /></label>
+      </div>
+      <div class="swiss-row">
+        <button id="btnFixApplyTransform" type="button" class="swiss-run-btn" style="flex:1">${isRu ? "Применить XYZ/R" : "Apply XYZ/R"}</button>
+        <button id="btnFixToggleGizmo" type="button" class="swiss-ch-tab${gizmoOn ? " active" : ""}">${gizmoOn ? (isRu ? "Гизмо 3D: ВКЛ" : "Gizmo: ON") : (isRu ? "Гизмо 3D: ВЫКЛ" : "Gizmo: OFF")}</button>
+      </div>
+      <div class="cad-section-lbl" style="margin-top:6px">${isRu ? "Привязки (Snap / Mate)" : "Geometric Snaps"}</div>
+      <div class="swiss-row">
+        <button id="btnFixMateTable" type="button" class="swiss-ch-tab" style="flex:1">${isRu ? "На стол" : "Mate Table"}</button>
+        <select id="fixClampSide" class="swiss-select" style="width:70px" title="${isRu ? "Сторона зажима заготовки" : "Stock clamping side"}">
+          <option value="auto">${isRu ? "Авто" : "Auto"}</option>
+          <option value="-z">-Z</option>
+          <option value="-x">-X</option>
+          <option value="+x">+X</option>
+          <option value="-y">-Y</option>
+          <option value="+y">+Y</option>
+        </select>
+        <button id="btnFixClampStock" type="button" class="swiss-ch-tab" style="flex:1">${isRu ? "К заготовке" : "Clamp Stock"}</button>
+      </div>
+      <div class="swiss-row">
+        <button id="btnFixSnapFace" type="button" class="swiss-ch-tab" style="flex:1">${isRu ? `К выбранной грани B-Rep${state.selectedFaceId != null ? ` (№${state.selectedFaceId})` : ""}` : `Snap to B-Rep Face${state.selectedFaceId != null ? ` (#${state.selectedFaceId})` : ""}`}</button>
+      </div>
+    `
+    : "";
+
+  const colHtml = col
+    ? `<div id="fixCollisionStatus" class="mono ${col.collision_free ? "ok-tag" : "err-tag"}" style="font-size:10px;margin-top:4px">${
+        col.collision_free
+          ? (isRu
+              ? `0 коллизий · ${col.compiled_triangle_count} треуг. · ${col.engine} (${col.checked_frames} кадров)`
+              : `0 collisions · ${col.compiled_triangle_count} tris · ${col.engine}`)
+          : (isRu
+              ? `Коллизий с оснасткой: ${col.collision_count} (${col.hits?.[0]?.component_name || "оснастка"})`
+              : `Fixture collisions: ${col.collision_count}`)
+      }</div>`
+    : "";
+
+  return `
+    <div id="fixtureAssemblyCard" class="stat-card gantt-card swiss-card">
+      <div class="gantt-head">
+        <strong>${isRu ? "3D-Сборка оснастки (STEP / Привязки)" : "3D Fixture Assembly (Multi-STEP)"}</strong>
+        <span class="mono" style="font-size:10px">${comps.length} ${isRu ? "узл." : "nodes"}</span>
+      </div>
+      <div class="swiss-form">
+        <div class="swiss-row">
+          <select id="fixPresetSelect" class="swiss-select" style="flex:1">
+            <option value="machine_vise_125">${isRu ? "Тиски станочные 125 мм" : "Machine Vise 125 mm"}</option>
+            <option value="vise_jaw_fixed">${isRu ? "Губка неподвижная" : "Fixed Vise Jaw"}</option>
+            <option value="vise_jaw_movable">${isRu ? "Губка подвижная" : "Movable Vise Jaw"}</option>
+            <option value="chuck_3jaw_160">${isRu ? "Патрон 3-кулачковый Ø160" : "3-Jaw Chuck D160"}</option>
+            <option value="strap_clamp_m12">${isRu ? "Прихват ступенчатый M12" : "Strap Clamp M12"}</option>
+            <option value="jig_base_plate">${isRu ? "Плита кондукторная УСП" : "Jig Base Plate"}</option>
+            <option value="step_block_support">${isRu ? "Опора ступенчатая" : "Step Block"}</option>
+          </select>
+          <button id="btnFixAddPreset" type="button" class="swiss-run-btn">${isRu ? "+ Узел" : "+ Add"}</button>
+        </div>
+        <div class="swiss-row">
+          <input id="fixStepFiles" type="file" accept=".step,.stp" multiple class="swiss-select" style="flex:1;font-size:10px" />
+          <button id="btnFixImportSteps" type="button" class="swiss-ch-tab">${isRu ? "+ STEP" : "+ STEP"}</button>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:3px;margin-top:4px">${listHtml}</div>
+        ${transformHtml}
+        <div class="swiss-row" style="margin-top:6px">
+          <button id="btnFixCheckCollisions" type="button" class="swiss-run-btn" style="flex:1">${isRu ? "Проверить коллизии (Rust MachineTree)" : "Check Collisions (Rust)"}</button>
+        </div>
+        ${colHtml}
+      </div>
+    </div>
+  `;
+}
+
+function _wireFixtureAssemblyCardEvents(box, state) {
+  const card = box.querySelector("#fixtureAssemblyCard");
+  if (!card) return;
+
+  const getCtx = () => {
+    const pid = state.projectId;
+    const sid = state.activeSetupId || state.project?.setups?.[0]?.id || "setup_1";
+    return { pid, sid };
+  };
+
+  const syncFixture3D = () => {
+    const asm = state.fixtureAssembly;
+    if (!asm?.components?.length) {
+      clearFixtureAssembly3D();
+      return;
+    }
+    renderFixtureAssembly3D(asm, {
+      selectedId: state.selectedFixtureId,
+      gizmoEnabled: Boolean(state.fixtureGizmoEnabled),
+      collisionHits: state.fixtureCollisionReport?.hits || [],
+      onFixtureMoved: async (compId, newPos) => {
+        const { pid, sid } = getCtx();
+        if (!pid) return;
+        const resp = await fetch(
+          `/api/projects/${encodeURIComponent(pid)}/setups/${encodeURIComponent(sid)}/fixture-assembly/components`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ id: compId, pos_mm: newPos }),
+          }
+        );
+        if (resp.ok) {
+          state.fixtureAssembly = await resp.json();
+          state.selectedFixtureId = compId;
+          syncFixture3D();
+          renderSimReport(state);
+        }
+      },
+    });
+  };
+
+  if (!_fixtureSelectListenerBound) {
+    _fixtureSelectListenerBound = true;
+    window.addEventListener("opencam:fixture-selected", (ev) => {
+      if (ev?.detail) {
+        state.selectedFixtureId = String(ev.detail);
+        renderSimReport(state);
+      }
+    });
+  }
+
+  syncFixture3D();
+
+  card.querySelector("#btnFixAddPreset")?.addEventListener("click", async (ev) => {
+    const { pid, sid } = getCtx();
+    if (!pid) return;
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    try {
+      const preset_key = String(card.querySelector("#fixPresetSelect")?.value || "machine_vise_125");
+      const resp = await fetch(
+        `/api/projects/${encodeURIComponent(pid)}/setups/${encodeURIComponent(sid)}/fixture-assembly/components`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ preset_key }),
+        }
+      );
+      if (resp.ok) {
+        const data = await resp.json();
+        state.fixtureAssembly = data;
+        state.selectedFixtureId = data.active_component_id || data.components?.[data.components.length - 1]?.id || null;
+        state.fixtureCollisionReport = null;
+        syncFixture3D();
+        renderSimReport(state);
+      }
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  card.querySelector("#btnFixImportSteps")?.addEventListener("click", async (ev) => {
+    const { pid, sid } = getCtx();
+    const input = card.querySelector("#fixStepFiles");
+    const files = Array.from(input?.files || []);
+    if (!pid || !files.length) return;
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    try {
+      let lastData = null;
+      for (const file of files) {
+        const step_content = await file.text();
+        const resp = await fetch(
+          `/api/projects/${encodeURIComponent(pid)}/setups/${encodeURIComponent(sid)}/fixture-assembly/components`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              name: file.name.replace(/\.(step|stp)$/i, ""),
+              step_filename: file.name,
+              step_content,
+            }),
+          }
+        );
+        if (resp.ok) lastData = await resp.json();
+      }
+      if (lastData) {
+        state.fixtureAssembly = lastData;
+        state.selectedFixtureId = lastData.active_component_id || lastData.components?.[lastData.components.length - 1]?.id || null;
+        state.fixtureCollisionReport = null;
+        syncFixture3D();
+        renderSimReport(state);
+      }
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  card.querySelectorAll("[data-fix-select]").forEach((row) => {
+    row.addEventListener("click", (ev) => {
+      if (ev.target.closest("[data-fix-del]")) return;
+      state.selectedFixtureId = row.dataset.fixSelect;
+      syncFixture3D();
+      renderSimReport(state);
+    });
+  });
+
+  card.querySelectorAll("[data-fix-del]").forEach((btn) => {
+    btn.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      const { pid, sid } = getCtx();
+      const cid = btn.dataset.fixDel;
+      if (!pid || !cid) return;
+      const resp = await fetch(
+        `/api/projects/${encodeURIComponent(pid)}/setups/${encodeURIComponent(sid)}/fixture-assembly/components/${encodeURIComponent(cid)}`,
+        { method: "DELETE" }
+      );
+      if (resp.ok) {
+        state.fixtureAssembly = await resp.json();
+        if (state.selectedFixtureId === cid) {
+          state.selectedFixtureId = state.fixtureAssembly.components?.[0]?.id || null;
+        }
+        state.fixtureCollisionReport = null;
+        syncFixture3D();
+        renderSimReport(state);
+      }
+    });
+  });
+
+  card.querySelector("#btnFixApplyTransform")?.addEventListener("click", async (ev) => {
+    const { pid, sid } = getCtx();
+    const cid = state.selectedFixtureId;
+    if (!pid || !cid) return;
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    try {
+      const pos_mm = [
+        Number(card.querySelector("#fixPosX")?.value || 0),
+        Number(card.querySelector("#fixPosY")?.value || 0),
+        Number(card.querySelector("#fixPosZ")?.value || 0),
+      ];
+      const rot_deg = [
+        Number(card.querySelector("#fixRotX")?.value || 0),
+        Number(card.querySelector("#fixRotY")?.value || 0),
+        Number(card.querySelector("#fixRotZ")?.value || 0),
+      ];
+      const resp = await fetch(
+        `/api/projects/${encodeURIComponent(pid)}/setups/${encodeURIComponent(sid)}/fixture-assembly/components`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id: cid, pos_mm, rot_deg }),
+        }
+      );
+      if (resp.ok) {
+        state.fixtureAssembly = await resp.json();
+        state.fixtureCollisionReport = null;
+        syncFixture3D();
+        renderSimReport(state);
+      }
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  card.querySelector("#btnFixToggleGizmo")?.addEventListener("click", () => {
+    state.fixtureGizmoEnabled = !state.fixtureGizmoEnabled;
+    syncFixture3D();
+    renderSimReport(state);
+  });
+
+  const runSnap = async (mode, extra = {}) => {
+    const { pid, sid } = getCtx();
+    const cid = state.selectedFixtureId;
+    if (!pid || !cid) return;
+    const resp = await fetch(
+      `/api/projects/${encodeURIComponent(pid)}/setups/${encodeURIComponent(sid)}/fixture-assembly/snap`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ component_id: cid, mode, ...extra }),
+      }
+    );
+    if (resp.ok) {
+      state.fixtureAssembly = await resp.json();
+      state.fixtureCollisionReport = null;
+      syncFixture3D();
+      renderSimReport(state);
+    }
+  };
+
+  card.querySelector("#btnFixMateTable")?.addEventListener("click", () => runSnap("mate_to_table"));
+  card.querySelector("#btnFixClampStock")?.addEventListener("click", () => {
+    const side = String(card.querySelector("#fixClampSide")?.value || "auto");
+    runSnap("clamp_to_stock", { side });
+  });
+  card.querySelector("#btnFixSnapFace")?.addEventListener("click", () => {
+    if (state.selectedFaceId == null) {
+      window.dispatchEvent(
+        new CustomEvent("opencam:error", { detail: "Сначала кликните грань B-Rep в 3D-вьюпорте" })
+      );
+      return;
+    }
+    runSnap("snap_to_part_face", { face_id: Number(state.selectedFaceId) });
+  });
+
+  card.querySelector("#btnFixCheckCollisions")?.addEventListener("click", async (ev) => {
+    const { pid, sid } = getCtx();
+    if (!pid) return;
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    try {
+      const resp = await fetch(
+        `/api/projects/${encodeURIComponent(pid)}/setups/${encodeURIComponent(sid)}/fixture-assembly/check-collisions`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ safety_margin_mm: 0.5 }),
+        }
+      );
+      if (resp.ok) {
+        state.fixtureCollisionReport = await resp.json();
+        syncFixture3D();
         renderSimReport(state);
       }
     } finally {

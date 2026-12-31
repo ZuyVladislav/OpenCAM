@@ -1,12 +1,12 @@
 ; OpenCAM Studio Windows NSIS Installer Script (Apache-2.0)
-; Build: makensis /DAPP_VERSION=0.9.3 /DDIST_DIR=..\..\dist\OpenCAM-Studio-win64 /DOUT_FILE=OpenCAM-Studio-Setup-win64.exe opencam-installer.nsi
+; Build: makensis /DAPP_VERSION=0.9.4 /DDIST_DIR=..\..\dist\OpenCAM-Studio-win64 /DOUT_FILE=OpenCAM-Studio-Setup-win64.exe opencam-installer.nsi
 ; Supports silent enterprise deployment: OpenCAM-Studio-Setup-win64.exe /S
 
 !include "MUI2.nsh"
 !include "FileFunc.nsh"
 
 !ifndef APP_VERSION
-  !define APP_VERSION "0.9.3"
+  !define APP_VERSION "0.9.4"
 !endif
 
 !ifndef DIST_DIR

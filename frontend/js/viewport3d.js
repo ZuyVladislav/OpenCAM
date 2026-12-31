@@ -1652,6 +1652,9 @@ export function renderSliderCollisionMarkers() {
 export function clearSelectionUI() {
   state.selectedFaceId = null;
   state.selectedEdgeId = null;
+  state.selectedFaceIds = [];
+  state.selectedEdgeIds = [];
+  state.selectedChainResult = null;
   clearGroup(grpHighlight);
   const box = document.getElementById("faceInspector");
   if (!box) return;
@@ -1730,7 +1733,12 @@ function _opButtonLabel(opKey, isMill, isRu) {
   return OP_LABELS[opKey] || `+ ${opKey}`;
 }
 
-async function _bindPickedGeometryToSelectedOp({ faceId = null, edgeId = null }) {
+async function _bindPickedGeometryToSelectedOp({
+  faceId = null,
+  edgeId = null,
+  faceIds = null,
+  edgeChainIds = null,
+}) {
   const isRu = getLang() !== "en";
   const op = _getSelectedOperation();
   if (!state.projectId || !state.activeSetupId || !op) {
@@ -1741,21 +1749,32 @@ async function _bindPickedGeometryToSelectedOp({ faceId = null, edgeId = null })
     );
     return;
   }
+  const fIds = Array.isArray(faceIds) && faceIds.length ? faceIds : (faceId != null ? [faceId] : []);
+  const eIds = Array.isArray(edgeChainIds) && edgeChainIds.length ? edgeChainIds : (edgeId != null ? [edgeId] : []);
   let pushed = false;
   try {
-    const geomLbl = faceId != null
-      ? (isRu ? `грань №${faceId}` : `face #${faceId}`)
-      : (isRu ? `кромку №${edgeId}` : `edge #${edgeId}`);
+    const geomLbl = fIds.length > 1
+      ? (isRu ? `грани [${fIds.join(", ")}]` : `faces [${fIds.join(", ")}]`)
+      : fIds.length === 1
+        ? (isRu ? `грань №${fIds[0]}` : `face #${fIds[0]}`)
+        : eIds.length > 1
+          ? (isRu ? `цепочку из ${eIds.length} кромок` : `edge chain (${eIds.length})`)
+          : (isRu ? `кромку №${eIds[0]}` : `edge #${eIds[0]}`);
     onBeforeMutateCallback?.(
       `${isRu ? "Ограничить операцию" : "Bind operation"} ${translateOpName(op.name)} (${geomLbl})`
     );
     pushed = true;
+    const payload = {};
+    if (fIds.length === 1) payload.face_id = fIds[0];
+    if (fIds.length >= 1) payload.face_ids = fIds;
+    if (eIds.length === 1) payload.edge_id = eIds[0];
+    if (eIds.length >= 1) payload.edge_chain_ids = eIds;
     const res = await apiJson(
       `/api/projects/${state.projectId}/setups/${encodeURIComponent(state.activeSetupId)}/operations/${encodeURIComponent(op.id)}/bind-geometry`,
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ face_id: faceId, edge_id: edgeId }),
+        body: JSON.stringify(payload),
       }
     );
     state.project = res.project;
@@ -1774,26 +1793,22 @@ async function _bindPickedGeometryToSelectedOp({ faceId = null, edgeId = null })
   }
 }
 
-function highlightBRepEdge(edgeInfo) {
-  clearGroup(grpHighlight);
-  state.selectedFaceId = null;
-  state.selectedEdgeId = edgeInfo.edge_id;
-  const isRu = getLang() !== "en";
+function _drawHighlightedEdges(edgeInfos, colorHex = 0xd97706) {
+  const tubeR = Math.max(0.28, Math.min(0.9, _sceneRadius * 0.0058));
+  const tubeMat = new THREE.MeshBasicMaterial({ color: colorHex, depthTest: false, transparent: true, opacity: 0.96 });
+  const endMat = new THREE.MeshBasicMaterial({ color: 0xb45309, depthTest: false });
+  const endGeom = new THREE.SphereGeometry(tubeR * 1.4, 10, 10);
 
-  const pts = (edgeInfo.points || []).map((p) => new THREE.Vector3(p[0], p[1], p[2]));
-  if (pts.length >= 2) {
-    // WebGL на Windows игнорирует LineBasicMaterial.linewidth > 1, поэтому строим 3D-трубку
-    const tubeR = Math.max(0.26, Math.min(0.85, _sceneRadius * 0.0055));
+  for (const edgeInfo of edgeInfos) {
+    const pts = (edgeInfo.points || []).map((p) => new THREE.Vector3(p[0], p[1], p[2]));
+    if (pts.length < 2) continue;
     const curve = new THREE.CatmullRomCurve3(pts, false, "centripetal", 0.1);
-    const tubeGeom = new THREE.TubeGeometry(curve, Math.max(8, pts.length * 2), tubeR, 8, false);
-    const tubeMat = new THREE.MeshBasicMaterial({ color: 0xd97706, depthTest: false, transparent: true, opacity: 0.95 });
+    const tubeGeom = new THREE.TubeGeometry(curve, Math.max(6, pts.length * 2), tubeR, 8, false);
     const tubeMesh = new THREE.Mesh(tubeGeom, tubeMat);
     tubeMesh.renderOrder = 12;
     applyPartSetupTransform(tubeMesh, state.simPayload);
     grpHighlight.add(tubeMesh);
 
-    const endMat = new THREE.MeshBasicMaterial({ color: 0xb45309, depthTest: false });
-    const endGeom = new THREE.SphereGeometry(tubeR * 1.45, 10, 10);
     for (const ep of [pts[0], pts[pts.length - 1]]) {
       const m = new THREE.Mesh(endGeom, endMat);
       m.position.copy(ep);
@@ -1802,36 +1817,164 @@ function highlightBRepEdge(edgeInfo) {
       grpHighlight.add(m);
     }
   }
+}
+
+function _drawHighlightedFaces(faceIds) {
+  const pm = state.partMeshPayload;
+  if (!pm || !pm.triangle_face_ids?.length || !state.partMeshRef || !faceIds.length) return;
+  const fset = new Set(faceIds);
+  const hiVerts = [];
+  const hiIdxs = [];
+  const verts = pm.vertices;
+  const idxs = pm.indices;
+  const tfids = pm.triangle_face_ids;
+  let vCount = 0;
+
+  for (let ti = 0; ti < tfids.length; ti++) {
+    if (!fset.has(tfids[ti])) continue;
+    const i0 = idxs[ti * 3] * 3;
+    const i1 = idxs[ti * 3 + 1] * 3;
+    const i2 = idxs[ti * 3 + 2] * 3;
+    hiVerts.push(
+      verts[i0], verts[i0 + 1], verts[i0 + 2],
+      verts[i1], verts[i1 + 1], verts[i1 + 2],
+      verts[i2], verts[i2 + 1], verts[i2 + 2]
+    );
+    hiIdxs.push(vCount, vCount + 1, vCount + 2);
+    vCount += 3;
+  }
+
+  if (hiVerts.length) {
+    const hiMat = new THREE.MeshStandardMaterial({
+      color: 0xd97706,
+      emissive: 0x92400e,
+      emissiveIntensity: 0.30,
+      roughness: 0.28,
+      metalness: 0.24,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+    });
+    const hiMesh = buildIndexedMesh(hiVerts, hiIdxs, hiMat);
+    hiMesh.position.copy(state.partMeshRef.position);
+    hiMesh.rotation.copy(state.partMeshRef.rotation);
+    grpHighlight.add(hiMesh);
+  }
+}
+
+async function _selectEdgeChainFromServer(seedEdgeId, mode = "tangent") {
+  const isRu = getLang() !== "en";
+  if (!state.partId) return null;
+  try {
+    const res = await apiJson(`/api/parts/${encodeURIComponent(state.partId)}/topology/select-chain`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        seed_edge_id: Number(seedEdgeId),
+        mode,
+        max_angle_deg: 25.0,
+        preferred_face_id: state.selectedFaceId != null ? Number(state.selectedFaceId) : null,
+      }),
+    });
+    state.selectedChainResult = res;
+    const chainIds = Array.isArray(res.edge_ids) && res.edge_ids.length ? res.edge_ids : [Number(seedEdgeId)];
+    const allEdges = state.partMeshPayload?.edges || [];
+    const matched = chainIds.map((id) => allEdges.find((e) => e.edge_id === id)).filter(Boolean);
+    if (matched.length) {
+      state.selectedFaceId = null;
+      state.selectedFaceIds = [];
+      state.selectedEdgeIds = chainIds.slice();
+      state.selectedEdgeId = chainIds[0];
+      highlightBRepEdge(matched[0], { keepMulti: true, chainSummary: res });
+    }
+    window.dispatchEvent(
+      new CustomEvent("opencam:toast", {
+        detail: isRu
+          ? `${mode === "loop" ? "Собрана замкнутая петля" : "Собрана касательная цепочка"}: ${chainIds.length} кром., L=${Number(res.total_length_mm || 0).toFixed(1)} мм`
+          : `${mode === "loop" ? "Loop selected" : "Tangent chain selected"}: ${chainIds.length} edges, L=${Number(res.total_length_mm || 0).toFixed(1)} mm`,
+      })
+    );
+    return res;
+  } catch (err) {
+    window.dispatchEvent(new CustomEvent("opencam:error", { detail: err?.message || String(err) }));
+    return null;
+  }
+}
+
+function highlightBRepEdge(edgeInfo, opts = {}) {
+  const { additive = false, keepMulti = false, chainSummary = null } = opts;
+  clearGroup(grpHighlight);
+  state.selectedFaceId = null;
+  state.selectedFaceIds = [];
+  if (!keepMulti) {
+    state.selectedChainResult = null;
+    if (additive) {
+      const idx = state.selectedEdgeIds.indexOf(edgeInfo.edge_id);
+      if (idx >= 0 && state.selectedEdgeIds.length > 1) {
+        state.selectedEdgeIds.splice(idx, 1);
+      } else if (idx < 0) {
+        state.selectedEdgeIds.push(edgeInfo.edge_id);
+      }
+    } else {
+      state.selectedEdgeIds = [edgeInfo.edge_id];
+    }
+  }
+  state.selectedEdgeId = state.selectedEdgeIds[state.selectedEdgeIds.length - 1] ?? edgeInfo.edge_id;
+  const isRu = getLang() !== "en";
+
+  const allEdges = state.partMeshPayload?.edges || [];
+  const selectedEdges = state.selectedEdgeIds
+    .map((id) => allEdges.find((e) => e.edge_id === id))
+    .filter(Boolean);
+  _drawHighlightedEdges(selectedEdges.length ? selectedEdges : [edgeInfo], chainSummary ? 0x0ea5e9 : 0xd97706);
 
   const box = document.getElementById("faceInspector");
   box.classList.add("picked");
-  document.getElementById("faceTitle").textContent =
-    `${isRu ? "Кромка" : "Edge"} №${edgeInfo.edge_id} — ${translateSurfaceType(edgeInfo.curve_type)}`;
-  const dim = edgeInfo.diameter != null
+  const isMulti = selectedEdges.length > 1;
+  if (chainSummary) {
+    const modeLbl = chainSummary.mode === "loop" ? (isRu ? "Контурная петля" : "Edge Loop") : (isRu ? "Касательная цепочка" : "Tangent Chain");
+    document.getElementById("faceTitle").textContent = `${modeLbl} (${selectedEdges.length} ${isRu ? "кром." : "edges"})`;
+  } else if (isMulti) {
+    document.getElementById("faceTitle").textContent =
+      `${isRu ? "Выбрано кромок" : "Edges selected"}: ${selectedEdges.length} (№${state.selectedEdgeIds.slice(0, 4).join(", ")}${selectedEdges.length > 4 ? "…" : ""})`;
+  } else {
+    document.getElementById("faceTitle").textContent =
+      `${isRu ? "Кромка" : "Edge"} №${edgeInfo.edge_id} — ${translateSurfaceType(edgeInfo.curve_type)}`;
+  }
+
+  const totalLen = selectedEdges.reduce((acc, e) => acc + Number(e.length_mm || 0), 0);
+  const dim = !isMulti && edgeInfo.diameter != null
     ? `Ø${edgeInfo.diameter} ${t("unit_mm")} (R${edgeInfo.radius})`
-    : `L = ${edgeInfo.length_mm} ${t("unit_mm")}`;
-  const zMin = edgeInfo.z_min ?? edgeInfo.center?.[2] ?? 0;
-  const zMax = edgeInfo.z_max ?? edgeInfo.center?.[2] ?? 0;
-  const closedTag = edgeInfo.is_closed
+    : `L = ${totalLen.toFixed(2)} ${t("unit_mm")}`;
+  const zMin = Math.min(...selectedEdges.map((e) => Number(e.z_min ?? e.center?.[2] ?? 0)));
+  const zMax = Math.max(...selectedEdges.map((e) => Number(e.z_max ?? e.center?.[2] ?? 0)));
+  const isClosedChain = Boolean(chainSummary?.is_closed || (!isMulti && edgeInfo.is_closed));
+  const closedTag = isClosedChain
     ? (isRu ? "Замкнутая" : "Closed")
     : (isRu ? "Разомкнутая" : "Open");
+  const adjFaces = (edgeInfo.adjacent_face_ids || []).length
+    ? `${isRu ? "Грани" : "Faces"}: ${edgeInfo.adjacent_face_ids.join(", ")}`
+    : `(${edgeInfo.center.join(", ")})`;
   document.getElementById("faceDetails").innerHTML = `
     <div class="face-grid mono">
       <span>${dim}</span>
-      <span>${closedTag} · L ${edgeInfo.length_mm} ${t("unit_mm")}</span>
-      <span>Z [${zMin} .. ${zMax}]</span>
-      <span>(${edgeInfo.center.join(", ")})</span>
+      <span>${closedTag} · ${selectedEdges.length} ${isRu ? "шт." : "pcs"}</span>
+      <span>Z [${zMin.toFixed(2)} .. ${zMax.toFixed(2)}]</span>
+      <span>${adjFaces}</span>
     </div>
   `;
   const selOp = _getSelectedOperation();
   const bindBtnHtml = selOp
-    ? `<button class="face-op-btn face-bind-btn" id="btnBindGeomToOp" title="${isRu ? "Ограничить выбранную операцию этой кромкой и пересчитать УП" : "Restrict selected op to this edge"}">${isRu ? "Привязать к операции" : "Bind to operation"} ${String(selOp.name).match(/^\d+/)?.[0] || ""}</button>`
+    ? `<button class="face-op-btn face-bind-btn" id="btnBindGeomToOp" title="${isRu ? "Ограничить выбранную операцию цепочкой/кромкой и пересчитать УП" : "Restrict selected op to edge/chain"}">${isRu ? "Привязать к операции" : "Bind to operation"} ${String(selOp.name).match(/^\d+/)?.[0] || ""}</button>`
     : "";
-  const circleDrillBtn = edgeInfo.diameter != null && edgeInfo.diameter <= 40
+  const circleDrillBtn = !isMulti && edgeInfo.diameter != null && edgeInfo.diameter <= 40
     ? `<button class="face-op-btn" data-edge-action="lathe_drill">${isRu ? "+ Отверстие" : "+ Drill"}</button>`
     : "";
   const edgeActionsEl = document.getElementById("faceActions");
   edgeActionsEl.innerHTML = `
+    <button class="face-op-btn" id="btnSelectTangentChain" title="${isRu ? "Автосборка касательной цепочки смежных кромок" : "Collect tangent edge chain"}">${isRu ? "Собрать цепочку" : "Tangent Chain"}</button>
+    <button class="face-op-btn" id="btnSelectEdgeLoop" title="${isRu ? "Автосборка замкнутой контурной петли грани" : "Collect closed edge loop"}">${isRu ? "Замкнутая петля" : "Closed Loop"}</button>
     <button class="face-op-btn" data-edge-action="mill_2d_contour">${isRu ? "+ Контур" : "+ Contour"}</button>
     <button class="face-op-btn" data-edge-action="mill_chamfer">${isRu ? "+ Фаска" : "+ Chamfer"}</button>
     ${circleDrillBtn}
@@ -1840,6 +1983,12 @@ function highlightBRepEdge(edgeInfo) {
     ${bindBtnHtml}
   `;
   window.dispatchEvent(new Event("opencam:inspect-geometry"));
+  document.getElementById("btnSelectTangentChain")?.addEventListener("click", () => {
+    _selectEdgeChainFromServer(edgeInfo.edge_id, "tangent");
+  });
+  document.getElementById("btnSelectEdgeLoop")?.addEventListener("click", () => {
+    _selectEdgeChainFromServer(edgeInfo.edge_id, "loop");
+  });
   edgeActionsEl.querySelectorAll("[data-edge-action]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       if (!state.projectId) return;
@@ -1858,6 +2007,18 @@ function highlightBRepEdge(edgeInfo) {
         });
         state.project = res.project;
         state.selectedOpId = res.added_operation.id;
+        // If a multi-edge chain was collected, immediately bind full chain to the newly added operation
+        if (state.selectedEdgeIds.length > 1) {
+          const bindRes = await apiJson(
+            `/api/projects/${state.projectId}/setups/${encodeURIComponent(state.activeSetupId)}/operations/${encodeURIComponent(res.added_operation.id)}/bind-geometry`,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ edge_chain_ids: state.selectedEdgeIds }),
+            }
+          );
+          state.project = bindRes.project;
+        }
         if (onOperationAddedCallback) await onOperationAddedCallback();
       } catch (err) {
         if (pushed) onRollbackMutateCallback?.(false);
@@ -1866,7 +2027,7 @@ function highlightBRepEdge(edgeInfo) {
     });
   });
   document.getElementById("btnBindGeomToOp")?.addEventListener("click", () => {
-    _bindPickedGeometryToSelectedOp({ edgeId: edgeInfo.edge_id });
+    _bindPickedGeometryToSelectedOp({ edgeId: edgeInfo.edge_id, edgeChainIds: state.selectedEdgeIds });
   });
   document.getElementById("btnSetEntryFromEdge")?.addEventListener("click", () => {
     const setup = state.project?.setups?.find((s) => s.id === state.activeSetupId);
@@ -1893,91 +2054,90 @@ function highlightBRepEdge(edgeInfo) {
   });
 }
 
-function highlightBRepFace(faceId) {
+function highlightBRepFace(faceId, opts = {}) {
+  const { additive = false } = opts;
   clearGroup(grpHighlight);
   const pm = state.partMeshPayload;
   if (!pm || !pm.triangle_face_ids?.length || !state.partMeshRef) return;
 
   const faceInfo = (pm.faces || []).find((f) => f.face_id === faceId);
   if (!faceInfo) return;
-  state.selectedFaceId = faceId;
   state.selectedEdgeId = null;
+  state.selectedEdgeIds = [];
+  state.selectedChainResult = null;
+  if (additive) {
+    const idx = state.selectedFaceIds.indexOf(faceId);
+    if (idx >= 0 && state.selectedFaceIds.length > 1) {
+      state.selectedFaceIds.splice(idx, 1);
+    } else if (idx < 0) {
+      state.selectedFaceIds.push(faceId);
+    }
+  } else {
+    state.selectedFaceIds = [faceId];
+  }
+  state.selectedFaceId = state.selectedFaceIds[state.selectedFaceIds.length - 1] ?? faceId;
   const isRu = getLang() !== "en";
   const isMill = Boolean(state.simPayload?.is_mill_3axis || state.simPayload?.is_5axis);
 
-  const hiVerts = [];
-  const hiIdxs = [];
-  const verts = pm.vertices;
-  const idxs = pm.indices;
-  const tfids = pm.triangle_face_ids;
-  let vCount = 0;
+  _drawHighlightedFaces(state.selectedFaceIds);
 
-  for (let ti = 0; ti < tfids.length; ti++) {
-    if (tfids[ti] !== faceId) continue;
-    const i0 = idxs[ti * 3] * 3;
-    const i1 = idxs[ti * 3 + 1] * 3;
-    const i2 = idxs[ti * 3 + 2] * 3;
-    hiVerts.push(
-      verts[i0], verts[i0 + 1], verts[i0 + 2],
-      verts[i1], verts[i1 + 1], verts[i1 + 2],
-      verts[i2], verts[i2 + 1], verts[i2 + 2]
-    );
-    hiIdxs.push(vCount, vCount + 1, vCount + 2);
-    vCount += 3;
-  }
-
-  if (hiVerts.length) {
-    const hiMat = new THREE.MeshStandardMaterial({
-      color: 0xd97706,
-      emissive: 0x92400e,
-      emissiveIntensity: 0.28,
-      roughness: 0.28,
-      metalness: 0.24,
-      side: THREE.DoubleSide,
-      polygonOffset: true,
-      polygonOffsetFactor: -2,
-      polygonOffsetUnits: -2,
-    });
-    const hiMesh = buildIndexedMesh(hiVerts, hiIdxs, hiMat);
-    hiMesh.position.copy(state.partMeshRef.position);
-    hiMesh.rotation.copy(state.partMeshRef.rotation);
-    grpHighlight.add(hiMesh);
-  }
-
+  const selectedFaces = state.selectedFaceIds
+    .map((id) => (pm.faces || []).find((f) => f.face_id === id))
+    .filter(Boolean);
+  const isMulti = selectedFaces.length > 1;
   const box = document.getElementById("faceInspector");
   box.classList.add("picked");
-  const sideTag = faceInfo.surface_type === "cylinder"
-    ? (faceInfo.is_internal ? (isRu ? "(отв.)" : "Internal") : (isRu ? "(наруж.)" : "External"))
-    : "";
-  document.getElementById("faceTitle").textContent =
-    `${isRu ? "Грань" : "Face"} №${faceInfo.face_id} — ${translateSurfaceType(faceInfo.surface_type)} ${sideTag}`.trim();
-  const dimLine = faceInfo.diameter != null
+  if (isMulti) {
+    document.getElementById("faceTitle").textContent =
+      `${isRu ? "Выбрано граней" : "Faces selected"}: ${selectedFaces.length} (№${state.selectedFaceIds.slice(0, 4).join(", ")}${selectedFaces.length > 4 ? "…" : ""})`;
+  } else {
+    const sideTag = faceInfo.surface_type === "cylinder"
+      ? (faceInfo.is_internal ? (isRu ? "(отв.)" : "Internal") : (isRu ? "(наруж.)" : "External"))
+      : "";
+    document.getElementById("faceTitle").textContent =
+      `${isRu ? "Грань" : "Face"} №${faceInfo.face_id} — ${translateSurfaceType(faceInfo.surface_type)} ${sideTag}`.trim();
+  }
+  const totalArea = selectedFaces.reduce((acc, f) => acc + Number(f.area || 0), 0);
+  const zMin = Math.min(...selectedFaces.map((f) => Number(f.z_min ?? 0)));
+  const zMax = Math.max(...selectedFaces.map((f) => Number(f.z_max ?? 0)));
+  const dimLine = !isMulti && faceInfo.diameter != null
     ? `Ø${faceInfo.diameter} ${t("unit_mm")} (R${faceInfo.radius})`
-    : `S = ${faceInfo.area} мм²`;
-  const depthVal = Number(faceInfo.depth_mm ?? Math.abs((faceInfo.z_max || 0) - (faceInfo.z_min || 0))).toFixed(2);
-  const orientLbl = _formatNormalSummary(faceInfo, isRu);
+    : `S = ${totalArea.toFixed(1)} мм²`;
+  const depthVal = Math.abs(zMax - zMin).toFixed(2);
+  const orientLbl = isMulti
+    ? `${selectedFaces.length} ${isRu ? "граней (Shift+Click)" : "faces (Shift+Click)"}`
+    : _formatNormalSummary(faceInfo, isRu);
   document.getElementById("faceDetails").innerHTML = `
     <div class="face-grid mono">
       <span>${dimLine}</span>
       <span>H = ${depthVal} ${t("unit_mm")}</span>
       <span>${orientLbl}</span>
-      <span>Z [${faceInfo.z_min} .. ${faceInfo.z_max}]</span>
+      <span>Z [${zMin.toFixed(2)} .. ${zMax.toFixed(2)}]</span>
     </div>
   `;
   const ops = _filterSuggestedOpsForMachine(faceInfo.suggested_ops, faceInfo, isMill);
   const selOp = _getSelectedOperation();
   const bindBtnHtml = selOp
-    ? `<button class="face-op-btn face-bind-btn" id="btnBindGeomToOp" title="${isRu ? "Ограничить выбранную операцию этой гранью и пересчитать траекторию/УП" : "Restrict selected op to this face"}">${isRu ? "Привязать к операции" : "Bind to operation"} ${String(selOp.name).match(/^\d+/)?.[0] || ""}</button>`
+    ? `<button class="face-op-btn face-bind-btn" id="btnBindGeomToOp" title="${isRu ? "Ограничить выбранную операцию гранью/гранями и пересчитать УП" : "Restrict selected op to face(s)"}">${isRu ? "Привязать к операции" : "Bind to operation"} ${String(selOp.name).match(/^\d+/)?.[0] || ""}</button>`
+    : "";
+  const faceEdgesBtnHtml = (faceInfo.adjacent_edge_ids || []).length
+    ? `<button class="face-op-btn" id="btnSelectFaceEdges" title="${isRu ? "Собрать контур кромок выбранной грани" : "Select face contour edges"}">${isRu ? "Собрать цепочку" : "Select Loop"}</button>`
     : "";
   const wcsCode = state.project?.setups?.find((s) => s.id === state.activeSetupId)?.wcs?.code || "G54";
   const g54BtnHtml = `<button class="face-op-btn" id="btnFaceSetG54" title="${isRu ? `Перенести ноль рабочей СК ${wcsCode} в центр выбранной грани` : `Relocate ${wcsCode} zero to this face`}">${isRu ? `Ноль ${wcsCode} сюда` : `Set ${wcsCode} here`}</button>`;
   const actionsEl = document.getElementById("faceActions");
   actionsEl.innerHTML =
+    faceEdgesBtnHtml +
     ops
       .map((opKey) => `<button class="face-op-btn" data-action="${opKey}">${_opButtonLabel(opKey, isMill, isRu)}</button>`)
       .join("") + bindBtnHtml + g54BtnHtml;
 
   window.dispatchEvent(new Event("opencam:inspect-geometry"));
+  document.getElementById("btnSelectFaceEdges")?.addEventListener("click", () => {
+    const eIds = faceInfo.adjacent_edge_ids || [];
+    if (!eIds.length) return;
+    _selectEdgeChainFromServer(eIds[0], "loop");
+  });
   actionsEl.querySelectorAll("[data-action]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       if (!state.projectId) return;
@@ -1996,6 +2156,17 @@ function highlightBRepFace(faceId) {
         });
         state.project = res.project;
         state.selectedOpId = res.added_operation.id;
+        if (state.selectedFaceIds.length > 1) {
+          const bindRes = await apiJson(
+            `/api/projects/${state.projectId}/setups/${encodeURIComponent(state.activeSetupId)}/operations/${encodeURIComponent(res.added_operation.id)}/bind-geometry`,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ face_ids: state.selectedFaceIds }),
+            }
+          );
+          state.project = bindRes.project;
+        }
         if (onOperationAddedCallback) await onOperationAddedCallback();
       } catch (err) {
         if (pushed) onRollbackMutateCallback?.(false);
@@ -2004,7 +2175,7 @@ function highlightBRepFace(faceId) {
     });
   });
   document.getElementById("btnBindGeomToOp")?.addEventListener("click", () => {
-    _bindPickedGeometryToSelectedOp({ faceId: faceInfo.face_id });
+    _bindPickedGeometryToSelectedOp({ faceId: faceInfo.face_id, faceIds: state.selectedFaceIds });
   });
   document.getElementById("btnFaceSetG54")?.addEventListener("click", async () => {
     if (!state.projectId) return;
@@ -2035,25 +2206,51 @@ function highlightBRepFace(faceId) {
   });
 }
 
-window.__opencamPickFace = (faceId) => {
-  highlightBRepFace(Number(faceId));
-  return state.selectedFaceId;
+window.__opencamPickFace = (faceId, additive = false) => {
+  highlightBRepFace(Number(faceId), { additive: Boolean(additive) });
+  return state.selectedFaceIds.slice();
 };
-window.__opencamPickEdge = (edgeId) => {
+window.__opencamPickEdge = (edgeId, additive = false) => {
   const eInfo = (state.partMeshPayload?.edges || []).find((e) => e.edge_id === Number(edgeId));
   if (!eInfo) return null;
-  highlightBRepEdge(eInfo);
-  return state.selectedEdgeId;
+  highlightBRepEdge(eInfo, { additive: Boolean(additive) });
+  return state.selectedEdgeIds.slice();
 };
+window.__opencamSelectEdgeChain = (seedEdgeId, mode = "tangent") => _selectEdgeChainFromServer(seedEdgeId, mode);
+window.__opencamGetSelectionState = () => ({
+  mode: state.selectionMode,
+  selectedFaceId: state.selectedFaceId,
+  selectedFaceIds: state.selectedFaceIds.slice(),
+  selectedEdgeId: state.selectedEdgeId,
+  selectedEdgeIds: state.selectedEdgeIds.slice(),
+  chain: state.selectedChainResult,
+});
+
+function _syncPickModeButtons() {
+  const bf = document.getElementById("btnPickModeFace");
+  const be = document.getElementById("btnPickModeEdge");
+  if (bf) bf.classList.toggle("active", state.selectionMode !== "edge");
+  if (be) be.classList.toggle("active", state.selectionMode === "edge");
+}
 
 function bindPickingEvents() {
+  document.getElementById("btnPickModeFace")?.addEventListener("click", () => {
+    state.selectionMode = "face";
+    _syncPickModeButtons();
+  });
+  document.getElementById("btnPickModeEdge")?.addEventListener("click", () => {
+    state.selectionMode = "edge";
+    _syncPickModeButtons();
+  });
+  _syncPickModeButtons();
+
   renderer.domElement.addEventListener("pointerdown", (e) => {
-    if (e.button !== 0) return;
+    if (e.button !== 0 || _fixtureGizmoDragging) return;
     pointerDownPos = { x: e.clientX, y: e.clientY };
   });
 
   renderer.domElement.addEventListener("pointerup", (e) => {
-    if (!pointerDownPos || e.button !== 0) return;
+    if (!pointerDownPos || e.button !== 0 || _fixtureGizmoDragging) return;
     const dist = Math.hypot(e.clientX - pointerDownPos.x, e.clientY - pointerDownPos.y);
     pointerDownPos = null;
     if (dist > 5) return;
@@ -2064,11 +2261,24 @@ function bindPickingEvents() {
     raycaster.params.Line.threshold = Math.max(1.4, Math.min(6.0, _sceneRadius * 0.03));
     raycaster.setFromCamera(pointerNdc, camera);
 
-    if (grpEdges.visible && e.shiftKey && grpEdges.children.length) {
+    // 1) Check interactive 3D Fixture Assembly node selection first
+    if (_grpFixtureAssembly && _grpFixtureAssembly.visible && _grpFixtureAssembly.children.length) {
+      const fHits = raycaster.intersectObjects(_grpFixtureAssembly.children, true);
+      const fixHit = fHits.find((h) => h.object.userData?.fixtureComponentId);
+      if (fixHit) {
+        const cid = fixHit.object.userData.fixtureComponentId;
+        state.selectedFixtureId = cid;
+        window.dispatchEvent(new CustomEvent("opencam:fixture-selected", { detail: cid }));
+        return;
+      }
+    }
+
+    const wantEdge = Boolean(e.altKey || state.selectionMode === "edge" || (e.shiftKey && state.selectedEdgeIds.length > 0));
+    if (grpEdges.visible && wantEdge && grpEdges.children.length) {
       const edgeHits = raycaster.intersectObjects(grpEdges.children, false);
       const hitWithInfo = edgeHits.find((h) => h.object.userData?.edgeInfo);
       if (hitWithInfo) {
-        highlightBRepEdge(hitWithInfo.object.userData.edgeInfo);
+        highlightBRepEdge(hitWithInfo.object.userData.edgeInfo, { additive: Boolean(e.shiftKey) });
         return;
       }
     }
@@ -2078,7 +2288,7 @@ function bindPickingEvents() {
       if (hits.length && hits[0].faceIndex != null) {
         const fid = state.partMeshPayload.triangle_face_ids[hits[0].faceIndex];
         if (fid != null) {
-          highlightBRepFace(fid);
+          highlightBRepFace(fid, { additive: Boolean(e.shiftKey) });
           return;
         }
       }
@@ -3489,4 +3699,275 @@ export function clearShopfloorEditOverlay3D() {
   _entryMarkerMesh = null;
   if (_grpShopfloorEdit) clearGroup(_grpShopfloorEdit);
   window.__opencamShopfloor3DState = { dragEnabled: false, entryPoint: null, keepOutCount: 0, holeCapCount: 0 };
+}
+
+// =============================================================================
+// Interactive Multi-STEP 3D Fixture Assembly & Axis-Constrained Drag Gizmo
+// =============================================================================
+
+let _grpFixtureAssembly = null;
+let _grpFixtureGizmo = null;
+let _fixtureNodeGroups = new Map();
+let _fixtureGizmoDragging = false;
+let _fixtureGizmoAxis = null; // "x" | "y" | "z"
+let _fixtureGizmoAxisVec = new THREE.Vector3(1, 0, 0);
+let _fixtureGizmoPlane = new THREE.Plane();
+let _fixtureGizmoStartHit = new THREE.Vector3();
+let _fixtureGizmoStartPos = new THREE.Vector3();
+let _fixtureGizmoMovedCb = null;
+let _fixtureGizmoListenersBound = false;
+
+function _ensureFixtureAssemblyGroups() {
+  if (!scene) return false;
+  if (!_grpFixtureAssembly) {
+    _grpFixtureAssembly = new THREE.Group();
+    _grpFixtureAssembly.name = "fixtureAssembly3D";
+    scene.add(_grpFixtureAssembly);
+  }
+  if (!_grpFixtureGizmo) {
+    _grpFixtureGizmo = new THREE.Group();
+    _grpFixtureGizmo.name = "fixtureGizmo3D";
+    scene.add(_grpFixtureGizmo);
+  }
+  return true;
+}
+
+function _buildAxisGizmoArrow(axisKey, dirVec, colorHex, len) {
+  const grp = new THREE.Group();
+  const shaftR = Math.max(0.55, len * 0.032);
+  const headR = shaftR * 2.6;
+  const headL = len * 0.24;
+  const shaftL = len - headL;
+
+  const mat = new THREE.MeshBasicMaterial({ color: colorHex, depthTest: false, transparent: true, opacity: 0.94 });
+  const shaft = new THREE.Mesh(new THREE.CylinderGeometry(shaftR, shaftR, shaftL, 12), mat);
+  shaft.position.y = shaftL * 0.5;
+  shaft.renderOrder = 25;
+  shaft.userData = { gizmoAxis: axisKey };
+
+  const head = new THREE.Mesh(new THREE.ConeGeometry(headR, headL, 14), mat);
+  head.position.y = shaftL + headL * 0.5;
+  head.renderOrder = 26;
+  head.userData = { gizmoAxis: axisKey };
+
+  // Generous invisible pointer hit cylinder around the axis handle
+  const hitCyl = new THREE.Mesh(
+    new THREE.CylinderGeometry(headR * 1.4, headR * 1.4, len, 8),
+    new THREE.MeshBasicMaterial({ visible: false })
+  );
+  hitCyl.position.y = len * 0.5;
+  hitCyl.userData = { gizmoAxis: axisKey };
+
+  grp.add(shaft, head, hitCyl);
+  grp.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dirVec.clone().normalize());
+  return grp;
+}
+
+function _bindFixtureGizmoListeners() {
+  if (_fixtureGizmoListenersBound || !renderer || !renderer.domElement) return;
+  _fixtureGizmoListenersBound = true;
+  const dom = renderer.domElement;
+
+  const getNdc = (ev) => {
+    const rect = dom.getBoundingClientRect();
+    return new THREE.Vector2(
+      ((ev.clientX - rect.left) / rect.width) * 2 - 1,
+      -((ev.clientY - rect.top) / rect.height) * 2 + 1
+    );
+  };
+
+  const finishDrag = (ev) => {
+    if (!_fixtureGizmoDragging) return;
+    _fixtureGizmoDragging = false;
+    if (ev?.pointerId != null && dom.hasPointerCapture?.(ev.pointerId)) {
+      try {
+        dom.releasePointerCapture(ev.pointerId);
+      } catch (_) {}
+    }
+    if (controls) controls.enabled = true;
+    dom.style.cursor = "";
+    const cid = state.selectedFixtureId;
+    const nodeGrp = cid ? _fixtureNodeGroups.get(cid) : null;
+    if (cid && nodeGrp && typeof _fixtureGizmoMovedCb === "function") {
+      const p = [
+        Math.round(nodeGrp.position.x * 10) / 10,
+        Math.round(nodeGrp.position.y * 10) / 10,
+        Math.round(nodeGrp.position.z * 10) / 10,
+      ];
+      _fixtureGizmoMovedCb(cid, p);
+    }
+  };
+
+  dom.addEventListener("pointerdown", (ev) => {
+    if (ev.button !== 0 || !state.fixtureGizmoEnabled || !_grpFixtureGizmo || !_grpFixtureGizmo.visible || !camera) return;
+    const cid = state.selectedFixtureId;
+    const nodeGrp = cid ? _fixtureNodeGroups.get(cid) : null;
+    if (!nodeGrp) return;
+    const rc = new THREE.Raycaster();
+    rc.setFromCamera(getNdc(ev), camera);
+    const hits = rc.intersectObjects(_grpFixtureGizmo.children, true);
+    const axisHit = hits.find((h) => h.object.userData?.gizmoAxis);
+    if (!axisHit) return;
+
+    const ax = axisHit.object.userData.gizmoAxis;
+    _fixtureGizmoAxis = ax;
+    _fixtureGizmoAxisVec.set(ax === "x" ? 1 : 0, ax === "y" ? 1 : 0, ax === "z" ? 1 : 0);
+    // Build drag plane containing the selected axis and facing the camera
+    const camDir = new THREE.Vector3();
+    camera.getWorldDirection(camDir);
+    const planeSide = new THREE.Vector3().crossVectors(_fixtureGizmoAxisVec, camDir);
+    const planeNormal = new THREE.Vector3().crossVectors(planeSide, _fixtureGizmoAxisVec);
+    if (planeNormal.lengthSq() < 1e-6) planeNormal.copy(camDir);
+    planeNormal.normalize();
+    _fixtureGizmoPlane.setFromNormalAndCoplanarPoint(planeNormal, _grpFixtureGizmo.position);
+
+    if (rc.ray.intersectPlane(_fixtureGizmoPlane, _fixtureGizmoStartHit)) {
+      _fixtureGizmoStartPos.copy(nodeGrp.position);
+      _fixtureGizmoDragging = true;
+      if (controls) controls.enabled = false;
+      dom.style.cursor = "grabbing";
+      try {
+        dom.setPointerCapture?.(ev.pointerId);
+      } catch (_) {}
+      ev.stopPropagation();
+    }
+  });
+
+  dom.addEventListener("pointermove", (ev) => {
+    if (!_fixtureGizmoDragging || !camera) return;
+    const cid = state.selectedFixtureId;
+    const nodeGrp = cid ? _fixtureNodeGroups.get(cid) : null;
+    if (!nodeGrp) return;
+    const rc = new THREE.Raycaster();
+    rc.setFromCamera(getNdc(ev), camera);
+    const curHit = new THREE.Vector3();
+    if (rc.ray.intersectPlane(_fixtureGizmoPlane, curHit)) {
+      const delta = curHit.sub(_fixtureGizmoStartHit);
+      const proj = Math.round(delta.dot(_fixtureGizmoAxisVec) * 2) / 2;
+      const newPos = _fixtureGizmoStartPos.clone().addScaledVector(_fixtureGizmoAxisVec, proj);
+      nodeGrp.position.copy(newPos);
+      if (_grpFixtureGizmo) {
+        const gOff = nodeGrp.userData?.gizmoOffset || new THREE.Vector3();
+        _grpFixtureGizmo.position.copy(newPos).add(gOff);
+      }
+      window.__opencamFixtureAssembly3DState = {
+        ...(window.__opencamFixtureAssembly3DState || {}),
+        draggingAxis: _fixtureGizmoAxis,
+        activePosMm: [
+          Math.round(newPos.x * 10) / 10,
+          Math.round(newPos.y * 10) / 10,
+          Math.round(newPos.z * 10) / 10,
+        ],
+      };
+    }
+  });
+
+  dom.addEventListener("pointerup", finishDrag);
+  dom.addEventListener("lostpointercapture", finishDrag);
+}
+
+export function renderFixtureAssembly3D(
+  assembly,
+  { selectedId = null, gizmoEnabled = true, collisionHits = [], onFixtureMoved = null } = {}
+) {
+  if (!_ensureFixtureAssemblyGroups()) return;
+  clearGroup(_grpFixtureAssembly);
+  clearGroup(_grpFixtureGizmo);
+  _fixtureNodeGroups.clear();
+  _fixtureGizmoMovedCb = typeof onFixtureMoved === "function" ? onFixtureMoved : null;
+  _bindFixtureGizmoListeners();
+
+  const comps = Array.isArray(assembly?.components) ? assembly.components : [];
+  const activeId = selectedId || state.selectedFixtureId || comps[0]?.id || null;
+  const hitIds = new Set((collisionHits || []).map((h) => h.component_id));
+  let activeGizmoWorld = null;
+
+  for (const comp of comps) {
+    if (comp.enabled === false) continue;
+    const verts = comp.mesh_vertices || [];
+    const idxs = comp.mesh_indices || [];
+    if (!verts.length || !idxs.length) continue;
+
+    const isSel = comp.id === activeId;
+    const isHit = hitIds.has(comp.id);
+    const baseColor = isHit ? 0xdc2626 : new THREE.Color(comp.color_hex || "#475569").getHex();
+    const mat = new THREE.MeshStandardMaterial({
+      color: baseColor,
+      emissive: isHit ? 0x7f1d1d : (isSel ? 0x92400e : 0x000000),
+      emissiveIntensity: isHit ? 0.35 : (isSel ? 0.22 : 0.0),
+      roughness: 0.42,
+      metalness: 0.48,
+      transparent: true,
+      opacity: isSel ? 0.92 : 0.84,
+    });
+    const mesh = buildIndexedMesh(verts, idxs, mat);
+    mesh.userData = { fixtureComponentId: comp.id, fixtureName: comp.name };
+
+    const nodeGrp = new THREE.Group();
+    const pos = comp.pos_mm || [0, 0, 0];
+    const rot = comp.rot_deg || [0, 0, 0];
+    nodeGrp.position.set(Number(pos[0]) || 0, Number(pos[1]) || 0, Number(pos[2]) || 0);
+    nodeGrp.rotation.set(
+      THREE.MathUtils.degToRad(Number(rot[0]) || 0),
+      THREE.MathUtils.degToRad(Number(rot[1]) || 0),
+      THREE.MathUtils.degToRad(Number(rot[2]) || 0),
+      "XYZ"
+    );
+    nodeGrp.add(mesh);
+    addCrispEdges(mesh, nodeGrp, isHit ? 0xfef2f2 : (isSel ? 0xf59e0b : 0x1e293b), isSel ? 0.92 : 0.55, 16);
+
+    const dims = comp.dimensions_mm || [60, 60, 40];
+    const gOff = new THREE.Vector3(0, 0, Math.max(12, Number(dims[2] || 30) * 0.6));
+    nodeGrp.userData = { fixtureComponentId: comp.id, gizmoOffset: gOff };
+    _grpFixtureAssembly.add(nodeGrp);
+    _fixtureNodeGroups.set(comp.id, nodeGrp);
+
+    if (isSel) {
+      activeGizmoWorld = nodeGrp.position.clone().add(gOff);
+    }
+  }
+
+  // Render collision markers on fixture contacts
+  for (const h of (collisionHits || []).slice(0, 12)) {
+    const cp = h.contact_point_mm || [0, 0, 0];
+    const mk = new THREE.Mesh(
+      new THREE.SphereGeometry(Math.max(1.8, _sceneRadius * 0.025), 14, 14),
+      new THREE.MeshBasicMaterial({ color: 0xef4444, depthTest: false })
+    );
+    mk.position.set(Number(cp[0]) || 0, Number(cp[1]) || 0, Number(cp[2]) || 0);
+    mk.renderOrder = 22;
+    _grpFixtureAssembly.add(mk);
+  }
+
+  // Render 3-axis interactive gizmo on active fixture node
+  if (gizmoEnabled && activeGizmoWorld) {
+    const len = Math.max(24, Math.min(68, _sceneRadius * 0.42));
+    _grpFixtureGizmo.position.copy(activeGizmoWorld);
+    _grpFixtureGizmo.add(
+      _buildAxisGizmoArrow("x", new THREE.Vector3(1, 0, 0), 0xef4444, len),
+      _buildAxisGizmoArrow("y", new THREE.Vector3(0, 1, 0), 0x22c55e, len),
+      _buildAxisGizmoArrow("z", new THREE.Vector3(0, 0, 1), 0x3b82f6, len)
+    );
+    _grpFixtureGizmo.visible = true;
+  } else {
+    _grpFixtureGizmo.visible = false;
+  }
+
+  window.__opencamFixtureAssembly3DState = {
+    componentCount: _fixtureNodeGroups.size,
+    selectedId: activeId,
+    gizmoVisible: Boolean(_grpFixtureGizmo.visible),
+    collisionHitCount: (collisionHits || []).length,
+  };
+}
+
+export function clearFixtureAssembly3D() {
+  _fixtureGizmoDragging = false;
+  _fixtureNodeGroups.clear();
+  if (_grpFixtureAssembly) clearGroup(_grpFixtureAssembly);
+  if (_grpFixtureGizmo) {
+    clearGroup(_grpFixtureGizmo);
+    _grpFixtureGizmo.visible = false;
+  }
+  window.__opencamFixtureAssembly3DState = { componentCount: 0, selectedId: null, gizmoVisible: false, collisionHitCount: 0 };
 }

@@ -83,6 +83,14 @@ REST_TO_MCP_MAP: dict[tuple[str, str], str] = {
     ("POST", "/api/parts/upload"): "cam_import_step",
     ("POST", "/api/parts/generate"): "cam_generate_reference_part",
     ("GET", "/api/parts/{part_id}/mesh"): "cam_get_part_mesh",
+    ("GET", "/api/parts/{part_id}/topology"): "cam_get_part_topology",
+    ("POST", "/api/parts/{part_id}/topology/select-chain"): "cam_select_edge_chain",
+    ("GET", "/api/fixtures/presets"): "cam_fixture_presets",
+    ("GET", "/api/projects/{project_id}/setups/{setup_id}/fixture-assembly"): "cam_get_fixture_assembly",
+    ("POST", "/api/projects/{project_id}/setups/{setup_id}/fixture-assembly/components"): "cam_upsert_fixture_component",
+    ("DELETE", "/api/projects/{project_id}/setups/{setup_id}/fixture-assembly/components/{component_id}"): "cam_delete_fixture_component",
+    ("POST", "/api/projects/{project_id}/setups/{setup_id}/fixture-assembly/snap"): "cam_snap_fixture_component",
+    ("POST", "/api/projects/{project_id}/setups/{setup_id}/fixture-assembly/check-collisions"): "cam_check_fixture_assembly_collisions",
     ("POST", "/api/projects/plan"): "cam_plan_operations",
     ("GET", "/api/projects/{project_id}"): "cam_get_project",
     ("POST", "/api/projects/import"): "cam_import_project",
@@ -645,7 +653,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "cam_bind_geometry_to_operation",
-            "description": "Bind or constrain an existing operation to a picked B-Rep face_id or edge_id.",
+            "description": "Bind or constrain an existing operation to picked B-Rep face_id(s) or edge/chain IDs (supports Shift+Click multi-face and tangent/loop edge chains).",
             "inputSchema": _schema(
                 {
                     "project_id": {"type": "string"},
@@ -653,6 +661,8 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "op_id": {"type": "string"},
                     "face_id": {"type": "integer"},
                     "edge_id": {"type": "integer"},
+                    "face_ids": {"type": "array", "items": {"type": "integer"}},
+                    "edge_chain_ids": {"type": "array", "items": {"type": "integer"}},
                 },
                 required=["project_id", "setup_id", "op_id"],
             ),
@@ -1507,6 +1517,105 @@ def _tool_definitions() -> list[dict[str, Any]]:
                 ["project_id", "setup_id", "operation_id"],
             ),
         },
+        # --- Interactive 3D B-Rep Topology, Edge Chains & Multi-STEP Fixture Assembly ---
+        {
+            "name": "cam_get_part_topology",
+            "description": "Return full B-Rep topological map of a CAD part: faces (face_id, surface_type, normal, area, triangle range, adjacent edges) and edges (edge_id, curve_type, polyline, adjacent faces).",
+            "inputSchema": _schema(
+                {
+                    "part_id": {"type": "string"},
+                    "include_triangles": {"type": "boolean", "default": True},
+                },
+                required=["part_id"],
+            ),
+        },
+        {
+            "name": "cam_select_edge_chain",
+            "description": "Auto-collect a tangent-continuous edge chain (`tangent`) or closed contour loop (`loop`) starting from `seed_edge_id` on a B-Rep part.",
+            "inputSchema": _schema(
+                {
+                    "part_id": {"type": "string"},
+                    "seed_edge_id": {"type": "integer"},
+                    "mode": {"type": "string", "enum": ["tangent", "loop"], "default": "tangent"},
+                    "max_angle_deg": {"type": "number", "default": 25.0},
+                    "preferred_face_id": {"type": "integer"},
+                    "endpoint_tol_mm": {"type": "number", "default": 0.25},
+                },
+                required=["part_id", "seed_edge_id"],
+            ),
+        },
+        {
+            "name": "cam_fixture_presets",
+            "description": "List built-in 3D workholding presets (machine vise, fixed/movable jaws, 3-jaw chuck, M12 strap clamp, jig plate, step block).",
+            "inputSchema": _schema(),
+        },
+        {
+            "name": "cam_get_fixture_assembly",
+            "description": "Get the multi-component 3D fixture assembly (meshes, pos_mm, rot_deg, AABBs) saved on a setup.",
+            "inputSchema": _schema(
+                {
+                    "project_id": {"type": "string"},
+                    "setup_id": {"type": "string", "default": "setup_1"},
+                },
+                required=["project_id"],
+            ),
+        },
+        {
+            "name": "cam_upsert_fixture_component",
+            "description": "Add a new 3D fixture component (from built-in preset or external STEP file/content) or update an existing component's pos_mm/rot_deg transform.",
+            "inputSchema": _schema(
+                {
+                    "project_id": {"type": "string"},
+                    "setup_id": {"type": "string", "default": "setup_1"},
+                    "component": {"type": "object", "description": "Fixture component payload (id, name, preset_key, step_path, step_content, pos_mm, rot_deg, dimensions_mm, enabled)"},
+                },
+                required=["project_id"],
+            ),
+        },
+        {
+            "name": "cam_delete_fixture_component",
+            "description": "Delete a 3D fixture component from a setup's fixture assembly.",
+            "inputSchema": _schema(
+                {
+                    "project_id": {"type": "string"},
+                    "setup_id": {"type": "string", "default": "setup_1"},
+                    "component_id": {"type": "string"},
+                },
+                required=["project_id", "component_id"],
+            ),
+        },
+        {
+            "name": "cam_snap_fixture_component",
+            "description": "Snap a 3D fixture component using `mate_to_table`, `clamp_to_stock`, or `snap_to_part_face` (by B-Rep face_id).",
+            "inputSchema": _schema(
+                {
+                    "project_id": {"type": "string"},
+                    "setup_id": {"type": "string", "default": "setup_1"},
+                    "component_id": {"type": "string"},
+                    "mode": {"type": "string", "enum": ["mate_to_table", "clamp_to_stock", "snap_to_part_face"], "default": "mate_to_table"},
+                    "side": {"type": "string", "default": "auto"},
+                    "face_id": {"type": "integer"},
+                    "clearance_mm": {"type": "number", "default": 0.0},
+                    "table_z_mm": {"type": "number"},
+                },
+                required=["project_id", "component_id", "mode"],
+            ),
+        },
+        {
+            "name": "cam_check_fixture_assembly_collisions",
+            "description": "Compile all enabled 3D fixture components into a unified Rust MachineCollisionTree guard layer + per-component BVH and audit active toolpath collisions.",
+            "inputSchema": _schema(
+                {
+                    "project_id": {"type": "string"},
+                    "setup_id": {"type": "string", "default": "setup_1"},
+                    "safety_margin_mm": {"type": "number", "default": 0.5},
+                    "tool_radius_mm": {"type": "number"},
+                    "holder_radius_mm": {"type": "number"},
+                    "custom_frames": {"type": "array", "items": {"type": "object"}},
+                },
+                required=["project_id"],
+            ),
+        },
         {
             "name": "cam_iso1832_recommend",
             "description": "Auto-select optimal ISO-1832 insert, 3D holder (BT40/HSK-A63/VDI40/CAPTO C6), and GOST cutting parameters via Kienzle force/deflection physics.",
@@ -2151,6 +2260,8 @@ class OpenCAMMCPServer:
                 op_id=self._req_str(args, "op_id"),
                 face_id=args.get("face_id"),
                 edge_id=args.get("edge_id"),
+                face_ids=args.get("face_ids"),
+                edge_chain_ids=args.get("edge_chain_ids"),
             )
         if name == "cam_add_operation":
             return s.add_operation(
@@ -2700,6 +2811,60 @@ class OpenCAMMCPServer:
                 self._req_str(args, "setup_id"),
                 self._req_str(args, "operation_id"),
                 args,
+            )
+        if name == "cam_get_part_topology":
+            return s.get_part_topology(
+                self._req_str(args, "part_id"),
+                include_triangles=self._opt_bool(args, "include_triangles", True),
+            )
+        if name == "cam_select_edge_chain":
+            return s.select_part_edge_chain(
+                self._req_str(args, "part_id"),
+                seed_edge_id=self._opt_int(args, "seed_edge_id", 0),
+                mode=self._opt_str(args, "mode", "tangent"),
+                max_angle_deg=float(args.get("max_angle_deg", 25.0)),
+                preferred_face_id=int(args["preferred_face_id"]) if args.get("preferred_face_id") is not None else None,
+                endpoint_tol_mm=float(args.get("endpoint_tol_mm", 0.25)),
+            )
+        if name == "cam_fixture_presets":
+            return s.list_fixture_presets()
+        if name == "cam_get_fixture_assembly":
+            return s.get_fixture_assembly(
+                self._req_str(args, "project_id"),
+                self._opt_str(args, "setup_id", "setup_1"),
+            )
+        if name == "cam_upsert_fixture_component":
+            comp_arg = args.get("component") if isinstance(args.get("component"), dict) else args
+            return s.upsert_fixture_component(
+                self._req_str(args, "project_id"),
+                self._opt_str(args, "setup_id", "setup_1"),
+                comp_arg,
+            )
+        if name == "cam_delete_fixture_component":
+            return s.delete_fixture_component(
+                self._req_str(args, "project_id"),
+                self._opt_str(args, "setup_id", "setup_1"),
+                self._req_str(args, "component_id"),
+            )
+        if name == "cam_snap_fixture_component":
+            return s.snap_fixture_component_in_setup(
+                self._req_str(args, "project_id"),
+                self._opt_str(args, "setup_id", "setup_1"),
+                component_id=self._req_str(args, "component_id"),
+                mode=self._opt_str(args, "mode", "mate_to_table"),
+                side=self._opt_str(args, "side", "auto"),
+                face_id=int(args["face_id"]) if args.get("face_id") is not None else None,
+                clearance_mm=float(args.get("clearance_mm", 0.0)),
+                table_z_mm=float(args["table_z_mm"]) if args.get("table_z_mm") is not None else None,
+            )
+        if name == "cam_check_fixture_assembly_collisions":
+            return s.check_fixture_assembly_collisions_in_setup(
+                self._req_str(args, "project_id"),
+                self._opt_str(args, "setup_id", "setup_1"),
+                safety_margin_mm=float(args.get("safety_margin_mm", 0.5)),
+                tool_radius_mm=float(args["tool_radius_mm"]) if args.get("tool_radius_mm") is not None else None,
+                holder_radius_mm=float(args["holder_radius_mm"]) if args.get("holder_radius_mm") is not None else None,
+                custom_frames=args.get("custom_frames"),
             )
         if name == "cam_inspect_stcp":
             return s.inspect_stcp_file(self._req_str(args, "file_path")).model_dump()
