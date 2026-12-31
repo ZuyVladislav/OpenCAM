@@ -14,7 +14,7 @@
 use serde::Serialize;
 
 use crate::dexel::{CollisionEvent, MeshData};
-use crate::voxel_ipw::{DeviationMapReport, ToolSweep5Axis};
+use crate::voxel_ipw::{DeviationMapReport, ToolAssemblyExtra, ToolSweep5Axis};
 
 #[inline]
 fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
@@ -452,8 +452,128 @@ impl TriDexelStock {
         removed_vol / 3.0
     }
 
+    /// Check whether a finite cylindrical/ball tool segment intersects any solid dexel span
+    /// across all three orthogonal grids (exact continuous intersection along X, Y, and Z rays).
+    #[allow(clippy::too_many_arguments)]
+    fn tool_segment_intersects_stock(
+        &self,
+        base: [f64; 3],
+        u: [f64; 3],
+        radius: f64,
+        length: f64,
+        is_ball: bool,
+        shrink: f64,
+        min_overlap: f64,
+    ) -> bool {
+        if !radius.is_finite() || !length.is_finite() || radius <= 1e-6 || length <= 1e-6 {
+            return false;
+        }
+        let eff_r = (radius - shrink).max(0.05);
+        let top = [
+            base[0] + length * u[0],
+            base[1] + length * u[1],
+            base[2] + length * u[2],
+        ];
+        let pad = eff_r;
+        let bx0 = base[0].min(top[0]) - pad;
+        let bx1 = base[0].max(top[0]) + pad;
+        let by0 = base[1].min(top[1]) - pad;
+        let by1 = base[1].max(top[1]) + pad;
+        let bz0 = base[2].min(top[2]) - pad;
+        let bz1 = base[2].max(top[2]) + pad;
+
+        if bx1 <= self.x_min + min_overlap
+            || bx0 >= self.x_max - min_overlap
+            || by1 <= self.y_min + min_overlap
+            || by0 >= self.y_max - min_overlap
+            || bz1 <= self.z_min + min_overlap
+            || bz0 >= self.z_max - min_overlap
+        {
+            return false;
+        }
+
+        let ix0 = (((bx0 - self.x_min) / self.dx).floor() as isize).clamp(0, self.nx as isize - 1) as usize;
+        let ix1 = (((bx1 - self.x_min) / self.dx).ceil() as isize).clamp(0, self.nx as isize - 1) as usize;
+        let iy0 = (((by0 - self.y_min) / self.dy).floor() as isize).clamp(0, self.ny as isize - 1) as usize;
+        let iy1 = (((by1 - self.y_min) / self.dy).ceil() as isize).clamp(0, self.ny as isize - 1) as usize;
+        let iz0 = (((bz0 - self.z_min) / self.dz).floor() as isize).clamp(0, self.nz as isize - 1) as usize;
+        let iz1 = (((bz1 - self.z_min) / self.dz).ceil() as isize).clamp(0, self.nz as isize - 1) as usize;
+
+        // 1. Z-rays (vertical / top-bottom engagement)
+        for ix in ix0..=ix1 {
+            let rx = self.x_center(ix);
+            for iy in iy0..=iy1 {
+                let ry = self.y_center(iy);
+                if let Some((t0, t1)) = ray_intersect_tool([rx, ry, 0.0], 2, base, u, eff_r, length, is_ball) {
+                    for &(s_lo, s_hi) in &self.z_grid[ix * self.ny + iy] {
+                        if s_hi.min(t1) - s_lo.max(t0) > min_overlap {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. X-rays (continuous lateral engagement along X)
+        for iy in iy0..=iy1 {
+            let ry = self.y_center(iy);
+            for iz in iz0..=iz1 {
+                let rz = self.z_center(iz);
+                if let Some((t0, t1)) = ray_intersect_tool([0.0, ry, rz], 0, base, u, eff_r, length, is_ball) {
+                    for &(s_lo, s_hi) in &self.x_grid[iy * self.nz + iz] {
+                        if s_hi.min(t1) - s_lo.max(t0) > min_overlap {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Y-rays (continuous lateral engagement along Y)
+        for ix in ix0..=ix1 {
+            let rx = self.x_center(ix);
+            for iz in iz0..=iz1 {
+                let rz = self.z_center(iz);
+                if let Some((t0, t1)) = ray_intersect_tool([rx, 0.0, rz], 1, base, u, eff_r, length, is_ball) {
+                    for &(s_lo, s_hi) in &self.y_grid[ix * self.nz + iz] {
+                        if s_hi.min(t1) - s_lo.max(t0) > min_overlap {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Sub-cell micro-cutter guard (when eff_r < cell spacing so centerline could pass between ray centers)
+        if eff_r < self.dx.max(self.dy).max(self.dz) {
+            for frac in [0.05_f64, 0.5, 0.95] {
+                let p = [
+                    base[0] + (length * frac) * u[0],
+                    base[1] + (length * frac) * u[1],
+                    base[2] + (length * frac) * u[2],
+                ];
+                if self.is_point_inside(p) {
+                    return true;
+                }
+            }
+        }
+
+        false
+    }
+
     /// Apply a 5-axis (or 3-axis / robotics) linear tool sweep across all 3 orthogonal dexel grids.
     pub fn apply_5axis_sweep(&mut self, sweep: ToolSweep5Axis, op_id: &str, block_index: usize) {
+        self.apply_5axis_sweep_with_assembly(sweep, ToolAssemblyExtra::default(), op_id, block_index);
+    }
+
+    /// Apply a 5-axis sweep with full cutter + shank + holder rapid collision verification.
+    pub fn apply_5axis_sweep_with_assembly(
+        &mut self,
+        sweep: ToolSweep5Axis,
+        extra: ToolAssemblyExtra,
+        op_id: &str,
+        block_index: usize,
+    ) {
         if !sweep.p0.iter().all(|v| v.is_finite())
             || !sweep.p1.iter().all(|v| v.is_finite())
             || !sweep.axis0.iter().all(|v| v.is_finite())
@@ -476,13 +596,14 @@ impl TriDexelStock {
         let ang_cos = dot3(u0, u1).clamp(-1.0, 1.0);
         let ang_deg = ang_cos.acos().to_degrees();
         let n_ang = (ang_deg / 3.0).ceil() as usize;
-        let n_steps = n_lin.max(n_ang).clamp(1, 320);
+        let n_steps = n_lin.max(n_ang).clamp(1, 4096);
 
         // Pure retract along +tool_axis does not false-flag RAPID_IN_STOCK at the starting contact point
-        let is_pure_retract = sweep.is_rapid && dist > 1e-4 && (dot3(dp, u0) / dist) > 0.96;
+        let is_pure_retract = sweep.is_rapid && dist > 1e-4 && (dot3(dp, u0) / dist) > 0.96 && ang_deg < 1.0;
 
         let mut rapid_hit = false;
         let mut rapid_hit_pt = sweep.p1;
+        let mut rapid_hit_part = "cutter";
 
         for s in 0..=n_steps {
             let t = s as f64 / n_steps as f64;
@@ -501,22 +622,59 @@ impl TriDexelStock {
             ]);
 
             if sweep.is_rapid {
-                // Check interior engagement without removing material on rapid crash
-                let probe_r = (sweep.tool_radius - 0.15).max(0.1);
-                let probe_tip = [
-                    tip[0] + 0.15 * u[0],
-                    tip[1] + 0.15 * u[1],
-                    tip[2] + 0.15 * u[2],
+                let cutter_shrink = if is_pure_retract { 0.08 } else { 0.015 };
+                let cutter_overlap = if is_pure_retract { 0.05 } else { 0.02 };
+                let cutter_hit = self.tool_segment_intersects_stock(
+                    tip,
+                    u,
+                    sweep.tool_radius,
+                    sweep.flute_length,
+                    sweep.is_ball,
+                    cutter_shrink,
+                    cutter_overlap,
+                );
+                let shank_base = [
+                    tip[0] + sweep.flute_length * u[0],
+                    tip[1] + sweep.flute_length * u[1],
+                    tip[2] + sweep.flute_length * u[2],
                 ];
-                if self.is_point_inside(probe_tip)
-                    || self.is_point_inside([
-                        probe_tip[0] + probe_r * 0.5,
-                        probe_tip[1],
-                        probe_tip[2],
-                    ])
-                {
+                let shank_hit = extra.shank_length > 1e-4
+                    && extra.shank_radius > 1e-4
+                    && self.tool_segment_intersects_stock(
+                        shank_base,
+                        u,
+                        extra.shank_radius,
+                        extra.shank_length,
+                        false,
+                        0.015,
+                        0.02,
+                    );
+                let holder_base = [
+                    shank_base[0] + extra.shank_length * u[0],
+                    shank_base[1] + extra.shank_length * u[1],
+                    shank_base[2] + extra.shank_length * u[2],
+                ];
+                let holder_hit = extra.holder_length > 1e-4
+                    && extra.holder_radius > 1e-4
+                    && self.tool_segment_intersects_stock(
+                        holder_base,
+                        u,
+                        extra.holder_radius,
+                        extra.holder_length,
+                        false,
+                        0.015,
+                        0.02,
+                    );
+                if cutter_hit || shank_hit || holder_hit {
                     rapid_hit = true;
                     rapid_hit_pt = tip;
+                    rapid_hit_part = if holder_hit && !cutter_hit {
+                        "toolholder"
+                    } else if shank_hit && !cutter_hit {
+                        "tool shank"
+                    } else {
+                        "cutter"
+                    };
                     break;
                 }
             } else {
@@ -534,7 +692,7 @@ impl TriDexelStock {
                 y: rapid_hit_pt[1],
                 z: rapid_hit_pt[2],
                 message: format!(
-                    "5X Tri-Dexel rapid move (G00) collides with stock at ({:.2}, {:.2}, {:.2})",
+                    "5X Tri-Dexel rapid move (G00, {rapid_hit_part}) collides with stock at ({:.2}, {:.2}, {:.2})",
                     rapid_hit_pt[0], rapid_hit_pt[1], rapid_hit_pt[2]
                 ),
             });
@@ -845,5 +1003,26 @@ mod tests {
         stock.apply_5axis_sweep(nan_sweep, "bad", 1);
         assert!(!stock.is_point_inside([f64::NAN, 0.0, 5.0]));
         assert!((stock.current_volume_mm3() - 12_000.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn test_tridexel_lateral_rapid_g00_full_diameter_and_holder() {
+        // Stock X[-20;20] Y[-20;20] Z[-10;0], D10 cutter (R=5)
+        for (y_pos, expect_hit) in [(22.0, true), (24.0, true), (24.9, true), (25.1, false)] {
+            let mut stock = TriDexelStock::new_box(-20.0, 20.0, -20.0, 20.0, -10.0, 0.0, 36, 36, 24);
+            let sweep = ToolSweep5Axis {
+                p0: [-15.0, y_pos, -5.0],
+                p1: [15.0, y_pos, -5.0],
+                axis0: [0.0, 0.0, 1.0],
+                axis1: [0.0, 0.0, 1.0],
+                tool_radius: 5.0,
+                flute_length: 20.0,
+                is_ball: false,
+                is_rapid: true,
+            };
+            stock.apply_5axis_sweep(sweep, "lat_g00", 1);
+            let has_hit = stock.collisions.iter().any(|c| c.code == "RAPID_IN_STOCK");
+            assert_eq!(has_hit, expect_hit, "TriDexel lateral G00 at Y={y_pos} mismatch");
+        }
     }
 }

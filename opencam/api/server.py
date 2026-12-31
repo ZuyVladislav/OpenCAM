@@ -1131,6 +1131,7 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
         tool_change_style: Optional[str] = None,
         coolant_on_code: Optional[str] = None,
         coolant_off_code: Optional[str] = None,
+        allow_draft: bool = False,
     ) -> PlainTextResponse:
         try:
             overrides = {
@@ -1151,15 +1152,31 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
                 postprocessor=postprocessor,
                 post_config=p_cfg or None,
                 preset=preset,
+                allow_draft=allow_draft,
             )
             if not res.setups:
                 raise HTTPException(status_code=404, detail=f"Setup '{setup_id}' not found")
             s = res.setups[0]
+            if (s.release_gate in {"FAIL", "UNSUPPORTED"} or not res.all_valid) and not allow_draft:
+                raise HTTPException(
+                    status_code=422,
+                    detail={
+                        "error": "RELEASE_GATE_BLOCKED",
+                        "release_gate": s.release_gate,
+                        "reasons": s.release_gate_reasons,
+                        "hint": "Pass allow_draft=true only for unverified draft inspection.",
+                    },
+                )
             fname = f"{project_id}_{setup_id}{s.file_extension}"
-            return PlainTextResponse(
-                content=s.gcode,
-                headers={"Content-Disposition": f'attachment; filename="{fname}"'},
-            )
+            headers = {
+                "Content-Disposition": f'attachment; filename="{fname}"',
+                "X-OpenCAM-Release-Gate": str(s.release_gate),
+            }
+            if allow_draft and s.release_gate != "PASS":
+                headers["X-OpenCAM-Draft-Export"] = "true"
+            return PlainTextResponse(content=s.gcode, headers=headers)
+        except HTTPException:
+            raise
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except (ValueError, ValidationError) as exc:

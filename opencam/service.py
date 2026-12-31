@@ -115,8 +115,10 @@ from opencam.postprocessors import (
     IsoVerificationReport,
     PostProcessor,
     PostProcessorConfig,
+    ReleaseGateStatus,
     apply_post_config_transforms,
     dump_post_definition_yaml,
+    evaluate_release_gate,
     get_post_config_preset,
     get_postprocessor,
     list_post_config_presets,
@@ -154,6 +156,7 @@ class _ProjectSession:
     part_id: Optional[str] = None
     toolpaths: dict[str, SetupToolpath] = field(default_factory=dict)
     simulations: dict[str, SimulationResult] = field(default_factory=dict)
+    fixture_collision_reports: dict[str, Any] = field(default_factory=dict)
     gcodes: dict[str, str] = field(default_factory=dict)
 
 
@@ -235,6 +238,8 @@ class PostprocessSetupResult(BaseModel):
     output_file: Optional[str] = None
     verification: GCodeVerificationReport
     iso_verification: IsoVerificationReport
+    release_gate: ReleaseGateStatus = "NOT_VERIFIED"
+    release_gate_reasons: list[str] = Field(default_factory=list)
     gcode: str
     frame_gcode_lines: list[Optional[int]] = Field(default_factory=list)
 
@@ -243,6 +248,8 @@ class PostprocessResponse(BaseModel):
     project_id: str
     postprocessor: str
     all_valid: bool
+    release_gate: ReleaseGateStatus = "NOT_VERIFIED"
+    release_gate_reasons: list[str] = Field(default_factory=list)
     setups: list[PostprocessSetupResult] = Field(default_factory=list)
 
 
@@ -2044,13 +2051,31 @@ class OpenCAMService:
                 n_vec = list(face.normal)
                 if n_vec[2] < -0.05:
                     n_vec = [-n_vec[0], -n_vec[1], -n_vec[2]]
+                stock_w = max(float(setup.stock.width), float(setup.stock.diameter), 40.0)
+                stock_d = max(float(setup.stock.depth), float(setup.stock.diameter), 40.0)
+                stock_h = max(float(setup.stock.height), float(setup.stock.length), 20.0)
+                z0_st = float(setup.wcs.origin_z)
+                n_len = math.sqrt(n_vec[0] ** 2 + n_vec[1] ** 2 + n_vec[2] ** 2) or 1.0
+                nu = (n_vec[0] / n_len, n_vec[1] / n_len, n_vec[2] / n_len)
+                ox, oy, oz = float(face.center[0]), float(face.center[1]), float(face.center[2])
+                max_proj = 15.0
+                for sx in (-0.5 * stock_w, 0.5 * stock_w):
+                    for sy in (-0.5 * stock_d, 0.5 * stock_d):
+                        for sz in (z0_st, z0_st + stock_h):
+                            proj = (sx - ox) * nu[0] + (sy - oy) * nu[1] + (sz - oz) * nu[2]
+                            if proj > max_proj:
+                                max_proj = proj
+                z_safe_3p2 = round(max(18.0, max_proj + 18.0), 2)
+                world_z_safe_3p2 = round(z0_st + stock_h + 28.0, 2)
                 params = {
                     "plane_normal": n_vec,
                     "plane_origin": list(face.center),
                     "contour": [[-half_l, -half_l], [half_l, -half_l], [half_l, half_l], [-half_l, half_l]],
-                    "z_top": 0.0,
-                    "z_bottom": -2.5,
+                    "z_top": 2.5,
+                    "z_bottom": 0.0,
                     "z_step": 1.25,
+                    "z_safe": z_safe_3p2,
+                    "world_z_safe": world_z_safe_3p2,
                     "source_face_id": face_id,
                 }
                 op_name = f"{op_num:02d} Face#{face_id} 3+2 Indexed Face"
@@ -3469,6 +3494,7 @@ class OpenCAMService:
         out_dir: Optional[str | Path] = None,
         post_config: Optional[dict[str, Any]] = None,
         preset: Optional[str] = None,
+        allow_draft: bool = False,
     ) -> PostprocessResponse:
         if project_id not in self._projects:
             raise KeyError(f"Unknown project_id '{project_id}'")
@@ -3498,6 +3524,16 @@ class OpenCAMService:
 
         results: list[PostprocessSetupResult] = []
         all_valid = True
+        overall_reasons: list[str] = []
+        overall_gate: ReleaseGateStatus = "PASS"
+        gate_priority: dict[str, int] = {
+            "PASS": 0,
+            "NOT_VERIFIED": 1,
+            "INCOMPLETE": 2,
+            "UNSUPPORTED": 3,
+            "FAIL": 4,
+        }
+
         for setup in sess.project.setups:
             if setup_id and setup.id != setup_id:
                 continue
@@ -3507,8 +3543,84 @@ class OpenCAMService:
                 gcode = apply_post_config_transforms(gcode, cfg, dialect=verify_dialect)
             sess.gcodes[f"{setup.id}:{post_key}"] = gcode
             rep = verify_gcode(gcode, dialect=verify_dialect, machine=machine)
-            if not rep.valid:
+            iso_rep = verify_iso6983(gcode, dialect=verify_dialect, machine=machine)
+
+            # Ensure simulation safety status is evaluated for release gating
+            sim_res = sess.simulations.get(setup.id)
+            if sim_res is None:
+                try:
+                    self.simulate(project_id, setup_id=setup.id, include_mesh=False)
+                    sim_res = sess.simulations.get(setup.id)
+                except Exception:
+                    sim_res = None
+
+            syntax_errs = [f"{i.code}: {i.message}" for i in rep.issues if i.severity == "error"]
+            iso_errs = [f"{d.code}: {d.message}" for d in iso_rep.issues if d.severity == "error"]
+
+            sim_run = sim_res is not None
+            sim_coll_free = True
+            sim_coll_msgs: list[str] = []
+            sim_gouge_free = True
+            sim_gouge_cnt = 0
+            sim_max_gouge = 0.0
+            if sim_res is not None:
+                sim_coll_free = bool(sim_res.collision_free) and len(sim_res.collisions) == 0
+                sim_coll_msgs = [f"{c.code}: {c.message}" for c in sim_res.collisions[:10]]
+                sim_gouge_free = bool(sim_res.gouge_free)
+                if not sim_gouge_free and sim_res.deviation_map is not None:
+                    sim_gouge_cnt = int(sim_res.deviation_map.gouge_count)
+                    sim_max_gouge = float(sim_res.deviation_map.max_gouge_mm)
+                if sim_res.release_gate == "NOT_VERIFIED":
+                    sim_run = False
+
+            fix_rep = sess.fixture_collision_reports.get(setup.id)
+            fix_free = True
+            fix_msgs: list[str] = []
+            if fix_rep is not None and not getattr(fix_rep, "collision_free", True):
+                fix_free = False
+                fix_msgs = [h.message for h in getattr(fix_rep, "hits", [])[:5]] or ["FIXTURE_ASSEMBLY_COLLISION"]
+
+            extra_fail: list[str] = []
+            incomplete_reasons: list[str] = []
+            for op_tp in stp.operations:
+                for w in op_tp.warnings:
+                    wu = w.upper()
+                    if any(
+                        tok in wu
+                        for tok in (
+                            "BORING_BAR_COLLISION",
+                            "UNREACHABLE",
+                            "POST-REWIND CONTINUOUS 5X COLLISION",
+                            "LEFT 1 COLLISION",
+                            "COLLISION BLOCK(S)",
+                        )
+                    ):
+                        extra_fail.append(f"{op_tp.operation_id}: {w}")
+                    elif "INCOMPLETE" in wu or "RING_LIMIT" in wu:
+                        incomplete_reasons.append(f"{op_tp.operation_id}: {w}")
+
+            setup_gate, setup_reasons = evaluate_release_gate(
+                syntax_valid=rep.valid,
+                syntax_errors=syntax_errs,
+                iso_valid=iso_rep.valid,
+                iso_errors=iso_errs,
+                simulation_run=sim_run,
+                collision_free=sim_coll_free,
+                collision_messages=sim_coll_msgs,
+                gouge_free=sim_gouge_free,
+                gouge_count=sim_gouge_cnt,
+                max_gouge_mm=sim_max_gouge,
+                fixture_collision_free=fix_free,
+                fixture_collision_messages=fix_msgs,
+                incomplete_reasons=incomplete_reasons,
+                extra_fail_reasons=extra_fail,
+            )
+
+            if setup_gate in {"FAIL", "UNSUPPORTED", "INCOMPLETE"}:
                 all_valid = False
+            if gate_priority[setup_gate] > gate_priority[overall_gate]:
+                overall_gate = setup_gate
+            overall_reasons.extend(f"[{setup.id}] {r}" for r in setup_reasons)
 
             frame_lines: list[Optional[int]] = []
             if setup.id in sess.simulations:
@@ -3517,7 +3629,7 @@ class OpenCAMService:
                 )
 
             out_file: Optional[str] = None
-            if out_dir is not None:
+            if out_dir is not None and (setup_gate != "FAIL" or allow_draft):
                 p = Path(out_dir) / f"{project_id}_{setup.id}{post.file_extension}"
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_text(gcode, encoding="utf-8")
@@ -3531,15 +3643,21 @@ class OpenCAMService:
                     file_extension=post.file_extension,
                     output_file=out_file,
                     verification=rep,
-                    iso_verification=verify_iso6983(gcode, dialect=verify_dialect, machine=machine),
+                    iso_verification=iso_rep,
+                    release_gate=setup_gate,
+                    release_gate_reasons=setup_reasons,
                     gcode=gcode,
                     frame_gcode_lines=frame_lines,
                 )
             )
+        if not results:
+            overall_gate = "NOT_VERIFIED"
         return PostprocessResponse(
             project_id=project_id,
             postprocessor=post_key,
             all_valid=all_valid,
+            release_gate=overall_gate,
+            release_gate_reasons=overall_reasons,
             setups=results,
         )
 
@@ -5454,6 +5572,22 @@ class OpenCAMService:
                 cx, cy, cz = 0.0, 0.0, 50.0
                 f_idx = 0
                 for op_tp in stp.operations:
+                    op_tr = float(tool_radius_mm) if tool_radius_mm is not None else 5.0
+                    op_hr = float(holder_radius_mm) if holder_radius_mm is not None else 20.0
+                    op_fl = 25.0
+                    op_hl = 55.0
+                    try:
+                        op_tool = sess.project.get_tool(op_tp.tool_id)
+                        if tool_radius_mm is None:
+                            op_tr = max(0.5, float(op_tool.diameter) * 0.5)
+                        if holder_radius_mm is None:
+                            op_hr = max(op_tr + 4.0, float(op_tool.holder_diameter) * 0.5)
+                        if float(op_tool.flute_length or 0.0) > 0.0:
+                            op_fl = max(4.0, float(op_tool.flute_length))
+                        if float(op_tool.holder_length or 0.0) > 0.0:
+                            op_hl = max(10.0, float(op_tool.holder_length))
+                    except Exception:
+                        pass
                     for b in op_tp.blocks:
                         if b.motion not in {MotionType.RAPID, MotionType.LINEAR, MotionType.ARC_CW, MotionType.ARC_CCW}:
                             continue
@@ -5474,11 +5608,15 @@ class OpenCAMService:
                                 "az": float(ta[2]),
                                 "op_id": op_tp.operation_id,
                                 "frame_index": f_idx,
+                                "tool_radius_mm": op_tr,
+                                "holder_radius_mm": op_hr,
+                                "flute_length_mm": op_fl,
+                                "holder_length_mm": op_hl,
                             }
                         )
                         f_idx += 1
 
-        # Pick active tool radius / holder radius from setup if not overridden
+        # Pick fallback tool radius / holder radius for custom_frames when not embedded per frame
         eff_tool_r = float(tool_radius_mm) if tool_radius_mm is not None else 5.0
         eff_holder_r = float(holder_radius_mm) if holder_radius_mm is not None else 20.0
         if tool_radius_mm is None and setup.operations:
@@ -5496,6 +5634,7 @@ class OpenCAMService:
             holder_radius_mm=eff_holder_r,
             safety_margin_mm=float(safety_margin_mm),
         )
+        sess.fixture_collision_reports[setup.id] = rep
         out = rep.model_dump()
         out["project_id"] = project_id
         return out

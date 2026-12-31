@@ -177,8 +177,9 @@ def _generate_chamfer_operation(
     from opencam.models.tools import compute_cutting_conditions
 
     params = op.params or {}
-    z_top = float(params.get("z_top", setup.stock.height if setup.stock.kind.value == "box" else 0.0))
-    z_safe = float(params.get("z_safe", z_top + 12.0))
+    stock_top = float(setup.wcs.origin_z) + (float(setup.stock.height) if setup.stock.kind.value == "box" else 0.0)
+    z_top = float(params.get("z_top", stock_top))
+    z_safe = max(float(params.get("z_safe", z_top + 12.0)), stock_top + 10.0)
     chamfer_size = max(0.1, min(10.0, float(params.get("chamfer_size_mm", 0.8))))
     raw_xyz = params.get("edge_points_xyz")
     pts_xyz: list[tuple[float, float, float]] = []

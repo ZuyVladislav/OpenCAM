@@ -961,7 +961,30 @@ impl MachineCollisionTree {
         }
     }
 
-    /// Evaluate a full trajectory of poses in one native Rust call, deduplicating by (op_id, code, node_a, node_b).
+    /// Estimate adaptive continuous-sweep linear step (<= 0.5 * active tool radius) from tree geometry.
+    fn adaptive_linear_step_mm(&self) -> f64 {
+        let mut min_r = f64::INFINITY;
+        for node in &self.nodes {
+            if node.spec.role == NodeRole::ActiveTool {
+                for bx in &node.spec.boxes {
+                    let he = bx.half_extents();
+                    let r = he[0].min(he[1]);
+                    if r > 1e-4 && r < min_r {
+                        min_r = r;
+                    }
+                }
+            }
+        }
+        if min_r.is_finite() {
+            (min_r * 0.5).clamp(0.25, 2.5)
+        } else {
+            1.5
+        }
+    }
+
+    /// Evaluate a full trajectory of poses in one native Rust call with continuous swept
+    /// sub-sampling (<= 0.5*R linear, <= 3 deg rotary) between consecutive frames so obstacles
+    /// between adjacent waypoints are never skipped. Deduplicates by (op_id, code, node_a, node_b).
     pub fn check_trajectory_batch(
         &self,
         poses: &[MachinePose],
@@ -970,8 +993,10 @@ impl MachineCollisionTree {
         let mut all_collisions = Vec::new();
         let mut seen: HashSet<(String, String, String, String)> = HashSet::new();
         let mut global_min_clearance = f64::INFINITY;
+        let lin_step = self.adaptive_linear_step_mm();
+        let ang_step = 3.0_f64;
 
-        for pose in poses {
+        let mut record_pose = |pose: &MachinePose| {
             let rep = self.check_pose(pose, safety_margin_mm);
             if rep.min_clearance_mm < global_min_clearance {
                 global_min_clearance = rep.min_clearance_mm;
@@ -987,6 +1012,43 @@ impl MachineCollisionTree {
                     all_collisions.push(ev);
                 }
             }
+        };
+
+        for (idx, pose) in poses.iter().enumerate() {
+            if idx > 0 {
+                let prev = &poses[idx - 1];
+                if prev.active_station == pose.active_station && prev.op_id == pose.op_id {
+                    let dx = pose.x - prev.x;
+                    let dy = pose.y - prev.y;
+                    let dz = pose.z - prev.z;
+                    let dw = pose.w - prev.w;
+                    let dist = (dx * dx + dy * dy + dz * dz + dw * dw).sqrt();
+                    let da = (pose.a_deg - prev.a_deg).abs();
+                    let db = (pose.b_deg - prev.b_deg).abs();
+                    let dc = (pose.c_deg - prev.c_deg).abs();
+                    let max_ang = da.max(db).max(dc);
+                    let n_lin = (dist / lin_step).ceil() as usize;
+                    let n_ang = (max_ang / ang_step).ceil() as usize;
+                    let n_sub = n_lin.max(n_ang).clamp(1, 2048);
+                    for s in 1..n_sub {
+                        let t = s as f64 / n_sub as f64;
+                        let mid = MachinePose {
+                            x: prev.x + t * dx,
+                            y: prev.y + t * dy,
+                            z: prev.z + t * dz,
+                            w: prev.w + t * dw,
+                            a_deg: prev.a_deg + t * (pose.a_deg - prev.a_deg),
+                            b_deg: prev.b_deg + t * (pose.b_deg - prev.b_deg),
+                            c_deg: prev.c_deg + t * (pose.c_deg - prev.c_deg),
+                            active_station: pose.active_station,
+                            op_id: pose.op_id.clone(),
+                            frame_index: pose.frame_index,
+                        };
+                        record_pose(&mid);
+                    }
+                }
+            }
+            record_pose(pose);
         }
 
         if !global_min_clearance.is_finite() {

@@ -186,6 +186,10 @@ class GCodeSimSpec(BaseModel):
     )
     tool_diameter_mm: float = Field(default=10.0, gt=0.2, le=200.0)
     tool_flute_length_mm: float = Field(default=28.0, gt=1.0, le=300.0)
+    tool_shank_diameter_mm: Optional[float] = Field(default=None, gt=0.2, le=200.0)
+    tool_shank_length_mm: float = Field(default=0.0, ge=0.0, le=300.0)
+    tool_holder_diameter_mm: Optional[float] = Field(default=None, gt=1.0, le=250.0)
+    tool_holder_length_mm: float = Field(default=0.0, ge=0.0, le=300.0)
     comp_3d_radius_mm: Optional[float] = Field(
         default=None,
         ge=0.0,
@@ -246,6 +250,10 @@ class GCodeSimResult(BaseModel):
     tri_dexel_used: bool = False
     tri_dexel_summary: Optional[dict[str, Any]] = None
     deviation_map: Optional[dict[str, Any]] = None
+    gouge_count: int = 0
+    max_gouge_mm: float = 0.0
+    release_gate: Literal["PASS", "FAIL", "NOT_VERIFIED", "UNSUPPORTED", "INCOMPLETE"] = "PASS"
+    release_gate_reasons: list[str] = Field(default_factory=list)
     collisions: list[dict[str, Any]] = Field(default_factory=list)
     issues: list[str] = Field(default_factory=list)
     frames: list[GCodeSimFrame] = Field(default_factory=list)
@@ -1703,6 +1711,18 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
             eff_flute = spec.tool_flute_length_mm
         else:
             eff_flute = max(spec.tool_flute_length_mm, (bz1 - bz0) + 6.0)
+        shank_l = float(spec.tool_shank_length_mm)
+        shank_r = (
+            float(spec.tool_shank_diameter_mm) * 0.5
+            if spec.tool_shank_diameter_mm is not None
+            else (tr if shank_l > 0.0 else 0.0)
+        )
+        holder_l = float(spec.tool_holder_length_mm)
+        holder_r = (
+            float(spec.tool_holder_diameter_mm) * 0.5
+            if spec.tool_holder_diameter_mm is not None
+            else (max(tr * 2.0, 18.0) if holder_l > 0.0 else 0.0)
+        )
         for i in range(1, len(frames)):
             f0, f1 = frames[i - 1], frames[i]
             td.apply_5axis_sweep(
@@ -1716,6 +1736,10 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
                 f1.motion == "rapid",
                 f"nc_line_{f1.source_line}",
                 f1.source_line,
+                shank_l,
+                shank_r,
+                holder_r,
+                holder_l,
             )
         tri_used = True
         tri_summary = json.loads(td.summary_json())
@@ -1728,9 +1752,32 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
 
     cutting_moves = sum(1 for f in frames if f.motion != "rapid")
     rapid_moves = sum(1 for f in frames if f.motion == "rapid")
+    gouge_count = int(dev_map.get("gouge_count", 0)) if dev_map else 0
+    max_gouge_mm = float(dev_map.get("max_gouge_mm", 0.0)) if dev_map else 0.0
+
+    gate_reasons: list[str] = []
+    if issues:
+        gate_reasons.extend(issues)
+    if collisions:
+        gate_reasons.extend(str(c.get("message") or c.get("code") or "COLLISION") for c in collisions)
+    if gouge_count > 0:
+        msg = (
+            f"GOUGE_DETECTED: {gouge_count} vertex/vertices over-cut "
+            f"(max_gouge={max_gouge_mm:.4f} mm > tol={spec.deviation_tolerance_mm:.4f} mm)"
+        )
+        gate_reasons.append(msg)
+        issues.append(msg)
+
+    if gate_reasons:
+        release_gate: Literal["PASS", "FAIL", "NOT_VERIFIED", "UNSUPPORTED", "INCOMPLETE"] = "FAIL"
+    elif spec.run_tri_dexel and not tri_used and len(frames) >= 2:
+        release_gate = "NOT_VERIFIED"
+        gate_reasons.append("TRI_DEXEL_UNAVAILABLE")
+    else:
+        release_gate = "PASS"
 
     return GCodeSimResult(
-        valid=len(issues) == 0 and len(collisions) == 0,
+        valid=(len(issues) == 0 and len(collisions) == 0 and gouge_count == 0),
         dialect=dialect,
         macro_b_used=macro_used,
         macro_calls=exp.macro_calls,
@@ -1753,6 +1800,10 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
         tri_dexel_used=tri_used,
         tri_dexel_summary=tri_summary,
         deviation_map=dev_map,
+        gouge_count=gouge_count,
+        max_gouge_mm=round(max_gouge_mm, 4),
+        release_gate=release_gate,
+        release_gate_reasons=gate_reasons,
         collisions=collisions,
         issues=issues,
         frames=frames,

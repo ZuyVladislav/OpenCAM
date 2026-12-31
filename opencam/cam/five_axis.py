@@ -1070,12 +1070,17 @@ def optimize_5axis_tool_axes(
         optimized.warnings.append(msg)
 
     if cfg.enable_rewind_retract:
-        optimized, rw_events, rw_blocks = insert_5axis_rewind_retract_moves(
+        optimized, rw_events, rw_blocks = _insert_and_verify_collision_free_rewind(
             optimized,
+            setup,
+            tool,
             machine,
-            retract_distance_mm=cfg.rewind_retract_distance_mm,
-            clearance_z_mm=cfg.rewind_clearance_z_mm,
-            max_axis_jump_deg=cfg.max_rotary_jump_deg,
+            part_mesh=part_mesh,
+            extra_fixture_boxes=extra_fixture_boxes,
+            tridexel_stock=None,
+            holder=holder,
+            cfg=cfg,
+            report=report,
         )
         report.rewind_events = rw_events
         report.rewind_blocks_inserted = rw_blocks
@@ -1184,6 +1189,7 @@ def insert_5axis_rewind_retract_moves(
     retract_distance_mm: float = 15.0,
     clearance_z_mm: float = 10.0,
     max_axis_jump_deg: float = 90.0,
+    min_safe_z_mm: Optional[float] = None,
 ) -> tuple[OperationToolpath, int, int]:
     """Detect A/B/C rotary-limit excursions or large flips and insert safe retract -> rewind -> return moves.
 
@@ -1198,6 +1204,8 @@ def insert_5axis_rewind_retract_moves(
     ):
         if not math.isfinite(float(pval)):
             raise ValueError(f"Non-finite {pname} in insert_5axis_rewind_retract_moves")
+    if min_safe_z_mm is not None and not math.isfinite(float(min_safe_z_mm)):
+        raise ValueError("Non-finite min_safe_z_mm in insert_5axis_rewind_retract_moves")
     retract_distance_mm = max(1.0, float(retract_distance_mm))
     clearance_z_mm = max(0.0, float(clearance_z_mm))
     max_axis_jump_deg = max(5.0, float(max_axis_jump_deg))
@@ -1215,6 +1223,8 @@ def insert_5axis_rewind_retract_moves(
         default=25.0,
     )
     safe_z_floor = max_z_seen + max(0.0, float(clearance_z_mm))
+    if min_safe_z_mm is not None:
+        safe_z_floor = max(safe_z_floor, float(min_safe_z_mm))
 
     out_blocks: list[ToolpathBlock] = []
     rewind_events = 0
@@ -1401,6 +1411,312 @@ def insert_5axis_rewind_retract_moves(
     return updated, rewind_events, inserted_blocks
 
 
+def _audit_5axis_continuous_trajectory(
+    op_tp: OperationToolpath,
+    setup: SetupSpec,
+    tool: ToolSpec,
+    machine: MachineProfile,
+    *,
+    part_mesh: Optional[tuple[list[float], list[int]] | trimesh.Trimesh] = None,
+    extra_fixture_boxes: Optional[list[BoxFixture]] = None,
+    tridexel_stock: Any = None,
+    holder: Optional[HolderSpec] = None,
+    cfg: ToolAxisOptimizationConfig,
+) -> tuple[int, int, float]:
+    """Continuously verify ALL 5-axis trajectory segments (including G00 rapid moves) against
+    fixtures, part mesh, trunnion, and optional TriDexel stock.
+
+    Returns (total_colliding_blocks, rapid_colliding_blocks, max_obstacle_z_mm).
+    """
+    assembly = build_machine_assembly(machine, setup)
+    all_boxes = list(assembly.fixture_boxes)
+    if extra_fixture_boxes:
+        all_boxes.extend(extra_fixture_boxes)
+
+    max_obs_z = max((float(bx.bmax[2]) for bx in all_boxes), default=float(setup.wcs.origin_z))
+
+    fix_bvh = None
+    part_bvh = None
+    trunnion_bvh = None
+    check_trunnion = bool(
+        cfg.check_fixture_collisions
+        and assembly.has_trunnion
+        and assembly.five_axis_kinematics in {"AC_TABLE", "BC_TABLE", "BC_HEAD_TABLE"}
+    )
+    if HAS_RUST_BVH:
+        if cfg.check_fixture_collisions and all_boxes:
+            fv, fi = boxes_to_mesh(all_boxes)
+            if fi:
+                fix_bvh = _rust_sim.TriangleBvh(fv, fi)
+        if check_trunnion:
+            tv, ti = trunnion_cradle_mesh(assembly)
+            if ti:
+                trunnion_bvh = _rust_sim.TriangleBvh(tv, ti)
+        if cfg.check_part_collisions and part_mesh is not None:
+            if isinstance(part_mesh, trimesh.Trimesh):
+                pv = np.asarray(part_mesh.vertices, dtype=np.float64).ravel().tolist()
+                pi = np.asarray(part_mesh.faces, dtype=np.int64).ravel().tolist()
+            else:
+                pv, pi = part_mesh
+            if pv and pi:
+                part_bvh = _rust_sim.TriangleBvh(pv, pi)
+                pv_z = pv[2::3]
+                if pv_z:
+                    max_obs_z = max(max_obs_z, float(max(pv_z)))
+
+    if fix_bvh is None and part_bvh is None and trunnion_bvh is None and tridexel_stock is None:
+        return 0, 0, max_obs_z
+
+    if holder is not None:
+        flute_len = float(tool.flute_length) if tool.flute_length > 0 else assembly.flute_length_mm
+        h_len = float(holder.gauge_length_mm)
+        h_rad = 0.5 * max(float(holder.body_diameter_mm), float(holder.collet_diameter_mm))
+        collet_r: Optional[float] = 0.5 * float(holder.collet_diameter_mm)
+    else:
+        flute_len = float(tool.flute_length) if tool.flute_length > 0 else assembly.flute_length_mm
+        h_len = assembly.holder_length_mm
+        h_rad = assembly.holder_radius_mm
+        collet_r = None
+    cutter_r = max(0.5, float(tool.diameter) * 0.5)
+    head_r = assembly.spindle_head_radius_mm
+    head_h = assembly.spindle_head_height_mm
+    lin_step = max(0.5, min(2.0, cutter_r * 0.5))
+
+    # Build continuous samples for EVERY motion segment (including RAPID G00 moves)
+    z_top = setup.wcs.origin_z + max(setup.stock.height, setup.stock.length, 20.0)
+    px, py, pz = 0.0, 0.0, z_top + 22.0
+    pa, pb, pc = 0.0, 0.0, 0.0
+    pax = (0.0, 0.0, 1.0)
+    have_prev = False
+
+    sample_poses: list[tuple[tuple[float, float, float], tuple[float, float, float]]] = []
+    sample_meta: list[tuple[int, bool]] = []  # (block_idx, is_rapid)
+
+    for b_idx, b in enumerate(op_tp.blocks):
+        if b.motion == MotionType.TOOL_CHANGE:
+            pz = z_top + 22.0
+            pax = (0.0, 0.0, 1.0)
+            have_prev = False
+            continue
+        if b.motion not in {MotionType.RAPID, MotionType.LINEAR, MotionType.ARC_CW, MotionType.ARC_CCW}:
+            continue
+        nx = px if b.x is None else float(b.x)
+        ny = py if b.y is None else float(b.y)
+        nz = pz if b.z is None else float(b.z)
+        na = pa if b.a is None else float(b.a)
+        nb = pb if b.b is None else float(b.b)
+        nc = pc if b.c is None else float(b.c)
+        has_rot = (b.a is not None) or (b.b is not None) or (b.c is not None)
+        if b.tool_axis is not None:
+            nax = _normalize_vec3(b.tool_axis)
+        elif has_rot:
+            nax = _normalize_vec3(forward_tool_axis(na, nb, nc, machine.five_axis_kinematics))
+        else:
+            nax = pax
+
+        is_rapid = b.motion == MotionType.RAPID
+        if have_prev:
+            dist = math.sqrt((nx - px) ** 2 + (ny - py) ** 2 + (nz - pz) ** 2)
+            ang = max(abs(na - pa), abs(nb - pb), abs(nc - pc), _angle_between_deg(pax, nax))
+            n_sub = max(1, int(math.ceil(dist / lin_step)), int(math.ceil(ang / 5.0)))
+            n_sub = min(n_sub, 256)
+            for s in range(1, n_sub + 1):
+                t = s / n_sub
+                st = (px + t * (nx - px), py + t * (ny - py), pz + t * (nz - pz))
+                if has_rot and b.tool_axis is None:
+                    sa = _normalize_vec3(
+                        forward_tool_axis(
+                            pa + t * (na - pa),
+                            pb + t * (nb - pb),
+                            pc + t * (nc - pc),
+                            machine.five_axis_kinematics,
+                        )
+                    )
+                else:
+                    sa = _normalize_vec3(
+                        (
+                            (1.0 - t) * pax[0] + t * nax[0],
+                            (1.0 - t) * pax[1] + t * nax[1],
+                            (1.0 - t) * pax[2] + t * nax[2],
+                        )
+                    )
+                sample_poses.append((st, sa))
+                sample_meta.append((b_idx, is_rapid))
+        else:
+            sample_poses.append(((nx, ny, nz), nax))
+            sample_meta.append((b_idx, is_rapid))
+
+        px, py, pz = nx, ny, nz
+        pa, pb, pc = na, nb, nc
+        pax = nax
+        have_prev = True
+
+    if not sample_poses:
+        return 0, 0, max_obs_z
+
+    colliding_blocks: set[int] = set()
+    rapid_colliding_blocks: set[int] = set()
+
+    # 1) Holder + spindle-head collision check against fixtures & part mesh
+    if fix_bvh is not None or part_bvh is not None:
+        base_res = evaluate_tool_assembly_clearances_batch(
+            sample_poses,
+            fix_bvh=fix_bvh,
+            part_bvh=part_bvh,
+            flute_length_mm=flute_len,
+            holder_length_mm=h_len,
+            holder_radius_mm=h_rad,
+            collet_radius_mm=collet_r,
+            spindle_head_radius_mm=head_r,
+            spindle_head_height_mm=head_h,
+            safety_margin_mm=cfg.safety_margin_mm,
+            check_part_holder=cfg.check_part_collisions,
+            check_spindle_head=cfg.check_spindle_head,
+        )
+        for (b_idx, is_rap), (hit, _, _) in zip(sample_meta, base_res):
+            if hit:
+                colliding_blocks.add(b_idx)
+                if is_rap:
+                    rapid_colliding_blocks.add(b_idx)
+
+    # 2) Full cutter-body (tip -> flute_len) continuous check against fixtures (all moves) & part (rapid G00)
+    if fix_bvh is not None:
+        cutter_caps = [
+            (
+                (t[0], t[1], t[2]),
+                (t[0] + ax[0] * flute_len, t[1] + ax[1] * flute_len, t[2] + ax[2] * flute_len),
+                cutter_r + cfg.safety_margin_mm,
+            )
+            for t, ax in sample_poses
+        ]
+        fix_cut_res = fix_bvh.check_capsules_batch(cutter_caps)
+        for (b_idx, is_rap), (hit, _, _) in zip(sample_meta, fix_cut_res):
+            if hit:
+                colliding_blocks.add(b_idx)
+                if is_rap:
+                    rapid_colliding_blocks.add(b_idx)
+
+    if part_bvh is not None:
+        rapid_indices = [k for k, (_, is_rap) in enumerate(sample_meta) if is_rap]
+        if rapid_indices:
+            rap_caps = [
+                (
+                    (sample_poses[k][0][0], sample_poses[k][0][1], sample_poses[k][0][2]),
+                    (
+                        sample_poses[k][0][0] + sample_poses[k][1][0] * flute_len,
+                        sample_poses[k][0][1] + sample_poses[k][1][1] * flute_len,
+                        sample_poses[k][0][2] + sample_poses[k][1][2] * flute_len,
+                    ),
+                    cutter_r,
+                )
+                for k in rapid_indices
+            ]
+            part_rap_res = part_bvh.check_capsules_batch(rap_caps)
+            for k_idx, (hit, _, _) in zip(rapid_indices, part_rap_res):
+                if hit:
+                    b_idx = sample_meta[k_idx][0]
+                    colliding_blocks.add(b_idx)
+                    rapid_colliding_blocks.add(b_idx)
+
+    # 3) Optional TriDexel stock rapid-entry / holder check
+    if tridexel_stock is not None and hasattr(tridexel_stock, "is_point_inside"):
+        for (b_idx, is_rap), (tip, ax) in zip(sample_meta, sample_poses):
+            hit_td, _ = check_tool_assembly_against_tridexel(
+                tip, ax, tool, tridexel_stock, holder=holder, safety_margin_mm=cfg.safety_margin_mm
+            )
+            if hit_td:
+                colliding_blocks.add(b_idx)
+                if is_rap:
+                    rapid_colliding_blocks.add(b_idx)
+
+    return len(colliding_blocks), len(rapid_colliding_blocks), max_obs_z
+
+
+def _insert_and_verify_collision_free_rewind(
+    op_tp: OperationToolpath,
+    setup: SetupSpec,
+    tool: ToolSpec,
+    machine: MachineProfile,
+    *,
+    part_mesh: Optional[tuple[list[float], list[int]] | trimesh.Trimesh] = None,
+    extra_fixture_boxes: Optional[list[BoxFixture]] = None,
+    tridexel_stock: Any = None,
+    holder: Optional[HolderSpec] = None,
+    cfg: ToolAxisOptimizationConfig,
+    report: ToolAxisOptimizationReport,
+) -> tuple[OperationToolpath, int, int]:
+    """Insert 5X rewind/retract moves and continuously verify ALL rebuilt G00/G01 segments against
+    fixtures, part, and stock; automatically elevate clearance height until G00 transitions are clear."""
+    assembly = build_machine_assembly(machine, setup)
+    all_boxes = list(assembly.fixture_boxes)
+    if extra_fixture_boxes:
+        all_boxes.extend(extra_fixture_boxes)
+
+    cutter_r = max(0.5, float(tool.diameter) * 0.5)
+    max_obs_z = max((float(bx.bmax[2]) for bx in all_boxes), default=float(setup.wcs.origin_z))
+    if part_mesh is not None:
+        if isinstance(part_mesh, trimesh.Trimesh) and len(part_mesh.vertices) > 0:
+            max_obs_z = max(max_obs_z, float(np.max(part_mesh.vertices[:, 2])))
+        elif isinstance(part_mesh, tuple) and part_mesh[0]:
+            max_obs_z = max(max_obs_z, float(max(part_mesh[0][2::3])))
+
+    max_tp_z = max((float(b.z) for b in op_tp.blocks if b.z is not None), default=25.0)
+    base_safe_z = max(
+        max_tp_z + cfg.rewind_clearance_z_mm,
+        max_obs_z + cutter_r + cfg.safety_margin_mm + max(cfg.rewind_clearance_z_mm, 5.0),
+    )
+
+    best_tp = op_tp
+    best_rw_events = 0
+    best_rw_blocks = 0
+    final_total_hits = 0
+    final_rapid_hits = 0
+
+    for extra_lift in (0.0, 15.0, 35.0, 70.0, 120.0):
+        cand_tp, rw_ev, rw_blk = insert_5axis_rewind_retract_moves(
+            op_tp,
+            machine,
+            retract_distance_mm=cfg.rewind_retract_distance_mm,
+            clearance_z_mm=cfg.rewind_clearance_z_mm,
+            max_axis_jump_deg=cfg.max_rotary_jump_deg,
+            min_safe_z_mm=base_safe_z + extra_lift,
+        )
+        if rw_ev == 0 and extra_lift == 0.0:
+            # No rewind moves were inserted; preserve upstream tilt-optimizer collision audit.
+            return cand_tp, 0, 0
+        total_hits, rapid_hits, _ = _audit_5axis_continuous_trajectory(
+            cand_tp,
+            setup,
+            tool,
+            machine,
+            part_mesh=part_mesh,
+            extra_fixture_boxes=extra_fixture_boxes,
+            tridexel_stock=tridexel_stock,
+            holder=holder,
+            cfg=cfg,
+        )
+        best_tp = cand_tp
+        best_rw_events = rw_ev
+        best_rw_blocks = rw_blk
+        final_total_hits = total_hits
+        final_rapid_hits = rapid_hits
+        if rapid_hits == 0:
+            break
+
+    if final_rapid_hits > 0:
+        report.remaining_collisions = max(report.remaining_collisions, final_rapid_hits)
+        msg = (
+            f"Post-rewind continuous 5X collision audit detected {final_rapid_hits} rapid G00 colliding block(s) "
+            f"(total hits: {final_total_hits})."
+        )
+        if msg not in report.warnings:
+            report.warnings.append(msg)
+        if msg not in best_tp.warnings:
+            best_tp.warnings.append(msg)
+
+    return best_tp, best_rw_events, best_rw_blocks
+
+
 def auto_tilt_and_rewind_5axis(
     op_tp: OperationToolpath,
     setup: SetupSpec,
@@ -1408,6 +1724,7 @@ def auto_tilt_and_rewind_5axis(
     machine: MachineProfile,
     *,
     part_mesh: Optional[tuple[list[float], list[int]] | trimesh.Trimesh] = None,
+    extra_fixture_boxes: Optional[list[BoxFixture]] = None,
     tridexel_stock: Any = None,
     holder: Optional[HolderSpec] = None,
     config: Optional[ToolAxisOptimizationConfig] = None,
@@ -1422,6 +1739,7 @@ def auto_tilt_and_rewind_5axis(
         tool,
         machine,
         part_mesh=part_mesh,
+        extra_fixture_boxes=extra_fixture_boxes,
         holder=holder,
         config=first_cfg,
     )
@@ -1501,12 +1819,17 @@ def auto_tilt_and_rewind_5axis(
             report.blocks_adjusted += tridexel_fixes
 
     if cfg.enable_rewind_retract:
-        opt_tp, rw_events, rw_blocks = insert_5axis_rewind_retract_moves(
+        opt_tp, rw_events, rw_blocks = _insert_and_verify_collision_free_rewind(
             opt_tp,
+            setup,
+            tool,
             machine,
-            retract_distance_mm=cfg.rewind_retract_distance_mm,
-            clearance_z_mm=cfg.rewind_clearance_z_mm,
-            max_axis_jump_deg=cfg.max_rotary_jump_deg,
+            part_mesh=part_mesh,
+            extra_fixture_boxes=extra_fixture_boxes,
+            tridexel_stock=tridexel_stock,
+            holder=holder,
+            cfg=cfg,
+            report=report,
         )
         report.rewind_events = rw_events
         report.rewind_blocks_inserted = rw_blocks

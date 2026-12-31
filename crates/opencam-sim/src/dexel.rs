@@ -187,8 +187,8 @@ impl LatheDexelStock {
                 let ri = self.inner_r[iz];
 
                 if is_rapid {
-                    // Rapid move through solid stock (with 0.45mm safety tolerance for lead-ins)
-                    if r < max_ro - 0.45 && r > ri + 0.45 && !rapid_reported {
+                    // Strict rapid-in-stock check without blind deadzone (only 0.02 mm float epsilon)
+                    if r < max_ro - 0.02 && r > ri + 0.02 && !rapid_reported {
                         self.collisions.push(CollisionEvent {
                             severity: "error".into(),
                             code: "RAPID_IN_STOCK".into(),

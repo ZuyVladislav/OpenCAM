@@ -709,39 +709,9 @@ def check_fixture_assembly_collisions(
             compiled_aabb_max=bmax,
         )
 
-    tree, _, node_cnt, _, _ = build_fixture_machine_collision_tree(
-        assembly,
-        tool_radius_mm=tool_radius_mm,
-        holder_radius_mm=holder_radius_mm,
-        flute_length_mm=flute_length_mm,
-        holder_length_mm=holder_length_mm,
-        safety_margin_mm=safety_margin_mm,
-    )
-
-    tree_hits = 0
-    if tree is not None:
-        poses_payload = [
-            {
-                "x": float(f.get("x", 0.0)),
-                "y": float(f.get("y", 0.0)),
-                "z": float(f.get("z", 0.0)),
-                "w": 0.0,
-                "a_deg": float(f.get("a", 0.0)),
-                "b_deg": float(f.get("b", 0.0)),
-                "c_deg": float(f.get("c", 0.0)),
-                "active_station": 0,
-                "op_id": str(f.get("op_id", "")),
-                "frame_index": int(f.get("frame_index", idx)),
-            }
-            for idx, f in enumerate(frames)
-        ]
-        rep_raw = json.loads(tree.check_trajectory_json(json.dumps(poses_payload), safety_margin_mm))
-        tree_hits = int(rep_raw.get("collision_count", len(rep_raw.get("collisions", []))))
-
-    # Per-component exact capsule attribution (flute + holder, 3X & 5X axis-aware) via Rust TriangleBvh
-    hits: list[FixtureCollisionHit] = []
-    capsules: list[tuple[tuple[float, float, float], tuple[float, float, float], float]] = []
-    for f in frames:
+    # Normalize per-frame tool assemblies (each operation can use its own tool radius / holder)
+    norm_frames: list[dict[str, Any]] = []
+    for idx, f in enumerate(frames):
         x = float(f.get("x", 0.0))
         y = float(f.get("y", 0.0))
         z = float(f.get("z", 0.0))
@@ -755,39 +725,173 @@ def check_fixture_assembly_collisions(
             ux, uy, uz = 0.0, 0.0, 1.0
         else:
             ux, uy, uz = raw_ax / ax_len, raw_ay / ax_len, raw_az / ax_len
-        # Flute capsule & holder capsule along actual 3X/5X tool axis
+
+        f_tr = float(f.get("tool_radius_mm", tool_radius_mm) or tool_radius_mm)
+        f_hr = float(f.get("holder_radius_mm", holder_radius_mm) or holder_radius_mm)
+        f_fl = float(f.get("flute_length_mm", flute_length_mm) or flute_length_mm)
+        f_hl = float(f.get("holder_length_mm", holder_length_mm) or holder_length_mm)
+        norm_frames.append(
+            {
+                "x": x,
+                "y": y,
+                "z": z,
+                "a": float(f.get("a", 0.0)),
+                "b": float(f.get("b", 0.0)),
+                "c": float(f.get("c", 0.0)),
+                "ux": ux,
+                "uy": uy,
+                "uz": uz,
+                "op_id": str(f.get("op_id", "")),
+                "frame_index": int(f.get("frame_index", idx)),
+                "tool_r": max(0.25, f_tr),
+                "holder_r": max(0.5, f_hr),
+                "flute_l": max(1.0, f_fl),
+                "holder_l": max(1.0, f_hl),
+            }
+        )
+
+    # Group contiguous segments by identical tool assembly for accurate per-operation MachineCollisionTree checks
+    tree_hits = 0
+    node_cnt = 0
+    tree_used = False
+    if HAS_RUST_MACHINE_TREE:
+        groups: list[tuple[tuple[float, float, float, float], list[dict[str, Any]]]] = []
+        for nf in norm_frames:
+            sig = (
+                round(nf["tool_r"], 3),
+                round(nf["holder_r"], 3),
+                round(nf["flute_l"], 3),
+                round(nf["holder_l"], 3),
+            )
+            if groups and groups[-1][0] == sig:
+                groups[-1][1].append(nf)
+            else:
+                groups.append((sig, [nf]))
+        for (g_tr, g_hr, g_fl, g_hl), g_frames in groups:
+            tree, _, g_nodes, _, _ = build_fixture_machine_collision_tree(
+                assembly,
+                tool_radius_mm=g_tr,
+                holder_radius_mm=g_hr,
+                flute_length_mm=g_fl,
+                holder_length_mm=g_hl,
+                safety_margin_mm=safety_margin_mm,
+            )
+            if tree is not None:
+                tree_used = True
+                node_cnt = max(node_cnt, g_nodes)
+                poses_payload = [
+                    {
+                        "x": nf["x"],
+                        "y": nf["y"],
+                        "z": nf["z"],
+                        "w": 0.0,
+                        "a_deg": nf["a"],
+                        "b_deg": nf["b"],
+                        "c_deg": nf["c"],
+                        "active_station": 0,
+                        "op_id": nf["op_id"],
+                        "frame_index": nf["frame_index"],
+                    }
+                    for nf in g_frames
+                ]
+                rep_raw = json.loads(tree.check_trajectory_json(json.dumps(poses_payload), safety_margin_mm))
+                tree_hits += int(rep_raw.get("collision_count", len(rep_raw.get("collisions", []))))
+
+    # Build continuously sub-sampled swept poses (<= 0.5*R linear, <= 3 deg rotary) between consecutive frames
+    swept_samples: list[dict[str, Any]] = []
+    for idx, cur in enumerate(norm_frames):
+        if idx > 0:
+            prev = norm_frames[idx - 1]
+            same_op = (prev["op_id"] == cur["op_id"])
+            if same_op:
+                dx = cur["x"] - prev["x"]
+                dy = cur["y"] - prev["y"]
+                dz = cur["z"] - prev["z"]
+                dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+                dot_u = max(-1.0, min(1.0, prev["ux"] * cur["ux"] + prev["uy"] * cur["uy"] + prev["uz"] * cur["uz"]))
+                ang_deg = math.degrees(math.acos(dot_u))
+                rot_deg = max(abs(cur["a"] - prev["a"]), abs(cur["b"] - prev["b"]), abs(cur["c"] - prev["c"]), ang_deg)
+                step_mm = max(0.25, min(2.0, 0.5 * min(prev["tool_r"], cur["tool_r"])))
+                n_sub = max(1, int(math.ceil(dist / step_mm)), int(math.ceil(rot_deg / 3.0)))
+                n_sub = min(n_sub, 1024)
+                for s in range(1, n_sub):
+                    t = s / n_sub
+                    mx = prev["x"] + t * dx
+                    my = prev["y"] + t * dy
+                    mz = prev["z"] + t * dz
+                    mux = (1.0 - t) * prev["ux"] + t * cur["ux"]
+                    muy = (1.0 - t) * prev["uy"] + t * cur["uy"]
+                    muz = (1.0 - t) * prev["uz"] + t * cur["uz"]
+                    ml = math.sqrt(mux * mux + muy * muy + muz * muz)
+                    if ml > 1e-9:
+                        mux, muy, muz = mux / ml, muy / ml, muz / ml
+                    else:
+                        mux, muy, muz = 0.0, 0.0, 1.0
+                    swept_samples.append(
+                        {
+                            "x": mx,
+                            "y": my,
+                            "z": mz,
+                            "ux": mux,
+                            "uy": muy,
+                            "uz": muz,
+                            "op_id": cur["op_id"],
+                            "frame_index": cur["frame_index"],
+                            "tool_r": cur["tool_r"],
+                            "holder_r": cur["holder_r"],
+                            "flute_l": cur["flute_l"],
+                            "holder_l": cur["holder_l"],
+                        }
+                    )
+        swept_samples.append(cur)
+
+    # Per-component exact capsule attribution (flute + holder, 3X & 5X axis-aware, per-operation tool) via Rust TriangleBvh
+    hits: list[FixtureCollisionHit] = []
+    capsules: list[tuple[tuple[float, float, float], tuple[float, float, float], float]] = []
+    for sp in swept_samples:
+        x, y, z = sp["x"], sp["y"], sp["z"]
+        ux, uy, uz = sp["ux"], sp["uy"], sp["uz"]
+        fl = sp["flute_l"]
+        hl = sp["holder_l"]
+        tr = sp["tool_r"]
+        hr = sp["holder_r"]
         capsules.append(
             (
-                (x + ux * 0.5, y + uy * 0.5, z + uz * 0.5),
-                (x + ux * flute_length_mm, y + uy * flute_length_mm, z + uz * flute_length_mm),
-                tool_radius_mm + safety_margin_mm,
+                (x, y, z),
+                (x + ux * fl, y + uy * fl, z + uz * fl),
+                tr + safety_margin_mm,
             )
         )
-        h_end = flute_length_mm + holder_length_mm
+        h_end = fl + hl
         capsules.append(
             (
-                (x + ux * flute_length_mm, y + uy * flute_length_mm, z + uz * flute_length_mm),
+                (x + ux * fl, y + uy * fl, z + uz * fl),
                 (x + ux * h_end, y + uy * h_end, z + uz * h_end),
-                holder_radius_mm + safety_margin_mm,
+                hr + safety_margin_mm,
             )
         )
 
-    engine = "rust_machine_tree_bvh" if (tree is not None and HAS_RUST_BVH) else "analytic_fallback"
+    engine = "rust_machine_tree_bvh" if (tree_used and HAS_RUST_BVH) else "analytic_fallback"
     if HAS_RUST_BVH and _rust_sim is not None:
         for comp, cv, ci in per_comp:
             bvh = _rust_sim.TriangleBvh(cv, ci)
             res = bvh.check_capsules_batch(capsules)
-            for idx, f in enumerate(frames):
+            seen_comp_frames: set[tuple[str, int]] = set()
+            for idx, sp in enumerate(swept_samples):
                 h_flute, p_flute, cp_flute = res[2 * idx]
                 h_hold, p_hold, cp_hold = res[2 * idx + 1]
                 if h_flute or h_hold:
+                    fk = (sp["op_id"], sp["frame_index"])
+                    if fk in seen_comp_frames:
+                        continue
+                    seen_comp_frames.add(fk)
                     pen = float(max(p_flute if h_flute else 0.0, p_hold if h_hold else 0.0))
                     cp = cp_hold if (h_hold and p_hold >= p_flute) else cp_flute
                     part_lbl = "оправки" if (h_hold and not h_flute) else "инструмента"
                     hits.append(
                         FixtureCollisionHit(
-                            frame_index=int(f.get("frame_index", idx)),
-                            op_id=str(f.get("op_id", "")),
+                            frame_index=sp["frame_index"],
+                            op_id=sp["op_id"],
                             component_id=comp.id,
                             component_name=comp.name,
                             penetration_mm=round(pen, 3),
@@ -803,22 +907,27 @@ def check_fixture_assembly_collisions(
             if len(hits) >= 40:
                 break
     else:
-        # Analytic AABB fallback
+        # Analytic AABB fallback over swept samples
         for comp, _, _ in per_comp:
             cbmin, cbmax = component_world_aabb(comp)
-            for idx, f in enumerate(frames):
-                x, y, z = float(f.get("x", 0.0)), float(f.get("y", 0.0)), float(f.get("z", 0.0))
-                r_chk = holder_radius_mm + safety_margin_mm
+            seen_comp_frames_fb: set[tuple[str, int]] = set()
+            for sp in swept_samples:
+                x, y, z = sp["x"], sp["y"], sp["z"]
+                r_chk = sp["holder_r"] + safety_margin_mm
                 if (
                     cbmin[0] - r_chk <= x <= cbmax[0] + r_chk
                     and cbmin[1] - r_chk <= y <= cbmax[1] + r_chk
-                    and cbmin[2] <= z + flute_length_mm + holder_length_mm
-                    and z + 0.5 <= cbmax[2]
+                    and cbmin[2] <= z + sp["flute_l"] + sp["holder_l"]
+                    and z <= cbmax[2]
                 ):
+                    fk = (sp["op_id"], sp["frame_index"])
+                    if fk in seen_comp_frames_fb:
+                        continue
+                    seen_comp_frames_fb.add(fk)
                     hits.append(
                         FixtureCollisionHit(
-                            frame_index=int(f.get("frame_index", idx)),
-                            op_id=str(f.get("op_id", "")),
+                            frame_index=sp["frame_index"],
+                            op_id=sp["op_id"],
                             component_id=comp.id,
                             component_name=comp.name,
                             penetration_mm=round(r_chk * 0.25, 3),

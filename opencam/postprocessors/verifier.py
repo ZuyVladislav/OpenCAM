@@ -2,14 +2,63 @@
 
 from __future__ import annotations
 
+import math
 import re
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import BaseModel, Field
 
 from opencam.models.machines import MachineProfile
 
 _WORD_RE = re.compile(r"([A-Z])([+-]?\d+(?:\.\d*)?|\.\d+)")
+
+ReleaseGateStatus = Literal["PASS", "FAIL", "NOT_VERIFIED", "UNSUPPORTED", "INCOMPLETE"]
+
+
+def evaluate_release_gate(
+    *,
+    syntax_valid: bool = True,
+    syntax_errors: Optional[list[str]] = None,
+    iso_valid: bool = True,
+    iso_errors: Optional[list[str]] = None,
+    simulation_run: bool = False,
+    collision_free: bool = True,
+    collision_messages: Optional[list[str]] = None,
+    gouge_free: bool = True,
+    gouge_count: int = 0,
+    max_gouge_mm: float = 0.0,
+    fixture_collision_free: bool = True,
+    fixture_collision_messages: Optional[list[str]] = None,
+    unsupported_reasons: Optional[list[str]] = None,
+    incomplete_reasons: Optional[list[str]] = None,
+    extra_fail_reasons: Optional[list[str]] = None,
+) -> tuple[ReleaseGateStatus, list[str]]:
+    """Unified machine-checkable NC program release gate evaluator."""
+    fail_reasons: list[str] = []
+    if not syntax_valid:
+        fail_reasons.extend(syntax_errors or ["GCODE_SYNTAX_INVALID"])
+    if not iso_valid:
+        fail_reasons.extend(iso_errors or ["ISO6983_VERIFICATION_FAILED"])
+    if not collision_free:
+        fail_reasons.extend(collision_messages or ["SIMULATION_COLLISION_DETECTED"])
+    if not gouge_free or gouge_count > 0:
+        fail_reasons.append(
+            f"GOUGE_DETECTED: {gouge_count} gouged vertex/pose(s), max_gouge={max_gouge_mm:.4f} mm"
+        )
+    if not fixture_collision_free:
+        fail_reasons.extend(fixture_collision_messages or ["FIXTURE_COLLISION_DETECTED"])
+    if extra_fail_reasons:
+        fail_reasons.extend(extra_fail_reasons)
+
+    if fail_reasons:
+        return "FAIL", fail_reasons
+    if unsupported_reasons:
+        return "UNSUPPORTED", list(unsupported_reasons)
+    if incomplete_reasons:
+        return "INCOMPLETE", list(incomplete_reasons)
+    if not simulation_run:
+        return "NOT_VERIFIED", ["SIMULATION_NOT_EXECUTED"]
+    return "PASS", []
 
 
 class GCodeIssue(BaseModel):
@@ -246,6 +295,10 @@ def verify_gcode(
     diamon_active = False
     plane_g = 18 if is_lathe_dialect else 17
     modal_motion_g: Optional[int] = None
+    incremental_mode = False
+    cur_x = 0.0
+    cur_y = 0.0
+    cur_z = 0.0
     drill_cycle_open = False
     in_transmit = False
     seen_n_labels: set[int] = set()
@@ -429,6 +482,11 @@ def verify_gcode(
             )
 
         arc_g_explicit = False
+        line_x_val: Optional[float] = None
+        line_y_val: Optional[float] = None
+        line_z_val: Optional[float] = None
+        line_r_val: Optional[float] = None
+        line_has_canned = False
         for letter, val_str in _WORD_RE.findall(code):
             val = float(val_str)
             if letter == "G":
@@ -438,12 +496,18 @@ def verify_gcode(
                     plane_g = 18
                 elif abs(val - 19.0) < 1e-3:
                     plane_g = 19
+                elif abs(val - 90.0) < 1e-3:
+                    incremental_mode = False
+                elif abs(val - 91.0) < 1e-3:
+                    incremental_mode = True
                 if abs(val - 0.0) < 1e-3 or abs(val - 1.0) < 1e-3 or val in {32.0, 33.0, 80.0, 81.0, 83.0, 84.0}:
                     modal_motion_g = int(round(val))
                 elif abs(val - 2.0) < 1e-3 or abs(val - 3.0) < 1e-3:
                     modal_motion_g = int(round(val))
                     arc_g_explicit = True
                     arcs_count += 1
+                if val in {74.0, 81.0, 82.0, 83.0, 84.0, 85.0, 86.0, 87.0, 88.0, 89.0}:
+                    line_has_canned = True
                 if abs(val - 41.0) < 1e-3 or abs(val - 42.0) < 1e-3:
                     tnrc_active = True
                     cycles.add(f"G{int(round(val))}")
@@ -574,6 +638,49 @@ def verify_gcode(
                     )
                 else:
                     seen_drill_poses[pose_key] = idx
+
+        if not is_supa:
+            mx_w = re.search(r"\bX([+-]?\d+(?:\.\d*)?|\.\d+)", code)
+            my_w = re.search(r"\bY([+-]?\d+(?:\.\d*)?|\.\d+)", code)
+            mz_w = re.search(r"\bZ([+-]?\d+(?:\.\d*)?|\.\d+)", code)
+            mr_w = re.search(r"\bR([+-]?\d+(?:\.\d*)?|\.\d+)", code)
+            if mx_w:
+                line_x_val = float(mx_w.group(1))
+            if my_w:
+                line_y_val = float(my_w.group(1))
+            if mz_w:
+                line_z_val = float(mz_w.group(1))
+            if mr_w:
+                line_r_val = float(mr_w.group(1))
+            nx_cur = (cur_x + line_x_val) if (incremental_mode and line_x_val is not None) else (cur_x if line_x_val is None else line_x_val)
+            ny_cur = (cur_y + line_y_val) if (incremental_mode and line_y_val is not None) else (cur_y if line_y_val is None else line_y_val)
+            nz_cur = (cur_z + line_z_val) if (incremental_mode and line_z_val is not None) else (cur_z if line_z_val is None else line_z_val)
+            if (
+                modal_motion_g in {2, 3}
+                and not line_has_canned
+                and not drill_cycle_open
+                and line_r_val is not None
+                and (line_x_val is not None or line_y_val is not None or line_z_val is not None)
+                and not re.search(r"\b(?:I|J|K)[+-]?\d", code)
+            ):
+                r_abs = abs(line_r_val)
+                if plane_g == 18:
+                    dx_a = (nx_cur - cur_x) * (0.5 if (diamon_active or (is_lathe_dialect and not in_transmit)) else 1.0)
+                    chord = math.hypot(dx_a, nz_cur - cur_z)
+                elif plane_g == 19:
+                    chord = math.hypot(ny_cur - cur_y, nz_cur - cur_z)
+                else:
+                    chord = math.hypot(nx_cur - cur_x, ny_cur - cur_y)
+                if r_abs <= 1e-6 or chord > 2.0 * r_abs + 1e-3:
+                    issues.append(
+                        GCodeIssue(
+                            severity="error",
+                            line=idx,
+                            code="IMPOSSIBLE_ARC_RADIUS",
+                            message=f"Geometrically impossible arc R{line_r_val:.3f} for chord {chord:.3f} mm",
+                        )
+                    )
+            cur_x, cur_y, cur_z = nx_cur, ny_cur, nz_cur
 
         if is_supa or "G68.2" in code or "CYCLE800" in code:
             prev_rotary.clear()

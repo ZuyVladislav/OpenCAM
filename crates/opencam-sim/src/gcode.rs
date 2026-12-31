@@ -38,6 +38,12 @@ pub fn parse_and_verify_gcode(gcode: &str, dialect: &str) -> FastGCodeStats {
     let mut errors: Vec<String> = Vec::new();
     let mut first_nonempty = String::new();
     let mut last_nonempty = String::new();
+    let mut modal_motion: i32 = 0;
+    let mut plane_g: i32 = 17;
+    let mut incremental = false;
+    let mut cur_x: f64 = 0.0;
+    let mut cur_y: f64 = 0.0;
+    let mut cur_z: f64 = 0.0;
 
     for (idx, raw) in gcode.lines().enumerate() {
         let trimmed = raw.trim();
@@ -98,6 +104,11 @@ pub fn parse_and_verify_gcode(gcode: &str, dialect: &str) -> FastGCodeStats {
                 idx + 1
             ));
         }
+        let mut line_x: Option<f64> = None;
+        let mut line_y: Option<f64> = None;
+        let mut line_z: Option<f64> = None;
+        let mut line_r: Option<f64> = None;
+        let mut line_has_canned = false;
         for (letter, val) in extract_words(&upper) {
             match letter {
                 'G' => {
@@ -108,15 +119,25 @@ pub fn parse_and_verify_gcode(gcode: &str, dialect: &str) -> FastGCodeStats {
                         polar_depth -= 1;
                     } else if [0.0, 1.0, 2.0, 3.0].iter().any(|v| (val - v).abs() < 1e-3) {
                         motion_blocks += 1;
+                        modal_motion = val.round() as i32;
+                    } else if (val - 17.0).abs() < 1e-3 || (val - 18.0).abs() < 1e-3 || (val - 19.0).abs() < 1e-3 {
+                        plane_g = val.round() as i32;
+                    } else if (val - 90.0).abs() < 1e-3 {
+                        incremental = false;
+                    } else if (val - 91.0).abs() < 1e-3 {
+                        incremental = true;
                     } else if (val - 71.0).abs() < 1e-3 {
                         if !is_sinumerik {
                             cycles.insert("G71".into());
                         }
-                    } else if [32.0, 33.0, 70.0, 76.0, 81.0, 83.0]
+                    } else if [32.0, 33.0, 70.0, 76.0, 81.0, 83.0, 84.0]
                         .iter()
                         .any(|v| (val - v).abs() < 1e-3)
                     {
                         cycles.insert(format!("G{}", val.round() as i32));
+                        if (81.0..=89.0).contains(&val) {
+                            line_has_canned = true;
+                        }
                     }
                 }
                 'M' => {
@@ -140,6 +161,7 @@ pub fn parse_and_verify_gcode(gcode: &str, dialect: &str) -> FastGCodeStats {
                     }
                 }
                 'X' if !is_machine_home => {
+                    line_x = Some(val);
                     if val < x_min {
                         x_min = val;
                     }
@@ -147,7 +169,11 @@ pub fn parse_and_verify_gcode(gcode: &str, dialect: &str) -> FastGCodeStats {
                         x_max = val;
                     }
                 }
+                'Y' if !is_machine_home => {
+                    line_y = Some(val);
+                }
                 'Z' if !is_machine_home => {
+                    line_z = Some(val);
                     if val < z_min {
                         z_min = val;
                     }
@@ -155,8 +181,51 @@ pub fn parse_and_verify_gcode(gcode: &str, dialect: &str) -> FastGCodeStats {
                         z_max = val;
                     }
                 }
+                'R' => {
+                    line_r = Some(val);
+                }
                 _ => {}
             }
+        }
+
+        if !is_machine_home {
+            let nx = match line_x {
+                Some(v) => if incremental { cur_x + v } else { v },
+                None => cur_x,
+            };
+            let ny = match line_y {
+                Some(v) => if incremental { cur_y + v } else { v },
+                None => cur_y,
+            };
+            let nz = match line_z {
+                Some(v) => if incremental { cur_z + v } else { v },
+                None => cur_z,
+            };
+            if (modal_motion == 2 || modal_motion == 3)
+                && !line_has_canned
+                && (line_x.is_some() || line_y.is_some() || line_z.is_some())
+            {
+                if let Some(r_val) = line_r {
+                    let r_abs = r_val.abs();
+                    let (du, dv) = match plane_g {
+                        18 => (if diamon_active { (nx - cur_x) * 0.5 } else { nx - cur_x }, nz - cur_z),
+                        19 => (ny - cur_y, nz - cur_z),
+                        _ => (nx - cur_x, ny - cur_y),
+                    };
+                    let chord = (du * du + dv * dv).sqrt();
+                    if r_abs <= 1e-6 || chord > 2.0 * r_abs + 1e-3 {
+                        errors.push(format!(
+                            "Line {}: geometrically impossible arc R{:.3} for chord {:.3} mm",
+                            idx + 1,
+                            r_val,
+                            chord
+                        ));
+                    }
+                }
+            }
+            cur_x = nx;
+            cur_y = ny;
+            cur_z = nz;
         }
     }
 
@@ -240,4 +309,17 @@ fn extract_words(s: &str) -> Vec<(char, f64)> {
         i += 1;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_fast_gcode_rejects_impossible_arc_radius() {
+        let nc = "%\nO1000\nG21 G17 G90\nG00 X0. Y0. Z10.\nG01 Z-2. F100.\nG02 X20. Y0. R3. F200.\nG00 Z10.\nM30\n%\n";
+        let rep = parse_and_verify_gcode(nc, "fanuc");
+        assert!(!rep.valid, "impossible arc R3 on 20mm chord must fail");
+        assert!(rep.errors.iter().any(|e| e.contains("impossible arc")));
+    }
 }

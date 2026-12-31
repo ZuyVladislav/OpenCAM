@@ -26,7 +26,13 @@ from .mazak import MazakPostProcessor
 from .okuma import OkumaPostProcessor
 from .sinumerik import SinumerikPostProcessor
 from .syntec import SyntecPostProcessor
-from .verifier import GCodeIssue, GCodeVerificationReport, verify_gcode
+from .verifier import (
+    GCodeIssue,
+    GCodeVerificationReport,
+    ReleaseGateStatus,
+    evaluate_release_gate,
+    verify_gcode,
+)
 
 __all__ = [
     "BaltSystemPostProcessor",
@@ -47,10 +53,12 @@ __all__ = [
     "PostContext",
     "PostProcessor",
     "PostProcessorConfig",
+    "ReleaseGateStatus",
     "SinumerikPostProcessor",
     "SyntecPostProcessor",
     "apply_post_config_transforms",
     "dump_post_definition_yaml",
+    "evaluate_release_gate",
     "get_post_config_preset",
     "get_postprocessor",
     "list_post_config_presets",
