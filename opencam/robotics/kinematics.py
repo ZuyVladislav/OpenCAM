@@ -16,7 +16,7 @@ import math
 from typing import Optional
 
 import numpy as np
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from .catalog import ExternalAxesConfig, RobotSpec, get_robot_spec
 
@@ -28,6 +28,8 @@ from .catalog import ExternalAxesConfig, RobotSpec, get_robot_spec
 class RobotPose(BaseModel):
     """6-DOF Cartesian pose in world/workpiece coordinates (mm, ZYX Euler deg) + optional E1/E2."""
 
+    model_config = ConfigDict(allow_inf_nan=False)
+
     x: float
     y: float
     z: float
@@ -37,7 +39,7 @@ class RobotPose(BaseModel):
     e1_mm: Optional[float] = None
     e1_tilt_deg: Optional[float] = None
     e2_deg: Optional[float] = None
-    feed_mm_min: float = 1500.0
+    feed_mm_min: float = Field(default=1500.0, gt=0.0)
     motion: str = "LIN"  # PTP | LIN
     process_flag: str = ""  # e.g. ARC_ON | ARC_OFF | SPRAY_ON | SPRAY_OFF
 
@@ -542,9 +544,12 @@ def analyze_singularities(
     flags: list[str] = []
     risk = 0.0
 
-    # 1. Wrist singularity: J5 near 0 or +-180 deg (axes J4 and J6 become collinear)
-    j5_mod = abs(_wrap_deg(joints_deg[4]))
-    j5_dist = min(j5_mod, abs(180.0 - j5_mod))
+    # 1. Wrist singularity: J5 effective DH angle near 0/+-180 deg OR physical J4/J6 axis collinearity
+    j5_mod = abs(_wrap_deg(joints_deg[4] + robot.dh.theta_offset_deg[4]))
+    j5_dh_dist = min(j5_mod, abs(180.0 - j5_mod))
+    sin_46 = min(1.0, float(np.linalg.norm(np.cross(J[3:, 3], J[3:, 5]))))
+    j46_axis_deg = math.degrees(math.asin(sin_46))
+    j5_dist = min(j5_dh_dist, j46_axis_deg)
     if j5_dist < wrist_thresh_deg:
         flags.append("WRIST_J5_SINGULARITY")
         risk = max(risk, 1.0 - j5_dist / max(wrist_thresh_deg, 1e-3))
@@ -1066,6 +1071,9 @@ def _damped_wrist_singularity_step(
     return [round(float(v), 4) for v in q]
 
 
+MAX_ROBOT_WAYPOINTS = 5_000
+
+
 def plan_robot_joint_trajectory(
     robot_key: str,
     poses: list[RobotPose],
@@ -1080,6 +1088,14 @@ def plan_robot_joint_trajectory(
     damping_lambda_max: float = 0.08,
 ) -> RobotTrajectorySolution:
     """Solve continuous 6-8X joint trajectory with E1+E2 positioner coordination & damped singularity avoidance."""
+    if len(poses) > MAX_ROBOT_WAYPOINTS:
+        raise ValueError(f"Pose count ({len(poses)}) exceeds MAX_ROBOT_WAYPOINTS ({MAX_ROBOT_WAYPOINTS}).")
+    if not math.isfinite(tool_length_mm) or tool_length_mm < 0.0:
+        raise ValueError("tool_length_mm must be finite and >= 0.")
+    if not math.isfinite(wrist_singularity_threshold_deg) or not (0.0 < wrist_singularity_threshold_deg <= 60.0):
+        raise ValueError("wrist_singularity_threshold_deg must be finite and in (0, 60].")
+    if not math.isfinite(damping_lambda_max) or damping_lambda_max <= 0.0:
+        raise ValueError("damping_lambda_max must be finite and > 0.")
     robot = custom_robot if custom_robot is not None else get_robot_spec(robot_key)
     ext = external_axes or ExternalAxesConfig(
         track_limits_mm=robot.default_track_limits_mm,

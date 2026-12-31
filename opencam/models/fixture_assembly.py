@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Literal, Optional
 
 import numpy as np
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 try:
     import opencam_sim as _rust_sim
@@ -42,10 +42,14 @@ FixtureComponentKind = Literal[
     "custom_step",
 ]
 FixtureSnapMode = Literal["snap_to_part_face", "mate_to_table", "clamp_to_stock"]
+MAX_FIXTURE_COMPONENTS = 64
+MAX_FIXTURE_STEP_BYTES = 25_000_000
 
 
 class FixtureComponentSpec(BaseModel):
     """Single 3D component in a multi-part workholding / fixture assembly."""
+
+    model_config = ConfigDict(allow_inf_nan=False)
 
     id: str = Field(default_factory=lambda: f"fix_{uuid.uuid4().hex[:6]}")
     name: str = "Станочные тиски 125"
@@ -63,13 +67,35 @@ class FixtureComponentSpec(BaseModel):
     mesh_vertices: list[float] = Field(default_factory=list)
     mesh_indices: list[int] = Field(default_factory=list)
 
+    @model_validator(mode="after")
+    def _validate_component_geometry(self) -> "FixtureComponentSpec":
+        if any(not math.isfinite(float(d)) or float(d) <= 0.0 for d in self.dimensions_mm):
+            raise ValueError("dimensions_mm must contain 3 positive finite numbers.")
+        if any(not math.isfinite(float(v)) or abs(float(v)) > 100_000.0 for v in self.pos_mm):
+            raise ValueError("pos_mm must contain 3 finite coordinates within +-100,000 mm.")
+        if any(not math.isfinite(float(v)) for v in self.rot_deg):
+            raise ValueError("rot_deg must contain 3 finite Euler angles.")
+        if len(self.mesh_vertices) % 3 != 0 or len(self.mesh_indices) % 3 != 0:
+            raise ValueError("mesh_vertices and mesh_indices lengths must be multiples of 3.")
+        return self
+
 
 class FixtureAssemblySpec(BaseModel):
     """Multi-component 3D fixture assembly attached to a CAM setup."""
 
+    model_config = ConfigDict(allow_inf_nan=False)
+
     setup_id: str = "setup_1"
     table_z_mm: float = 0.0
     components: list[FixtureComponentSpec] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _validate_assembly_limits(self) -> "FixtureAssemblySpec":
+        if len(self.components) > MAX_FIXTURE_COMPONENTS:
+            raise ValueError(
+                f"Fixture assembly exceeds maximum component limit ({len(self.components)} > {MAX_FIXTURE_COMPONENTS})."
+            )
+        return self
 
 
 class FixtureCollisionHit(BaseModel):
@@ -298,18 +324,25 @@ def load_fixture_step_mesh(
     from opencam.geometry.loader import load_step
 
     if step_content:
-        if len(step_content) > 25_000_000:
+        if len(step_content.encode("utf-8", errors="ignore")) > MAX_FIXTURE_STEP_BYTES:
             raise ValueError("STEP fixture payload exceeds 25 MB safety limit.")
         with tempfile.TemporaryDirectory() as td:
             tmp_step = Path(td) / "fixture_component.step"
             tmp_step.write_text(step_content, encoding="utf-8", errors="ignore")
             loaded = load_step(tmp_step, linear_deflection=linear_deflection)
     elif step_path is not None:
+        raw_str = str(step_path)
+        if any(ch in raw_str for ch in ("\x00", "\r", "\n")):
+            raise ValueError("Invalid control characters in fixture step_path.")
         p = Path(step_path)
+        if ".." in p.parts:
+            raise ValueError("Path traversal '..' is not permitted in fixture step_path.")
         if p.suffix.lower() not in {".step", ".stp"}:
             raise ValueError(f"Unsupported fixture file extension '{p.suffix}'. Only .step/.stp are allowed.")
         if not p.is_file():
             raise FileNotFoundError(f"Fixture STEP file not found: {p}")
+        if p.stat().st_size > MAX_FIXTURE_STEP_BYTES:
+            raise ValueError("Fixture STEP file exceeds 25 MB safety limit.")
         loaded = load_step(p, linear_deflection=linear_deflection)
     else:
         raise ValueError("Provide either step_path or step_content for custom STEP fixture component.")
@@ -401,6 +434,10 @@ def snap_fixture_component(
     table_z_mm: Optional[float] = None,
 ) -> FixtureComponentSpec:
     """Apply geometric snap (`mate_to_table`, `clamp_to_stock`, `snap_to_part_face`) to one fixture node."""
+    if not math.isfinite(float(clearance_mm)):
+        raise ValueError("clearance_mm must be finite.")
+    if table_z_mm is not None and not math.isfinite(float(table_z_mm)):
+        raise ValueError("table_z_mm must be finite.")
     comp = next((c for c in assembly.components if c.id == component_id), None)
     if comp is None:
         raise KeyError(f"Fixture component '{component_id}' not found in assembly.")
@@ -641,6 +678,17 @@ def check_fixture_assembly_collisions(
     safety_margin_mm: float = 0.5,
 ) -> FixtureCollisionReport:
     """Compile assembly into Rust MachineCollisionTree + per-component BVH and audit all toolpath frames."""
+    for pname, pval, min_v, strict in (
+        ("tool_radius_mm", tool_radius_mm, 0.0, True),
+        ("holder_radius_mm", holder_radius_mm, 0.0, True),
+        ("flute_length_mm", flute_length_mm, 0.0, True),
+        ("holder_length_mm", holder_length_mm, 0.0, True),
+        ("safety_margin_mm", safety_margin_mm, 0.0, False),
+    ):
+        fv = float(pval)
+        if not math.isfinite(fv) or (fv <= min_v if strict else fv < min_v):
+            raise ValueError(f"Invalid fixture collision parameter '{pname}': {pval!r}")
+
     merged_v, merged_i, per_comp, bmin, bmax = compile_fixture_assembly_mesh(assembly)
     tri_count = len(merged_i) // 3
     enabled_count = len(per_comp)
@@ -690,19 +738,36 @@ def check_fixture_assembly_collisions(
         rep_raw = json.loads(tree.check_trajectory_json(json.dumps(poses_payload), safety_margin_mm))
         tree_hits = int(rep_raw.get("collision_count", len(rep_raw.get("collisions", []))))
 
-    # Per-component exact capsule attribution (flute + holder) via Rust TriangleBvh
+    # Per-component exact capsule attribution (flute + holder, 3X & 5X axis-aware) via Rust TriangleBvh
     hits: list[FixtureCollisionHit] = []
     capsules: list[tuple[tuple[float, float, float], tuple[float, float, float], float]] = []
     for f in frames:
         x = float(f.get("x", 0.0))
         y = float(f.get("y", 0.0))
         z = float(f.get("z", 0.0))
-        # Flute capsule & holder capsule
-        capsules.append(((x, y, z + 0.5), (x, y, z + flute_length_mm), tool_radius_mm + safety_margin_mm))
+        if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
+            raise ValueError("Non-finite frame coordinates in fixture collision check.")
+        raw_ax = float(f.get("ax", f.get("i", 0.0)) or 0.0)
+        raw_ay = float(f.get("ay", f.get("j", 0.0)) or 0.0)
+        raw_az = float(f.get("az", f.get("k", 1.0)) if ("az" in f or "k" in f) else 1.0)
+        ax_len = math.sqrt(raw_ax * raw_ax + raw_ay * raw_ay + raw_az * raw_az)
+        if not math.isfinite(ax_len) or ax_len < 1e-9:
+            ux, uy, uz = 0.0, 0.0, 1.0
+        else:
+            ux, uy, uz = raw_ax / ax_len, raw_ay / ax_len, raw_az / ax_len
+        # Flute capsule & holder capsule along actual 3X/5X tool axis
         capsules.append(
             (
-                (x, y, z + flute_length_mm),
-                (x, y, z + flute_length_mm + holder_length_mm),
+                (x + ux * 0.5, y + uy * 0.5, z + uz * 0.5),
+                (x + ux * flute_length_mm, y + uy * flute_length_mm, z + uz * flute_length_mm),
+                tool_radius_mm + safety_margin_mm,
+            )
+        )
+        h_end = flute_length_mm + holder_length_mm
+        capsules.append(
+            (
+                (x + ux * flute_length_mm, y + uy * flute_length_mm, z + uz * flute_length_mm),
+                (x + ux * h_end, y + uy * h_end, z + uz * h_end),
                 holder_radius_mm + safety_margin_mm,
             )
         )

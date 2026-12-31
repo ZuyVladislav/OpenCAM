@@ -94,6 +94,15 @@ function _updateViewCubeAndTriad() {
   }
 }
 
+function _escHtml3d(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
 function clearGroup(g) {
   while (g && g.children.length) {
     const obj = g.children[0];
@@ -2105,7 +2114,7 @@ function highlightBRepFace(faceId, opts = {}) {
     : `S = ${totalArea.toFixed(1)} мм²`;
   const depthVal = Math.abs(zMax - zMin).toFixed(2);
   const orientLbl = isMulti
-    ? `${selectedFaces.length} ${isRu ? "граней (Shift+Click)" : "faces (Shift+Click)"}`
+    ? `${selectedFaces.length} ${isRu ? "граней (Shift+клик)" : "faces (Shift+Click)"}`
     : _formatNormalSummary(faceInfo, isRu);
   document.getElementById("faceDetails").innerHTML = `
     <div class="face-grid mono">
@@ -2123,7 +2132,7 @@ function highlightBRepFace(faceId, opts = {}) {
   const faceEdgesBtnHtml = (faceInfo.adjacent_edge_ids || []).length
     ? `<button class="face-op-btn" id="btnSelectFaceEdges" title="${isRu ? "Собрать контур кромок выбранной грани" : "Select face contour edges"}">${isRu ? "Собрать цепочку" : "Select Loop"}</button>`
     : "";
-  const wcsCode = state.project?.setups?.find((s) => s.id === state.activeSetupId)?.wcs?.code || "G54";
+  const wcsCode = _escHtml3d(state.project?.setups?.find((s) => s.id === state.activeSetupId)?.wcs?.code || "G54");
   const g54BtnHtml = `<button class="face-op-btn" id="btnFaceSetG54" title="${isRu ? `Перенести ноль рабочей СК ${wcsCode} в центр выбранной грани` : `Relocate ${wcsCode} zero to this face`}">${isRu ? `Ноль ${wcsCode} сюда` : `Set ${wcsCode} here`}</button>`;
   const actionsEl = document.getElementById("faceActions");
   actionsEl.innerHTML =

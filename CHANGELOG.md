@@ -24,8 +24,15 @@ While OpenCAM is in active pre-1.0 engineering development and shop-floor valida
   - Added multi-component 3D fixture assembly with 7 built-in presets (vises, fixed/movable jaws, 3-jaw chuck, strap clamp, jig plate, step block), multi-STEP import, 6-DOF transforms (`pos_mm` + `rot_deg`), geometric snaps (`mate_to_table`, `clamp_to_stock`, `snap_to_part_face`), project persistence, and automatic compilation into a unified Rust `MachineCollisionTree` guard layer.
   - Added 100% RU UI v6 card «3D-Сборка оснастки» with interactive 3D X/Y/Z axis drag gizmo (`setPointerCapture`) and 8 new REST routes mirrored 1:1 to MCP (`129/129` REST ↔ MCP parity, `130` MCP tools).
 
+### Fixed
+- **Pre-Release Security, Geometry & Hygiene Cross-Audit (`v0.9.4`):**
+  - `impeller_5axis.py`: enforced `allow_inf_nan=False`, hub/shroud inversion guard, splitter angular overlap guard, and conical cutter tip/shroud envelope validation against adjacent blades.
+  - `swiss_turn.py`: hardened multi-channel sync deadlock detector against missing/unloaded partner channels (`!3L10` / `WAITM(10,1,3)` on 2CH) and `M200..M299`/`M500..M599` barriers, preserved modal `G01`/`G00` across multi-G and coordinate-only blocks, fixed `Z=0` facing stickout, added input finiteness/line limits, and accelerated timeline collision sweep to `O(N log N)`.
+  - `robotics/`: enforced `allow_inf_nan=False`, non-degenerate DH link span, joint/external-axis limit ordering, non-zero tool axis, waypoint bounds, and physical Jacobian `J4 × J6` wrist-singularity detection for custom `theta_offset_deg[4]`.
+  - `fixture_assembly.py`, `loader.py`, `service.py` & RU UI: restricted `step_path` strictly to `workspace_dir` (blocking `..` traversal and external temp escapes), enforced component/byte limits and finite 3-element 6-DOF transforms, preserved `keepout_*` boxes during assembly sync, made fixture BVH checks 5-axis tool-vector aware, escaped fixture/WCS labels against XSS in `panels.js`/`viewport3d.js`, and rebuilt stripped `frontend/wasm/opencam_sim.wasm` (`0` embedded local paths) and `opencam-desktop` (`v0.9.4` `.venv` auto-discovery).
+
 ### Verified (`v0.9.4`)
-- `pytest -q --tb=short`: **`781 passed, 1 skipped, 0 failed`**; `cargo test --features wasm` **`17/17 PASS`**, `clippy -D warnings` `0` warnings; `ruff` & `node --check` OK; **`129/129` (`100%`) REST ↔ MCP parity**; `CIMCO Light` **`36/36 PASS`** (`0` collisions); `AFR 988` **`99.19%`** (`0` regressions); `hard988` **`988/988`** + `web1000` **`991/991`** (**`17,811/17,811`** NC programs PASS, `col_files=0`, `gouge_files=0`); Chrome `1440×900` (`--headless=new`, `v0.9.4`, `349` DOM IDs, `0` errors/overflow) verified.
+- `pytest -q --tb=short`: **`787 passed, 1 skipped, 0 failed`** (`788 passed` with headless Chrome E2E); `cargo test --features wasm` **`17/17 PASS`**, `clippy -D warnings` `0` warnings; `ruff` & `node --check` OK; **`129/129` (`100%`) REST ↔ MCP parity**; `CIMCO Light` **`36/36 PASS`** (`0` collisions); `opencam-desktop.exe --smoke-test` **`9/9 PASS`** (`v0.9.4`); `AFR 988` **`99.19%`** (`0` regressions); `hard988` **`988/988`** + `web1000` **`991/991`** (**`17,811/17,811`** NC programs PASS, `col_files=0`, `gouge_files=0`); Chrome `1440×900` (`--headless=new`, `v0.9.4`, `349` DOM IDs, `0` errors/overflow) verified.
 
 ## [0.9.3] - 2026-12-31 (Pre-1.0 Release Candidate)
 

@@ -11,7 +11,7 @@ from __future__ import annotations
 import math
 from typing import Any, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .catalog import ExternalAxesConfig, RobotSpec, get_robot_spec
 from .kinematics import forward_kinematics
@@ -30,9 +30,18 @@ except Exception:  # pragma: no cover
 class ObstacleBoxSpec(BaseModel):
     """Axis-aligned 3D obstacle box in world coordinates (mm)."""
 
+    model_config = ConfigDict(allow_inf_nan=False)
+
     name: str
     bmin: tuple[float, float, float]
     bmax: tuple[float, float, float]
+
+    @model_validator(mode="after")
+    def _validate_box_bounds(self) -> "ObstacleBoxSpec":
+        for axis_name, lo, hi in zip(("X", "Y", "Z"), self.bmin, self.bmax):
+            if lo > hi:
+                raise ValueError(f"ObstacleBoxSpec '{self.name}' has inverted {axis_name} bounds ({lo} > {hi}).")
+        return self
 
 
 class RobotCollisionEvent(BaseModel):

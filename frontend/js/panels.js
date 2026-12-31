@@ -53,7 +53,8 @@ function escAttr(str) {
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
 function getOperationIconSvg(kind) {
@@ -5257,11 +5258,11 @@ function _renderFixtureAssemblyCard(state) {
     ? `<div id="fixCollisionStatus" class="mono ${col.collision_free ? "ok-tag" : "err-tag"}" style="font-size:10px;margin-top:4px">${
         col.collision_free
           ? (isRu
-              ? `0 коллизий · ${col.compiled_triangle_count} треуг. · ${col.engine} (${col.checked_frames} кадров)`
-              : `0 collisions · ${col.compiled_triangle_count} tris · ${col.engine}`)
+              ? `0 коллизий · ${Number(col.compiled_triangle_count) || 0} треуг. · ${escAttr(col.engine)} (${Number(col.checked_frames) || 0} кадров)`
+              : `0 collisions · ${Number(col.compiled_triangle_count) || 0} tris · ${escAttr(col.engine)}`)
           : (isRu
-              ? `Коллизий с оснасткой: ${col.collision_count} (${col.hits?.[0]?.component_name || "оснастка"})`
-              : `Fixture collisions: ${col.collision_count}`)
+              ? `Коллизий с оснасткой: ${Number(col.collision_count) || 0} (${escAttr(col.hits?.[0]?.component_name || "оснастка")})`
+              : `Fixture collisions: ${Number(col.collision_count) || 0}`)
       }</div>`
     : "";
 

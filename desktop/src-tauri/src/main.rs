@@ -76,7 +76,17 @@ fn spawn_backend(port: u16) -> Result<(Child, String), String> {
         return Ok((child, format!("bundled-sidecar ({})", sidecar.display())));
     }
 
-    let py = env::var("OPENCAM_PYTHON").unwrap_or_else(|_| "python".to_string());
+    let py = env::var("OPENCAM_PYTHON").unwrap_or_else(|_| {
+        #[cfg(target_os = "windows")]
+        let venv_py = PathBuf::from(".venv").join("Scripts").join("python.exe");
+        #[cfg(not(target_os = "windows"))]
+        let venv_py = PathBuf::from(".venv").join("bin").join("python");
+        if venv_py.is_file() {
+            venv_py.to_string_lossy().into_owned()
+        } else {
+            "python".to_string()
+        }
+    });
     let mut cmd = Command::new(&py);
     cmd.args([
         "-m",
