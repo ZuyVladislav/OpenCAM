@@ -30,8 +30,8 @@ ISO_MODAL_GROUPS: dict[str, int] = {
     "93": 5, "94": 5, "95": 5, "98": 5, "99": 5,
     # Group 6: Units
     "20": 6, "21": 6, "70": 6, "71": 6,
-    # Group 7: Cutter / tool-nose radius compensation
-    "40": 7, "41": 7, "42": 7,
+    # Group 7: Cutter / tool-nose radius compensation (2D G41/G42 + 3D surface G41.2/G42.2)
+    "40": 7, "41": 7, "42": 7, "41.2": 7, "42.2": 7,
     # Group 8: Tool length offset
     "43": 8, "43.4": 8, "44": 8, "49": 8,
     # Group 12: Work coordinate systems
@@ -184,7 +184,26 @@ def _verify_heidenhain_iso(
             coolant_on = False
         if re.search(r"\bM(?:30|0?2)\b", body):
             has_m30 = True
-        if re.search(r"\b(?:RL|RR)\b", body):
+        if body.startswith("LN "):
+            cycles.add("LN_3D")
+            comp_active = True
+            nx_m = re.search(r"\bNX([+-]?\d+(?:\.\d*)?|\.\d+)", body)
+            ny_m = re.search(r"\bNY([+-]?\d+(?:\.\d*)?|\.\d+)", body)
+            nz_m = re.search(r"\bNZ([+-]?\d+(?:\.\d*)?|\.\d+)", body)
+            if nx_m or ny_m or nz_m:
+                nvx = float(nx_m.group(1)) if nx_m else 0.0
+                nvy = float(ny_m.group(1)) if ny_m else 0.0
+                nvz = float(nz_m.group(1)) if nz_m else 0.0
+                if math.sqrt(nvx * nvx + nvy * nvy + nvz * nvz) < 1e-6:
+                    issues.append(
+                        IsoDiagnostic(
+                            severity="error",
+                            line=idx,
+                            code="ZERO_SURFACE_NORMAL",
+                            message="Heidenhain LN 3D surface normal (NX,NY,NZ) has zero length",
+                        )
+                    )
+        elif re.search(r"\b(?:RL|RR)\b", body):
             comp_active = True
         elif re.search(r"\bR0\b", body):
             comp_active = False
@@ -389,6 +408,11 @@ def verify_iso6983(
             polar_depth += 1
             cycles.add("TRANSMIT")
             continue
+        if re.search(r"\bCUT3D[FCS]?\b", code):
+            cycles.add("CUT3DF")
+            continue
+        if re.search(r"\bCUT2DF?\b", code):
+            continue
         if re.search(r"\bWAITM\s*\(", code) or re.search(r"\bCOUPON\b|\bCOUPOF\b", code):
             continue
         if is_sinumerik and (
@@ -407,6 +431,7 @@ def verify_iso6983(
         # Extract word tokens (strip O-program headers and string literals)
         code_no_str = re.sub(r'"[^"]*"', " ", code)
         sinu_cr_val: Optional[float] = None
+        sinu_n3: list[Optional[float]] = [None, None, None]
         if is_sinumerik:
             m_cr = re.search(r"\bCR\s*=\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+))", code_no_str)
             if m_cr:
@@ -415,6 +440,25 @@ def verify_iso6983(
                 except ValueError:
                     sinu_cr_val = None
                 code_no_str = code_no_str[: m_cr.start()] + " " + code_no_str[m_cr.end() :]
+            for ax_i, ax_lbl in enumerate(("A4", "B4", "C4")):
+                m_n = re.search(rf"\b{ax_lbl}\s*=\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+))", code_no_str)
+                if m_n:
+                    try:
+                        sinu_n3[ax_i] = float(m_n.group(1))
+                    except ValueError:
+                        sinu_n3[ax_i] = None
+                    code_no_str = code_no_str[: m_n.start()] + " " + code_no_str[m_n.end() :]
+            if any(v is not None for v in sinu_n3):
+                nv = math.sqrt((sinu_n3[0] or 0.0) ** 2 + (sinu_n3[1] or 0.0) ** 2 + (sinu_n3[2] or 0.0) ** 2)
+                if nv < 1e-6:
+                    issues.append(
+                        IsoDiagnostic(
+                            severity="error",
+                            line=idx,
+                            code="ZERO_SURFACE_NORMAL",
+                            message="Sinumerik CUT3DF surface normal (A4,B4,C4) has zero length",
+                        )
+                    )
         tokens = _TOKEN_RE.findall(code_no_str)
         if not tokens:
             continue
@@ -528,17 +572,32 @@ def verify_iso6983(
             seen_groups_in_block[grp] = gc
             modal[grp] = gc
 
-        # Track cutter compensation G41/G42/G40 (ISO-6983 requires linear G00/G01 lead-in/lead-out, never G02/G03)
-        if "41" in g_codes or "42" in g_codes:
+        # Track cutter compensation G41/G42/G41.2/G42.2/G40 (ISO-6983 requires linear G00/G01 lead-in/lead-out, never G02/G03)
+        if any(gc in g_codes for gc in ("41", "42", "41.2", "42.2")):
             if modal[1] in {"2", "3"}:
                 issues.append(
                     IsoDiagnostic(
                         severity="error",
                         line=idx,
                         code="COMP_ON_ARC",
-                        message="Cutter radius compensation G41/G42 cannot be activated on a circular arc (G02/G03)",
+                        message="Cutter radius compensation G41/G42/G41.2/G42.2 cannot be activated on a circular arc (G02/G03)",
                     )
                 )
+            if "41.2" in g_codes:
+                cycles.add("G41.2")
+            if "42.2" in g_codes:
+                cycles.add("G42.2")
+            if ("41.2" in g_codes or "42.2" in g_codes) and any(k in words for k in ("I", "J", "K")):
+                n_len = math.sqrt((words.get("I", 0.0)) ** 2 + (words.get("J", 0.0)) ** 2 + (words.get("K", 0.0)) ** 2)
+                if n_len < 1e-6:
+                    issues.append(
+                        IsoDiagnostic(
+                            severity="error",
+                            line=idx,
+                            code="ZERO_SURFACE_NORMAL",
+                            message="3D cutter compensation G41.2/G42.2 surface normal (I,J,K) has zero length",
+                        )
+                    )
             comp_active = True
         elif "40" in g_codes:
             if comp_active and modal[1] in {"2", "3"}:
@@ -551,6 +610,17 @@ def verify_iso6983(
                     )
                 )
             comp_active = False
+        elif comp_active and modal[1] in {"0", "1"} and ("G41.2" in cycles or "G42.2" in cycles) and any(k in words for k in ("I", "J", "K")):
+            n_len = math.sqrt((words.get("I", 0.0)) ** 2 + (words.get("J", 0.0)) ** 2 + (words.get("K", 0.0)) ** 2)
+            if n_len < 1e-6:
+                issues.append(
+                    IsoDiagnostic(
+                        severity="error",
+                        line=idx,
+                        code="ZERO_SURFACE_NORMAL",
+                        message="3D cutter compensation surface normal (I,J,K) has zero length",
+                    )
+                )
 
         # Track canned drilling/tapping cycles G81..G89 <-> G80 (skip Okuma LAP G85)
         for gc in g_codes:

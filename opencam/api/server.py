@@ -1221,6 +1221,20 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
         except (ValueError, TypeError, ValidationError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    @app.post("/api/cam/wire-edm-4axis/simulate-3d")
+    def api_wire_edm_4axis_simulate_3d(req: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+        try:
+            return svc.simulate_wire_edm_3d(req)
+        except (ValueError, TypeError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/cam/surface-comp-3d")
+    def api_surface_comp_3d(req: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+        try:
+            return svc.generate_surface_comp_3d(req)
+        except (ValueError, TypeError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     @app.post("/api/cam/laser-plasma-5axis")
     def api_laser_plasma_5axis(req: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
         try:
@@ -1333,6 +1347,13 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
             return svc.plan_and_post_robotics(req)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, TypeError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/robotics/waam-thermal")
+    def api_robotics_waam_thermal(req: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+        try:
+            return svc.plan_waam_thermal_and_overhang(req)
         except (ValueError, TypeError, ValidationError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -1507,6 +1528,13 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
     def api_cimco_diff(req: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
         try:
             return svc.cimco_diff_nc(req)
+        except (ValueError, TypeError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/cimco/live-edit")
+    def api_cimco_live_edit(req: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+        try:
+            return svc.cimco_live_edit_nc(req)
         except (ValueError, TypeError, ValidationError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 

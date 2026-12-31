@@ -4031,6 +4031,161 @@ class OpenCAMService:
         obj = spec if isinstance(spec, WireEdm4AxisSpec) else WireEdm4AxisSpec.model_validate(spec or {})
         return generate_wire_edm_4axis(obj)
 
+    def simulate_wire_edm_3d(
+        self,
+        spec: WireEdm4AxisSpec | dict[str, Any] | None = None,
+        *,
+        cut_tabs: bool = False,
+    ) -> dict[str, Any]:
+        """Run full 4-axis XYUV Wire EDM 3D simulation: ruled surface cut, workpiece split & slug drop."""
+        from opencam.cam.wire_edm import simulate_wire_edm_3d as _sim_edm_3d
+
+        raw = dict(spec or {}) if isinstance(spec, dict) else spec
+        eff_cut_tabs = cut_tabs
+        if isinstance(raw, dict) and "cut_tabs" in raw:
+            eff_cut_tabs = bool(raw.pop("cut_tabs"))
+        obj = raw if isinstance(raw, WireEdm4AxisSpec) else WireEdm4AxisSpec.model_validate(raw or {})
+        return _sim_edm_3d(obj, cut_tabs=eff_cut_tabs).model_dump()
+
+    def generate_surface_comp_3d(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Generate 3D/5X surface finishing NC with 3D cutter radius compensation (G41.2/G42.2/CUT3DF/LN)."""
+        from opencam.cam.five_axis_pro import FiveAxisProConfig, generate_flowline_5axis_toolpath
+        from opencam.cam.mold_3d import (
+            Mold3DConfig,
+            generate_spiral_morph_finish_toolpath,
+            generate_steep_and_shallow_toolpath,
+        )
+        from opencam.models.cldata import SetupToolpath
+        from opencam.models.machines import get_machine_profile
+        from opencam.postprocessors import get_postprocessor
+        from opencam.postprocessors.iso_verifier import verify_iso6983
+        from opencam.simulation.gcode_simulator import GCodeSimSpec, simulate_gcode_kinematic
+
+        data = dict(payload or {})
+        mode = str(data.get("mode") or "3d_spiral").strip().lower()
+        dialect = str(data.get("dialect") or "fanuc").strip().lower()
+        if dialect not in {"fanuc", "haas", "sinumerik", "heidenhain"}:
+            raise ValueError(f"Unsupported 3D surface compensation dialect '{dialect}'. Choose: fanuc, haas, sinumerik, heidenhain")
+        comp_side = str(data.get("comp_3d_side") or "left").strip().lower()
+        if comp_side not in {"left", "right"}:
+            raise ValueError("comp_3d_side must be 'left' or 'right'")
+
+        tool_d = float(data.get("tool_diameter_mm", 10.0))
+        comp_r = float(data.get("comp_3d_radius_mm", tool_d * 0.5))
+        amp = float(data.get("surface_amplitude_mm", 8.0))
+        feed = float(data.get("feed_mm_min", 1200.0))
+        rpm = int(data.get("spindle_rpm", 9000))
+
+        def _dome_z(x: float, y: float) -> float:
+            return -2.0 - amp * (1.0 - math.cos(x / 22.0) * math.cos(y / 22.0)) * 0.5
+
+        if mode == "5axis_flowline":
+            def _param_dome(u: float, v: float) -> tuple[float, float, float]:
+                px = -25.0 + 50.0 * u
+                py = -20.0 + 40.0 * v
+                return (px, py, _dome_z(px, py))
+
+            cfg5 = FiveAxisProConfig(
+                u_steps=int(data.get("u_steps", 14)),
+                v_passes=int(data.get("v_passes", 4)),
+                linear_feed_mm_min=feed,
+                spindle_rpm=rpm,
+                enable_3d_comp=True,
+                comp_3d_side=comp_side,  # type: ignore[arg-type]
+            )
+            op_tp, _stats = generate_flowline_5axis_toolpath(_param_dome, cfg5)
+            machine = get_machine_profile("haas_umc750_5axis")
+        elif mode == "3d_steep_shallow":
+            cfg3 = Mold3DConfig(
+                x_min=-22.0,
+                x_max=22.0,
+                y_min=-18.0,
+                y_max=18.0,
+                grid_step_mm=float(data.get("grid_step_mm", 5.5)),
+                stepover_mm=float(data.get("stepover_mm", 6.0)),
+                tool_radius_mm=tool_d * 0.5,
+                feed_mm_min=feed,
+                spindle_rpm=rpm,
+                enable_3d_comp=True,
+                comp_3d_side=comp_side,  # type: ignore[arg-type]
+            )
+            op_tp, _pts = generate_steep_and_shallow_toolpath(_dome_z, cfg3)
+            machine = get_machine_profile("haas_vf2_mill")
+        else:
+            cfg3 = Mold3DConfig(
+                x_min=-22.0,
+                x_max=22.0,
+                y_min=-18.0,
+                y_max=18.0,
+                tool_radius_mm=tool_d * 0.5,
+                feed_mm_min=feed,
+                spindle_rpm=rpm,
+                enable_3d_comp=True,
+                comp_3d_side=comp_side,  # type: ignore[arg-type]
+            )
+            op_tp = generate_spiral_morph_finish_toolpath(
+                _dome_z,
+                cfg3,
+                turns=int(data.get("turns", 3)),
+                points_per_turn=int(data.get("points_per_turn", 16)),
+            )
+            machine = get_machine_profile("haas_vf2_mill")
+
+        setup_tp = SetupToolpath(
+            setup_id="surface_comp_3d",
+            setup_name=f"3D Surface Comp ({dialect.upper()})",
+            program_number=5841,
+            operations=[op_tp],
+        )
+        post = get_postprocessor(dialect)
+        gcode = post.post_process(setup_tp, machine, wcs_code="G54")
+        iso_rep = verify_iso6983(gcode, dialect=dialect)
+        sim_comp = simulate_gcode_kinematic(
+            GCodeSimSpec(
+                gcode=gcode,
+                dialect=dialect,  # type: ignore[arg-type]
+                tool_diameter_mm=tool_d,
+                comp_3d_radius_mm=comp_r,
+                is_ball_end=True,
+                run_tri_dexel=False,
+            )
+        )
+        sim_zero = simulate_gcode_kinematic(
+            GCodeSimSpec(
+                gcode=gcode,
+                dialect=dialect,  # type: ignore[arg-type]
+                tool_diameter_mm=tool_d,
+                comp_3d_radius_mm=0.0,
+                is_ball_end=True,
+                run_tri_dexel=False,
+            )
+        )
+        shifts = [
+            math.sqrt((a.x - b.x) ** 2 + (a.y - b.y) ** 2 + (a.z - b.z) ** 2)
+            for a, b in zip(sim_comp.frames, sim_zero.frames)
+            if a.comp_3d_active and a.motion != "rapid"
+        ]
+        normals_count = sum(1 for b in op_tp.blocks if b.surface_normal is not None)
+        return {
+            "mode": mode,
+            "dialect": dialect,
+            "comp_3d_side": comp_side,
+            "tool_diameter_mm": tool_d,
+            "comp_3d_radius_mm": comp_r,
+            "surface_normals_count": normals_count,
+            "comp_3d_used": sim_comp.comp_3d_used,
+            "comp_3d_modes_detected": sim_comp.comp_3d_modes_detected,
+            "cutter_comp_balanced": sim_comp.cutter_comp_balanced and iso_rep.cutter_comp_balanced,
+            "compensated_frames": len(shifts),
+            "mean_normal_shift_mm": round(sum(shifts) / len(shifts), 4) if shifts else 0.0,
+            "max_normal_shift_mm": round(max(shifts), 4) if shifts else 0.0,
+            "iso_valid": iso_rep.valid,
+            "iso_cycles_detected": iso_rep.cycles_detected,
+            "iso_errors": [f"L{i.line}: {i.message}" for i in iso_rep.issues if i.severity.lower() == "error"],
+            "sim_valid": sim_comp.valid,
+            "gcode": gcode,
+        }
+
     def generate_laser_plasma_5axis(
         self,
         spec: LaserPlasma5AxisSpec | dict[str, Any] | None = None,
@@ -4220,6 +4375,13 @@ class OpenCAMService:
 
         obj = RoboticsProcessSpec.model_validate(spec or {})
         return plan_and_post_robotics(obj).model_dump()
+
+    def plan_waam_thermal_and_overhang(self, spec: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Compute WAAM/DED interpass thermal history, automatic G04/WAIT cooling pauses & 5X overhang tilts."""
+        from opencam.robotics import WaamThermalOverhangSpec, plan_waam_thermal_and_overhang
+
+        obj = WaamThermalOverhangSpec.model_validate(spec or {})
+        return plan_waam_thermal_and_overhang(obj).model_dump()
 
     def verify_robotics_program(
         self,
@@ -4497,6 +4659,13 @@ class OpenCAMService:
 
         spec = CimcoDiffSpec.model_validate(payload or {})
         return diff_nc_programs(spec).model_dump()
+
+    def cimco_live_edit_nc(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Re-evaluate manually edited G-code with instant backplot, ISO audit, Tri-Dexel collisions & deltas."""
+        from opencam.simulation.cimco_light import CimcoLiveEditSpec, live_edit_nc
+
+        spec = CimcoLiveEditSpec.model_validate(payload or {})
+        return live_edit_nc(spec).model_dump()
 
     # ------------------------------------------------------------------
     # ISO-1832 Indexable Inserts, 3D Holders & Rust Collision Verification

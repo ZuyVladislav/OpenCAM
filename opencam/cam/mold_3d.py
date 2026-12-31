@@ -10,7 +10,7 @@ Implements:
 from __future__ import annotations
 
 import math
-from typing import Callable, Optional
+from typing import Callable, Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -36,6 +36,8 @@ class Mold3DConfig(BaseModel):
     feed_mm_min: float = Field(default=1200.0, gt=10.0)
     spindle_rpm: int = Field(default=9000, ge=100)
     tool_number: int = 1
+    enable_3d_comp: bool = False
+    comp_3d_side: Literal["left", "right"] = "left"
 
 
 class DeepCavityClearanceReport(BaseModel):
@@ -47,6 +49,19 @@ class DeepCavityClearanceReport(BaseModel):
     collision_count: int = 0
     checked_blocks: int = 0
     risk_points: list[tuple[float, float, float]] = Field(default_factory=list)
+
+
+def compute_surface_normal_3d(
+    surface_fn: SurfaceFn, x: float, y: float, eps: float = 0.25
+) -> tuple[float, float, float]:
+    """Compute outward unit 3D surface normal (I, J, K) from central finite differences."""
+    dz_dx = (surface_fn(x + eps, y) - surface_fn(x - eps, y)) / (2.0 * eps)
+    dz_dy = (surface_fn(x, y + eps) - surface_fn(x, y - eps)) / (2.0 * eps)
+    nx, ny, nz = -dz_dx, -dz_dy, 1.0
+    mag = math.sqrt(nx * nx + ny * ny + nz * nz)
+    if mag < 1e-9:
+        return (0.0, 0.0, 1.0)
+    return (round(nx / mag, 5), round(ny / mag, 5), round(nz / mag, 5))
 
 
 def _estimate_normal_and_slope(fn: SurfaceFn, x: float, y: float, eps: float = 0.25) -> tuple[float, float]:
@@ -261,16 +276,47 @@ def generate_steep_and_shallow_toolpath(
             z_max_surf = max(z_max_surf, z)
             if slope < cfg.steep_threshold_deg:
                 shallow_pts += 1
+                n3 = compute_surface_normal_3d(surface_fn, x, y) if cfg.enable_3d_comp else None
                 if not in_cut:
                     blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=round(x, 4), y=round(y, 4), z=cfg.z_safe, live_tool=True))
-                    blocks.append(ToolpathBlock(motion=MotionType.LINEAR, z=round(z, 4), feed=round(cfg.feed_mm_min * 0.65, 1), feed_mode="G98", live_tool=True))
+                    blocks.append(
+                        ToolpathBlock(
+                            motion=MotionType.LINEAR,
+                            x=round(x, 4),
+                            y=round(y, 4),
+                            z=round(z, 4),
+                            surface_normal=n3,
+                            comp_3d_mode=cfg.comp_3d_side if cfg.enable_3d_comp else None,
+                            comp_3d_offset_register=cfg.tool_number if cfg.enable_3d_comp else None,
+                            feed=round(cfg.feed_mm_min * 0.65, 1),
+                            feed_mode="G98",
+                            live_tool=True,
+                        )
+                    )
                     in_cut = True
                 else:
-                    blocks.append(ToolpathBlock(motion=MotionType.LINEAR, x=round(x, 4), y=round(y, 4), z=round(z, 4), feed=cfg.feed_mm_min, feed_mode="G98", live_tool=True))
+                    blocks.append(
+                        ToolpathBlock(
+                            motion=MotionType.LINEAR,
+                            x=round(x, 4),
+                            y=round(y, 4),
+                            z=round(z, 4),
+                            surface_normal=n3,
+                            comp_3d_mode=cfg.comp_3d_side if cfg.enable_3d_comp else None,
+                            feed=cfg.feed_mm_min,
+                            feed_mode="G98",
+                            live_tool=True,
+                        )
+                    )
             elif in_cut:
+                if cfg.enable_3d_comp:
+                    blocks.append(ToolpathBlock(motion=MotionType.LINEAR, z=round(z + 2.0, 4), comp_3d_mode="off", feed=cfg.feed_mm_min, feed_mode="G98", live_tool=True))
                 blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=cfg.z_safe, live_tool=True))
                 in_cut = False
         if in_cut:
+            if cfg.enable_3d_comp:
+                last_z = blocks[-1].z if blocks and blocks[-1].z is not None else 0.0
+                blocks.append(ToolpathBlock(motion=MotionType.LINEAR, z=round(last_z + 2.0, 4), comp_3d_mode="off", feed=cfg.feed_mm_min, feed_mode="G98", live_tool=True))
             blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=cfg.z_safe, live_tool=True))
             in_cut = False
 
@@ -335,9 +381,24 @@ def generate_spiral_morph_finish_toolpath(
     total = max(2, turns) * max(8, points_per_turn)
 
     z0 = round(surface_fn(cx, cy), 4)
+    n0 = compute_surface_normal_3d(surface_fn, cx, cy) if cfg.enable_3d_comp else None
     blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=round(cx, 4), y=round(cy, 4), z=cfg.z_safe, live_tool=True))
-    blocks.append(ToolpathBlock(motion=MotionType.LINEAR, z=z0, feed=round(cfg.feed_mm_min * 0.55, 1), feed_mode="G98", live_tool=True))
+    blocks.append(
+        ToolpathBlock(
+            motion=MotionType.LINEAR,
+            x=round(cx, 4),
+            y=round(cy, 4),
+            z=z0,
+            surface_normal=n0,
+            comp_3d_mode=cfg.comp_3d_side if cfg.enable_3d_comp else None,
+            comp_3d_offset_register=cfg.tool_number if cfg.enable_3d_comp else None,
+            feed=round(cfg.feed_mm_min * 0.55, 1),
+            feed_mode="G98",
+            live_tool=True,
+        )
+    )
 
+    last_z = z0
     for k in range(1, total + 1):
         u = k / total
         ang = u * turns * math.tau
@@ -346,12 +407,27 @@ def generate_spiral_morph_finish_toolpath(
         x = cx + rx_max * r_blend * math.cos(ang)
         y = cy + ry_max * r_blend * math.sin(ang)
         z = round(surface_fn(x, y), 4)
+        last_z = z
+        n_pt = compute_surface_normal_3d(surface_fn, x, y) if cfg.enable_3d_comp else None
         blocks.append(
             ToolpathBlock(
                 motion=MotionType.LINEAR,
                 x=round(x, 4),
                 y=round(y, 4),
                 z=z,
+                surface_normal=n_pt,
+                comp_3d_mode=cfg.comp_3d_side if cfg.enable_3d_comp else None,
+                feed=cfg.feed_mm_min,
+                feed_mode="G98",
+                live_tool=True,
+            )
+        )
+    if cfg.enable_3d_comp:
+        blocks.append(
+            ToolpathBlock(
+                motion=MotionType.LINEAR,
+                z=round(last_z + 2.0, 4),
+                comp_3d_mode="off",
                 feed=cfg.feed_mm_min,
                 feed_mode="G98",
                 live_tool=True,
@@ -444,6 +520,7 @@ __all__ = [
     "DeepCavityClearanceReport",
     "Mold3DConfig",
     "check_holder_clearance_deep_cavity",
+    "compute_surface_normal_3d",
     "generate_3d_rest_machining_toolpath",
     "generate_spiral_morph_finish_toolpath",
     "generate_steep_and_shallow_toolpath",

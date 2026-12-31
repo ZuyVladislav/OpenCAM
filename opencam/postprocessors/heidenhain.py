@@ -18,6 +18,7 @@ from .base import (
     PostContext,
     PostProcessor,
     PostProcessorConfig,
+    normalize_surface_normal,
     register_postprocessor,
     sanitize_comment,
     tilted_plane_zyx_angles,
@@ -160,9 +161,10 @@ class HeidenhainPostProcessor(PostProcessor):
                         cur_feed=cur_feed_mm_min,
                     )
 
-            if ctx.tnrc_active:
+            if ctx.tnrc_active or ctx.comp_3d_active:
                 ctx.lines.append("L R0 FMAX")
                 ctx.tnrc_active = False
+                ctx.comp_3d_active = False
             if ctx.rtcp_active:
                 ctx.lines.append("FUNCTION RESET TCPM")
                 ctx.rtcp_active = False
@@ -236,9 +238,10 @@ class HeidenhainPostProcessor(PostProcessor):
             if b.wcs_code:
                 ctx.wcs_code = b.wcs_code.strip().upper()
             if not is_first_tool:
-                if ctx.tnrc_active:
+                if ctx.tnrc_active or ctx.comp_3d_active:
                     ctx.lines.append("L R0 FMAX")
                     ctx.tnrc_active = False
+                    ctx.comp_3d_active = False
                 if ctx.coolant_on:
                     ctx.lines.append("M9")
                     ctx.coolant_on = False
@@ -427,8 +430,21 @@ class HeidenhainPostProcessor(PostProcessor):
             ctx.lines.append("M9")
             ctx.coolant_on = False
 
+        comp3d_norm = normalize_surface_normal(b.surface_normal)
         comp_word = ""
-        if b.comp_mode == "left":
+        use_ln_3d = False
+        if b.comp_3d_mode in ("left", "right"):
+            ctx.comp_3d_active = True
+            ctx.tnrc_active = True
+            use_ln_3d = comp3d_norm is not None
+            comp_word = "RL" if b.comp_3d_mode == "left" else "RR"
+        elif b.comp_3d_mode == "off":
+            comp_word = "R0"
+            ctx.comp_3d_active = False
+            ctx.tnrc_active = False
+        elif ctx.comp_3d_active and m == MotionType.LINEAR and comp3d_norm is not None:
+            use_ln_3d = True
+        elif b.comp_mode == "left":
             comp_word = "RL"
             ctx.tnrc_active = True
         elif b.comp_mode == "right":
@@ -437,6 +453,7 @@ class HeidenhainPostProcessor(PostProcessor):
         elif b.comp_mode == "off":
             comp_word = "R0"
             ctx.tnrc_active = False
+            ctx.comp_3d_active = False
 
         feed_val = cur_feed
         if b.feed is not None and m != MotionType.RAPID:
@@ -510,8 +527,21 @@ class HeidenhainPostProcessor(PostProcessor):
             coords.append(f"C{_fmt_hh(b.c)}")
             ctx.modal_c = b.c
 
-        if not coords and not comp_word:
+        if not coords and not comp_word and not use_ln_3d:
             return cur_feed
+
+        if use_ln_3d and m == MotionType.LINEAR and comp3d_norm is not None:
+            parts = [
+                "LN",
+                *coords,
+                f"NX{_fmt_hh(comp3d_norm[0], 4)}",
+                f"NY{_fmt_hh(comp3d_norm[1], 4)}",
+                f"NZ{_fmt_hh(comp3d_norm[2], 4)}",
+                "R0",
+                f"F{_fmt_hh_unsigned(feed_val, 1)}",
+            ]
+            ctx.lines.append(" ".join(parts))
+            return feed_val
 
         parts = ["L", *coords]
         if comp_word:

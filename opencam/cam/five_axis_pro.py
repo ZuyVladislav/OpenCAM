@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from typing import Callable
+from typing import Callable, Literal
 
 from pydantic import BaseModel, Field
 
@@ -25,6 +25,8 @@ class FiveAxisProConfig(BaseModel):
     z_safe: float = 60.0
     spindle_rpm: int = Field(default=10000, ge=100)
     tool_number: int = 1
+    enable_3d_comp: bool = False
+    comp_3d_side: Literal["left", "right"] = "left"
 
 
 class SingularityAvoidanceStats(BaseModel):
@@ -190,6 +192,7 @@ def generate_flowline_5axis_toolpath(
                 n = (-n[0], -n[1], -n[2])
             axis = _rotate_axis(n, tu, cfg.lead_angle_deg, cfg.tilt_angle_deg)
             b_deg, c_deg = _axis_to_bc_deg(axis)
+            is_entry = first
             if first:
                 blocks.append(
                     ToolpathBlock(
@@ -207,6 +210,21 @@ def generate_flowline_5axis_toolpath(
                     x=round(p[0], 4), y=round(p[1], 4), z=round(p[2], 4),
                     b=round(b_deg, 3), c=round(c_deg, 3),
                     tool_axis=(round(axis[0], 5), round(axis[1], 5), round(axis[2], 5)),
+                    surface_normal=(round(n[0], 5), round(n[1], 5), round(n[2], 5)) if cfg.enable_3d_comp else None,
+                    comp_3d_mode=cfg.comp_3d_side if cfg.enable_3d_comp else None,
+                    comp_3d_offset_register=cfg.tool_number if (cfg.enable_3d_comp and is_entry) else None,
+                    feed=cfg.linear_feed_mm_min,
+                    feed_mode="G93",
+                    live_tool=True,
+                )
+            )
+        if cfg.enable_3d_comp:
+            last_z = blocks[-1].z if blocks and blocks[-1].z is not None else 0.0
+            blocks.append(
+                ToolpathBlock(
+                    motion=MotionType.LINEAR,
+                    z=round(last_z + 2.0, 4),
+                    comp_3d_mode="off",
                     feed=cfg.linear_feed_mm_min,
                     feed_mode="G93",
                     live_tool=True,

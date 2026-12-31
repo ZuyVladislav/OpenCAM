@@ -20,6 +20,7 @@ from .base import (
     apply_line_numbers,
     fmt_num,
     has_active_g43,
+    normalize_surface_normal,
     register_postprocessor,
     sanitize_comment,
     tilted_plane_euler_zxz,
@@ -71,9 +72,10 @@ class HaasPostProcessor(PostProcessor):
                     first_tool = False
 
             # End of TNRC / polar / RTCP / tilted-plane / HSM smoothing cleanup if left open
-            if ctx.tnrc_active:
+            if ctx.tnrc_active or ctx.comp_3d_active:
                 ctx.lines.append("G40")
                 ctx.tnrc_active = False
+                ctx.comp_3d_active = False
             if ctx.polar_active:
                 ctx.lines.append("G113")
                 ctx.lines.append("G18")
@@ -149,9 +151,10 @@ class HaasPostProcessor(PostProcessor):
             if b.wcs_code:
                 ctx.wcs_code = b.wcs_code
             if not is_first_tool:
-                if ctx.tnrc_active:
+                if ctx.tnrc_active or ctx.comp_3d_active:
                     ctx.lines.append("G40")
                     ctx.tnrc_active = False
+                    ctx.comp_3d_active = False
                 if ctx.coolant_on:
                     ctx.lines.append("G00 M09")
                     ctx.coolant_on = False
@@ -414,7 +417,19 @@ class HaasPostProcessor(PostProcessor):
             words.append(g_code)
             ctx.modal_g = g_code
 
-        if b.comp_mode == "left":
+        comp3d_norm = normalize_surface_normal(b.surface_normal)
+        comp3d_d_reg: Optional[int] = None
+        if b.comp_3d_mode in ("left", "right"):
+            if not ctx.comp_3d_active:
+                words.append("G41.2" if b.comp_3d_mode == "left" else "G42.2")
+                comp3d_d_reg = int(b.comp_3d_offset_register or b.tool_offset or b.tool_number or 1)
+                ctx.comp_3d_active = True
+                ctx.tnrc_active = True
+        elif b.comp_3d_mode == "off" and ctx.comp_3d_active:
+            words.append("G40")
+            ctx.comp_3d_active = False
+            ctx.tnrc_active = False
+        elif b.comp_mode == "left":
             words.append("G41")
             ctx.tnrc_active = True
         elif b.comp_mode == "right":
@@ -423,6 +438,7 @@ class HaasPostProcessor(PostProcessor):
         elif b.comp_mode == "off":
             words.append("G40")
             ctx.tnrc_active = False
+            ctx.comp_3d_active = False
 
         # HAAS G112 polar & G68.2 tilted-plane modes use Cartesian (1x) X coordinates; standard lathe turning uses diameter (2x)
         x_scale = 1.0 if (is_mill or ctx.polar_active or ctx.tilted_plane_active) else diam_mult
@@ -467,6 +483,13 @@ class HaasPostProcessor(PostProcessor):
             if ctx.modal_w is None or abs(wv - ctx.modal_w) > 1e-4:
                 words.append(f"W{fmt_num(wv)}")
                 ctx.modal_w = wv
+
+        if m == MotionType.LINEAR and ctx.comp_3d_active and comp3d_norm is not None:
+            words.append(f"I{fmt_num(comp3d_norm[0], 4)}")
+            words.append(f"J{fmt_num(comp3d_norm[1], 4)}")
+            words.append(f"K{fmt_num(comp3d_norm[2], 4)}")
+        if comp3d_d_reg is not None:
+            words.append(f"D{comp3d_d_reg:02d}")
 
         if m in {MotionType.ARC_CW, MotionType.ARC_CCW}:
             in_g18 = not is_mill and not ctx.polar_active and not ctx.tilted_plane_active

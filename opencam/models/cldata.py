@@ -104,6 +104,20 @@ class ToolpathBlock(BaseModel):
     c: Optional[float] = Field(default=None, description="C rotary axis (deg) or virtual polar Y coordinate (mm) in G112/G12.1")
     w: Optional[float] = Field(default=None, description="W sub-spindle linear Z axis (mm)")
     tool_axis: Optional[tuple[float, float, float]] = Field(default=None, description="Unit tool orientation vector (I,J,K) for 5-axis")
+    surface_normal: Optional[tuple[float, float, float]] = Field(
+        default=None,
+        description="Unit 3D surface normal vector (I,J,K / A4,B4,C4 / NX,NY,NZ) for 3D cutter radius compensation G41.2/G42.2/CUT3DF/LN",
+    )
+    comp_3d_mode: Optional[Literal["left", "right", "off"]] = Field(
+        default=None,
+        description="3D surface cutter radius compensation: 'left' (G41.2/CUT3DF G41), 'right' (G42.2/CUT3DF G42), 'off' (G40)",
+    )
+    comp_3d_offset_register: Optional[int] = Field(
+        default=None,
+        ge=1,
+        le=999,
+        description="Controller D-offset register index for 3D surface cutter radius compensation",
+    )
     channel: int = Field(default=1, ge=1, le=2, description="Machine channel (1=Upper/Main, 2=Lower/Sub-spindle)")
     sync_code: Optional[int] = Field(default=None, description="Multi-channel synchronization barrier ID (WAITM / M200+N)")
     subspindle_action: Optional[str] = Field(default=None, description="sync_on | clamp | unclamp_main | retract | sync_off")
