@@ -7,7 +7,7 @@ from typing import Any, Optional
 
 import numpy as np
 import trimesh
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from opencam.models.cldata import (
     CoolantMode,
@@ -51,9 +51,11 @@ def solve_5axis_ik(
 
     Returns (A_deg | None, B_deg | None, C_deg).
     """
-    vx, vy, vz = tool_axis
+    vx, vy, vz = float(tool_axis[0]), float(tool_axis[1]), float(tool_axis[2])
+    if not (math.isfinite(vx) and math.isfinite(vy) and math.isfinite(vz)):
+        vx, vy, vz = 0.0, 0.0, 1.0
     norm = math.sqrt(vx * vx + vy * vy + vz * vz)
-    if norm < 1e-9:
+    if not math.isfinite(norm) or norm < 1e-9:
         vx, vy, vz = 0.0, 0.0, 1.0
     else:
         vx, vy, vz = vx / norm, vy / norm, vz / norm
@@ -89,6 +91,8 @@ def solve_5axis_ik(
 
 class ToolAxisOptimizationConfig(BaseModel):
     """Parameters controlling automatic 5-axis collision-free tool-axis tilt optimization."""
+
+    model_config = ConfigDict(allow_inf_nan=False)
 
     max_tilt_change_deg: float = Field(default=60.0, ge=1.0, le=135.0)
     max_step_deg: float = Field(default=12.0, ge=0.5, le=90.0)
@@ -127,10 +131,13 @@ class ToolAxisOptimizationReport(BaseModel):
 
 
 def _normalize_vec3(v: tuple[float, float, float]) -> tuple[float, float, float]:
-    norm = math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
-    if norm < 1e-9:
+    vx, vy, vz = float(v[0]), float(v[1]), float(v[2])
+    if not (math.isfinite(vx) and math.isfinite(vy) and math.isfinite(vz)):
         return (0.0, 0.0, 1.0)
-    return (v[0] / norm, v[1] / norm, v[2] / norm)
+    norm = math.sqrt(vx * vx + vy * vy + vz * vz)
+    if not math.isfinite(norm) or norm < 1e-9:
+        return (0.0, 0.0, 1.0)
+    return (vx / norm, vy / norm, vz / norm)
 
 
 def _angle_between_deg(u: tuple[float, float, float], v: tuple[float, float, float]) -> float:
@@ -1095,6 +1102,10 @@ def check_tool_assembly_against_tridexel(
     """
     if tridexel_stock is None or not hasattr(tridexel_stock, "is_point_inside"):
         return False, 0.0
+    tx, ty, tz = float(tip[0]), float(tip[1]), float(tip[2])
+    if not (math.isfinite(tx) and math.isfinite(ty) and math.isfinite(tz) and math.isfinite(float(safety_margin_mm))):
+        raise ValueError("Non-finite tip coordinates or safety_margin_mm in check_tool_assembly_against_tridexel")
+    tip = (tx, ty, tz)
 
     ax = _normalize_vec3(axis)
     # Build orthonormal basis (u, v) perpendicular to tool axis
@@ -1180,6 +1191,16 @@ def insert_5axis_rewind_retract_moves(
     """
     if not op_tp.blocks:
         return op_tp, 0, 0
+    for pname, pval in (
+        ("retract_distance_mm", retract_distance_mm),
+        ("clearance_z_mm", clearance_z_mm),
+        ("max_axis_jump_deg", max_axis_jump_deg),
+    ):
+        if not math.isfinite(float(pval)):
+            raise ValueError(f"Non-finite {pname} in insert_5axis_rewind_retract_moves")
+    retract_distance_mm = max(1.0, float(retract_distance_mm))
+    clearance_z_mm = max(0.0, float(clearance_z_mm))
+    max_axis_jump_deg = max(5.0, float(max_axis_jump_deg))
 
     lim = machine.axis_limits
     c_min = -360.0 if not lim.c_continuous else min(-360.0, float(lim.a_min) - 360.0)
@@ -1224,9 +1245,18 @@ def insert_5axis_rewind_retract_moves(
         na = pa if b.a is None else float(b.a)
         nb = pb if b.b is None else float(b.b)
         nc = pc if b.c is None else float(b.c)
-        n_axis = _normalize_vec3(b.tool_axis) if b.tool_axis is not None else p_axis
+        if not all(math.isfinite(v) for v in (nx, ny, nz, na, nb, nc)):
+            raise ValueError("Non-finite coordinate or rotary angle in 5-axis toolpath block")
+        has_rotary = (b.a is not None) or (b.b is not None) or (b.c is not None)
+        if b.tool_axis is not None:
+            n_axis = _normalize_vec3(b.tool_axis)
+        elif has_rotary:
+            n_axis = _normalize_vec3(forward_tool_axis(na, nb, nc, machine.five_axis_kinematics))
+        else:
+            n_axis = p_axis
 
         need_rewind = False
+        tilt_clamped = False
         reason_parts: list[str] = []
 
         if b.c is not None and not lim.c_continuous and (nc < c_min - 1e-3 or nc > c_max + 1e-3):
@@ -1238,12 +1268,17 @@ def insert_5axis_rewind_retract_moves(
         if b.a is not None and (na < float(lim.a_min) - 1e-3 or na > float(lim.a_max) + 1e-3):
             na = round(max(float(lim.a_min), min(float(lim.a_max), na)), 3)
             need_rewind = True
+            tilt_clamped = True
             reason_parts.append("A-limit")
 
         if b.b is not None and (nb < float(lim.b_min) - 1e-3 or nb > float(lim.b_max) + 1e-3):
             nb = round(max(float(lim.b_min), min(float(lim.b_max), nb)), 3)
             need_rewind = True
+            tilt_clamped = True
             reason_parts.append("B-limit")
+
+        if tilt_clamped:
+            n_axis = _normalize_vec3(forward_tool_axis(na, nb, nc, machine.five_axis_kinematics))
 
         if have_motion and b.motion == MotionType.LINEAR:
             dc = abs(nc - pc) if b.c is not None else 0.0
@@ -1254,14 +1289,16 @@ def insert_5axis_rewind_retract_moves(
                 reason_parts.append(f"jump={round(max(dc, da, db), 1)}deg")
 
         if need_rewind and have_motion:
-            # 1) Retract safely along previous tool axis vector
+            # 1) Pure withdrawal strictly along previous tool axis vector before lifting to safe_z_floor
             rx = px + float(retract_distance_mm) * p_axis[0]
             ry = py + float(retract_distance_mm) * p_axis[1]
-            rz = max(safe_z_floor, pz + float(retract_distance_mm) * p_axis[2])
-            # 2) Approach position along new tool axis vector
+            rz_pure = pz + float(retract_distance_mm) * p_axis[2]
+            rz_safe = max(safe_z_floor, rz_pure)
+            # 2) Pure approach point along new tool axis vector
             ax_x = nx + float(retract_distance_mm) * n_axis[0]
             ax_y = ny + float(retract_distance_mm) * n_axis[1]
-            ax_z = max(safe_z_floor, nz + float(retract_distance_mm) * n_axis[2])
+            ax_z_pure = nz + float(retract_distance_mm) * n_axis[2]
+            ax_z_safe = max(safe_z_floor, ax_z_pure)
 
             tag = ",".join(reason_parts) or "rewind"
             out_blocks.append(
@@ -1269,7 +1306,7 @@ def insert_5axis_rewind_retract_moves(
                     motion=MotionType.RAPID,
                     x=round(rx, 3),
                     y=round(ry, 3),
-                    z=round(rz, 3),
+                    z=round(rz_pure, 3),
                     a=round(pa, 3) if b.a is not None else None,
                     b=round(pb, 3) if b.b is not None else None,
                     c=round(pc, 3) if b.c is not None else None,
@@ -1277,12 +1314,27 @@ def insert_5axis_rewind_retract_moves(
                     comment=f"5X REWIND RETRACT ({tag})",
                 )
             )
+            added_here = 1
+            if rz_safe > rz_pure + 1e-3:
+                out_blocks.append(
+                    ToolpathBlock(
+                        motion=MotionType.RAPID,
+                        x=round(rx, 3),
+                        y=round(ry, 3),
+                        z=round(rz_safe, 3),
+                        a=round(pa, 3) if b.a is not None else None,
+                        b=round(pb, 3) if b.b is not None else None,
+                        c=round(pc, 3) if b.c is not None else None,
+                        tool_axis=p_axis if b.tool_axis is not None else None,
+                    )
+                )
+                added_here += 1
             out_blocks.append(
                 ToolpathBlock(
                     motion=MotionType.RAPID,
                     x=round(ax_x, 3),
                     y=round(ax_y, 3),
-                    z=round(ax_z, 3),
+                    z=round(ax_z_safe, 3),
                     a=round(na, 3) if b.a is not None else None,
                     b=round(nb, 3) if b.b is not None else None,
                     c=round(nc, 3) if b.c is not None else None,
@@ -1290,14 +1342,35 @@ def insert_5axis_rewind_retract_moves(
                     comment=f"5X REWIND ROTATE ({tag})",
                 )
             )
+            added_here += 1
+            if ax_z_safe > ax_z_pure + 1e-3:
+                out_blocks.append(
+                    ToolpathBlock(
+                        motion=MotionType.RAPID,
+                        x=round(ax_x, 3),
+                        y=round(ax_y, 3),
+                        z=round(ax_z_pure, 3),
+                        a=round(na, 3) if b.a is not None else None,
+                        b=round(nb, 3) if b.b is not None else None,
+                        c=round(nc, 3) if b.c is not None else None,
+                        tool_axis=n_axis if b.tool_axis is not None else None,
+                    )
+                )
+                added_here += 1
             rewind_events += 1
-            inserted_blocks += 2
+            inserted_blocks += added_here
 
             b_new = b.model_copy(
                 update={
+                    "x": round(nx, 3),
+                    "y": round(ny, 3),
+                    "z": round(nz, 3),
                     "a": round(na, 3) if b.a is not None else None,
                     "b": round(nb, 3) if b.b is not None else None,
                     "c": round(nc, 3) if b.c is not None else None,
+                    "tool_axis": (round(n_axis[0], 6), round(n_axis[1], 6), round(n_axis[2], 6))
+                    if (b.tool_axis is not None or tilt_clamped)
+                    else None,
                     "feed": b.feed if b.feed is not None else cur_feed,
                     "comment": b.comment or "5X REWIND RETURN",
                 }
@@ -1310,6 +1383,9 @@ def insert_5axis_rewind_retract_moves(
                         "a": round(na, 3) if b.a is not None else None,
                         "b": round(nb, 3) if b.b is not None else None,
                         "c": round(nc, 3) if b.c is not None else None,
+                        "tool_axis": (round(n_axis[0], 6), round(n_axis[1], 6), round(n_axis[2], 6))
+                        if (b.tool_axis is not None or tilt_clamped)
+                        else None,
                     }
                 )
             out_blocks.append(b)
@@ -1390,6 +1466,8 @@ def auto_tilt_and_rewind_5axis(
                                 base_ax[2] + (math.cos(tr) - 1.0),
                             )
                         )
+                        if _angle_between_deg(base_ax, cand_ax) > cfg.max_tilt_change_deg + 1e-3:
+                            continue
                         af, bf, cf, ok_lim = solve_5axis_ik_within_limits(
                             cand_ax, machine, prev_a, prev_b, prev_c
                         )

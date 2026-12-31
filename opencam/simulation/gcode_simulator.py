@@ -962,9 +962,12 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
     retract_mode = "G98"
     initial_z = 50.0
 
-    # Heidenhain CYCL DEF 200/207 Q-parameters
+    # Heidenhain CYCL DEF 200/207 Q-parameters, datum shift & CC circle center
     hh_q: dict[int, float] = {}
     hh_cycle_kind: Optional[str] = None
+    hh_datum_x, hh_datum_y, hh_datum_z = 0.0, 0.0, 0.0
+    hh_cc_x, hh_cc_y = 0.0, 0.0
+    hh_has_cc = False
 
     rtcp_modes: set[str] = set()
     tilted_modes: set[str] = set()
@@ -1040,40 +1043,56 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
 
         # --- Heidenhain Klartext dialect ---
         if dialect == "heidenhain":
-            if "M128" in up_no_n or "FUNCTION TCPM" in up_no_n:
+            hh_body = re.sub(r"^\d+\s+", "", up_no_n).strip()
+            if not hh_body or hh_body.startswith(("BEGIN PGM", "END PGM", "BLK FORM")):
+                continue
+            if "M128" in hh_body or "FUNCTION TCPM" in hh_body:
                 rtcp_active = True
                 rtcp_modes.add("M128/TCPM")
-            if "M129" in up_no_n or "FUNCTION RESET TCPM" in up_no_n:
+            if "M129" in hh_body or "FUNCTION RESET TCPM" in hh_body:
                 rtcp_active = False
-            if "PLANE SPATIAL" in up_no_n:
-                spa = float((re.search(r"SPA\s*([+-]?\d+(?:\.\d*)?)", up_no_n) or [None, 0.0])[1])
-                spb = float((re.search(r"SPB\s*([+-]?\d+(?:\.\d*)?)", up_no_n) or [None, 0.0])[1])
-                spc = float((re.search(r"SPC\s*([+-]?\d+(?:\.\d*)?)", up_no_n) or [None, 0.0])[1])
+            m_cd71 = re.search(r"CYCL DEF 7\.1\s+X([+-]?\d+(?:\.\d*)?)", hh_body)
+            if m_cd71:
+                hh_datum_x = float(m_cd71.group(1))
+                continue
+            m_cd72 = re.search(r"CYCL DEF 7\.2\s+Y([+-]?\d+(?:\.\d*)?)", hh_body)
+            if m_cd72:
+                hh_datum_y = float(m_cd72.group(1))
+                continue
+            m_cd73 = re.search(r"CYCL DEF 7\.3\s+Z([+-]?\d+(?:\.\d*)?)", hh_body)
+            if m_cd73:
+                hh_datum_z = float(m_cd73.group(1))
+                continue
+            if "PLANE SPATIAL" in hh_body:
+                spa = float((re.search(r"SPA\s*([+-]?\d+(?:\.\d*)?)", hh_body) or [None, 0.0])[1])
+                spb = float((re.search(r"SPB\s*([+-]?\d+(?:\.\d*)?)", hh_body) or [None, 0.0])[1])
+                spc = float((re.search(r"SPC\s*([+-]?\d+(?:\.\d*)?)", hh_body) or [None, 0.0])[1])
                 tilted_active = True
-                tilted_origin = (0.0, 0.0, 0.0)
+                tilted_origin = (hh_datum_x, hh_datum_y, hh_datum_z)
                 tilted_basis = _euler_plane_basis(spa, spb, spc)
                 a_deg, b_deg, c_deg = spa, spb, spc
                 tilted_modes.add("PLANE SPATIAL")
                 continue
-            if "PLANE RESET" in up_no_n:
+            if "PLANE RESET" in hh_body:
                 if tilted_active and tilted_basis is not None:
                     x, y, z = _apply_plane_transform((x, y, z), tilted_origin, tilted_basis)
                 tilted_active = False
                 tilted_basis = None
                 tilted_origin = (0.0, 0.0, 0.0)
+                hh_datum_x = hh_datum_y = hh_datum_z = 0.0
                 a_deg = b_deg = c_deg = 0.0
                 continue
-            if "CYCL DEF 200" in up_no_n:
+            if "CYCL DEF 200" in hh_body:
                 hh_cycle_kind = "CYCL_200"
                 canned_cycles.add("CYCL_200")
                 continue
-            if "CYCL DEF 207" in up_no_n:
+            if "CYCL DEF 207" in hh_body:
                 hh_cycle_kind = "CYCL_207"
                 canned_cycles.add("CYCL_207")
                 continue
-            for qm in re.finditer(r"Q(\d+)\s*=\s*([+-]?\d+(?:\.\d*)?)", up_no_n):
+            for qm in re.finditer(r"Q(\d+)\s*=\s*([+-]?\d+(?:\.\d*)?)", hh_body):
                 hh_q[int(qm.group(1))] = float(qm.group(2))
-            if "CYCL CALL" in up_no_n and hh_cycle_kind:
+            if "CYCL CALL" in hh_body and hh_cycle_kind:
                 r_cl = hh_q.get(200, 2.0)
                 depth = -abs(hh_q.get(201, 10.0))
                 peck = abs(hh_q.get(202, 5.0))
@@ -1081,29 +1100,46 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
                 feed = f_pl if f_pl > 0 else feed
                 _expand_canned_cycle(src_ln, hh_cycle_kind, x, y, depth, r_cl, peck)
                 continue
-            if "RL" in up_no_n.split():
+            if "RL" in hh_body.split():
                 comp_mode = "G41"
                 comp_used = True
-            elif "RR" in up_no_n.split():
+            elif "RR" in hh_body.split():
                 comp_mode = "G42"
                 comp_used = True
-            elif "R0" in up_no_n.split():
+            elif "R0" in hh_body.split():
                 comp_mode = "G40"
-            m_tc = re.search(r"TOOL CALL\s+(\d+)", up_no_n)
+            m_tc = re.search(r"TOOL CALL\s+(\d+)", hh_body)
             if m_tc:
                 tool_num = int(m_tc.group(1))
-                ms = re.search(r"S(\d+(?:\.\d*)?)", up_no_n)
+                ms = re.search(r"S(\d+(?:\.\d*)?)", hh_body)
                 if ms:
                     rpm = float(ms.group(1))
                 continue
-            if up_no_n.startswith(("L ", "L\t", "C ")):
-                mot = "rapid" if "FMAX" in up_no_n else ("arc_ccw" if up_no_n.startswith("C ") else "linear")
-                if mot.startswith("arc"):
-                    arcs_count += 1
-                mf = re.search(r"\bF(\d+(?:\.\d*)?)", up_no_n)
+            # Skip machine-datum reference retracts M91 / M92 (Klartext equivalent of G53 / G28)
+            if re.search(r"\bM9[12]\b", hh_body):
+                continue
+            if hh_body.startswith(("CC ", "CC\t")):
+                for ax_m in re.finditer(r"\b([XY])([+-]?\d+(?:\.\d*)?)", hh_body):
+                    if ax_m.group(1) == "X":
+                        hh_cc_x = float(ax_m.group(2))
+                    else:
+                        hh_cc_y = float(ax_m.group(2))
+                hh_has_cc = True
+                continue
+            if hh_body.startswith(("L ", "L\t", "C ", "CR ")):
+                prev_pt = (x, y, z)
+                is_arc_c = hh_body.startswith("C ")
+                is_arc_cr = hh_body.startswith("CR ")
+                is_cw = "DR-" in hh_body
+                mf = re.search(r"\bF(\d+(?:\.\d*)?)", hh_body)
                 if mf:
                     feed = float(mf.group(1))
-                for ax_m in re.finditer(r"\b([XYZABC])([+-]?\d+(?:\.\d*)?)", up_no_n):
+                r_hh: Optional[float] = None
+                if is_arc_cr:
+                    mr = re.search(r"\bR([+-]?\d+(?:\.\d*)?)", hh_body)
+                    if mr:
+                        r_hh = float(mr.group(1))
+                for ax_m in re.finditer(r"\b([XYZABC])([+-]?\d+(?:\.\d*)?)", hh_body):
                     ax, val = ax_m.group(1), float(ax_m.group(2))
                     if ax == "X":
                         x = val
@@ -1117,11 +1153,36 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
                         b_deg = val
                     elif ax == "C":
                         c_deg = val
-                _emit(src_ln, mot, x, y, z, feed)
+                if is_arc_c or is_arc_cr:
+                    arcs_count += 1
+                    mot = "arc_cw" if is_cw else "arc_ccw"
+                    ijk_hh = (
+                        (hh_cc_x - prev_pt[0], hh_cc_y - prev_pt[1], None)
+                        if (is_arc_c and hh_has_cc)
+                        else (None, None, None)
+                    )
+                    arc_pts = _interpolate_arc_points(
+                        prev_pt,
+                        (x, y, z),
+                        is_cw=is_cw,
+                        plane="G17",
+                        ijk=ijk_hh,
+                        r_word=r_hh,
+                    )
+                    for ax_x, ax_y, ax_z in arc_pts:
+                        _emit(src_ln, mot, ax_x, ax_y, ax_z, feed)
+                else:
+                    mot = "rapid" if "FMAX" in hh_body else "linear"
+                    _emit(src_ln, mot, x, y, z, feed)
                 continue
             continue
 
         # --- Sinumerik special directives ---
+        if dialect == "sinumerik" and (
+            re.match(r"^[A-Z_][A-Z0-9_]*:\s*$", up_no_n)
+            or re.match(r"^GOTO[FB]?\s+[A-Z_][A-Z0-9_]*", up_no_n)
+        ):
+            continue
         if "TRAORI" in up_no_n:
             rtcp_active = True
             rtcp_modes.add("TRAORI")
@@ -1373,6 +1434,13 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
         nx, ny, nz = spec.tri_dexel_resolution
         td = _rust_sim.TriDexelStock(bx0, bx1, by0, by1, bz0, bz1, nx, ny, nz)
         tr = spec.tool_diameter_mm * 0.5
+        # In standalone external-NC backplot (where per-tool CAM library flute lengths are absent),
+        # ensure default flute clearing covers the stock Z span so deep passes (e.g. T6 long-flute
+        # 3D finishing at Z=0.05 in a 32 mm stock) never leave a floating ceiling above the cutter.
+        if "tool_flute_length_mm" in spec.model_fields_set:
+            eff_flute = spec.tool_flute_length_mm
+        else:
+            eff_flute = max(spec.tool_flute_length_mm, (bz1 - bz0) + 6.0)
         for i in range(1, len(frames)):
             f0, f1 = frames[i - 1], frames[i]
             td.apply_5axis_sweep(
@@ -1381,7 +1449,7 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
                 list(f0.tool_axis),
                 list(f1.tool_axis),
                 tr,
-                spec.tool_flute_length_mm,
+                eff_flute,
                 spec.is_ball_end,
                 f1.motion == "rapid",
                 f"nc_line_{f1.source_line}",

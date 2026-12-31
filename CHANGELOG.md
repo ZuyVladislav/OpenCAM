@@ -21,6 +21,11 @@ While OpenCAM is in active pre-1.0 engineering development and shop-floor valida
 ### Fixed
 - **3+2 Indexed Plane Safe Approach (`opencam/cam/auto_process.py`, `opencam/cam/five_axis.py`):**
   - Increased `_compute_tilted_stock_clearance` margin (`max(35.0, max_corner_proj + tool_radius_mm + 24.0)`) and separated `G00 Z_safe` from lateral `G00 X Y` in `generate_3plus2_indexed_toolpath`, eliminating diagonal corner rapids on tilted `G68.2` planes (`M03` clean in live industrial oracle verification).
+- **Pre-Release Cross-Audit Hardening (`gcode_simulator.py`, `cimco_light.py`, `shopfloor_edit.py`, `five_axis.py`, `turning.py`, `step_doctor.py`, `service.py`):**
+  - Fixed standalone `CIMCO Light` backplot full-stock flute clearing (`flange` `G00 Z44.` deep `T6` finishing) and numbered Heidenhain Klartext parsing (`M91`/`M92` machine retracts, `CYCL DEF 7` datum shift into `PLANE SPATIAL`, `CC`/`C`/`CR` arcs), restoring **`36/36`** collision-free 9-controller inspection with non-empty 3D trajectories across all controllers.
+  - Fixed `trim_toolpath_segments` reconnect bridges to rapid above the preserved segment's start `(px, py)` and plunge cleanly before executing linear/arc blocks, added tail-trim safe retract, 3D slab box intersection, and `ConfigDict(allow_inf_nan=False)`.
+  - Fixed `insert_5axis_rewind_retract_moves` to restore modal `(x, y, z)` coordinates after `5X REWIND ROTATE`, withdraw along the pure tool-axis vector first, guard `NaN`/`Inf` axes, and forward project `part_mesh` in `run_5axis_tilt_rewind`.
+  - Fixed `_filter_no_plunge_profile` local slope clamping on multi-point concave pocket floors (`G71 Type II`), unique `P/Q` labels for multiple `G71` cycles, valid Sinumerik `CYCLE95` contour subroutine labels (`GOTOF` / `M17`), `project_id` STEP resolution (`part_file` / `sess.part_id`) in `apply_hole_caps`, and strict path-traversal / `NaN` validation across all new REST & MCP endpoints.
 - **Regression, Rust & Oracle Verification (`v0.9.3`):**
   - `cargo test --features wasm` **`17/17 PASS`**, `clippy -D warnings` `0` warnings; `ruff` & `node --check` OK; `hard988` **`988/988 (100.00%)`** + `web1000` **`991/991 (100.00%)`** (**`17,811/17,811`** NC programs PASS, `col_files=0`, `gouge_files=0`); Chrome `1440×900` (`--headless=new`, `v0.9.3`) verified.
 

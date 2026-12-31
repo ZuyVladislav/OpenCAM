@@ -69,12 +69,13 @@ def analyze_od_profile_monotonicity(profile: list[tuple[float, float]]) -> dict[
             "pocket_count": 0,
             "concave_indices": [],
         }
-    max_r = profile[0][0]
+    pts = sorted(((float(r), float(z)) for r, z in profile), key=lambda p: p[1], reverse=True)
+    max_r = pts[0][0]
     concave_indices: list[int] = []
     in_pocket = False
     pocket_count = 0
-    for idx in range(1, len(profile)):
-        r = profile[idx][0]
+    for idx in range(1, len(pts)):
+        r = pts[idx][0]
         if r < max_r - 1e-3:
             concave_indices.append(idx)
             if not in_pocket:
@@ -105,8 +106,30 @@ def check_boring_bar_clearance(
     retract_radial_mm: float = 0.5,
 ) -> dict[str, Any]:
     """Check boring bar shank clearance, radial retract space, and L/D chatter ratio inside a bore."""
-    d_bore = max(0.0, float(min_bore_diameter_mm))
-    depth = max(0.0, float(bore_depth_mm))
+    for pname, pval in (
+        ("min_bore_diameter_mm", min_bore_diameter_mm),
+        ("bore_depth_mm", bore_depth_mm),
+        ("min_radial_clearance_mm", min_radial_clearance_mm),
+        ("max_ld_ratio", max_ld_ratio),
+        ("retract_radial_mm", retract_radial_mm),
+    ):
+        if pval is None or not math.isfinite(float(pval)):
+            raise ValueError(f"Invalid or non-finite {pname} in check_boring_bar_clearance")
+    if float(min_bore_diameter_mm) <= 0.0:
+        raise ValueError("min_bore_diameter_mm must be > 0")
+    if float(bore_depth_mm) < 0.0:
+        raise ValueError("bore_depth_mm must be >= 0")
+    if float(min_radial_clearance_mm) < 0.0:
+        raise ValueError("min_radial_clearance_mm must be >= 0")
+    if float(max_ld_ratio) <= 0.0:
+        raise ValueError("max_ld_ratio must be > 0")
+    if shank_diameter_mm is not None and (not math.isfinite(float(shank_diameter_mm)) or float(shank_diameter_mm) <= 0.0):
+        raise ValueError("shank_diameter_mm must be finite and > 0")
+    if overhang_mm is not None and (not math.isfinite(float(overhang_mm)) or float(overhang_mm) <= 0.0):
+        raise ValueError("overhang_mm must be finite and > 0")
+
+    d_bore = float(min_bore_diameter_mm)
+    depth = float(bore_depth_mm)
 
     raw_shank = shank_diameter_mm
     if raw_shank is None:
@@ -403,7 +426,7 @@ def _filter_no_plunge_profile(
             filtered.append((r, z))
             running_max_r = r
         else:
-            clamped_r = max(r, running_max_r - dz * max_back_slope)
+            clamped_r = max(r, filtered[-1][0] - dz * max_back_slope)
             filtered.append((round(clamped_r, 3), z))
     return filtered
 
@@ -622,7 +645,12 @@ def generate_od_rough_toolpath(
         mono_info = analyze_od_profile_monotonicity(base_profile)
         if allow_concave and not mono_info["is_monotonic"]:
             # Type II G71 / Sinumerik CYCLE95 preserves concave pockets while _filter_no_plunge_profile guards undercuts
-            g71_profile = [(round(r, 3), round(z, 3)) for r, z in base_profile]
+            dedup: list[tuple[float, float]] = []
+            for r, z in sorted(base_profile, key=lambda p: p[1], reverse=True):
+                r_rd, z_rd = round(r, 3), round(z, 3)
+                if not dedup or abs(r_rd - dedup[-1][0]) > 1e-3 or abs(z_rd - dedup[-1][1]) > 1e-3:
+                    dedup.append((r_rd, z_rd))
+            g71_profile = dedup
             cycle_type = "type2"
             has_pocket = True
             pocket_count = int(mono_info["pocket_count"])
@@ -632,6 +660,8 @@ def generate_od_rough_toolpath(
             cycle_type = "type1"
             has_pocket = False
             pocket_count = 0
+        if len(g71_profile) == 1:
+            g71_profile = [g71_profile[0], (g71_profile[0][0], round(g71_profile[0][1] - 0.1, 3))]
         blocks.append(
             ToolpathBlock(
                 motion=MotionType.RAPID,

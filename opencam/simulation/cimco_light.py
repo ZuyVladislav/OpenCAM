@@ -84,6 +84,7 @@ class CimcoInspectSpec(BaseModel):
     dialect: GCodeDialect = "auto"
     material_key: str = "steel_45"
     tool_diameter_mm: float = Field(default=10.0, gt=0.2, le=200.0)
+    tool_flute_length_mm: Optional[float] = Field(default=None, gt=1.0, le=300.0)
     tool_flutes: int = Field(default=4, ge=1, le=12)
     nominal_ap_mm: float = Field(default=2.0, gt=0.05, le=80.0)
     nominal_ae_ratio: float = Field(default=0.4, gt=0.02, le=1.0)
@@ -275,17 +276,18 @@ def _point_to_polyline_min_dist(pt: tuple[float, float, float], pts: list[tuple[
 def inspect_external_nc(spec: CimcoInspectSpec) -> CimcoInspectResult:
     """Parse, backplot, verify, and build bidirectional NC-line <-> 3D-segment telemetry."""
     dialect_in = _infer_dialect_from_filename(spec.filename, spec.gcode, spec.dialect)
-    sim = simulate_gcode_kinematic(
-        GCodeSimSpec(
-            gcode=spec.gcode,
-            dialect=dialect_in,
-            stock_box=spec.stock_box,
-            tool_diameter_mm=spec.tool_diameter_mm,
-            run_tri_dexel=spec.run_tri_dexel,
-            tri_dexel_resolution=spec.tri_dexel_resolution,
-            initial_variables=spec.initial_variables,
-        )
-    )
+    sim_kwargs: dict[str, Any] = {
+        "gcode": spec.gcode,
+        "dialect": dialect_in,
+        "stock_box": spec.stock_box,
+        "tool_diameter_mm": spec.tool_diameter_mm,
+        "run_tri_dexel": spec.run_tri_dexel,
+        "tri_dexel_resolution": spec.tri_dexel_resolution,
+        "initial_variables": spec.initial_variables,
+    }
+    if spec.tool_flute_length_mm is not None:
+        sim_kwargs["tool_flute_length_mm"] = spec.tool_flute_length_mm
+    sim = simulate_gcode_kinematic(GCodeSimSpec(**sim_kwargs))
     iso_rep = verify_iso6983(spec.gcode, dialect=sim.dialect)
     iso_errors = [f"L{i.line}: {i.message}" for i in iso_rep.issues if i.severity == "ERROR"]
 
