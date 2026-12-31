@@ -19,6 +19,7 @@ from .base import (
     PostProcessorConfig,
     apply_line_numbers,
     fmt_num,
+    normalize_surface_normal,
     register_postprocessor,
     sanitize_comment,
     tilted_plane_zyx_angles,
@@ -90,9 +91,12 @@ class SinumerikPostProcessor(PostProcessor):
                 self._emit_block(ctx, b, is_mill=is_mill, diam_mult=diam_mult, is_first_tool=first_tool)
                 if b.motion == MotionType.TOOL_CHANGE:
                     first_tool = False
-            if ctx.tnrc_active:
+            if ctx.tnrc_active or ctx.comp_3d_active:
                 ctx.lines.append("G40")
+                if ctx.comp_3d_active:
+                    ctx.lines.append("CUT2DF")
                 ctx.tnrc_active = False
+                ctx.comp_3d_active = False
             if ctx.polar_active:
                 ctx.lines.append("TRAFOOF")
                 if not is_mill:
@@ -161,9 +165,12 @@ class SinumerikPostProcessor(PostProcessor):
             if b.wcs_code:
                 ctx.wcs_code = _map_sinumerik_wcs(b.wcs_code)
             if not is_first_tool:
-                if ctx.tnrc_active:
+                if ctx.tnrc_active or ctx.comp_3d_active:
                     ctx.lines.append("G40")
+                    if ctx.comp_3d_active:
+                        ctx.lines.append("CUT2DF")
                     ctx.tnrc_active = False
+                    ctx.comp_3d_active = False
                 if ctx.coolant_on:
                     ctx.lines.append("M9")
                     ctx.coolant_on = False
@@ -308,9 +315,12 @@ class SinumerikPostProcessor(PostProcessor):
             return
 
         if m == MotionType.POLAR_OFF:
-            if ctx.tnrc_active:
+            if ctx.tnrc_active or ctx.comp_3d_active:
                 ctx.lines.append("G40")
+                if ctx.comp_3d_active:
+                    ctx.lines.append("CUT2DF")
                 ctx.tnrc_active = False
+                ctx.comp_3d_active = False
             if ctx.polar_active:
                 ctx.lines.append("TRAFOOF")
                 if not is_mill:
@@ -475,7 +485,20 @@ class SinumerikPostProcessor(PostProcessor):
             words.append(g_code)
             ctx.modal_g = g_code
 
-        if b.comp_mode == "left":
+        comp3d_norm = normalize_surface_normal(b.surface_normal)
+        emit_cut2df_after = False
+        if b.comp_3d_mode in ("left", "right"):
+            if not ctx.comp_3d_active:
+                ctx.lines.append("CUT3DF")
+                words.append("G41" if b.comp_3d_mode == "left" else "G42")
+                ctx.comp_3d_active = True
+                ctx.tnrc_active = True
+        elif b.comp_3d_mode == "off" and ctx.comp_3d_active:
+            words.append("G40")
+            ctx.comp_3d_active = False
+            ctx.tnrc_active = False
+            emit_cut2df_after = True
+        elif b.comp_mode == "left":
             words.append("G41")
             ctx.tnrc_active = True
         elif b.comp_mode == "right":
@@ -483,7 +506,10 @@ class SinumerikPostProcessor(PostProcessor):
             ctx.tnrc_active = True
         elif b.comp_mode == "off":
             words.append("G40")
+            if ctx.comp_3d_active:
+                emit_cut2df_after = True
             ctx.tnrc_active = False
+            ctx.comp_3d_active = False
 
         # In TRANSMIT mode Sinumerik uses Cartesian X/Y directly
         if ctx.polar_active:
@@ -538,6 +564,11 @@ class SinumerikPostProcessor(PostProcessor):
                     words.append(f"W{fmt_num(wv)}")
                     ctx.modal_w = wv
 
+        if m == MotionType.LINEAR and ctx.comp_3d_active and comp3d_norm is not None:
+            words.append(f"A4={fmt_num(comp3d_norm[0], 4)}")
+            words.append(f"B4={fmt_num(comp3d_norm[1], 4)}")
+            words.append(f"C4={fmt_num(comp3d_norm[2], 4)}")
+
         if m in {MotionType.ARC_CW, MotionType.ARC_CCW}:
             in_g18 = not is_mill and not ctx.polar_active and not ctx.tilted_plane_active
             has_ijk = b.i is not None or b.j is not None or (in_g18 and b.k is not None)
@@ -570,3 +601,5 @@ class SinumerikPostProcessor(PostProcessor):
 
         if words:
             ctx.lines.append(" ".join(words))
+        if emit_cut2df_after:
+            ctx.lines.append("CUT2DF")

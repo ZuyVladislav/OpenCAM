@@ -52,6 +52,16 @@ from .strategies import (
     RoboticsProgramResult,
     plan_and_post_robotics,
 )
+from .waam import (
+    WAAM_ALLOYS,
+    WaamAlloyKey,
+    WaamAlloyThermalProps,
+    WaamCncDialect,
+    WaamLayerThermalState,
+    WaamThermalOverhangResult,
+    WaamThermalOverhangSpec,
+    plan_waam_thermal_and_overhang,
+)
 
 __all__ = [
     "CustomRobotDHConfig",
@@ -78,6 +88,13 @@ __all__ = [
     "RoboticsProcessSpec",
     "RoboticsProgramResult",
     "TrajectoryWaypointState",
+    "WAAM_ALLOYS",
+    "WaamAlloyKey",
+    "WaamAlloyThermalProps",
+    "WaamCncDialect",
+    "WaamLayerThermalState",
+    "WaamThermalOverhangResult",
+    "WaamThermalOverhangSpec",
     "analyze_singularities",
     "check_robot_trajectory_collisions",
     "compute_geometric_jacobian",
@@ -92,6 +109,7 @@ __all__ = [
     "matrix_to_rotvec",
     "plan_and_post_robotics",
     "plan_robot_joint_trajectory",
+    "plan_waam_thermal_and_overhang",
     "pose_to_matrix",
     "postprocess_robot_trajectory",
     "solve_tilt_rotary_positioner_angles",

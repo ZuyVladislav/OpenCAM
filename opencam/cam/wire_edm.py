@@ -47,10 +47,15 @@ class WireEdm4AxisSpec(BaseModel):
     z_upper_mm: float = Field(default=30.0, gt=1.0, le=500.0)
     taper_deg: float = Field(default=3.0, ge=-30.0, le=30.0)
     max_taper_deg: float = Field(default=30.0, gt=1.0, le=45.0)
+    u_limit_mm: float = Field(default=60.0, gt=1.0, le=300.0)
+    v_limit_mm: float = Field(default=60.0, gt=1.0, le=300.0)
     wire_diameter_mm: float = Field(default=0.25, gt=0.03, le=0.5)
     spark_gap_mm: float = Field(default=0.015, ge=0.002, le=0.1)
     skim_passes: int = Field(default=2, ge=0, le=4)
     tab_width_mm: float = Field(default=1.2, ge=0.0, le=8.0)
+    glue_tabs_count: int = Field(default=1, ge=0, le=8)
+    stock_margin_mm: float = Field(default=12.0, gt=1.0, le=200.0)
+    material_density_g_cm3: float = Field(default=7.85, gt=0.5, le=22.0)
     start_hole_xy: tuple[float, float] = (0.0, 0.0)
     cut_feed_mm_min: float = Field(default=3.2, gt=0.1, le=50.0)
     dialect: WireEdmDialect = "fanuc"
@@ -68,6 +73,68 @@ class WireEdmSyncedPoint(BaseModel):
     taper_deg: float
 
 
+class WireEdmGlueTab(BaseModel):
+    """Technological glue tab holding the cut slug until M00 stop."""
+
+    index: int
+    segment_start_idx: int
+    segment_end_idx: int
+    width_mm: float
+    center_lower: tuple[float, float, float]
+    center_upper: tuple[float, float, float]
+    intact: bool = True
+
+
+class WireEdmSlugInfo(BaseModel):
+    """3D volumetric and retention analysis of the cut Wire EDM slug."""
+
+    volume_mm3: float
+    mass_g: float
+    center_of_mass_mm: tuple[float, float, float]
+    lower_area_mm2: float
+    upper_area_mm2: float
+    status: Literal["held_by_tabs", "slug_detached"]
+    slug_detached: bool
+    drop_vector_mm: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    glue_tabs: list[WireEdmGlueTab] = Field(default_factory=list)
+
+
+class WireEdm3DMesh(BaseModel):
+    """Indexed triangle mesh payload (flat XYZ vertices + triangle indices) for 3D WebGL viewport."""
+
+    vertices: list[float] = Field(default_factory=list)
+    indices: list[int] = Field(default_factory=list)
+
+
+class WireEdm3DSimulationResult(BaseModel):
+    """Full 4-axis XYUV Wire EDM 3D ruled-surface cut & slug separation simulation."""
+
+    valid: bool
+    name: str
+    dialect: WireEdmDialect
+    z_lower_mm: float
+    z_upper_mm: float
+    workpiece_height_mm: float
+    max_taper_deg: float
+    taper_within_limit: bool
+    max_abs_u_mm: float
+    max_abs_v_mm: float
+    u_limit_mm: float
+    v_limit_mm: float
+    uv_within_limits: bool
+    uv_violations: list[str] = Field(default_factory=list)
+    stock_box_mm: tuple[float, float, float, float, float, float]
+    stock_volume_mm3: float
+    remaining_workpiece_volume_mm3: float
+    kerf_removed_volume_mm3: float
+    ruled_surface_area_mm2: float
+    slug: WireEdmSlugInfo
+    ruled_cut_mesh: WireEdm3DMesh
+    slug_mesh: WireEdm3DMesh
+    workpiece_mesh: WireEdm3DMesh
+    wire_guides: list[dict[str, float]] = Field(default_factory=list)
+
+
 class WireEdm4AxisResult(BaseModel):
     """Complete 4-axis Wire EDM synchronized path, verification & NC program."""
 
@@ -83,8 +150,16 @@ class WireEdm4AxisResult(BaseModel):
     offsets_mm: list[float]
     max_achieved_taper_deg: float
     taper_within_limit: bool
+    max_abs_u_mm: float = 0.0
+    max_abs_v_mm: float = 0.0
+    uv_within_limits: bool = True
     tab_inserted: bool
     tab_width_mm: float
+    slug_status: Literal["held_by_tabs", "slug_detached"] = "held_by_tabs"
+    slug_detached: bool = False
+    slug_volume_mm3: float = 0.0
+    slug_center_of_mass_mm: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    ruled_surface_area_mm2: float = 0.0
     estimated_cycle_time_sec: float
     verification_valid: bool
     verification_errors: list[str] = Field(default_factory=list)
@@ -369,6 +444,9 @@ def generate_wire_edm_4axis(spec: WireEdm4AxisSpec) -> WireEdm4AxisResult:
 
     max_taper = max((p.taper_deg for p in synced), default=0.0)
     taper_ok = max_taper <= spec.max_taper_deg + 1e-6
+    max_abs_u = max((abs(p.u) for p in synced), default=0.0)
+    max_abs_v = max((abs(p.v) for p in synced), default=0.0)
+    uv_ok = (max_abs_u <= spec.u_limit_mm + 1e-6) and (max_abs_v <= spec.v_limit_mm + 1e-6)
     is_4axis_uv = any(abs(p.u) > 1e-4 or abs(p.v) > 1e-4 for p in synced)
 
     # Offsets per pass (rough + skim passes)
@@ -381,8 +459,17 @@ def generate_wire_edm_4axis(spec: WireEdm4AxisSpec) -> WireEdm4AxisResult:
         extra = sum(skim_allowances[:rem_skims]) if rem_skims > 0 else 0.0
         offsets.append(round(base_off + extra, 4))
 
-    has_tab = spec.tab_width_mm > 0.05
+    has_tab = spec.tab_width_mm > 0.05 and spec.glue_tabs_count > 0
     gcode = _emit_wire_edm_gcode(spec, synced, offsets, has_tab=has_tab)
+
+    # Lightweight 3D ruled-surface & slug mass-properties summary
+    ruled_area, slug_vol, slug_com, _low_area, _up_area = _compute_ruled_and_slug_props(
+        synced,
+        z_lower=spec.z_lower_mm,
+        z_upper=spec.z_upper_mm,
+    )
+    slug_detached = not has_tab
+    slug_status: Literal["held_by_tabs", "slug_detached"] = "slug_detached" if slug_detached else "held_by_tabs"
 
     # Perimeter & cutting time estimate
     perim = 0.0
@@ -396,6 +483,14 @@ def generate_wire_edm_4axis(spec: WireEdm4AxisSpec) -> WireEdm4AxisResult:
     if not taper_ok:
         errors.append(
             f"Max taper {max_taper:.2f} deg exceeds machine wire-guide limit {spec.max_taper_deg:.2f} deg"
+        )
+    if max_abs_u > spec.u_limit_mm + 1e-6:
+        errors.append(
+            f"Max |U|={max_abs_u:.3f} mm exceeds machine U-axis limit ±{spec.u_limit_mm:.2f} mm"
+        )
+    if max_abs_v > spec.v_limit_mm + 1e-6:
+        errors.append(
+            f"Max |V|={max_abs_v:.3f} mm exceeds machine V-axis limit ±{spec.v_limit_mm:.2f} mm"
         )
     if "G41" not in gcode or "G40" not in gcode:
         errors.append("Unbalanced wire radius compensation G41/G40")
@@ -415,8 +510,16 @@ def generate_wire_edm_4axis(spec: WireEdm4AxisSpec) -> WireEdm4AxisResult:
         offsets_mm=offsets,
         max_achieved_taper_deg=round(max_taper, 3),
         taper_within_limit=taper_ok,
+        max_abs_u_mm=round(max_abs_u, 4),
+        max_abs_v_mm=round(max_abs_v, 4),
+        uv_within_limits=uv_ok,
         tab_inserted=has_tab,
         tab_width_mm=spec.tab_width_mm,
+        slug_status=slug_status,
+        slug_detached=slug_detached,
+        slug_volume_mm3=round(slug_vol, 2),
+        slug_center_of_mass_mm=slug_com,
+        ruled_surface_area_mm2=round(ruled_area, 2),
         estimated_cycle_time_sec=cycle_sec,
         verification_valid=len(errors) == 0,
         verification_errors=errors,
@@ -425,11 +528,461 @@ def generate_wire_edm_4axis(spec: WireEdm4AxisSpec) -> WireEdm4AxisResult:
     )
 
 
+# ---------------------------------------------------------------------------
+# 3D Ruled-Surface Wire EDM Cut & Slug Separation Geometry Engine
+# ---------------------------------------------------------------------------
+def _signed_area_2d(pts: list[tuple[float, float]]) -> float:
+    n = len(pts)
+    if n < 3:
+        return 0.0
+    return 0.5 * sum(pts[i][0] * pts[(i + 1) % n][1] - pts[(i + 1) % n][0] * pts[i][1] for i in range(n))
+
+
+def _point_in_tri_2d(
+    p: tuple[float, float],
+    a: tuple[float, float],
+    b: tuple[float, float],
+    c: tuple[float, float],
+) -> bool:
+    def _cross(o: tuple[float, float], u: tuple[float, float], v: tuple[float, float]) -> float:
+        return (u[0] - o[0]) * (v[1] - o[1]) - (u[1] - o[1]) * (v[0] - o[0])
+
+    c1 = _cross(a, b, p)
+    c2 = _cross(b, c, p)
+    c3 = _cross(c, a, p)
+    return (c1 >= -1e-9 and c2 >= -1e-9 and c3 >= -1e-9) or (c1 <= 1e-9 and c2 <= 1e-9 and c3 <= 1e-9)
+
+
+def _ear_clip_triangulate_2d(poly: list[tuple[float, float]]) -> list[tuple[int, int, int]]:
+    """Ear-clipping triangulation of a simple 2D CCW polygon; returns CCW triangle index triples."""
+    n = len(poly)
+    if n < 3:
+        return []
+    # Ensure indices traverse CCW
+    indices = list(range(n))
+    if _signed_area_2d(poly) < 0.0:
+        indices.reverse()
+
+    tris: list[tuple[int, int, int]] = []
+    guard = 0
+    max_iters = n * n + 16
+    while len(indices) > 3 and guard < max_iters:
+        guard += 1
+        ear_found = False
+        m = len(indices)
+        for i in range(m):
+            i_prev = indices[(i - 1) % m]
+            i_curr = indices[i]
+            i_next = indices[(i + 1) % m]
+            a, b, c = poly[i_prev], poly[i_curr], poly[i_next]
+            cross = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+            if cross <= 1e-9:
+                continue
+            inside = False
+            for j in range(m):
+                idx_j = indices[j]
+                if idx_j in (i_prev, i_curr, i_next):
+                    continue
+                if _point_in_tri_2d(poly[idx_j], a, b, c):
+                    inside = True
+                    break
+            if not inside:
+                tris.append((i_prev, i_curr, i_next))
+                indices.pop(i)
+                ear_found = True
+                break
+        if not ear_found:
+            # Degenerate/collinear fallback: clip best convex/non-negative corner
+            best_i = 0
+            best_cross = -1e18
+            for i in range(m):
+                a = poly[indices[(i - 1) % m]]
+                b = poly[indices[i]]
+                c = poly[indices[(i + 1) % m]]
+                cr = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+                if cr > best_cross:
+                    best_cross = cr
+                    best_i = i
+            tris.append((indices[(best_i - 1) % m], indices[best_i], indices[(best_i + 1) % m]))
+            indices.pop(best_i)
+    if len(indices) == 3:
+        tris.append((indices[0], indices[1], indices[2]))
+    return tris
+
+
+def _triangulate_box_with_hole(
+    bx0: float,
+    bx1: float,
+    by0: float,
+    by1: float,
+    hole_ccw: list[tuple[float, float]],
+) -> tuple[list[tuple[float, float]], list[tuple[int, int, int]]]:
+    """Bridge-cut triangulation of axis-aligned rectangle [bx0,bx1]x[by0,by1] minus a simple interior hole."""
+    # Hole must be CW opposite to outer CCW rectangle
+    hole_cw = list(reversed(hole_ccw)) if _signed_area_2d(hole_ccw) > 0.0 else list(hole_ccw)
+    # Find rightmost vertex of hole -> guaranteed visible horizontally to right edge x = bx1
+    rm_idx = max(range(len(hole_cw)), key=lambda i: (hole_cw[i][0], -abs(hole_cw[i][1] - 0.5 * (by0 + by1))))
+    rm_pt = hole_cw[rm_idx]
+    bridge_y = max(by0 + 1e-3, min(by1 - 1e-3, rm_pt[1]))
+    # Outer rectangle CCW with split point on right edge:
+    # (bx0,by0) -> (bx1,by0) -> bridge_outer -> hole_cw starting at rm_idx -> rm_pt -> bridge_outer_dup -> (bx1,by1) -> (bx0,by1)
+    hole_rot = hole_cw[rm_idx:] + hole_cw[:rm_idx]
+    eps_y = 1e-4
+    b_lo = (bx1, max(by0 + 1e-4, bridge_y - eps_y))
+    b_hi = (bx1, min(by1 - 1e-4, bridge_y + eps_y))
+    rm_hi = (rm_pt[0], rm_pt[1] + eps_y * 0.5)
+    merged: list[tuple[float, float]] = [
+        (bx0, by0),
+        (bx1, by0),
+        b_lo,
+        *hole_rot,
+        rm_hi,
+        b_hi,
+        (bx1, by1),
+        (bx0, by1),
+    ]
+    tris = _ear_clip_triangulate_2d(merged)
+    return merged, tris
+
+
+def _extract_open_rings(synced: list[WireEdmSyncedPoint]) -> tuple[list[tuple[float, float]], list[tuple[float, float]]]:
+    """Extract deduplicated open lower and upper 2D rings oriented CCW."""
+    low: list[tuple[float, float]] = []
+    up: list[tuple[float, float]] = []
+    for p in synced:
+        pl = (p.x, p.y)
+        pu = (p.x_upper, p.y_upper)
+        if low and math.hypot(pl[0] - low[-1][0], pl[1] - low[-1][1]) < 1e-5 and math.hypot(pu[0] - up[-1][0], pu[1] - up[-1][1]) < 1e-5:
+            continue
+        low.append(pl)
+        up.append(pu)
+    if len(low) >= 2 and math.hypot(low[0][0] - low[-1][0], low[0][1] - low[-1][1]) < 1e-4:
+        low.pop()
+        up.pop()
+    if len(low) >= 3 and _signed_area_2d(low) < 0.0:
+        low.reverse()
+        up.reverse()
+    return low, up
+
+
+def _tri_area_3d(a: tuple[float, float, float], b: tuple[float, float, float], c: tuple[float, float, float]) -> float:
+    ux, uy, uz = b[0] - a[0], b[1] - a[1], b[2] - a[2]
+    vx, vy, vz = c[0] - a[0], c[1] - a[1], c[2] - a[2]
+    cx = uy * vz - uz * vy
+    cy = uz * vx - ux * vz
+    cz = ux * vy - uy * vx
+    return 0.5 * math.sqrt(cx * cx + cy * cy + cz * cz)
+
+
+def _mesh_volume_and_com(verts: list[float], indices: list[int]) -> tuple[float, tuple[float, float, float]]:
+    """Compute exact signed volume (mm^3) and 3D center of mass (mm) of a closed oriented triangle mesh."""
+    n_v = len(verts) // 3
+    if n_v < 4 or len(indices) < 12:
+        return 0.0, (0.0, 0.0, 0.0)
+    rx = sum(verts[3 * i] for i in range(n_v)) / n_v
+    ry = sum(verts[3 * i + 1] for i in range(n_v)) / n_v
+    rz = sum(verts[3 * i + 2] for i in range(n_v)) / n_v
+
+    vol_sum = 0.0
+    cx_sum = cy_sum = cz_sum = 0.0
+    for k in range(0, len(indices) - 2, 3):
+        i0, i1, i2 = indices[k], indices[k + 1], indices[k + 2]
+        ax, ay, az = verts[3 * i0] - rx, verts[3 * i0 + 1] - ry, verts[3 * i0 + 2] - rz
+        bx, by, bz = verts[3 * i1] - rx, verts[3 * i1 + 1] - ry, verts[3 * i1 + 2] - rz
+        cx, cy, cz = verts[3 * i2] - rx, verts[3 * i2 + 1] - ry, verts[3 * i2 + 2] - rz
+        # Cross(b, c)
+        px = by * cz - bz * cy
+        py = bz * cx - bx * cz
+        pz = bx * cy - by * cx
+        v6 = ax * px + ay * py + az * pz
+        vol_sum += v6
+        cx_sum += v6 * (ax + bx + cx)
+        cy_sum += v6 * (ay + by + cy)
+        cz_sum += v6 * (az + bz + cz)
+
+    vol = abs(vol_sum) / 6.0
+    if abs(vol_sum) < 1e-9:
+        return 0.0, (round(rx, 3), round(ry, 3), round(rz, 3))
+    com_x = rx + (cx_sum / (4.0 * vol_sum))
+    com_y = ry + (cy_sum / (4.0 * vol_sum))
+    com_z = rz + (cz_sum / (4.0 * vol_sum))
+    return vol, (round(com_x, 3), round(com_y, 3), round(com_z, 3))
+
+
+def _build_ruled_and_slug_meshes(
+    low_ring: list[tuple[float, float]],
+    up_ring: list[tuple[float, float]],
+    z_lower: float,
+    z_upper: float,
+) -> tuple[WireEdm3DMesh, WireEdm3DMesh, float]:
+    """Build exact 4-axis ruled cut surface mesh and closed 3D slug solid mesh."""
+    n = len(low_ring)
+    if n < 3 or len(up_ring) != n:
+        empty = WireEdm3DMesh()
+        return empty, empty, 0.0
+
+    verts: list[float] = []
+    for x, y in low_ring:
+        verts.extend([round(x, 4), round(y, 4), round(z_lower, 4)])
+    for x, y in up_ring:
+        verts.extend([round(x, 4), round(y, 4), round(z_upper, 4)])
+
+    ruled_indices: list[int] = []
+    ruled_area = 0.0
+    for i in range(n):
+        j = (i + 1) % n
+        l0, l1 = i, j
+        u0, u1 = n + i, n + j
+        ruled_indices.extend([l0, l1, u1, l0, u1, u0])
+        p_l0 = (low_ring[i][0], low_ring[i][1], z_lower)
+        p_l1 = (low_ring[j][0], low_ring[j][1], z_lower)
+        p_u0 = (up_ring[i][0], up_ring[i][1], z_upper)
+        p_u1 = (up_ring[j][0], up_ring[j][1], z_upper)
+        ruled_area += _tri_area_3d(p_l0, p_l1, p_u1) + _tri_area_3d(p_l0, p_u1, p_u0)
+
+    slug_indices = list(ruled_indices)
+    # Bottom cap (outward normal -Z -> reversed winding)
+    for a, b, c in _ear_clip_triangulate_2d(low_ring):
+        slug_indices.extend([a, c, b])
+    # Top cap (outward normal +Z -> CCW winding)
+    for a, b, c in _ear_clip_triangulate_2d(up_ring):
+        slug_indices.extend([n + a, n + b, n + c])
+
+    return (
+        WireEdm3DMesh(vertices=verts, indices=ruled_indices),
+        WireEdm3DMesh(vertices=verts, indices=slug_indices),
+        ruled_area,
+    )
+
+
+def _compute_ruled_and_slug_props(
+    synced: list[WireEdmSyncedPoint],
+    *,
+    z_lower: float,
+    z_upper: float,
+) -> tuple[float, float, tuple[float, float, float], float, float]:
+    low_ring, up_ring = _extract_open_rings(synced)
+    if len(low_ring) < 3:
+        return 0.0, 0.0, (0.0, 0.0, 0.5 * (z_lower + z_upper)), 0.0, 0.0
+    _ruled_mesh, slug_mesh, ruled_area = _build_ruled_and_slug_meshes(low_ring, up_ring, z_lower, z_upper)
+    vol, com = _mesh_volume_and_com(slug_mesh.vertices, slug_mesh.indices)
+    low_area = abs(_signed_area_2d(low_ring))
+    up_area = abs(_signed_area_2d(up_ring))
+    return ruled_area, vol, com, low_area, up_area
+
+
+def _build_workpiece_cut_mesh(
+    bx0: float,
+    bx1: float,
+    by0: float,
+    by1: float,
+    z_lower: float,
+    z_upper: float,
+    low_ring: list[tuple[float, float]],
+    up_ring: list[tuple[float, float]],
+) -> WireEdm3DMesh:
+    """Build 3D solid mesh of the workpiece block with an actual 4-axis ruled through-cutout."""
+    verts: list[float] = []
+    indices: list[int] = []
+
+    def _add_v(x: float, y: float, z: float) -> int:
+        idx = len(verts) // 3
+        verts.extend([round(x, 4), round(y, 4), round(z, 4)])
+        return idx
+
+    # 1. Outer 4 side walls of the rectangular stock block (outward normals)
+    b00 = _add_v(bx0, by0, z_lower)
+    b10 = _add_v(bx1, by0, z_lower)
+    b11 = _add_v(bx1, by1, z_lower)
+    b01 = _add_v(bx0, by1, z_lower)
+    t00 = _add_v(bx0, by0, z_upper)
+    t10 = _add_v(bx1, by0, z_upper)
+    t11 = _add_v(bx1, by1, z_upper)
+    t01 = _add_v(bx0, by1, z_upper)
+    indices.extend(
+        [
+            b00, b10, t10, b00, t10, t00,  # -Y wall
+            b10, b11, t11, b10, t11, t10,  # +X wall
+            b11, b01, t01, b11, t01, t11,  # +Y wall
+            b01, b00, t00, b01, t00, t01,  # -X wall
+        ]
+    )
+
+    # 2. Inner ruled cavity wall (normals pointing inward into the cutout -> reversed from slug wall)
+    n = len(low_ring)
+    if n >= 3 and len(up_ring) == n:
+        low_base = len(verts) // 3
+        for x, y in low_ring:
+            _add_v(x, y, z_lower)
+        up_base = len(verts) // 3
+        for x, y in up_ring:
+            _add_v(x, y, z_upper)
+        for i in range(n):
+            j = (i + 1) % n
+            l0, l1 = low_base + i, low_base + j
+            u0, u1 = up_base + i, up_base + j
+            indices.extend([l0, u1, l1, l0, u0, u1])
+
+        # 3. Bottom face with lower cutout (outward normal -Z)
+        bot_pts, bot_tris = _triangulate_box_with_hole(bx0, bx1, by0, by1, low_ring)
+        bot_base = len(verts) // 3
+        for px, py in bot_pts:
+            _add_v(px, py, z_lower)
+        for a, b, c in bot_tris:
+            indices.extend([bot_base + a, bot_base + c, bot_base + b])
+
+        # 4. Top face with upper cutout (outward normal +Z)
+        top_pts, top_tris = _triangulate_box_with_hole(bx0, bx1, by0, by1, up_ring)
+        top_base = len(verts) // 3
+        for px, py in top_pts:
+            _add_v(px, py, z_upper)
+        for a, b, c in top_tris:
+            indices.extend([top_base + a, top_base + b, top_base + c])
+
+    return WireEdm3DMesh(vertices=verts, indices=indices)
+
+
+def simulate_wire_edm_3d(
+    spec: WireEdm4AxisSpec,
+    *,
+    cut_tabs: bool = False,
+) -> WireEdm3DSimulationResult:
+    """Run full 4-axis XYUV Wire EDM 3D simulation: ruled surface cut, workpiece split & slug drop."""
+    res = generate_wire_edm_4axis(spec)
+    synced = res.synced_points
+    low_ring, up_ring = _extract_open_rings(synced)
+    height_mm = res.workpiece_height_mm
+
+    ruled_mesh, slug_mesh, ruled_area = _build_ruled_and_slug_meshes(
+        low_ring, up_ring, spec.z_lower_mm, spec.z_upper_mm
+    )
+    slug_vol, slug_com = _mesh_volume_and_com(slug_mesh.vertices, slug_mesh.indices)
+    low_area = abs(_signed_area_2d(low_ring))
+    up_area = abs(_signed_area_2d(up_ring))
+
+    all_x = [p[0] for p in low_ring] + [p[0] for p in up_ring]
+    all_y = [p[1] for p in low_ring] + [p[1] for p in up_ring]
+    margin = spec.stock_margin_mm
+    bx0 = round(min(all_x) - margin, 3) if all_x else -30.0
+    bx1 = round(max(all_x) + margin, 3) if all_x else 30.0
+    by0 = round(min(all_y) - margin, 3) if all_y else -30.0
+    by1 = round(max(all_y) + margin, 3) if all_y else 30.0
+
+    workpiece_mesh = _build_workpiece_cut_mesh(
+        bx0, bx1, by0, by1, spec.z_lower_mm, spec.z_upper_mm, low_ring, up_ring
+    )
+
+    stock_vol = (bx1 - bx0) * (by1 - by0) * height_mm
+    kerf_width = spec.wire_diameter_mm + 2.0 * spec.spark_gap_mm
+    kerf_vol = ruled_area * kerf_width
+    rem_vol = max(0.0, stock_vol - slug_vol - kerf_vol)
+
+    # Glue tabs placement & slug retention vs detachment
+    tabs: list[WireEdmGlueTab] = []
+    n_pts = len(synced)
+    has_tabs = spec.tab_width_mm > 0.05 and spec.glue_tabs_count > 0 and n_pts >= 4
+    if has_tabs:
+        cnt = min(spec.glue_tabs_count, max(1, n_pts // 4))
+        for ti in range(cnt):
+            if ti == 0:
+                s_idx = max(1, n_pts - 2)
+                e_idx = n_pts - 1
+            else:
+                s_idx = max(1, int(round((ti / cnt) * (n_pts - 2))))
+                e_idx = min(n_pts - 1, s_idx + 1)
+            p0, p1 = synced[s_idx], synced[e_idx]
+            tabs.append(
+                WireEdmGlueTab(
+                    index=ti + 1,
+                    segment_start_idx=s_idx,
+                    segment_end_idx=e_idx,
+                    width_mm=round(spec.tab_width_mm, 3),
+                    center_lower=(round(0.5 * (p0.x + p1.x), 3), round(0.5 * (p0.y + p1.y), 3), round(spec.z_lower_mm, 3)),
+                    center_upper=(round(0.5 * (p0.x_upper + p1.x_upper), 3), round(0.5 * (p0.y_upper + p1.y_upper), 3), round(spec.z_upper_mm, 3)),
+                    intact=not cut_tabs,
+                )
+            )
+
+    any_intact = any(t.intact for t in tabs)
+    slug_detached = not any_intact
+    slug_status: Literal["held_by_tabs", "slug_detached"] = "slug_detached" if slug_detached else "held_by_tabs"
+    drop_vec = (0.0, 0.0, round(-max(8.0, height_mm * 0.45), 2)) if slug_detached else (0.0, 0.0, 0.0)
+    slug_mass_g = (slug_vol / 1000.0) * spec.material_density_g_cm3
+
+    uv_violations: list[str] = []
+    if res.max_abs_u_mm > spec.u_limit_mm + 1e-6:
+        uv_violations.append(
+            f"U-axis excursion {res.max_abs_u_mm:.3f} mm exceeds limit ±{spec.u_limit_mm:.2f} mm"
+        )
+    if res.max_abs_v_mm > spec.v_limit_mm + 1e-6:
+        uv_violations.append(
+            f"V-axis excursion {res.max_abs_v_mm:.3f} mm exceeds limit ±{spec.v_limit_mm:.2f} mm"
+        )
+
+    wire_guides = [
+        {
+            "index": float(i),
+            "x": pt.x,
+            "y": pt.y,
+            "z_lower": spec.z_lower_mm,
+            "x_upper": pt.x_upper,
+            "y_upper": pt.y_upper,
+            "z_upper": spec.z_upper_mm,
+            "u": pt.u,
+            "v": pt.v,
+            "taper_deg": pt.taper_deg,
+        }
+        for i, pt in enumerate(synced)
+    ]
+
+    return WireEdm3DSimulationResult(
+        valid=res.taper_within_limit and len(uv_violations) == 0,
+        name=spec.name,
+        dialect=spec.dialect,
+        z_lower_mm=spec.z_lower_mm,
+        z_upper_mm=spec.z_upper_mm,
+        workpiece_height_mm=round(height_mm, 3),
+        max_taper_deg=res.max_achieved_taper_deg,
+        taper_within_limit=res.taper_within_limit,
+        max_abs_u_mm=res.max_abs_u_mm,
+        max_abs_v_mm=res.max_abs_v_mm,
+        u_limit_mm=spec.u_limit_mm,
+        v_limit_mm=spec.v_limit_mm,
+        uv_within_limits=len(uv_violations) == 0,
+        uv_violations=uv_violations,
+        stock_box_mm=(bx0, bx1, by0, by1, spec.z_lower_mm, spec.z_upper_mm),
+        stock_volume_mm3=round(stock_vol, 2),
+        remaining_workpiece_volume_mm3=round(rem_vol, 2),
+        kerf_removed_volume_mm3=round(kerf_vol, 2),
+        ruled_surface_area_mm2=round(ruled_area, 2),
+        slug=WireEdmSlugInfo(
+            volume_mm3=round(slug_vol, 2),
+            mass_g=round(slug_mass_g, 2),
+            center_of_mass_mm=slug_com,
+            lower_area_mm2=round(low_area, 2),
+            upper_area_mm2=round(up_area, 2),
+            status=slug_status,
+            slug_detached=slug_detached,
+            drop_vector_mm=drop_vec,
+            glue_tabs=tabs,
+        ),
+        ruled_cut_mesh=ruled_mesh,
+        slug_mesh=slug_mesh,
+        workpiece_mesh=workpiece_mesh,
+        wire_guides=wire_guides,
+    )
+
+
 __all__ = [
+    "WireEdm3DMesh",
+    "WireEdm3DSimulationResult",
     "WireEdm4AxisResult",
     "WireEdm4AxisSpec",
     "WireEdmDialect",
+    "WireEdmGlueTab",
+    "WireEdmSlugInfo",
     "WireEdmSyncedPoint",
     "WireSyncMode",
     "generate_wire_edm_4axis",
+    "simulate_wire_edm_3d",
 ]

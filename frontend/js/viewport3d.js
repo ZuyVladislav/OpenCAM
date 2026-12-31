@@ -3390,12 +3390,14 @@ export function renderCadPreview3D(buildRes, focusCamera = true) {
 
 let _cimcoPickHandler = null;
 let _cimcoPickListenerBound = false;
+let _cimcoSceneDiag = 80;
+let _cimcoPtrDown = null;
 
 export function clearCimcoToolpath3D() {
   _cimcoPickHandler = null;
   if (grpCadPreview) clearGroup(grpCadPreview);
   _setCncSceneVisible(true);
-  window.__opencamCimco3DState = { active: false, segments: 0, activeIndex: -1 };
+  window.__opencamCimco3DState = { active: false, segments: 0, activeIndex: -1, lineNo: 0 };
   fitCameraToScene("iso");
 }
 
@@ -3411,6 +3413,7 @@ export function renderCimcoToolpath3D(result, activeSegmentIdx = 0, focusCamera 
 
   const matRapid = new THREE.LineDashedMaterial({ color: 0xdc2626, dashSize: 2.2, gapSize: 1.4, opacity: 0.72, transparent: true });
   const matCut = new THREE.LineBasicMaterial({ color: 0x1d4ed8 });
+  const matComp3D = new THREE.LineBasicMaterial({ color: 0x059669 });
   const matArc = new THREE.LineBasicMaterial({ color: 0x0369a1 });
   const matDrill = new THREE.LineBasicMaterial({ color: 0x15803d });
   const matActive = new THREE.MeshBasicMaterial({ color: 0xe11d48 });
@@ -3422,10 +3425,19 @@ export function renderCimcoToolpath3D(result, activeSegmentIdx = 0, focusCamera 
     const p0 = new THREE.Vector3(s.p0[0], s.p0[1], s.p0[2]);
     const p1 = new THREE.Vector3(s.p1[0], s.p1[1], s.p1[2]);
     const g = new THREE.BufferGeometry().setFromPoints([p0, p1]);
-    const m = s.motion === "rapid" ? matRapid : (s.motion === "cycle_drill" ? matDrill : (s.motion.startsWith("arc") ? matArc : matCut));
+    const m =
+      s.motion === "rapid"
+        ? matRapid
+        : s.comp_3d_active
+        ? matComp3D
+        : s.motion === "cycle_drill"
+        ? matDrill
+        : s.motion.startsWith("arc")
+        ? matArc
+        : matCut;
     const line = new THREE.Line(g, m);
     if (s.motion === "rapid") line.computeLineDistances();
-    line.userData = { cimcoSegmentIndex: s.index };
+    line.userData = { cimcoSegmentIndex: s.index, lineNo: s.line_no ?? s.source_line };
     grpCadPreview.add(line);
   }
 
@@ -3437,13 +3449,14 @@ export function renderCimcoToolpath3D(result, activeSegmentIdx = 0, focusCamera 
   const segLen = segVec.length();
   const b = result.bounds || { x_min: -20, x_max: 20, y_min: -20, y_max: 20, z_min: -10, z_max: 15 };
   const diag = Math.max(30, Math.hypot((b.x_max - b.x_min) || 40, (b.y_max - b.y_min) || 40, (b.z_max - b.z_min) || 20));
+  _cimcoSceneDiag = diag;
   const rTube = Math.max(0.45, Math.min(2.2, diag * 0.008));
 
   if (segLen > 1e-4) {
     const cyl = new THREE.Mesh(new THREE.CylinderGeometry(rTube, rTube, segLen, 10), matActive);
     cyl.position.copy(a0).add(a1).multiplyScalar(0.5);
     cyl.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), segVec.clone().normalize());
-    cyl.userData = { cimcoSegmentIndex: act.index };
+    cyl.userData = { cimcoSegmentIndex: act.index, lineNo: act.line_no ?? act.source_line };
     grpCadPreview.add(cyl);
   }
 
@@ -3463,21 +3476,35 @@ export function renderCimcoToolpath3D(result, activeSegmentIdx = 0, focusCamera 
   holder.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), axDir);
   grpCadPreview.add(holder);
 
+  // Render 3D surface normal vector arrow when 3D compensation (G41.2/G42.2/CUT3DF/LN) is active
+  if (act.comp_3d_active && Array.isArray(act.surface_normal) && act.surface_normal.length === 3) {
+    const nDir = new THREE.Vector3(act.surface_normal[0], act.surface_normal[1], act.surface_normal[2]);
+    if (nDir.lengthSq() > 1e-8) {
+      const arrowLen = Math.max(8, diag * 0.14);
+      const arrow = new THREE.ArrowHelper(nDir.normalize(), a1, arrowLen, 0x10b981, arrowLen * 0.25, arrowLen * 0.14);
+      grpCadPreview.add(arrow);
+    }
+  }
+
   const axes = new THREE.AxesHelper(Math.max(14, diag * 0.22));
   grpCadPreview.add(axes);
 
   // Bind one-time click raycaster on renderer DOM element for 3D segment -> G-code line jump
   if (!_cimcoPickListenerBound && renderer && renderer.domElement) {
     _cimcoPickListenerBound = true;
+    renderer.domElement.addEventListener("pointerdown", (ev) => {
+      _cimcoPtrDown = { x: ev.clientX, y: ev.clientY };
+    });
     renderer.domElement.addEventListener("click", (ev) => {
       if (!_cimcoPickHandler || !camera || !grpCadPreview || !grpCadPreview.children.length) return;
+      if (_cimcoPtrDown && Math.hypot(ev.clientX - _cimcoPtrDown.x, ev.clientY - _cimcoPtrDown.y) > 5) return;
       const rect = renderer.domElement.getBoundingClientRect();
       const ndc = new THREE.Vector2(
         ((ev.clientX - rect.left) / rect.width) * 2 - 1,
         -((ev.clientY - rect.top) / rect.height) * 2 + 1
       );
       const rc = new THREE.Raycaster();
-      rc.params.Line.threshold = Math.max(1.5, diag * 0.02);
+      rc.params.Line.threshold = Math.max(1.5, _cimcoSceneDiag * 0.025);
       rc.setFromCamera(ndc, camera);
       const hits = rc.intersectObjects(grpCadPreview.children, false);
       for (const h of hits) {
@@ -3497,6 +3524,9 @@ export function renderCimcoToolpath3D(result, activeSegmentIdx = 0, focusCamera 
     segments: segs.length,
     activeIndex: clamped,
     sourceLine: act.source_line,
+    lineNo: act.line_no ?? act.source_line,
+    gModes: act.g_modes || [],
+    comp3dActive: Boolean(act.comp_3d_active),
   };
 
   if (focusCamera && camera && controls) {
@@ -3506,6 +3536,180 @@ export function renderCimcoToolpath3D(result, activeSegmentIdx = 0, focusCamera 
     camera.up.set(0, 0, 1);
     controls.target.set(cx, cy, cz);
     camera.position.set(cx + diag * 1.15, cy - diag * 1.25, cz + diag * 0.92);
+    camera.updateProjectionMatrix();
+    controls.update();
+  }
+}
+
+// =============================================================================
+// 4-Axis Wire EDM (XYUV) 3D Ruled-Surface Cut & Slug Drop Visualization
+// =============================================================================
+
+export function clearWireEdm3DSimulation() {
+  if (grpCadPreview) clearGroup(grpCadPreview);
+  _setCncSceneVisible(true);
+  window.__opencamWireEdm3DState = { active: false };
+  fitCameraToScene("iso");
+}
+
+function _buildBufferGeomFromMesh(meshPayload) {
+  const verts = meshPayload?.vertices || [];
+  const inds = meshPayload?.indices || [];
+  if (!verts.length || !inds.length) return null;
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.Float32BufferAttribute(verts, 3));
+  g.setIndex(inds);
+  g.computeVertexNormals();
+  return g;
+}
+
+export function renderWireEdm3DSimulation(simResult, wireIdx = 0, focusCamera = true) {
+  if (!grpCadPreview || !simResult) return;
+  clearGroup(grpCadPreview);
+  if (grpRobotics) clearGroup(grpRobotics);
+  _setCncSceneVisible(false);
+
+  // 1) Cut workpiece block (steel PBR with crisp edge wireframe)
+  const wpGeom = _buildBufferGeomFromMesh(simResult.workpiece_mesh);
+  if (wpGeom) {
+    const wpMesh = new THREE.Mesh(
+      wpGeom,
+      new THREE.MeshStandardMaterial({
+        color: 0x64748b,
+        metalness: 0.55,
+        roughness: 0.35,
+        transparent: true,
+        opacity: 0.84,
+        side: THREE.DoubleSide,
+      })
+    );
+    grpCadPreview.add(wpMesh);
+    const wpEdges = new THREE.LineSegments(
+      new THREE.EdgesGeometry(wpGeom, 20),
+      new THREE.LineBasicMaterial({ color: 0x1e293b, transparent: true, opacity: 0.5 })
+    );
+    grpCadPreview.add(wpEdges);
+  }
+
+  // 2) Ruled 4-axis cut surface between lower XY and upper UV contours
+  const ruledGeom = _buildBufferGeomFromMesh(simResult.ruled_cut_mesh);
+  if (ruledGeom) {
+    const ruledMesh = new THREE.Mesh(
+      ruledGeom,
+      new THREE.MeshStandardMaterial({
+        color: 0x06b6d4,
+        metalness: 0.2,
+        roughness: 0.4,
+        transparent: true,
+        opacity: 0.32,
+        side: THREE.DoubleSide,
+      })
+    );
+    grpCadPreview.add(ruledMesh);
+  }
+
+  // 3) Cut slug solid (amber/copper PBR, displaced downward if slug_detached)
+  const slugGeom = _buildBufferGeomFromMesh(simResult.slug_mesh);
+  const slugInfo = simResult.slug || {};
+  const dropVec = Array.isArray(slugInfo.drop_vector_mm) ? slugInfo.drop_vector_mm : [0, 0, 0];
+  if (slugGeom) {
+    const slugColor = slugInfo.slug_detached ? 0xf97316 : 0xd97706;
+    const slugMesh = new THREE.Mesh(
+      slugGeom,
+      new THREE.MeshStandardMaterial({
+        color: slugColor,
+        metalness: 0.5,
+        roughness: 0.32,
+        side: THREE.DoubleSide,
+      })
+    );
+    slugMesh.position.set(dropVec[0] || 0, dropVec[1] || 0, dropVec[2] || 0);
+    grpCadPreview.add(slugMesh);
+    const slugEdges = new THREE.LineSegments(
+      new THREE.EdgesGeometry(slugGeom, 22),
+      new THREE.LineBasicMaterial({ color: 0x7c2d12, transparent: true, opacity: 0.65 })
+    );
+    slugEdges.position.copy(slugMesh.position);
+    grpCadPreview.add(slugEdges);
+  }
+
+  // 4) Glue tabs (intact green connectors between workpiece and slug)
+  const tabs = Array.isArray(slugInfo.glue_tabs) ? slugInfo.glue_tabs : [];
+  for (const tab of tabs) {
+    if (!tab.intact) continue;
+    const pLo = new THREE.Vector3(...(tab.center_lower || [0, 0, 0]));
+    const pHi = new THREE.Vector3(...(tab.center_upper || [0, 0, simResult.workpiece_height_mm || 30]));
+    const tv = new THREE.Vector3().subVectors(pHi, pLo);
+    const tLen = Math.max(0.5, tv.length());
+    const tabMesh = new THREE.Mesh(
+      new THREE.CylinderGeometry(Math.max(0.6, (tab.width_mm || 1.2) * 0.45), Math.max(0.6, (tab.width_mm || 1.2) * 0.45), tLen, 10),
+      new THREE.MeshStandardMaterial({ color: 0x16a34a, metalness: 0.25, roughness: 0.4 })
+    );
+    tabMesh.position.copy(pLo).add(pHi).multiplyScalar(0.5);
+    tabMesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), tv.clone().normalize());
+    grpCadPreview.add(tabMesh);
+  }
+
+  // 5) Lower XY & Upper UV contour guide lines + brass wire at current wireIdx
+  const guides = Array.isArray(simResult.wire_guides) ? simResult.wire_guides : [];
+  const clampedIdx = guides.length ? Math.max(0, Math.min(guides.length - 1, Math.floor(wireIdx))) : 0;
+  if (guides.length >= 2) {
+    const lowPts = guides.map((g) => new THREE.Vector3(g.x, g.y, g.z_lower));
+    const upPts = guides.map((g) => new THREE.Vector3(g.x_upper, g.y_upper, g.z_upper));
+    grpCadPreview.add(
+      new THREE.Line(new THREE.BufferGeometry().setFromPoints(lowPts), new THREE.LineBasicMaterial({ color: 0x2563eb }))
+    );
+    grpCadPreview.add(
+      new THREE.Line(new THREE.BufferGeometry().setFromPoints(upPts), new THREE.LineBasicMaterial({ color: 0x7c3aed }))
+    );
+
+    const cur = guides[clampedIdx];
+    const wLo = new THREE.Vector3(cur.x, cur.y, cur.z_lower - 8.0);
+    const wHi = new THREE.Vector3(cur.x_upper, cur.y_upper, cur.z_upper + 8.0);
+    const wVec = new THREE.Vector3().subVectors(wHi, wLo);
+    const wireCyl = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.45, 0.45, Math.max(1.0, wVec.length()), 10),
+      new THREE.MeshStandardMaterial({ color: 0xeab308, metalness: 0.85, roughness: 0.2, emissive: 0x713f12, emissiveIntensity: 0.25 })
+    );
+    wireCyl.position.copy(wLo).add(wHi).multiplyScalar(0.5);
+    wireCyl.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), wVec.clone().normalize());
+    grpCadPreview.add(wireCyl);
+
+    // Upper & lower diamond wire-guide nozzles
+    const nozzleMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, metalness: 0.65, roughness: 0.3 });
+    const loNozzle = new THREE.Mesh(new THREE.ConeGeometry(2.6, 5.5, 14), nozzleMat);
+    loNozzle.position.set(cur.x, cur.y, cur.z_lower - 6.0);
+    loNozzle.rotation.x = Math.PI * 0.5;
+    grpCadPreview.add(loNozzle);
+
+    const hiNozzle = new THREE.Mesh(new THREE.ConeGeometry(2.6, 5.5, 14), nozzleMat);
+    hiNozzle.position.set(cur.x_upper, cur.y_upper, cur.z_upper + 6.0);
+    hiNozzle.rotation.x = -Math.PI * 0.5;
+    grpCadPreview.add(hiNozzle);
+  }
+
+  const sb = Array.isArray(simResult.stock_box_mm) ? simResult.stock_box_mm : [-30, 30, -30, 30, 0, 30];
+  const diag = Math.max(40, Math.hypot(sb[1] - sb[0], sb[3] - sb[2], sb[5] - sb[4]));
+  grpCadPreview.add(new THREE.AxesHelper(Math.max(16, diag * 0.24)));
+
+  window.__opencamWireEdm3DState = {
+    active: true,
+    wireIdx: clampedIdx,
+    guideCount: guides.length,
+    slugDetached: Boolean(slugInfo.slug_detached),
+    slugStatus: slugInfo.status || "held_by_tabs",
+    slugVolumeMm3: Number(slugInfo.volume_mm3 || 0),
+    maxTaperDeg: Number(simResult.max_taper_deg || 0),
+    uvWithinLimits: Boolean(simResult.uv_within_limits),
+  };
+
+  if (focusCamera && camera && controls) {
+    const cx = 0.5 * (sb[0] + sb[1]);
+    const cy = 0.5 * (sb[2] + sb[3]);
+    const cz = 0.5 * (sb[4] + sb[5]);
+    camera.up.set(0, 0, 1);
+    controls.target.set(cx, cy, cz);
+    camera.position.set(cx + diag * 1.15, cy - diag * 1.25, cz + diag * 0.95);
     camera.updateProjectionMatrix();
     controls.update();
   }

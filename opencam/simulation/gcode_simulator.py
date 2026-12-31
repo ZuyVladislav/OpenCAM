@@ -149,7 +149,10 @@ class GCodeSimFrame(BaseModel):
     rpm: float = 0.0
     rtcp_active: bool = False
     tilted_plane_active: bool = False
-    comp_mode: str = "G40"  # G40 | G41 | G42
+    comp_mode: str = "G40"  # G40 | G41 | G42 | G41.2 | G42.2 | CUT3DF_G41 | CUT3DF_G42 | LN_3D
+    comp_3d_active: bool = False
+    surface_normal: Optional[tuple[float, float, float]] = None
+    g_modes: list[str] = Field(default_factory=list)
 
 
 class GCodeSimSpec(BaseModel):
@@ -163,6 +166,12 @@ class GCodeSimSpec(BaseModel):
     )
     tool_diameter_mm: float = Field(default=10.0, gt=0.2, le=200.0)
     tool_flute_length_mm: float = Field(default=28.0, gt=1.0, le=300.0)
+    comp_3d_radius_mm: Optional[float] = Field(
+        default=None,
+        ge=0.0,
+        le=100.0,
+        description="Optional 3D surface compensation offset radius R_comp (defaults to tool_diameter_mm / 2)",
+    )
     is_ball_end: bool = False
     run_tri_dexel: bool = True
     tri_dexel_resolution: tuple[int, int, int] = (36, 36, 24)
@@ -188,6 +197,8 @@ class GCodeSimResult(BaseModel):
     canned_cycles_detected: list[str] = Field(default_factory=list)
     cutter_comp_used: bool = False
     cutter_comp_balanced: bool = True
+    comp_3d_used: bool = False
+    comp_3d_modes_detected: list[str] = Field(default_factory=list)
 
     frame_count: int = 0
     cutting_moves: int = 0
@@ -775,12 +786,21 @@ def _apply_plane_transform(
     )
 
 
+def _normalize_normal_vec(nx: float, ny: float, nz: float) -> Optional[tuple[float, float, float]]:
+    mag = math.sqrt(nx * nx + ny * ny + nz * nz)
+    if not math.isfinite(mag) or mag < 1e-8:
+        return None
+    return (round(nx / mag, 5), round(ny / mag, 5), round(nz / mag, 5))
+
+
 def _apply_cutter_comp_offset(
     frames: list[GCodeSimFrame],
     tool_radius: float,
+    comp_3d_radius: Optional[float] = None,
 ) -> list[GCodeSimFrame]:
-    """Apply geometric G41 (left) / G42 (right) XY radius offset with corner miter bisector."""
-    if not frames or tool_radius <= 1e-6:
+    """Apply geometric 2D G41/G42 XY radius offset AND 3D surface-normal G41.2/G42.2/CUT3DF/LN offset."""
+    r_3d = tool_radius if comp_3d_radius is None else float(comp_3d_radius)
+    if not frames or (tool_radius <= 1e-6 and r_3d <= 1e-6):
         return frames
     out: list[GCodeSimFrame] = []
     n = len(frames)
@@ -798,10 +818,29 @@ def _apply_cutter_comp_offset(
         if fr.comp_mode == "G40" or fr.motion == "rapid":
             out.append(fr)
             continue
+        if fr.comp_3d_active and fr.surface_normal is not None:
+            if r_3d <= 1e-6:
+                out.append(fr)
+                continue
+            sign_3d = -1.0 if fr.comp_mode in ("G42.2", "CUT3DF_G42") else 1.0
+            nx, ny, nz = fr.surface_normal
+            out.append(
+                fr.model_copy(
+                    update={
+                        "x": round(fr.x + sign_3d * r_3d * nx, 4),
+                        "y": round(fr.y + sign_3d * r_3d * ny, 4),
+                        "z": round(fr.z + sign_3d * r_3d * nz, 4),
+                    }
+                )
+            )
+            continue
+        if tool_radius <= 1e-6:
+            out.append(fr)
+            continue
         n_in = _seg_normal(frames[i - 1], fr, fr.comp_mode) if i > 0 else None
         n_out = (
             _seg_normal(fr, frames[i + 1], fr.comp_mode)
-            if (i + 1 < n and frames[i + 1].comp_mode == fr.comp_mode and frames[i + 1].motion != "rapid")
+            if (i + 1 < n and frames[i + 1].comp_mode == fr.comp_mode and not frames[i + 1].comp_3d_active and frames[i + 1].motion != "rapid")
             else None
         )
         if n_in is not None and n_out is not None:
@@ -951,8 +990,14 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
     tool_num = 1
     comp_mode = "G40"
     comp_used = False
+    comp_3d_active = False
+    comp_3d_used = False
+    sinu_cut3d_enabled = False
+    cur_surface_normal: Optional[tuple[float, float, float]] = None
     rtcp_active = False
+    active_rtcp_code = ""
     tilted_active = False
+    active_tilted_code = ""
     tilted_origin = (0.0, 0.0, 0.0)
     tilted_basis: Optional[tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float]]] = None
     active_cycle: Optional[str] = None
@@ -972,9 +1017,25 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
     rtcp_modes: set[str] = set()
     tilted_modes: set[str] = set()
     canned_cycles: set[str] = set()
+    comp_3d_modes: set[str] = set()
     frames: list[GCodeSimFrame] = []
     arcs_count = 0
     total_time_s = 0.0
+
+    def _current_g_modes(mot: str) -> list[str]:
+        mot_code = {
+            "rapid": "G00",
+            "linear": "G01",
+            "arc_cw": "G02",
+            "arc_ccw": "G03",
+            "cycle_drill": active_cycle or "G81",
+        }.get(mot, "G01")
+        modes = [mot_code, plane_mode, "G90" if abs_mode else "G91", comp_mode]
+        if rtcp_active:
+            modes.append(active_rtcp_code or "G43.4")
+        if tilted_active:
+            modes.append(active_tilted_code or "G68.2")
+        return modes
 
     def _current_axis() -> tuple[float, float, float]:
         if tilted_active and tilted_basis is not None:
@@ -1010,6 +1071,9 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
                 rtcp_active=rtcp_active,
                 tilted_plane_active=tilted_active,
                 comp_mode=comp_mode,
+                comp_3d_active=comp_3d_active,
+                surface_normal=cur_surface_normal if comp_3d_active else None,
+                g_modes=_current_g_modes(mot),
             )
         )
 
@@ -1048,9 +1112,11 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
                 continue
             if "M128" in hh_body or "FUNCTION TCPM" in hh_body:
                 rtcp_active = True
+                active_rtcp_code = "TCPM"
                 rtcp_modes.add("M128/TCPM")
             if "M129" in hh_body or "FUNCTION RESET TCPM" in hh_body:
                 rtcp_active = False
+                active_rtcp_code = ""
             m_cd71 = re.search(r"CYCL DEF 7\.1\s+X([+-]?\d+(?:\.\d*)?)", hh_body)
             if m_cd71:
                 hh_datum_x = float(m_cd71.group(1))
@@ -1068,6 +1134,7 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
                 spb = float((re.search(r"SPB\s*([+-]?\d+(?:\.\d*)?)", hh_body) or [None, 0.0])[1])
                 spc = float((re.search(r"SPC\s*([+-]?\d+(?:\.\d*)?)", hh_body) or [None, 0.0])[1])
                 tilted_active = True
+                active_tilted_code = "PLANE SPATIAL"
                 tilted_origin = (hh_datum_x, hh_datum_y, hh_datum_z)
                 tilted_basis = _euler_plane_basis(spa, spb, spc)
                 a_deg, b_deg, c_deg = spa, spb, spc
@@ -1100,14 +1167,55 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
                 feed = f_pl if f_pl > 0 else feed
                 _expand_canned_cycle(src_ln, hh_cycle_kind, x, y, depth, r_cl, peck)
                 continue
+            if hh_body.startswith(("LN ", "LN\t")):
+                mf = re.search(r"\bF(\d+(?:\.\d*)?)", hh_body)
+                if mf:
+                    feed = float(mf.group(1))
+                for ax_m in re.finditer(r"\b([XYZABC])([+-]?\d+(?:\.\d*)?)", hh_body):
+                    ax, val = ax_m.group(1), float(ax_m.group(2))
+                    if ax == "X":
+                        x = val
+                    elif ax == "Y":
+                        y = val
+                    elif ax == "Z":
+                        z = val
+                    elif ax == "A":
+                        a_deg = val
+                    elif ax == "B":
+                        b_deg = val
+                    elif ax == "C":
+                        c_deg = val
+                nx_m = re.search(r"\bNX([+-]?\d+(?:\.\d*)?)", hh_body)
+                ny_m = re.search(r"\bNY([+-]?\d+(?:\.\d*)?)", hh_body)
+                nz_m = re.search(r"\bNZ([+-]?\d+(?:\.\d*)?)", hh_body)
+                n_vec = _normalize_normal_vec(
+                    float(nx_m.group(1)) if nx_m else 0.0,
+                    float(ny_m.group(1)) if ny_m else 0.0,
+                    float(nz_m.group(1)) if nz_m else 1.0,
+                )
+                if n_vec is not None:
+                    cur_surface_normal = n_vec
+                comp_3d_active = True
+                comp_3d_used = True
+                comp_used = True
+                comp_mode = "LN_3D"
+                comp_3d_modes.add("LN")
+                _emit(src_ln, "linear", x, y, z, feed)
+                continue
             if "RL" in hh_body.split():
                 comp_mode = "G41"
+                comp_3d_active = False
+                cur_surface_normal = None
                 comp_used = True
             elif "RR" in hh_body.split():
                 comp_mode = "G42"
+                comp_3d_active = False
+                cur_surface_normal = None
                 comp_used = True
             elif "R0" in hh_body.split():
                 comp_mode = "G40"
+                comp_3d_active = False
+                cur_surface_normal = None
             m_tc = re.search(r"TOOL CALL\s+(\d+)", hh_body)
             if m_tc:
                 tool_num = int(m_tc.group(1))
@@ -1185,10 +1293,22 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
             continue
         if "TRAORI" in up_no_n:
             rtcp_active = True
+            active_rtcp_code = "TRAORI"
             rtcp_modes.add("TRAORI")
             continue
         if "TRAFOOF" in up_no_n:
             rtcp_active = False
+            active_rtcp_code = ""
+            continue
+        if re.search(r"\bCUT3D[FCS]?\b", up_no_n):
+            sinu_cut3d_enabled = True
+            comp_3d_modes.add("CUT3DF")
+            continue
+        if re.search(r"\bCUT2DF?\b", up_no_n):
+            sinu_cut3d_enabled = False
+            if comp_3d_active and comp_mode.startswith("CUT3DF"):
+                comp_3d_active = False
+                cur_surface_normal = None
             continue
         m_c800 = re.search(r"CYCLE800\s*\(([^)]*)\)", up_no_n)
         if m_c800:
@@ -1214,6 +1334,7 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
                 tx, ty, tz = _farg(4), _farg(5), _farg(6)
                 rz, ry, rx = _farg(7), _farg(8), _farg(9)
                 tilted_active = True
+                active_tilted_code = "CYCLE800"
                 tilted_origin = (tx, ty, tz)
                 tilted_basis = _euler_plane_basis(rx, ry, rz)
                 a_deg, b_deg, c_deg = rx, ry, rz
@@ -1241,8 +1362,23 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
             _expand_canned_cycle(src_ln, cname, x, y, dp, rfp + sdis, max(0.5, fdep))
             continue
 
+        # Extract Sinumerik 3D surface normal components A4=, B4=, C4= before axis tokenization
+        sinu_normal_parsed: Optional[tuple[float, float, float]] = None
+        parse_line = up_no_n
+        if dialect == "sinumerik" and ("A4=" in parse_line or "B4=" in parse_line or "C4=" in parse_line):
+            vals_n = [0.0, 0.0, 0.0]
+            found_n = False
+            for idx_n, tag_n in enumerate(("A4", "B4", "C4")):
+                m_n = re.search(rf"\b{tag_n}\s*=\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+))", parse_line)
+                if m_n:
+                    vals_n[idx_n] = float(m_n.group(1))
+                    found_n = True
+                    parse_line = parse_line[: m_n.start()] + " " + parse_line[m_n.end() :]
+            if found_n:
+                sinu_normal_parsed = _normalize_normal_vec(vals_n[0], vals_n[1], vals_n[2])
+
         # --- Standard ISO / Fanuc / Haas / Mazak / Okuma / Brother / Syntec / Balt-System ---
-        words = [(w.upper(), float(v)) for w, v in _WORD_RE.findall(up_no_n)]
+        words = [(w.upper(), float(v)) for w, v in _WORD_RE.findall(parse_line)]
         if not words:
             continue
 
@@ -1253,23 +1389,57 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
         for g in g_codes:
             if abs(g - 43.4) < 0.05:
                 rtcp_active = True
+                active_rtcp_code = "G43.4"
                 rtcp_modes.add("G43.4")
             elif abs(g - 234.0) < 0.05:
                 rtcp_active = True
+                active_rtcp_code = "G234"
                 rtcp_modes.add("G234")
             elif abs(g - 169.0) < 0.05:
                 rtcp_active = True
+                active_rtcp_code = "G169"
                 rtcp_modes.add("G169")
             elif abs(g - 49.0) < 0.05:
                 rtcp_active = False
+                active_rtcp_code = ""
+            elif abs(g - 41.2) < 0.05:
+                comp_mode = "G41.2"
+                comp_used = True
+                comp_3d_active = True
+                comp_3d_used = True
+                comp_3d_modes.add("G41.2")
+            elif abs(g - 42.2) < 0.05:
+                comp_mode = "G42.2"
+                comp_used = True
+                comp_3d_active = True
+                comp_3d_used = True
+                comp_3d_modes.add("G42.2")
             elif abs(g - 41.0) < 0.05:
-                comp_mode = "G41"
                 comp_used = True
+                if sinu_cut3d_enabled:
+                    comp_mode = "CUT3DF_G41"
+                    comp_3d_active = True
+                    comp_3d_used = True
+                    comp_3d_modes.add("CUT3DF")
+                else:
+                    comp_mode = "G41"
+                    comp_3d_active = False
+                    cur_surface_normal = None
             elif abs(g - 42.0) < 0.05:
-                comp_mode = "G42"
                 comp_used = True
+                if sinu_cut3d_enabled:
+                    comp_mode = "CUT3DF_G42"
+                    comp_3d_active = True
+                    comp_3d_used = True
+                    comp_3d_modes.add("CUT3DF")
+                else:
+                    comp_mode = "G42"
+                    comp_3d_active = False
+                    cur_surface_normal = None
             elif abs(g - 40.0) < 0.05:
                 comp_mode = "G40"
+                comp_3d_active = False
+                cur_surface_normal = None
             elif abs(g - 17.0) < 0.05:
                 plane_mode = "G17"
             elif abs(g - 18.0) < 0.05:
@@ -1302,6 +1472,7 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
         # G68.2 tilted working plane (Fanuc/Haas Z-X-Z Euler angles)
         if any(abs(g - 68.2) < 0.05 for g in g_codes):
             tilted_active = True
+            active_tilted_code = "G68.2"
             tilted_origin = (word_map.get("X", 0.0), word_map.get("Y", 0.0), word_map.get("Z", 0.0))
             rx, ry, rz = word_map.get("I", 0.0), word_map.get("J", 0.0), word_map.get("K", 0.0)
             tilted_basis = _euler_zxz_basis(rx, ry, rz)
@@ -1327,6 +1498,19 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
         # Skip machine-home safe retract G53 / G28
         if any(abs(g - 53.0) < 0.05 or abs(g - 28.0) < 0.05 for g in g_codes):
             continue
+
+        # Update 3D surface normal vector for G41.2/G42.2 (I,J,K) or Sinumerik CUT3DF (A4,B4,C4)
+        if comp_3d_active and motion_mode not in ("arc_cw", "arc_ccw"):
+            if sinu_normal_parsed is not None:
+                cur_surface_normal = sinu_normal_parsed
+            elif any(k in word_map for k in ("I", "J", "K")):
+                n_vec = _normalize_normal_vec(
+                    word_map.get("I", 0.0),
+                    word_map.get("J", 0.0),
+                    word_map.get("K", 0.0),
+                )
+                if n_vec is not None:
+                    cur_surface_normal = n_vec
 
         has_axis = any(k in word_map for k in ("X", "Y", "Z", "A", "B", "C"))
         has_arc_param = motion_mode in ("arc_cw", "arc_ccw") and any(k in word_map for k in ("I", "J", "K", "R"))
@@ -1375,12 +1559,16 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
             else:
                 _emit(src_ln, motion_mode, x, y, z, feed)
 
-    comp_balanced = comp_mode == "G40"
+    comp_balanced = comp_mode == "G40" and not comp_3d_active
     if not comp_balanced:
         issues.append(f"Cutter radius compensation ({comp_mode}) was not cancelled with G40 before program end.")
 
-    if comp_used:
-        frames = _apply_cutter_comp_offset(frames, spec.tool_diameter_mm * 0.5)
+    if comp_used or comp_3d_used:
+        frames = _apply_cutter_comp_offset(
+            frames,
+            spec.tool_diameter_mm * 0.5,
+            comp_3d_radius=spec.comp_3d_radius_mm,
+        )
 
     bounds: dict[str, float] = {}
     if frames:
@@ -1480,6 +1668,8 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
         canned_cycles_detected=sorted(canned_cycles),
         cutter_comp_used=comp_used,
         cutter_comp_balanced=comp_balanced,
+        comp_3d_used=comp_3d_used,
+        comp_3d_modes_detected=sorted(comp_3d_modes),
         frame_count=len(frames),
         cutting_moves=cutting_moves,
         rapid_moves=rapid_moves,

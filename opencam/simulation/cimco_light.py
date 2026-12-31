@@ -56,6 +56,7 @@ class CimcoSegment(BaseModel):
 
     index: int
     source_line: int
+    line_no: int = 1
     gcode_text: str
     motion: str  # rapid | linear | arc_cw | arc_ccw | cycle_drill
     p0: tuple[float, float, float]
@@ -72,6 +73,9 @@ class CimcoSegment(BaseModel):
     rtcp_active: bool = False
     tilted_plane_active: bool = False
     comp_mode: str = "G40"
+    comp_3d_active: bool = False
+    surface_normal: Optional[tuple[float, float, float]] = None
+    g_modes: list[str] = Field(default_factory=list)
     cumulative_time_sec: float = 0.0
     variables_snapshot: dict[str, float] = Field(default_factory=dict)
 
@@ -85,6 +89,7 @@ class CimcoInspectSpec(BaseModel):
     material_key: str = "steel_45"
     tool_diameter_mm: float = Field(default=10.0, gt=0.2, le=200.0)
     tool_flute_length_mm: Optional[float] = Field(default=None, gt=1.0, le=300.0)
+    comp_3d_radius_mm: Optional[float] = Field(default=None, ge=0.0, le=100.0)
     tool_flutes: int = Field(default=4, ge=1, le=12)
     nominal_ap_mm: float = Field(default=2.0, gt=0.05, le=80.0)
     nominal_ae_ratio: float = Field(default=0.4, gt=0.02, le=1.0)
@@ -120,6 +125,8 @@ class CimcoInspectResult(BaseModel):
     canned_cycles_detected: list[str] = Field(default_factory=list)
     cutter_comp_used: bool = False
     cutter_comp_balanced: bool = True
+    comp_3d_used: bool = False
+    comp_3d_modes_detected: list[str] = Field(default_factory=list)
     final_variables: dict[str, float] = Field(default_factory=dict)
     bounds: dict[str, float] = Field(default_factory=dict)
     tri_dexel_used: bool = False
@@ -287,9 +294,11 @@ def inspect_external_nc(spec: CimcoInspectSpec) -> CimcoInspectResult:
     }
     if spec.tool_flute_length_mm is not None:
         sim_kwargs["tool_flute_length_mm"] = spec.tool_flute_length_mm
+    if spec.comp_3d_radius_mm is not None:
+        sim_kwargs["comp_3d_radius_mm"] = spec.comp_3d_radius_mm
     sim = simulate_gcode_kinematic(GCodeSimSpec(**sim_kwargs))
     iso_rep = verify_iso6983(spec.gcode, dialect=sim.dialect)
-    iso_errors = [f"L{i.line}: {i.message}" for i in iso_rep.issues if i.severity == "ERROR"]
+    iso_errors = [f"L{i.line}: {i.message}" for i in iso_rep.issues if i.severity.lower() == "error"]
 
     raw_lines = spec.gcode.splitlines()
     # Lightweight per-line literal variable tracker overlaid with final Macro B variables
@@ -355,6 +364,7 @@ def inspect_external_nc(spec: CimcoInspectSpec) -> CimcoInspectResult:
             CimcoSegment(
                 index=seg_idx,
                 source_line=src_ln,
+                line_no=src_ln,
                 gcode_text=src_txt,
                 motion=f1.motion,
                 p0=(round(p0[0], 4), round(p0[1], 4), round(p0[2], 4)),
@@ -371,6 +381,9 @@ def inspect_external_nc(spec: CimcoInspectSpec) -> CimcoInspectResult:
                 rtcp_active=f1.rtcp_active,
                 tilted_plane_active=f1.tilted_plane_active,
                 comp_mode=f1.comp_mode,
+                comp_3d_active=f1.comp_3d_active,
+                surface_normal=f1.surface_normal,
+                g_modes=list(f1.g_modes),
                 cumulative_time_sec=round(cum_time, 3),
                 variables_snapshot=var_snap,
             )
@@ -413,6 +426,8 @@ def inspect_external_nc(spec: CimcoInspectSpec) -> CimcoInspectResult:
         canned_cycles_detected=sim.canned_cycles_detected,
         cutter_comp_used=sim.cutter_comp_used,
         cutter_comp_balanced=sim.cutter_comp_balanced,
+        comp_3d_used=sim.comp_3d_used,
+        comp_3d_modes_detected=sim.comp_3d_modes_detected,
         final_variables=sim.final_variables,
         bounds=sim.bounds,
         tri_dexel_used=sim.tri_dexel_used,
@@ -558,4 +573,146 @@ def diff_nc_programs(spec: CimcoDiffSpec) -> CimcoDiffResult:
         changed_3d_segments_count=changed_3d,
         unified_diff=unified,
         diff_lines=diff_lines[:400],
+    )
+
+
+# ---------------------------------------------------------------------------
+# 3. Interactive Live G-Code Edit & Instant 3D Backplot Re-evaluation
+# ---------------------------------------------------------------------------
+class CimcoLiveEditSpec(BaseModel):
+    """Input payload for live interactive G-code editing with instant backplot & Tri-Dexel audit."""
+
+    gcode: str = Field(min_length=1)
+    previous_gcode: Optional[str] = None
+    cursor_line: Optional[int] = Field(default=None, ge=1)
+    filename: str = "live_edit.nc"
+    dialect: GCodeDialect = "auto"
+    material_key: str = "steel_45"
+    tool_diameter_mm: float = Field(default=10.0, gt=0.2, le=200.0)
+    tool_flute_length_mm: Optional[float] = Field(default=None, gt=1.0, le=300.0)
+    comp_3d_radius_mm: Optional[float] = Field(default=None, ge=0.0, le=100.0)
+    tool_flutes: int = Field(default=4, ge=1, le=12)
+    run_tri_dexel: bool = True
+    tri_dexel_resolution: tuple[int, int, int] = (24, 24, 16)
+    stock_box: Optional[tuple[float, float, float, float, float, float]] = None
+    initial_variables: dict[int, float] = Field(default_factory=dict)
+
+
+class CimcoLiveEditResult(BaseModel):
+    """Instant live-edit response: updated backplot, active line<->segment link, ISO & collision deltas."""
+
+    inspect: CimcoInspectResult
+    active_segment_index: int = 0
+    active_line_no: int = 1
+    active_telemetry: Optional[dict[str, Any]] = None
+    cycle_time_delta_sec: float = 0.0
+    cutting_length_delta_mm: float = 0.0
+    collision_count: int = 0
+    collision_delta: int = 0
+    changed_lines: list[int] = Field(default_factory=list)
+
+
+def _resolve_active_segment_for_line(
+    res: CimcoInspectResult, cursor_line: Optional[int]
+) -> tuple[int, int]:
+    if not res.segments:
+        return 0, max(1, int(cursor_line or 1))
+    if cursor_line is None:
+        return 0, res.segments[0].line_no
+    key = str(int(cursor_line))
+    if key in res.line_to_segments and res.line_to_segments[key]:
+        idx = res.line_to_segments[key][0]
+        return idx, res.segments[idx].line_no
+    # Nearest motion line to cursor
+    best_idx = min(
+        range(len(res.segments)),
+        key=lambda i: (abs(res.segments[i].line_no - cursor_line), i),
+    )
+    return best_idx, res.segments[best_idx].line_no
+
+
+def live_edit_nc(spec: CimcoLiveEditSpec) -> CimcoLiveEditResult:
+    """Re-evaluate manually edited G-code with instant backplot, ISO audit, Tri-Dexel collisions & deltas."""
+    cur = inspect_external_nc(
+        CimcoInspectSpec(
+            gcode=spec.gcode,
+            filename=spec.filename,
+            dialect=spec.dialect,
+            material_key=spec.material_key,
+            tool_diameter_mm=spec.tool_diameter_mm,
+            tool_flute_length_mm=spec.tool_flute_length_mm,
+            comp_3d_radius_mm=spec.comp_3d_radius_mm,
+            tool_flutes=spec.tool_flutes,
+            run_tri_dexel=spec.run_tri_dexel,
+            tri_dexel_resolution=spec.tri_dexel_resolution,
+            stock_box=spec.stock_box,
+            initial_variables=spec.initial_variables,
+        )
+    )
+
+    dt_sec = 0.0
+    dlen_mm = 0.0
+    dcol = 0
+    changed_lines: list[int] = []
+    if spec.previous_gcode is not None and spec.previous_gcode != spec.gcode:
+        prev = inspect_external_nc(
+            CimcoInspectSpec(
+                gcode=spec.previous_gcode,
+                filename=spec.filename,
+                dialect=spec.dialect,
+                material_key=spec.material_key,
+                tool_diameter_mm=spec.tool_diameter_mm,
+                tool_flute_length_mm=spec.tool_flute_length_mm,
+                comp_3d_radius_mm=spec.comp_3d_radius_mm,
+                tool_flutes=spec.tool_flutes,
+                run_tri_dexel=spec.run_tri_dexel,
+                tri_dexel_resolution=spec.tri_dexel_resolution,
+                stock_box=spec.stock_box,
+                initial_variables=spec.initial_variables,
+            )
+        )
+        dt_sec = round(cur.estimated_time_sec - prev.estimated_time_sec, 3)
+        dlen_mm = round(cur.cutting_length_mm - prev.cutting_length_mm, 2)
+        dcol = len(cur.collisions) - len(prev.collisions)
+        prev_lines = spec.previous_gcode.splitlines()
+        cur_lines = spec.gcode.splitlines()
+        sm = difflib.SequenceMatcher(None, prev_lines, cur_lines)
+        for tag, _i1, _i2, j1, j2 in sm.get_opcodes():
+            if tag != "equal":
+                changed_lines.extend(range(j1 + 1, j2 + 1))
+
+    active_idx, active_ln = _resolve_active_segment_for_line(cur, spec.cursor_line)
+    telemetry: Optional[dict[str, Any]] = None
+    if cur.segments and 0 <= active_idx < len(cur.segments):
+        seg = cur.segments[active_idx]
+        telemetry = {
+            "line_no": seg.line_no,
+            "segment_index": seg.index,
+            "x": seg.p1[0],
+            "y": seg.p1[1],
+            "z": seg.p1[2],
+            "a_deg": seg.a_deg,
+            "b_deg": seg.b_deg,
+            "c_deg": seg.c_deg,
+            "feed_mm_min": seg.feed_mm_min,
+            "rpm": seg.rpm,
+            "tool_number": seg.tool_number,
+            "power_kw": seg.power_kw,
+            "comp_mode": seg.comp_mode,
+            "comp_3d_active": seg.comp_3d_active,
+            "surface_normal": seg.surface_normal,
+            "g_modes": seg.g_modes,
+            "cumulative_time_sec": seg.cumulative_time_sec,
+        }
+
+    return CimcoLiveEditResult(
+        inspect=cur,
+        active_segment_index=active_idx,
+        active_line_no=active_ln,
+        active_telemetry=telemetry,
+        cycle_time_delta_sec=dt_sec,
+        cutting_length_delta_mm=dlen_mm,
+        collision_count=len(cur.collisions),
+        collision_delta=dcol,
+        changed_lines=changed_lines[:100],
     )

@@ -22,6 +22,11 @@ from .kinematics import (
     plan_robot_joint_trajectory,
 )
 from .postprocessors import RobotPostOutput, postprocess_robot_trajectory
+from .waam import (
+    WaamAlloyKey,
+    WaamThermalOverhangSpec,
+    plan_waam_thermal_and_overhang,
+)
 
 RoboticsProcessKind = Literal[
     "milling_6_8x",
@@ -50,11 +55,19 @@ class RoboticsProcessSpec(BaseModel):
     travel_angle_deg: float = Field(default=12.0, ge=-30.0, le=30.0)
     weave_amplitude_mm: float = Field(default=3.5, ge=0.0, le=20.0)
     weave_wavelength_mm: float = Field(default=12.0, gt=1.0, le=80.0)
-    # WAAM / DED additive parameters
+    # WAAM / DED additive parameters (thermal interpass control & 5X overhang compensation)
     waam_layers: int = Field(default=6, ge=1, le=50)
     layer_height_mm: float = Field(default=2.2, gt=0.2, le=12.0)
     bead_width_mm: float = Field(default=5.5, gt=0.5, le=25.0)
     interlayer_dwell_sec: float = Field(default=4.0, ge=0.0, le=120.0)
+    waam_alloy: WaamAlloyKey = "steel_er70s6"
+    waam_arc_voltage_v: float = Field(default=22.5, gt=5.0, le=60.0)
+    waam_arc_current_a: float = Field(default=185.0, gt=20.0, le=600.0)
+    waam_thermal_efficiency_eta: float = Field(default=0.80, gt=0.1, le=1.0)
+    waam_max_interpass_temp_c: float = Field(default=250.0, ge=50.0, le=900.0)
+    waam_wall_flare_angle_deg: float = Field(default=0.0, ge=0.0, le=75.0)
+    waam_max_overhang_deg: float = Field(default=25.0, ge=5.0, le=60.0)
+    waam_auto_5x_overhang_tilt: bool = True
     # Grinding / Polishing parameters
     contact_force_n: float = Field(default=25.0, gt=1.0, le=300.0)
     # Painting parameters
@@ -179,28 +192,65 @@ def _build_welding_poses(spec: RoboticsProcessSpec) -> tuple[list[RobotPose], di
 
 
 def _build_waam_ded_poses(spec: RoboticsProcessSpec) -> tuple[list[RobotPose], dict[str, Any]]:
-    """WAAM / DED multi-layer additive deposition slicing with alternating direction & interlayer dwell."""
+    """WAAM / DED multi-layer additive deposition with thermal interpass control & 5X overhang tilt."""
     cx, cy, cz = spec.workpiece_center_mm
     lx = max(60.0, spec.workpiece_size_mm[0] * 0.75)
     ly = max(40.0, spec.workpiece_size_mm[1] * 0.65)
     layers = spec.waam_layers
     lh = spec.layer_height_mm
     safe_z = cz + layers * lh + 85.0
+    dep_feed = min(spec.feed_mm_min, 720.0)
 
-    # Closed rectangular thin-wall shell per layer with alternating CW/CCW direction
-    corners_base = [
-        (cx - lx * 0.5, cy - ly * 0.5),
-        (cx + lx * 0.5, cy - ly * 0.5),
-        (cx + lx * 0.5, cy + ly * 0.5),
-        (cx - lx * 0.5, cy + ly * 0.5),
-    ]
+    # Analytical thermal + overhang control model
+    eq_radius = max(12.0, (lx + ly) / math.pi)
+    waam_plan = plan_waam_thermal_and_overhang(
+        WaamThermalOverhangSpec(
+            name=spec.name,
+            alloy=spec.waam_alloy,
+            layers=layers,
+            layer_height_mm=lh,
+            bead_width_mm=spec.bead_width_mm,
+            base_radius_mm=eq_radius,
+            arc_voltage_v=spec.waam_arc_voltage_v,
+            arc_current_a=spec.waam_arc_current_a,
+            thermal_efficiency_eta=spec.waam_thermal_efficiency_eta,
+            travel_speed_mm_s=max(1.0, dep_feed / 60.0),
+            max_interpass_temp_c=spec.waam_max_interpass_temp_c,
+            base_interlayer_dwell_sec=spec.interlayer_dwell_sec,
+            wall_flare_angle_deg=spec.waam_wall_flare_angle_deg,
+            max_overhang_deg=spec.waam_max_overhang_deg,
+            auto_5x_overhang_tilt=spec.waam_auto_5x_overhang_tilt,
+            use_positioner_tilt=spec.external_axes.turntable_enabled,
+        )
+    )
+
     poses: list[RobotPose] = [
-        RobotPose(x=round(corners_base[0][0], 3), y=round(corners_base[0][1], 3), z=round(safe_z, 3), rx_deg=0.0, ry_deg=180.0, rz_deg=0.0, feed_mm_min=5000.0, motion="PTP")
+        RobotPose(
+            x=round(cx - lx * 0.5, 3),
+            y=round(cy - ly * 0.5, 3),
+            z=round(safe_z, 3),
+            rx_deg=0.0,
+            ry_deg=180.0,
+            rz_deg=0.0,
+            feed_mm_min=5000.0,
+            motion="PTP",
+        )
     ]
     total_bead_len = 0.0
     for li in range(layers):
         z_cur = cz + (li + 1) * lh
-        ring = list(corners_base) if li % 2 == 0 else list(reversed(corners_base))
+        layer_st = waam_plan.layers[li]
+        # Expand thin-wall contour outward on overhang layers
+        flare_off = li * lh * math.tan(math.radians(spec.waam_wall_flare_angle_deg)) if spec.waam_wall_flare_angle_deg > 1e-4 else 0.0
+        hlx = lx * 0.5 + flare_off
+        hly = ly * 0.5 + flare_off
+        corners_layer = [
+            (cx - hlx, cy - hly),
+            (cx + hlx, cy - hly),
+            (cx + hlx, cy + hly),
+            (cx - hlx, cy + hly),
+        ]
+        ring = list(corners_layer) if li % 2 == 0 else list(reversed(corners_layer))
         ring.append(ring[0])
         # Subdivide each edge into 2 points for smooth IK
         dense: list[tuple[float, float]] = [ring[0]]
@@ -210,22 +260,34 @@ def _build_waam_ded_poses(spec: RoboticsProcessSpec) -> tuple[list[RobotPose], d
             dense.append(p1)
             total_bead_len += math.hypot(p1[0] - p0[0], p1[1] - p0[1])
 
+        # Clamp robot wrist tilt gently so 6-DOF industrial IK stays reachable & collision-free
+        wrist_tilt = min(22.0, layer_st.tilt_applied_deg)
         for idx_p, (px, py) in enumerate(dense):
             flag = "ARC_ON" if idx_p == 0 else ("ARC_OFF" if idx_p == len(dense) - 1 else "")
+            if wrist_tilt > 0.1:
+                dx_c = px - cx
+                dy_c = py - cy
+                rad_c = max(math.hypot(dx_c, dy_c), 1e-4)
+                tilt_y = round(180.0 - wrist_tilt * (dx_c / rad_c), 2)
+                tilt_x = round(wrist_tilt * (dy_c / rad_c), 2)
+            else:
+                tilt_x = 0.0
+                tilt_y = 180.0
             poses.append(
                 RobotPose(
                     x=round(px, 3),
                     y=round(py, 3),
                     z=round(z_cur, 3),
-                    rx_deg=0.0,
-                    ry_deg=180.0,
+                    rx_deg=tilt_x,
+                    ry_deg=tilt_y,
                     rz_deg=0.0,
-                    feed_mm_min=min(spec.feed_mm_min, 720.0),
+                    feed_mm_min=dep_feed,
                     motion="LIN",
                     process_flag=flag,
                 )
             )
-        if li < layers - 1 and spec.interlayer_dwell_sec > 0.0:
+        eff_dwell = layer_st.dwell_inserted_sec
+        if li < layers - 1 and eff_dwell > 0.0:
             poses.append(
                 RobotPose(
                     x=round(dense[-1][0], 3),
@@ -236,7 +298,7 @@ def _build_waam_ded_poses(spec: RoboticsProcessSpec) -> tuple[list[RobotPose], d
                     rz_deg=0.0,
                     feed_mm_min=4000.0,
                     motion="LIN",
-                    process_flag=f"DWELL:{spec.interlayer_dwell_sec:.2f}",
+                    process_flag=f"DWELL:{eff_dwell:.2f}",
                 )
             )
     poses.append(RobotPose(x=poses[-1].x, y=poses[-1].y, z=round(safe_z, 3), rx_deg=0.0, ry_deg=180.0, rz_deg=0.0, feed_mm_min=5000.0, motion="PTP"))
@@ -249,6 +311,20 @@ def _build_waam_ded_poses(spec: RoboticsProcessSpec) -> tuple[list[RobotPose], d
         "deposited_volume_cm3": round(vol_cm3, 2),
         "deposited_mass_steel_kg": round(vol_cm3 * 0.00785, 3),
         "interlayer_dwell_sec": spec.interlayer_dwell_sec,
+        "heat_input_j_mm": waam_plan.heat_input_j_mm,
+        "max_interpass_temp_c": waam_plan.max_interpass_temp_c,
+        "peak_temp_c": waam_plan.peak_temp_c,
+        "max_interpass_before_dwell_c": waam_plan.max_interpass_before_dwell_c,
+        "max_interpass_after_dwell_c": waam_plan.max_interpass_after_dwell_c,
+        "interpass_controlled_ok": waam_plan.interpass_controlled_ok,
+        "auto_dwell_layers_count": waam_plan.auto_dwell_layers_count,
+        "total_cooling_dwell_sec": waam_plan.total_cooling_dwell_sec,
+        "max_detected_overhang_deg": waam_plan.max_detected_overhang_deg,
+        "overhang_layers_detected": waam_plan.overhang_layers_detected,
+        "overhang_layers_compensated": waam_plan.overhang_layers_compensated,
+        "max_5x_tilt_applied_deg": waam_plan.max_5x_tilt_applied_deg,
+        "support_free_ok": waam_plan.support_free_ok,
+        "thermal_layers": [ls.model_dump() for ls in waam_plan.layers],
     }
 
 

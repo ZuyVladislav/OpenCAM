@@ -127,6 +127,8 @@ REST_TO_MCP_MAP: dict[tuple[str, str], str] = {
     ("POST", "/api/cam/impeller-5axis"): "cam_generate_impeller_5axis",
     ("POST", "/api/cam/port-5axis"): "cam_generate_port_5axis",
     ("POST", "/api/cam/wire-edm-4axis"): "cam_generate_wire_edm_4axis",
+    ("POST", "/api/cam/wire-edm-4axis/simulate-3d"): "cam_simulate_wire_edm_3d",
+    ("POST", "/api/cam/surface-comp-3d"): "cam_generate_surface_comp_3d",
     ("POST", "/api/cam/laser-plasma-5axis"): "cam_generate_laser_plasma_5axis",
     ("POST", "/api/cam/gear-skiving"): "cam_generate_gear_skiving",
     ("POST", "/api/cam/adaptive-clearing"): "cam_adaptive_clearing",
@@ -136,6 +138,7 @@ REST_TO_MCP_MAP: dict[tuple[str, str], str] = {
     ("POST", "/api/cimco/inspect"): "cam_cimco_inspect",
     ("POST", "/api/cimco/import-file"): "cam_cimco_import_file",
     ("POST", "/api/cimco/diff"): "cam_cimco_diff",
+    ("POST", "/api/cimco/live-edit"): "cam_cimco_live_edit",
     ("GET", "/api/tooling/iso1832/catalog"): "cam_iso1832_catalog",
     ("POST", "/api/tooling/iso1832/recommend"): "cam_iso1832_recommend",
     ("POST", "/api/tooling/iso1832/collision-check"): "cam_iso1832_collision_check",
@@ -158,6 +161,7 @@ REST_TO_MCP_MAP: dict[tuple[str, str], str] = {
     ("POST", "/api/robotics/reachability"): "cam_robotics_reachability",
     ("POST", "/api/robotics/check-collisions"): "cam_robotics_check_collisions",
     ("POST", "/api/robotics/plan-and-post"): "cam_robotics_plan_and_post",
+    ("POST", "/api/robotics/waam-thermal"): "cam_robotics_waam_thermal",
     ("POST", "/api/robotics/verify-program"): "cam_robotics_verify_program",
     ("GET", "/api/cad/presets"): "cam_cad_presets",
     ("POST", "/api/cad/build"): "cam_cad_build",
@@ -1045,6 +1049,30 @@ def _tool_definitions() -> list[dict[str, Any]]:
             ),
         },
         {
+            "name": "cam_simulate_wire_edm_3d",
+            "description": "Simulate 4-axis XYUV Wire EDM in 3D: ruled cut surface between XY and UV guides, workpiece/slug split meshes, exact slug volume & center of mass, glue-tab retention vs free slug drop, taper & U/V axis limit verification.",
+            "inputSchema": _schema(
+                {
+                    "spec": {"type": "object", "description": "WireEdm4AxisSpec JSON fields"},
+                    "cut_tabs": {"type": "boolean", "default": False, "description": "Cut retention tabs to simulate free slug drop"},
+                }
+            ),
+        },
+        {
+            "name": "cam_generate_surface_comp_3d",
+            "description": "Generate 3D/5X finishing NC with 3D surface-normal cutter radius compensation (Fanuc/Haas G41.2/G42.2 I/J/K D, Sinumerik CUT3DF A4/B4/C4, Heidenhain LN NX/NY/NZ) + G40 cancel, ISO-6983 audit & normal-offset simulation.",
+            "inputSchema": _schema(
+                {
+                    "mode": {"type": "string", "enum": ["3d_spiral", "3d_steep_shallow", "5axis_flowline"], "default": "3d_spiral"},
+                    "dialect": {"type": "string", "enum": ["fanuc", "haas", "sinumerik", "heidenhain"], "default": "fanuc"},
+                    "comp_3d_side": {"type": "string", "enum": ["left", "right"], "default": "left"},
+                    "tool_diameter_mm": {"type": "number", "default": 10.0},
+                    "comp_3d_radius_mm": {"type": "number"},
+                    "surface_amplitude_mm": {"type": "number", "default": 8.0},
+                }
+            ),
+        },
+        {
             "name": "cam_generate_laser_plasma_5axis",
             "description": "Generate 5-axis surface-normal Laser/Plasma cutting toolpath (tube cutout, dome, cone, freeform) with pierce dwell, standoff, and corner power modulation.",
             "inputSchema": _schema(
@@ -1147,6 +1175,15 @@ def _tool_definitions() -> list[dict[str, Any]]:
             "inputSchema": _schema(
                 {
                     "spec": {"type": "object", "description": "RoboticsProcessSpec JSON fields (robot_key, process, dialect, external_axes, workpiece_center_mm, waam_layers, weave_amplitude_mm, include_reachability_map, etc.)"},
+                }
+            ),
+        },
+        {
+            "name": "cam_robotics_waam_thermal",
+            "description": "Analytical 5-axis WAAM/DED thermal interpass control (Q=eta*U*I/v, radiation+convection+conduction cooling, automatic G04 P.. / WAIT SEC cooling dwells) and support-free overhang detection/5X tilt compensation.",
+            "inputSchema": _schema(
+                {
+                    "spec": {"type": "object", "description": "WaamThermalOverhangSpec JSON fields (alloy, layers, arc_voltage_v, arc_current_a, max_interpass_temp_c, wall_flare_angle_deg, max_overhang_deg, cnc_dialect, etc.)"},
                 }
             ),
         },
@@ -1433,6 +1470,24 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "material_key": {"type": "string", "default": "steel_45"},
                 },
                 required=["gcode_a", "gcode_b"],
+            ),
+        },
+        {
+            "name": "cam_cimco_live_edit",
+            "description": "Live-edit NC G-code in interactive debugger with instant 3D backplot recalculation, ISO-6983 audit, cycle-time/collision deltas (TriDexelStock), and bidirectional cursor_line <-> 3D segment telemetry.",
+            "inputSchema": _schema(
+                {
+                    "gcode": {"type": "string"},
+                    "previous_gcode": {"type": "string"},
+                    "cursor_line": {"type": "integer", "minimum": 1},
+                    "filename": {"type": "string", "default": "live_edit.nc"},
+                    "dialect": {"type": "string", "default": "auto"},
+                    "material_key": {"type": "string", "default": "steel_45"},
+                    "tool_diameter_mm": {"type": "number", "default": 10.0},
+                    "comp_3d_radius_mm": {"type": "number"},
+                    "run_tri_dexel": {"type": "boolean", "default": True},
+                },
+                required=["gcode"],
             ),
         },
         # --- ISO-1832 Indexable Inserts & 3D Holders ---
@@ -2600,6 +2655,12 @@ class OpenCAMMCPServer:
         if name == "cam_generate_wire_edm_4axis":
             spec_arg = args.get("spec") if isinstance(args.get("spec"), dict) else args
             return s.generate_wire_edm_4axis(spec_arg).model_dump()
+        if name == "cam_simulate_wire_edm_3d":
+            spec_arg = dict(args.get("spec")) if isinstance(args.get("spec"), dict) else dict(args)
+            cut_tabs = bool(args.get("cut_tabs", spec_arg.pop("cut_tabs", False)))
+            return s.simulate_wire_edm_3d(spec_arg, cut_tabs=cut_tabs)
+        if name == "cam_generate_surface_comp_3d":
+            return s.generate_surface_comp_3d(args)
         if name == "cam_generate_laser_plasma_5axis":
             spec_arg = args.get("spec") if isinstance(args.get("spec"), dict) else args
             return s.generate_laser_plasma_5axis(spec_arg).model_dump()
@@ -2664,6 +2725,9 @@ class OpenCAMMCPServer:
         if name == "cam_robotics_plan_and_post":
             spec_arg = args.get("spec") if isinstance(args.get("spec"), dict) else args
             return s.plan_and_post_robotics(spec_arg)
+        if name == "cam_robotics_waam_thermal":
+            spec_arg = args.get("spec") if isinstance(args.get("spec"), dict) else args
+            return s.plan_waam_thermal_and_overhang(spec_arg)
         if name == "cam_robotics_verify_program":
             return s.verify_robotics_program(
                 self._req_str(args, "code"),
@@ -2738,6 +2802,8 @@ class OpenCAMMCPServer:
             )
         if name == "cam_cimco_diff":
             return s.cimco_diff_nc(args)
+        if name == "cam_cimco_live_edit":
+            return s.cimco_live_edit_nc(args)
 
         # --- ISO-1832 Indexable Inserts & 3D Holders ---
         if name == "cam_iso1832_catalog":

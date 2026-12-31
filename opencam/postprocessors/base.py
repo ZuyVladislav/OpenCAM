@@ -51,6 +51,21 @@ def fmt_num(value: float, decimals: int = 3) -> str:
     return s
 
 
+def normalize_surface_normal(
+    normal: Optional[tuple[float, float, float]],
+) -> Optional[tuple[float, float, float]]:
+    """Return unit 3D surface normal (nx, ny, nz) or None if missing/degenerate."""
+    if normal is None:
+        return None
+    nx, ny, nz = float(normal[0]), float(normal[1]), float(normal[2])
+    if not (math.isfinite(nx) and math.isfinite(ny) and math.isfinite(nz)):
+        return None
+    mag = math.sqrt(nx * nx + ny * ny + nz * nz)
+    if mag < 1e-9:
+        return None
+    return (round(nx / mag, 5), round(ny / mag, 5), round(nz / mag, 5))
+
+
 def has_active_g43(lines: list[str]) -> bool:
     """Return True if standard G43 length compensation is active and not yet cancelled by G49."""
     for ln in reversed(lines):
@@ -481,6 +496,7 @@ class PostContext:
     tilted_plane_active: bool = False
     smoothing_active: bool = False
     tnrc_active: bool = False
+    comp_3d_active: bool = False
     wcs_emitted: bool = False
     lines: list[str] = field(default_factory=list)
 
