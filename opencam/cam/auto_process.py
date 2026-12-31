@@ -2015,7 +2015,7 @@ def _build_5axis_mill_project(
                 "v_steps": 12 if pmi_fine else 8,
                 "dome_radius": round(min(w, d) * 0.35, 2),
                 "dome_height": round(min(12.0, h * 0.35), 2),
-                "z_base": round(z_top, 2) if (not ext_swarf_cones) else round(z_top - min(12.0, h * 0.35), 2),
+                "z_base": round(z_top, 2),
                 "z_safe": z_safe,
             },
         )
@@ -2062,7 +2062,7 @@ def _build_5axis_mill_project(
                 kind=OperationKind.MILL_5AXIS_SWARF,
                 tool_id=swarf_tool_id,
                 params={
-                    "steps": 36 if pmi_fine else 24,
+                    "steps": 96 if pmi_fine else 72,
                     "bottom_radius": round(r_bot_eff, 2),
                     "top_radius": round(sc_r_top, 2),
                     "z_bottom": round(z_bot_eff, 2),

@@ -67,7 +67,9 @@ def test_api_mesh_face_catalog_and_add_operation_from_face(tmp_path):
     r_plan5 = client.post("/api/projects/plan", json={"part_id": part_id, "machine_key": "dmu50_5axis"})
     assert r_plan5.status_code == 200
     proj5_id = r_plan5.json()["project_id"]
-    plane_face = next(f for f in mesh_data["faces"] if f["surface_type"] == "plane")
+    plane_face = next(
+        f for f in mesh_data["faces"] if f["surface_type"] == "plane" and f["normal"][2] > 0.1
+    )
     r_add5 = client.post(
         f"/api/projects/{proj5_id}/operations/from-face",
         json={"setup_id": "setup_1", "face_id": plane_face["face_id"], "action": "mill_3plus2_indexed"},

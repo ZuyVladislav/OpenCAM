@@ -33,6 +33,35 @@ pub struct ToolSweep5Axis {
     pub is_rapid: bool,
 }
 
+/// Optional shank & toolholder geometry above the cutting flutes for rapid collision checks.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ToolAssemblyExtra {
+    pub shank_length: f64,
+    pub shank_radius: f64,
+    pub holder_length: f64,
+    pub holder_radius: f64,
+}
+
+#[inline]
+fn ortho_basis_from_axis(u: Vec3) -> (Vec3, Vec3) {
+    let ref_v = if u[0].abs() < 0.85 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    let e1 = v_norm([
+        u[1] * ref_v[2] - u[2] * ref_v[1],
+        u[2] * ref_v[0] - u[0] * ref_v[2],
+        u[0] * ref_v[1] - u[1] * ref_v[0],
+    ]);
+    let e2 = v_norm([
+        u[1] * e1[2] - u[2] * e1[1],
+        u[2] * e1[0] - u[0] * e1[2],
+        u[0] * e1[1] - u[1] * e1[0],
+    ]);
+    (e1, e2)
+}
+
 /// Recorded cutting sweep with its conservative world-space AABB for exact gouge verification.
 #[derive(Debug, Clone, Copy)]
 struct RecordedSweep {
@@ -507,22 +536,138 @@ impl VoxelIpwStock {
         c0 * (1.0 - tz) + c1 * tz
     }
 
+    /// Check whether a finite cylindrical/ball tool segment intersects remaining stock material
+    /// across its full cross-section (center axis + 16-point perimeter + 8-point inner ring).
+    #[allow(clippy::too_many_arguments)]
+    fn segment_intersects_stock(
+        &self,
+        base: Vec3,
+        axis: Vec3,
+        radius: f64,
+        length: f64,
+        is_ball: bool,
+        shrink: f64,
+        sdf_thresh: f64,
+    ) -> bool {
+        if radius <= 1e-6 || length <= 1e-6 {
+            return false;
+        }
+        let top = [
+            base[0] + axis[0] * length,
+            base[1] + axis[1] * length,
+            base[2] + axis[2] * length,
+        ];
+        let pad = radius;
+        if base[0].max(top[0]) + pad < self.x_min
+            || base[0].min(top[0]) - pad > self.x_max
+            || base[1].max(top[1]) + pad < self.y_min
+            || base[1].min(top[1]) - pad > self.y_max
+            || base[2].max(top[2]) + pad < self.z_min
+            || base[2].min(top[2]) - pad > self.z_max
+        {
+            return false;
+        }
+
+        let (e1, e2) = ortho_basis_from_axis(axis);
+        let cell_min = self.dx.min(self.dy).min(self.dz).max(0.25);
+        let step_h = (cell_min * 0.85).min(radius * 0.6).max(0.5);
+        let n_h = ((length / step_h).ceil() as usize).clamp(3, 24);
+
+        for ih in 0..=n_h {
+            let h = if ih == 0 {
+                (0.02 * length).min(0.05)
+            } else {
+                length * (ih as f64 / n_h as f64)
+            };
+            let r_loc = if is_ball && h < radius {
+                let dh = radius - h;
+                (radius * radius - dh * dh).max(0.0).sqrt()
+            } else {
+                radius
+            };
+            let c = [
+                base[0] + axis[0] * h,
+                base[1] + axis[1] * h,
+                base[2] + axis[2] * h,
+            ];
+            if c[0] + r_loc < self.x_min
+                || c[0] - r_loc > self.x_max
+                || c[1] + r_loc < self.y_min
+                || c[1] - r_loc > self.y_max
+                || c[2] + r_loc < self.z_min
+                || c[2] - r_loc > self.z_max
+            {
+                continue;
+            }
+            if self.sample_sdf(c) < sdf_thresh {
+                return true;
+            }
+            let r_probe = (r_loc - shrink).max(0.0);
+            if r_probe > 1e-4 {
+                for k in 0..16 {
+                    let ang = (k as f64) * (std::f64::consts::TAU / 16.0);
+                    let (sa, ca) = ang.sin_cos();
+                    let pt = [
+                        c[0] + r_probe * (ca * e1[0] + sa * e2[0]),
+                        c[1] + r_probe * (ca * e1[1] + sa * e2[1]),
+                        c[2] + r_probe * (ca * e1[2] + sa * e2[2]),
+                    ];
+                    if self.sample_sdf(pt) < sdf_thresh {
+                        return true;
+                    }
+                }
+                if r_probe > cell_min {
+                    let r_mid = r_probe * 0.5;
+                    for k in 0..8 {
+                        let ang = (k as f64) * (std::f64::consts::TAU / 8.0);
+                        let (sa, ca) = ang.sin_cos();
+                        let pt = [
+                            c[0] + r_mid * (ca * e1[0] + sa * e2[0]),
+                            c[1] + r_mid * (ca * e1[1] + sa * e2[1]),
+                            c[2] + r_mid * (ca * e1[2] + sa * e2[2]),
+                        ];
+                        if self.sample_sdf(pt) < sdf_thresh {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
     /// Subtract a simultaneous 5-axis oriented tool sweep from the volumetric IPW (supports undercuts!).
     pub fn apply_5axis_sweep(&mut self, sweep: ToolSweep5Axis, op_id: &str, block_index: usize) {
+        self.apply_5axis_sweep_with_assembly(sweep, ToolAssemblyExtra::default(), op_id, block_index);
+    }
+
+    /// Subtract a simultaneous 5-axis sweep (or verify full cutter + shank + holder volume on rapid G00).
+    pub fn apply_5axis_sweep_with_assembly(
+        &mut self,
+        sweep: ToolSweep5Axis,
+        extra: ToolAssemblyExtra,
+        op_id: &str,
+        block_index: usize,
+    ) {
         let a0 = v_norm(sweep.axis0);
         let a1 = v_norm(sweep.axis1);
         let dist = v_len_sq(v_sub(sweep.p1, sweep.p0)).sqrt();
         let ang_cos = v_dot(a0, a1).clamp(-1.0, 1.0);
         let ang_deg = ang_cos.acos().to_degrees();
         let cell_min = self.dx.min(self.dy).min(self.dz).max(0.25);
-        let steps = ((dist / (cell_min * 0.7)).ceil() as usize)
+        let lin_step = if sweep.is_rapid {
+            (cell_min * 0.7).min(sweep.tool_radius * 0.5).max(0.5)
+        } else {
+            (cell_min * 0.7).max(0.25)
+        };
+        let max_steps = if sweep.is_rapid { 512 } else { 400 };
+        let steps = ((dist / lin_step).ceil() as usize)
             .max((ang_deg / 3.0).ceil() as usize)
-            .clamp(1, 400);
+            .clamp(1, max_steps);
 
         let voxel_vol = self.dx * self.dy * self.dz;
         // Inside any finite cutter cylinder/ball, -cutter_sdf <= tool_radius exactly.
         let max_cut_val = sweep.tool_radius as f32;
-        let mut rapid_flagged = false;
         let disp = v_sub(sweep.p1, sweep.p0);
         let axial_disp = v_dot(disp, a0);
         let perp_vec = [
@@ -530,7 +675,11 @@ impl VoxelIpwStock {
             disp[1] - a0[1] * axial_disp,
             disp[2] - a0[2] * axial_disp,
         ];
-        let is_pure_retract = sweep.is_rapid && axial_disp > 0.0 && v_len_sq(perp_vec).sqrt() < 1e-2 && ang_deg < 1.0;
+        let is_axial_retract =
+            sweep.is_rapid && axial_disp > 0.0 && v_len_sq(perp_vec).sqrt() < 1e-2 && ang_deg < 1.0;
+        let is_vertical_retract =
+            sweep.is_rapid && disp[2] > 0.0 && disp[0].hypot(disp[1]) < 1e-2 && ang_deg < 1.0 && a0[2] > 0.5;
+        let is_pure_retract = is_axial_retract || is_vertical_retract;
 
         if !sweep.is_rapid {
             self.recorded_sweeps.push(RecordedSweep::from_sweep(sweep));
@@ -550,10 +699,6 @@ impl VoxelIpwStock {
             ]);
 
             if sweep.is_rapid {
-                // Skip the immediate voxel neighborhood at the start of a pure +axis retract
-                // after a G01 cut, while still catching lateral/plunge/rotary rapid hits.
-                // Use the largest voxel dimension (anisotropic flat plates have tiny dz and wide dx/dy)
-                // and allow flute_length exemption only when the cutter is narrower than ~1.5x voxel width.
                 let cell_max = self.dx.max(self.dy).max(self.dz).max(0.25);
                 let retract_exempt = if sweep.tool_radius * 2.0 <= cell_max * 1.5 {
                     (cell_max * 1.5).max(sweep.flute_length)
@@ -563,7 +708,64 @@ impl VoxelIpwStock {
                 if is_pure_retract && axial_disp * t <= retract_exempt {
                     continue;
                 }
-                if !rapid_flagged && self.sample_sdf(tip) < -0.5 {
+                // On a pure +axis retract out of a freshly cut slot, shrink radial probe by voxel cell
+                // margin so trilinear SDF smearing on the slot's own vertical wall does not false-flag,
+                // while still catching any solid overhang above the cutter. Lateral/plunge/tilted rapids
+                // use strict full-diameter (-0.02 mm) verification across the entire tool volume.
+                let (c_shrink, c_thresh) = if is_pure_retract {
+                    ((cell_max * 0.75).min(sweep.tool_radius * 0.65), -0.45)
+                } else {
+                    (0.015, -0.02)
+                };
+                let cutter_hit = self.segment_intersects_stock(
+                    tip,
+                    axis,
+                    sweep.tool_radius,
+                    sweep.flute_length,
+                    sweep.is_ball,
+                    c_shrink,
+                    c_thresh,
+                );
+                let shank_base = [
+                    tip[0] + axis[0] * sweep.flute_length,
+                    tip[1] + axis[1] * sweep.flute_length,
+                    tip[2] + axis[2] * sweep.flute_length,
+                ];
+                let shank_hit = extra.shank_length > 1e-4
+                    && extra.shank_radius > 1e-4
+                    && self.segment_intersects_stock(
+                        shank_base,
+                        axis,
+                        extra.shank_radius,
+                        extra.shank_length,
+                        false,
+                        c_shrink,
+                        c_thresh,
+                    );
+                let holder_base = [
+                    shank_base[0] + axis[0] * extra.shank_length,
+                    shank_base[1] + axis[1] * extra.shank_length,
+                    shank_base[2] + axis[2] * extra.shank_length,
+                ];
+                let holder_hit = extra.holder_length > 1e-4
+                    && extra.holder_radius > 1e-4
+                    && self.segment_intersects_stock(
+                        holder_base,
+                        axis,
+                        extra.holder_radius,
+                        extra.holder_length,
+                        false,
+                        0.015,
+                        -0.02,
+                    );
+                if cutter_hit || shank_hit || holder_hit {
+                    let part_label = if holder_hit && !cutter_hit {
+                        "toolholder"
+                    } else if shank_hit && !cutter_hit {
+                        "tool shank"
+                    } else {
+                        "cutter"
+                    };
                     self.collisions.push(CollisionEvent {
                         severity: "error".into(),
                         code: "RAPID_IN_STOCK".into(),
@@ -573,11 +775,11 @@ impl VoxelIpwStock {
                         y: tip[1],
                         z: tip[2],
                         message: format!(
-                            "5-axis rapid move penetrated volumetric IPW at ({:.2}, {:.2}, {:.2})",
+                            "5-axis rapid move ({part_label}) penetrated volumetric IPW at ({:.2}, {:.2}, {:.2})",
                             tip[0], tip[1], tip[2]
                         ),
                     });
-                    rapid_flagged = true;
+                    break;
                 }
                 continue;
             }
@@ -1458,5 +1660,25 @@ mod tests {
         let dev_bad = fine.compute_deviation_map(&penetrated, 0.08);
         assert_eq!(dev_bad.gouge_count, 1, "true gouge must be detected, got dev={dev_bad:?}");
         assert!(dev_bad.max_gouge_mm > 1.2, "expected ~1.35 mm gouge, got {}", dev_bad.max_gouge_mm);
+    }
+
+    #[test]
+    fn test_voxel_ipw_lateral_rapid_g00_full_diameter() {
+        for (y_pos, expect_hit) in [(22.0, true), (24.0, true), (24.9, true), (25.1, false)] {
+            let mut stock = VoxelIpwStock::new_box(-20.0, 20.0, -20.0, 20.0, -10.0, 0.0, 36, 36, 20);
+            let sweep = ToolSweep5Axis {
+                p0: [-15.0, y_pos, -5.0],
+                axis0: [0.0, 0.0, 1.0],
+                p1: [15.0, y_pos, -5.0],
+                axis1: [0.0, 0.0, 1.0],
+                tool_radius: 5.0,
+                flute_length: 20.0,
+                is_ball: false,
+                is_rapid: true,
+            };
+            stock.apply_5axis_sweep(sweep, "lat_g00", 1);
+            let has_hit = stock.collisions.iter().any(|c| c.code == "RAPID_IN_STOCK");
+            assert_eq!(has_hit, expect_hit, "VoxelIpw lateral G00 at Y={y_pos} mismatch");
+        }
     }
 }

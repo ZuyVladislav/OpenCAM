@@ -20,7 +20,10 @@ pub use machine_tree::{
     MachinePoseCheckReport, MachineTreeCollisionEvent, MachineTreeSpec, NodeRole,
 };
 pub use tri_dexel::{TriDexelStock, TriDexelSummary};
-pub use voxel_ipw::{compute_mesh_deviation_map, DeviationMapReport, ToolSweep5Axis, VoxelIpwStock};
+pub use voxel_ipw::{
+    compute_mesh_deviation_map, DeviationMapReport, ToolAssemblyExtra, ToolSweep5Axis,
+    VoxelIpwStock,
+};
 
 /// Serialize fast G-code verification stats to JSON (used by Tauri/WASM/Python callers).
 pub fn verify_gcode_json(gcode: &str, dialect: &str) -> String {
@@ -401,7 +404,7 @@ mod py_bindings {
         }
 
         #[allow(clippy::too_many_arguments)]
-        #[pyo3(signature = (p0, axis0, p1, axis1, tool_radius, flute_length=30.0, is_ball=false, is_rapid=false, op_id="", block_index=0))]
+        #[pyo3(signature = (p0, axis0, p1, axis1, tool_radius, flute_length=30.0, is_ball=false, is_rapid=false, op_id="", block_index=0, shank_length=0.0, shank_radius=0.0, holder_radius=0.0, holder_length=0.0))]
         fn apply_5axis_sweep(
             &mut self,
             p0: (f64, f64, f64),
@@ -414,8 +417,12 @@ mod py_bindings {
             is_rapid: bool,
             op_id: &str,
             block_index: usize,
+            shank_length: f64,
+            shank_radius: f64,
+            holder_radius: f64,
+            holder_length: f64,
         ) {
-            self.inner.apply_5axis_sweep(
+            self.inner.apply_5axis_sweep_with_assembly(
                 ToolSweep5Axis {
                     p0: [p0.0, p0.1, p0.2],
                     axis0: [axis0.0, axis0.1, axis0.2],
@@ -425,6 +432,12 @@ mod py_bindings {
                     flute_length,
                     is_ball,
                     is_rapid,
+                },
+                ToolAssemblyExtra {
+                    shank_length,
+                    shank_radius,
+                    holder_length,
+                    holder_radius,
                 },
                 op_id,
                 block_index,
@@ -690,7 +703,7 @@ mod py_bindings {
         }
 
         #[allow(clippy::too_many_arguments)]
-        #[pyo3(signature = (p0, p1, axis0, axis1, tool_radius, flute_length=25.0, is_ball=false, is_rapid=false, op_id="", block_index=0))]
+        #[pyo3(signature = (p0, p1, axis0, axis1, tool_radius, flute_length=25.0, is_ball=false, is_rapid=false, op_id="", block_index=0, shank_length=0.0, shank_radius=0.0, holder_radius=0.0, holder_length=0.0))]
         fn apply_5axis_sweep(
             &mut self,
             p0: [f64; 3],
@@ -703,8 +716,12 @@ mod py_bindings {
             is_rapid: bool,
             op_id: &str,
             block_index: usize,
+            shank_length: f64,
+            shank_radius: f64,
+            holder_radius: f64,
+            holder_length: f64,
         ) {
-            self.inner.apply_5axis_sweep(
+            self.inner.apply_5axis_sweep_with_assembly(
                 ToolSweep5Axis {
                     p0,
                     p1,
@@ -714,6 +731,12 @@ mod py_bindings {
                     flute_length,
                     is_ball,
                     is_rapid,
+                },
+                ToolAssemblyExtra {
+                    shank_length,
+                    shank_radius,
+                    holder_length,
+                    holder_radius,
                 },
                 op_id,
                 block_index,

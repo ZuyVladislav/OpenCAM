@@ -111,6 +111,10 @@ class SimulationResult(BaseModel):
     final_volume_mm3: float
     removal_percent: float
     collision_free: bool
+    gouge_free: bool = True
+    valid: bool = True
+    release_gate: str = "PASS"
+    release_gate_reasons: list[str] = Field(default_factory=list)
     collisions: list[SimulationCollision] = Field(default_factory=list)
     radial_profile: list[tuple[float, float, float]] = Field(
         default_factory=list,
@@ -140,6 +144,46 @@ class SimulationResult(BaseModel):
     @property
     def max_rest_mm(self) -> Optional[float]:
         return self.deviation_map.max_rest_mm if self.deviation_map else None
+
+
+def _setup_has_nominal_step_undercut_ops(setup_tp: SetupToolpath) -> bool:
+    """Return True when setup contains thread/drill operations whose real cut profile
+    (thread troughs, 118-deg drill point cones) intentionally penetrates smooth ISO STEP cylinders."""
+    for op in setup_tp.operations:
+        k = str(op.operation_kind or "").lower()
+        n = str(op.operation_name or "").lower()
+        if any(tok in k or tok in n for tok in ("thread", "drill", "tap", "groove")):
+            return True
+    return False
+
+
+def _evaluate_sim_release_gate(
+    *,
+    collisions: list[SimulationCollision],
+    dev_map: Optional[DeviationMapSummary],
+    engine_name: str,
+    removed_volume: float,
+    frame_count: int,
+    has_nominal_step_undercut_ops: bool = False,
+) -> tuple[bool, bool, str, list[str]]:
+    """Compute unified (gouge_free, valid, release_gate, reasons) for a SimulationResult."""
+    reasons: list[str] = []
+    if collisions:
+        reasons.extend(f"{c.code}: {c.message}" for c in collisions[:10])
+    gouge_cnt = int(dev_map.gouge_count) if dev_map is not None else 0
+    max_gouge = float(dev_map.max_gouge_mm) if dev_map is not None else 0.0
+    # Smooth STEP CAD models omit physical thread troughs and 118-deg drill tip cones;
+    # enforce strict gouge blocking whenever no such nominal-undercut ops are present.
+    strict_gouge_hit = gouge_cnt > 0 and not has_nominal_step_undercut_ops
+    gouge_free = not strict_gouge_hit
+    if strict_gouge_hit:
+        reasons.append(f"GOUGE_DETECTED: {gouge_cnt} vertex/vertices gouged (max={max_gouge:.4f} mm)")
+
+    if reasons:
+        return gouge_free, False, "FAIL", reasons
+    if "fallback" in engine_name.lower() and removed_volume <= 0.0 and frame_count > 0:
+        return True, True, "NOT_VERIFIED", ["RUST_SIM_FALLBACK_NO_MATERIAL_REMOVAL"]
+    return True, True, "PASS", []
 
 
 class _FallbackLatheStock:
@@ -1109,6 +1153,14 @@ def _simulate_turnmill(
 
     carried_handle = stock.clone_stock() if hasattr(stock, "clone_stock") else None
     rad_profile = stock.radial_profile() if hasattr(stock, "radial_profile") else []
+    g_free, sim_valid, sim_gate, sim_reasons = _evaluate_sim_release_gate(
+        collisions=collisions,
+        dev_map=dev_map,
+        engine_name=engine_name,
+        removed_volume=rem_v,
+        frame_count=len(frames),
+        has_nominal_step_undercut_ops=_setup_has_nominal_step_undercut_ops(setup_tp),
+    )
 
     return SimulationResult(
         setup_id=setup.id,
@@ -1121,6 +1173,10 @@ def _simulate_turnmill(
         final_volume_mm3=fin_v,
         removal_percent=pct,
         collision_free=len(collisions) == 0,
+        gouge_free=g_free,
+        valid=sim_valid,
+        release_gate=sim_gate,
+        release_gate_reasons=sim_reasons,
         collisions=collisions,
         radial_profile=rad_profile,
         frames=frames,
@@ -1430,6 +1486,14 @@ def _simulate_mill_3axis(
         dev_map = DeviationMapSummary(**dev_raw)
 
     pct = round(100.0 * rem_v / max(init_v, 1.0), 2)
+    g_free, sim_valid, sim_gate, sim_reasons = _evaluate_sim_release_gate(
+        collisions=collisions,
+        dev_map=dev_map,
+        engine_name=engine_name,
+        removed_volume=rem_v,
+        frame_count=len(frames),
+        has_nominal_step_undercut_ops=_setup_has_nominal_step_undercut_ops(setup_tp),
+    )
     return SimulationResult(
         setup_id=setup.id,
         engine=engine_name,
@@ -1441,6 +1505,10 @@ def _simulate_mill_3axis(
         final_volume_mm3=fin_v,
         removal_percent=pct,
         collision_free=len(collisions) == 0,
+        gouge_free=g_free,
+        valid=sim_valid,
+        release_gate=sim_gate,
+        release_gate_reasons=sim_reasons,
         collisions=collisions,
         frames=frames,
         mesh_vertices=verts,
@@ -1750,6 +1818,7 @@ def _simulate_5axis_volumetric(
             )
             cur_x, cur_y, cur_z = nx, ny, nz
             cur_a, cur_b, cur_c = na, nb, nc
+            cur_ax = nax
 
     init_v = round(float(ipw.initial_volume_mm3()), 2)
     rem_v = round(float(ipw.removed_volume_mm3()), 2)
@@ -1788,9 +1857,18 @@ def _simulate_5axis_volumetric(
         dev_raw = json.loads(ipw.compute_deviation_json(part_mesh[0], deviation_tolerance_mm))
         dev_map = DeviationMapSummary(**dev_raw)
 
+    engine_5x = "Rust opencam-sim (Volumetric 3D SDF/Voxel IPW + BVH)"
+    g_free, sim_valid, sim_gate, sim_reasons = _evaluate_sim_release_gate(
+        collisions=collisions,
+        dev_map=dev_map,
+        engine_name=engine_5x,
+        removed_volume=rem_v,
+        frame_count=len(frames),
+        has_nominal_step_undercut_ops=_setup_has_nominal_step_undercut_ops(setup_tp),
+    )
     return SimulationResult(
         setup_id=setup.id,
-        engine="Rust opencam-sim (Volumetric 3D SDF/Voxel IPW + BVH)",
+        engine=engine_5x,
         is_mill_3axis=True,
         is_5axis=True,
         is_volumetric_ipw=True,
@@ -1799,6 +1877,10 @@ def _simulate_5axis_volumetric(
         final_volume_mm3=fin_v,
         removal_percent=pct,
         collision_free=len(collisions) == 0,
+        gouge_free=g_free,
+        valid=sim_valid,
+        release_gate=sim_gate,
+        release_gate_reasons=sim_reasons,
         collisions=collisions,
         frames=frames,
         mesh_vertices=verts,

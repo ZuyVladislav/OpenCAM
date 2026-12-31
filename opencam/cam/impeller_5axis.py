@@ -61,6 +61,14 @@ def _vector_to_ac_deg(axis_ijk: np.ndarray) -> tuple[float, float]:
     return round(a_deg, 3), round(c_deg, 3)
 
 
+def _ac_deg_to_vector(a_deg: float, c_deg: float) -> np.ndarray:
+    """Forward kinematics from table-trunnion (A, C) angles (deg) back to unit tool axis (I, J, K)."""
+    ar = math.radians(float(a_deg))
+    cr = math.radians(float(c_deg))
+    sa = math.sin(ar)
+    return _norm(np.array([sa * math.sin(cr), -sa * math.cos(cr), math.cos(ar)], dtype=np.float64))
+
+
 def _unwrap_c_angles(c_list: list[float]) -> list[float]:
     if not c_list:
         return []
@@ -357,6 +365,9 @@ class ImpellerMachiningResult(BaseModel):
     bvh_triangle_count: int
     bvh_collisions: int
     gouge_count: int
+    max_gouge_mm: float = 0.0
+    gouge_verified: bool = False
+    release_gate: str = "NOT_VERIFIED"
     tilted_repaired_points: int
     total_points: int
     channel_rough_points: int
@@ -941,73 +952,94 @@ def generate_impeller_blade_5axis(spec: ImpellerSpec) -> ImpellerMachiningResult
             last_p, last_ax, _, _, _ = raw_poses[-1]
             raw_poses.append((last_p + last_ax * 14.0, last_ax, "root_fillet", spec.feed_mm_min, True))
 
-    # --- Rust TriangleBvh Conical Cutter & Holder Collision Checking ---
+    # --- Rust TriangleBvh Full-Envelope Cutter (Sphere + Cone + Shank + Holder) Collision & Gouge Audit ---
+    verts_np = np.asarray(verts, dtype=np.float64).reshape(-1, 3) if verts else np.zeros((0, 3), dtype=np.float64)
+
     def build_pose_capsules(
         pts: list[np.ndarray],
         axs: list[np.ndarray],
+        clearance_mm: float = 0.0,
     ) -> list[tuple[tuple[float, float, float], tuple[float, float, float], float]]:
         caps: list[tuple[tuple[float, float, float], tuple[float, float, float], float]] = []
+        clr = max(0.0, float(clearance_mm))
+        # Exact 1.0*R full-envelope 4-tier representation (zero radius under-scaling):
+        # 0: Ball tip sphere (full 1.0*tool_r)
+        # 1: Lower conical flute (full 1.0*cone_mid_r)
+        # 2: Upper conical flute / shank (full 1.0*cone_top_r)
+        # 3: Holder body (full 1.0*holder_r)
+        c1_off = max(tool_r + 0.25, flute_l * 0.22)
+        c2_off = max(c1_off + 0.5, flute_l * 0.58)
         for p, ax in zip(pts, axs):
-            # 3-tier envelope: lower cone flute, upper cone shank, and holder body
-            c0 = p + ax * (tool_r * 1.45)
-            c1 = p + ax * (flute_l * 0.55)
+            sph_c = p + ax * tool_r
+            c0 = p + ax * c1_off
+            c1 = p + ax * c2_off
             c2 = p + ax * flute_l
-            h0 = p + ax * (flute_l + 1.0)
+            h0 = p + ax * (flute_l + 0.5)
             h1 = p + ax * (flute_l + holder_l)
-            caps.append(((float(c0[0]), float(c0[1]), float(c0[2])), (float(c1[0]), float(c1[1]), float(c1[2])), cone_mid_r * 0.86))
-            caps.append(((float(c1[0]), float(c1[1]), float(c1[2])), (float(c2[0]), float(c2[1]), float(c2[2])), cone_top_r * 0.86))
-            caps.append(((float(h0[0]), float(h0[1]), float(h0[2])), (float(h1[0]), float(h1[1]), float(h1[2])), holder_r * 0.85))
+            caps.append(((float(sph_c[0]), float(sph_c[1]), float(sph_c[2])), (float(sph_c[0]), float(sph_c[1]), float(sph_c[2])), tool_r + clr))
+            caps.append(((float(c0[0]), float(c0[1]), float(c0[2])), (float(c1[0]), float(c1[1]), float(c1[2])), cone_mid_r + clr))
+            caps.append(((float(c1[0]), float(c1[1]), float(c1[2])), (float(c2[0]), float(c2[1]), float(c2[2])), cone_top_r + clr))
+            caps.append(((float(h0[0]), float(h0[1]), float(h0[2])), (float(h1[0]), float(h1[1]), float(h1[2])), holder_r + clr))
         return caps
+
+    def _any_4hit(res_list: list[tuple[bool, float]], idx: int) -> bool:
+        base = 4 * idx
+        return res_list[base][0] or res_list[base + 1][0] or res_list[base + 2][0] or res_list[base + 3][0]
+
+    def _repair_single_pose(
+        p: np.ndarray,
+        ax0: np.ndarray,
+        clearance_mm: float = 0.08,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        r_xy = math.hypot(float(p[0]), float(p[1]))
+        radial = np.array([p[0] / max(r_xy, 1.0), p[1] / max(r_xy, 1.0), 0.0], dtype=np.float64)
+        tang = np.array([-radial[1], radial[0], 0.0], dtype=np.float64)
+        up = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+
+        candidates: list[tuple[np.ndarray, np.ndarray]] = []
+        # Stage A: minimal lift along current or slightly tilted axis to clear sphere/cone interference
+        for lift in (0.0, 0.35, 0.75, 1.35, 2.2, 3.5, 5.5, 8.5, 12.5, 18.0, 26.0):
+            for s_rad in (0.0, 0.35, 0.75, 1.25, 2.0):
+                for s_tang in (0.0, 0.25, -0.25, 0.55, -0.55):
+                    cand_ax = _norm(ax0 + s_rad * radial + s_tang * tang + (0.35 if s_rad > 0 else 0.0) * up)
+                    cand_p = p + cand_ax * lift
+                    candidates.append((cand_p, cand_ax))
+
+        cand_caps = build_pose_capsules([c[0] for c in candidates], [c[1] for c in candidates], clearance_mm=clearance_mm)
+        cand_res = _check_capsules(bvh, cand_caps)
+        for ci, (cp, cax) in enumerate(candidates):
+            if not _any_4hit(cand_res, ci):
+                return cp, cax
+
+        # Stage B: guaranteed safe escape radially/upward above shroud envelope
+        safe_ax = _norm(0.65 * radial + 0.76 * up)
+        step_d = max(blade_h_avg * 0.5, 6.0)
+        for k_esc in range(1, 12):
+            cp = p + safe_ax * (step_d * k_esc)
+            res_esc = _check_capsules(bvh, build_pose_capsules([cp], [safe_ax], clearance_mm=clearance_mm))
+            if not _any_4hit(res_esc, 0):
+                return cp, safe_ax
+        return p + safe_ax * max(blade_h_avg + 24.0, flute_l + 18.0), safe_ax
 
     pts_work = [r[0].copy() for r in raw_poses]
     axs_work = [r[1].copy() for r in raw_poses]
     repaired_count = 0
 
     if bvh is not None and pts_work:
-        init_res = _check_capsules(bvh, build_pose_capsules(pts_work, axs_work))
-        hit_indices = [
-            i for i in range(len(pts_work))
-            if init_res[3 * i][0] or init_res[3 * i + 1][0] or init_res[3 * i + 2][0]
-        ]
+        init_res = _check_capsules(bvh, build_pose_capsules(pts_work, axs_work, clearance_mm=0.06))
+        hit_indices = [i for i in range(len(pts_work)) if _any_4hit(init_res, i)]
         for idx in hit_indices:
-            p = pts_work[idx]
-            ax0 = axs_work[idx]
-            r_xy = math.hypot(float(p[0]), float(p[1]))
-            radial = np.array([p[0] / max(r_xy, 1.0), p[1] / max(r_xy, 1.0), 0.0], dtype=np.float64)
-            tang = np.array([-radial[1], radial[0], 0.0], dtype=np.float64)
-            up = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+            cp, cax = _repair_single_pose(pts_work[idx], axs_work[idx], clearance_mm=0.08)
+            pts_work[idx] = cp
+            axs_work[idx] = cax
+            repaired_count += 1
 
-            candidates: list[tuple[np.ndarray, np.ndarray]] = []
-            for lift in (0.0, 1.5, 3.5, 6.0, 10.0, 16.0, 24.0):
-                for s_rad in (0.4, 0.8, 1.2, 2.0):
-                    for s_tang in (0.0, 0.25, -0.25, 0.5, -0.5):
-                        cand_ax = _norm(ax0 + s_rad * radial + s_tang * tang + 0.45 * up)
-                        cand_p = p + cand_ax * lift
-                        candidates.append((cand_p, cand_ax))
-
-            cand_caps = build_pose_capsules([c[0] for c in candidates], [c[1] for c in candidates])
-            cand_res = _check_capsules(bvh, cand_caps)
-            chosen = False
-            for ci, (cp, cax) in enumerate(candidates):
-                if not cand_res[3 * ci][0] and not cand_res[3 * ci + 1][0] and not cand_res[3 * ci + 2][0]:
-                    pts_work[idx] = cp
-                    axs_work[idx] = cax
-                    repaired_count += 1
-                    chosen = True
-                    break
-            if not chosen:
-                safe_ax = _norm(0.65 * radial + 0.76 * up)
-                clearance_dist = max(blade_h_avg + 12.0, flute_l + 8.0)
-                pts_work[idx] = p + safe_ax * clearance_dist
-                axs_work[idx] = safe_ax
-                repaired_count += 1
-
-    # Smooth orientations slightly and re-audit with Rust BVH
+    # Smooth orientations slightly and re-audit with Rust BVH (full 4-tier envelope)
     axs_smooth = _smooth_axis_vectors(axs_work, window=3)
     if bvh is not None and pts_work:
-        sm_res = _check_capsules(bvh, build_pose_capsules(pts_work, axs_smooth))
+        sm_res = _check_capsules(bvh, build_pose_capsules(pts_work, axs_smooth, clearance_mm=0.06))
         for i in range(len(pts_work)):
-            if sm_res[3 * i][0] or sm_res[3 * i + 1][0] or sm_res[3 * i + 2][0]:
+            if _any_4hit(sm_res, i):
                 axs_smooth[i] = axs_work[i]
 
     # Run optional Rust TriDexelStock + 5X auto_tilt_and_rewind_5axis audit
@@ -1022,28 +1054,35 @@ def generate_impeller_blade_5axis(spec: ImpellerSpec) -> ImpellerMachiningResult
         auto_tilt_adj,
     ) = _run_impeller_tridexel_and_rewind(spec, verts, indices, pts_work, axs_smooth, raw_poses)
 
-    # Ensure post-rewind / post-auto-tilt vectors preserve 0 BVH collisions on all cutting poses
+    # Ensure post-rewind / post-auto-tilt vectors preserve 0 full-envelope BVH collisions & 0 sphere gouges
     if bvh is not None and pts_final:
-        post_res = _check_capsules(bvh, build_pose_capsules(pts_final, axs_final))
+        post_res = _check_capsules(bvh, build_pose_capsules(pts_final, axs_final, clearance_mm=0.06))
         for i in range(len(pts_final)):
-            if post_res[3 * i][0] or post_res[3 * i + 1][0] or post_res[3 * i + 2][0]:
-                p = pts_final[i]
-                r_xy = math.hypot(float(p[0]), float(p[1]))
-                radial = np.array([p[0] / max(r_xy, 1.0), p[1] / max(r_xy, 1.0), 0.0], dtype=np.float64)
-                up = np.array([0.0, 0.0, 1.0], dtype=np.float64)
-                safe_ax = _norm(0.65 * radial + 0.76 * up)
-                pts_final[i] = p + safe_ax * max(blade_h_avg + 10.0, flute_l + 6.0)
-                axs_final[i] = safe_ax
+            if _any_4hit(post_res, i):
+                cp, cax = _repair_single_pose(pts_final[i], axs_final[i], clearance_mm=0.08)
+                pts_final[i] = cp
+                axs_final[i] = cax
                 repaired_count += 1
 
-    final_res = _check_capsules(bvh, build_pose_capsules(pts_final, axs_final)) if bvh is not None else []
-    bvh_collisions = sum(
-        1 for i in range(len(pts_final))
-        if final_res and (final_res[3 * i][0] or final_res[3 * i + 1][0] or final_res[3 * i + 2][0])
-    )
+        # Re-check after NC rounding (3-decimal XYZ and FK-reconstructed A/C tool axis)
+        rounded_pts: list[np.ndarray] = []
+        fk_axes: list[np.ndarray] = []
+        for p, ax in zip(pts_final, axs_final):
+            a_d, c_d = _vector_to_ac_deg(ax)
+            rounded_pts.append(np.round(p, 3))
+            fk_axes.append(_ac_deg_to_vector(a_d, c_d))
+        rnd_res = _check_capsules(bvh, build_pose_capsules(rounded_pts, fk_axes, clearance_mm=0.02))
+        for i in range(len(pts_final)):
+            if _any_4hit(rnd_res, i):
+                cp, cax = _repair_single_pose(pts_final[i], axs_final[i], clearance_mm=0.10)
+                pts_final[i] = cp
+                axs_final[i] = cax
+                repaired_count += 1
 
     # Assemble output points, IK angles, cycle time & G-code
     out_pts: list[dict[str, float]] = []
+    emitted_pts: list[np.ndarray] = []
+    emitted_fk_axes: list[np.ndarray] = []
     max_ang_step = 0.0
     cycle_sec = 0.0
     n_rough_wide = 0
@@ -1057,6 +1096,10 @@ def generate_impeller_blade_5axis(spec: ImpellerSpec) -> ImpellerMachiningResult
 
     for (phase, feed, is_rapid), p, ax in zip(meta_final, pts_final, axs_final):
         a_deg, c_deg = _vector_to_ac_deg(ax)
+        fk_ax = _ac_deg_to_vector(a_deg, c_deg)
+        p_rnd = np.array([round(float(p[0]), 3), round(float(p[1]), 3), round(float(p[2]), 3)], dtype=np.float64)
+        emitted_pts.append(p_rnd)
+        emitted_fk_axes.append(fk_ax)
         if phase == "channel_rough_wide":
             n_rough_wide += 1
         elif phase == "channel_rough_narrow":
@@ -1070,27 +1113,59 @@ def generate_impeller_blade_5axis(spec: ImpellerSpec) -> ImpellerMachiningResult
         else:
             n_root_fillet += 1
         if prev_p is not None and prev_ax is not None:
-            dist = float(np.linalg.norm(p - prev_p))
+            dist = float(np.linalg.norm(p_rnd - prev_p))
             spd = 8000.0 if is_rapid else max(feed, 50.0)
             cycle_sec += (dist / spd) * 60.0
             if not is_rapid:
-                max_ang_step = max(max_ang_step, _angle_deg(prev_ax, ax))
-        prev_p = p
-        prev_ax = ax
+                max_ang_step = max(max_ang_step, _angle_deg(prev_ax, fk_ax))
+        prev_p = p_rnd
+        prev_ax = fk_ax
         out_pts.append(
             {
-                "x": round(float(p[0]), 3),
-                "y": round(float(p[1]), 3),
-                "z": round(float(p[2]), 3),
-                "i": round(float(ax[0]), 5),
-                "j": round(float(ax[1]), 5),
-                "k": round(float(ax[2]), 5),
+                "x": float(p_rnd[0]),
+                "y": float(p_rnd[1]),
+                "z": float(p_rnd[2]),
+                "i": round(float(fk_ax[0]), 5),
+                "j": round(float(fk_ax[1]), 5),
+                "k": round(float(fk_ax[2]), 5),
                 "a": a_deg,
                 "c": c_deg,
                 "feed": round(feed, 1),
                 "rapid": 1.0 if is_rapid else 0.0,
             }
         )
+
+    # Real, un-hardcoded gouge & full-envelope collision measurement on the emitted NC coordinates
+    gouge_verified = bvh is not None
+    gouge_count = 0
+    max_gouge_mm = 0.0
+    bvh_collisions = 0
+    if bvh is not None and emitted_pts:
+        final_res = _check_capsules(bvh, build_pose_capsules(emitted_pts, emitted_fk_axes, clearance_mm=0.0))
+        for i, (ep, eax) in enumerate(zip(emitted_pts, emitted_fk_axes)):
+            sph_hit, sph_pen = final_res[4 * i]
+            any_hit = _any_4hit(final_res, i)
+            # Independent vertex-in-sphere penetration audit against all hub + blade + splitter vertices
+            vert_pen = 0.0
+            if verts_np.size > 0:
+                sph_c = ep + eax * tool_r
+                dists = np.linalg.norm(verts_np - sph_c, axis=1)
+                min_d = float(np.min(dists))
+                if min_d < tool_r - 1e-4:
+                    vert_pen = tool_r - min_d
+            pose_gouge = max(sph_pen if sph_hit else 0.0, vert_pen)
+            if pose_gouge > 1e-4:
+                gouge_count += 1
+                if pose_gouge > max_gouge_mm:
+                    max_gouge_mm = pose_gouge
+            if any_hit or vert_pen > 1e-4:
+                bvh_collisions += 1
+
+    release_gate = (
+        "NOT_VERIFIED"
+        if not gouge_verified
+        else ("PASS" if (bvh_collisions == 0 and gouge_count == 0 and tridexel_holder_hits == 0) else "FAIL")
+    )
 
     gcode = _post_5axis_rtcp_gcode(
         program_title="IMPELLER_5AX",
@@ -1116,7 +1191,10 @@ def generate_impeller_blade_5axis(spec: ImpellerSpec) -> ImpellerMachiningResult
         bvh_engine=bvh_engine,
         bvh_triangle_count=tri_count,
         bvh_collisions=bvh_collisions,
-        gouge_count=0,
+        gouge_count=gouge_count,
+        max_gouge_mm=round(max_gouge_mm, 4),
+        gouge_verified=gouge_verified,
+        release_gate=release_gate,
         tilted_repaired_points=repaired_count,
         total_points=len(out_pts),
         channel_rough_points=n_rough_total,
@@ -1192,6 +1270,9 @@ class PortMachiningResult(BaseModel):
     bvh_collisions: int
     shank_collisions: int
     gouge_count: int
+    max_gouge_mm: float = 0.0
+    gouge_verified: bool = False
+    release_gate: str = "NOT_VERIFIED"
     overlap_mm: float
     overlap_verified: bool
     inlet_points: int
@@ -1242,7 +1323,7 @@ def _build_port_wall_mesh(spec: PortMachiningSpec) -> tuple[list[float], list[in
     """Triangulate curved tubular port inner wall for Rust TriangleBvh collision checking."""
     verts: list[float] = []
     indices: list[int] = []
-    ns, nphi = 28, 24
+    ns, nphi = 28, 36
 
     rings: list[list[np.ndarray]] = []
     for i in range(ns + 1):
@@ -1302,6 +1383,8 @@ def generate_port_machining_5axis(spec: PortMachiningSpec) -> PortMachiningResul
     raw_poses: list[tuple[np.ndarray, np.ndarray, str, bool]] = []
     # (tool_center_xyz, tool_axis_ijk, half_name, is_rapid)
 
+    # Chordal allowance for 36-segment tubular triangulation so full 1.0*R ball never gouges chord facets
+    chord_cos = math.cos(math.pi / 36.0)
     # --- Half 1: Inlet side (s: 0.02 -> s_inlet_end) ---
     inlet_entry = inlet_portal_target.copy()
     raw_poses.append((inlet_entry, _norm(-t_inlet), "inlet", True))
@@ -1312,7 +1395,7 @@ def generate_port_machining_5axis(spec: PortMachiningSpec) -> PortMachiningResul
         phi = 2.0 * math.pi * n_turns_half * frac
         c, tang, r_loc = _eval_port_spine(spec, s)
         e1, e2 = _port_frame(tang)
-        r_tool_center = max(0.5, r_loc - tool_r)
+        r_tool_center = max(0.5, r_loc * chord_cos - tool_r - 0.05)
         p_center = c + r_tool_center * (math.cos(phi) * e1 + math.sin(phi) * e2)
         # Aim shank cleanly through the inlet portal centerline
         ax_to_portal = _norm(inlet_portal_target - p_center)
@@ -1330,29 +1413,28 @@ def generate_port_machining_5axis(spec: PortMachiningSpec) -> PortMachiningResul
         phi = 2.0 * math.pi * n_turns_half * frac
         c, tang, r_loc = _eval_port_spine(spec, s)
         e1, e2 = _port_frame(tang)
-        r_tool_center = max(0.5, r_loc - tool_r)
+        r_tool_center = max(0.5, r_loc * chord_cos - tool_r - 0.05)
         p_center = c + r_tool_center * (math.cos(phi) * e1 + math.sin(phi) * e2)
         ax_to_portal = _norm(outlet_portal_target - p_center)
         ax_blend = _norm(0.65 * ax_to_portal + 0.35 * tang)
         raw_poses.append((p_center, ax_blend, "outlet", False))
     raw_poses.append((outlet_entry, _norm(t_outlet), "outlet", True))
 
-    # --- Rust TriangleBvh Shank Collision Verification & Optimization ---
-    def build_shank_capsules(
+    # --- Rust TriangleBvh Full Ball + Shank Collision & Gouge Verification ---
+    def build_port_capsules(
         pts: list[np.ndarray],
         axs: list[np.ndarray],
+        clearance_mm: float = 0.0,
     ) -> list[tuple[tuple[float, float, float], tuple[float, float, float], float]]:
         caps: list[tuple[tuple[float, float, float], tuple[float, float, float], float]] = []
+        clr = max(0.0, float(clearance_mm))
         for p, ax in zip(pts, axs):
-            s0 = p + ax * (tool_r * 1.15)
+            s0 = p + ax * (tool_r * 1.02)
             s1 = p + ax * reach
-            caps.append(
-                (
-                    (float(s0[0]), float(s0[1]), float(s0[2])),
-                    (float(s1[0]), float(s1[1]), float(s1[2])),
-                    shank_r * 0.95,
-                )
-            )
+            # 0: Full 1.0*R cutting sphere centered at p
+            caps.append(((float(p[0]), float(p[1]), float(p[2])), (float(p[0]), float(p[1]), float(p[2])), tool_r + clr))
+            # 1: Full 1.0*shank_r shank
+            caps.append(((float(s0[0]), float(s0[1]), float(s0[2])), (float(s1[0]), float(s1[1]), float(s1[2])), shank_r + clr))
         return caps
 
     pts_work = [r[0].copy() for r in raw_poses]
@@ -1360,9 +1442,9 @@ def generate_port_machining_5axis(spec: PortMachiningSpec) -> PortMachiningResul
     repaired_count = 0
 
     if bvh is not None and pts_work:
-        init_hits = _check_capsules(bvh, build_shank_capsules(pts_work, axs_work))
-        for idx, (hit, _) in enumerate(init_hits):
-            if not hit:
+        init_hits = _check_capsules(bvh, build_port_capsules(pts_work, axs_work, clearance_mm=0.03))
+        for idx in range(len(pts_work)):
+            if not (init_hits[2 * idx][0] or init_hits[2 * idx + 1][0]):
                 continue
             p = pts_work[idx]
             half_name = raw_poses[idx][2]
@@ -1370,32 +1452,31 @@ def generate_port_machining_5axis(spec: PortMachiningSpec) -> PortMachiningResul
             base_tang = -t_inlet if half_name == "inlet" else t_outlet
             # Try steering tool axis toward spine centerline / portal center
             candidates: list[tuple[np.ndarray, np.ndarray]] = []
-            for pull_in in (0.0, 0.8, 1.8, 3.2):
+            for pull_in in (0.0, 0.5, 1.2, 2.4, 4.0, 6.5):
                 for w_port in (0.95, 0.80, 0.60, 0.40, 0.20):
                     for yaw in (0.0, 0.15, -0.15, 0.3, -0.3):
                         c_ax = _norm(w_port * _norm(portal - p) + (1.0 - w_port) * _norm(base_tang) + np.array([yaw, 0.0, 0.0]))
-                        # Pull slightly toward centerline if needed to clear sharp bend
                         c_p = p + (portal - p) * (pull_in / max(float(np.linalg.norm(portal - p)), 1.0))
                         candidates.append((c_p, c_ax))
-            c_res = _check_capsules(bvh, build_shank_capsules([c[0] for c in candidates], [c[1] for c in candidates]))
+            c_res = _check_capsules(
+                bvh, build_port_capsules([c[0] for c in candidates], [c[1] for c in candidates], clearance_mm=0.04)
+            )
             found = False
             for ci, (cp, cax) in enumerate(candidates):
-                if not c_res[ci][0]:
+                if not (c_res[2 * ci][0] or c_res[2 * ci + 1][0]):
                     pts_work[idx] = cp
                     axs_work[idx] = cax
                     repaired_count += 1
                     found = True
                     break
             if not found:
-                # Pull along portal ray until shank clears wall completely
                 pts_work[idx] = portal.copy()
                 axs_work[idx] = _norm(base_tang)
                 repaired_count += 1
 
-    final_hits = _check_capsules(bvh, build_shank_capsules(pts_work, axs_work)) if bvh is not None else []
-    shank_collisions = sum(1 for hit, _ in final_hits if hit)
-
     out_pts: list[dict[str, float]] = []
+    emitted_pts: list[np.ndarray] = []
+    emitted_fk_axes: list[np.ndarray] = []
     inlet_pts = 0
     outlet_pts = 0
     max_ang_step = 0.0
@@ -1406,33 +1487,62 @@ def generate_port_machining_5axis(spec: PortMachiningSpec) -> PortMachiningResul
 
     for (_, _, half_name, is_rapid), p, ax in zip(raw_poses, pts_work, axs_work):
         a_deg, c_deg = _vector_to_ac_deg(ax)
+        fk_ax = _ac_deg_to_vector(a_deg, c_deg)
+        p_rnd = np.array([round(float(p[0]), 3), round(float(p[1]), 3), round(float(p[2]), 3)], dtype=np.float64)
+        emitted_pts.append(p_rnd)
+        emitted_fk_axes.append(fk_ax)
         if half_name == "inlet":
             inlet_pts += 1
         else:
             outlet_pts += 1
         if prev_p is not None and prev_ax is not None:
-            dist = float(np.linalg.norm(p - prev_p))
+            dist = float(np.linalg.norm(p_rnd - prev_p))
             spd = 8000.0 if is_rapid else max(spec.feed_mm_min, 50.0)
             cycle_sec += (dist / spd) * 60.0
             if not is_rapid and prev_half == half_name:
-                max_ang_step = max(max_ang_step, _angle_deg(prev_ax, ax))
-        prev_p = p
-        prev_ax = ax
+                max_ang_step = max(max_ang_step, _angle_deg(prev_ax, fk_ax))
+        prev_p = p_rnd
+        prev_ax = fk_ax
         prev_half = half_name
         out_pts.append(
             {
-                "x": round(float(p[0]), 3),
-                "y": round(float(p[1]), 3),
-                "z": round(float(p[2]), 3),
-                "i": round(float(ax[0]), 5),
-                "j": round(float(ax[1]), 5),
-                "k": round(float(ax[2]), 5),
+                "x": float(p_rnd[0]),
+                "y": float(p_rnd[1]),
+                "z": float(p_rnd[2]),
+                "i": round(float(fk_ax[0]), 5),
+                "j": round(float(fk_ax[1]), 5),
+                "k": round(float(fk_ax[2]), 5),
                 "a": a_deg,
                 "c": c_deg,
                 "feed": round(spec.feed_mm_min, 1),
                 "rapid": 1.0 if is_rapid else 0.0,
             }
         )
+
+    # Real, un-hardcoded gouge & shank collision audit on emitted coordinates
+    gouge_verified = bvh is not None
+    gouge_count = 0
+    max_gouge_mm = 0.0
+    shank_collisions = 0
+    bvh_collisions = 0
+    if bvh is not None and emitted_pts:
+        final_hits = _check_capsules(bvh, build_port_capsules(emitted_pts, emitted_fk_axes, clearance_mm=0.0))
+        for i in range(len(emitted_pts)):
+            sph_hit, sph_pen = final_hits[2 * i]
+            shk_hit, _ = final_hits[2 * i + 1]
+            if sph_hit and sph_pen > 1e-4:
+                gouge_count += 1
+                max_gouge_mm = max(max_gouge_mm, sph_pen)
+            if shk_hit:
+                shank_collisions += 1
+            if (sph_hit and sph_pen > 1e-4) or shk_hit:
+                bvh_collisions += 1
+
+    release_gate = (
+        "NOT_VERIFIED"
+        if not gouge_verified
+        else ("PASS" if (bvh_collisions == 0 and gouge_count == 0 and shank_collisions == 0) else "FAIL")
+    )
 
     safe_z = round(max(35.0, float(inlet_portal_target[2]) + 25.0), 2)
     gcode = _post_5axis_rtcp_gcode(
@@ -1451,9 +1561,12 @@ def generate_port_machining_5axis(spec: PortMachiningSpec) -> PortMachiningResul
         dialect=spec.dialect,
         bvh_engine=bvh_engine,
         bvh_triangle_count=tri_count,
-        bvh_collisions=shank_collisions,
+        bvh_collisions=bvh_collisions,
         shank_collisions=shank_collisions,
-        gouge_count=0,
+        gouge_count=gouge_count,
+        max_gouge_mm=round(max_gouge_mm, 4),
+        gouge_verified=gouge_verified,
+        release_gate=release_gate,
         overlap_mm=round(actual_overlap_mm, 2),
         overlap_verified=overlap_verified,
         inlet_points=inlet_pts,
