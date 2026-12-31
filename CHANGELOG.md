@@ -5,6 +5,30 @@ All notable changes to **OpenCAM Studio** are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 While OpenCAM is in active pre-1.0 engineering development and shop-floor validation, releases follow the `0.x.y` series.
 
+## [0.9.5] - 2026-12-31 (Pre-1.0 Release Candidate)
+
+### Added
+- **Interactive G-Code ↔ 3D Live Debugger (`opencam/simulation/cimco_light.py`, `viewport3d.js`, `panels.js`):**
+  - Added explicit `line_no` and full modal `g_modes` (`G00–G03`/`G81–G85`, `G17–G19`, `G90/G91`, `G93/G94`, `G40–G42.2`, RTCP, tilted plane) per backplot segment with bidirectional line ↔ 3D segment Raycaster picking, automatic line `scrollIntoView`, and 3D surface-normal arrow visualization (#175).
+  - Added live manual G-code editing (`POST /api/cimco/live-edit`, MCP `cam_cimco_live_edit`) with debounced auto-recalc of 3D backplot, ISO-6983 audit, cycle-time/cutting-length deltas, and Rust `TriDexelStock` collision checks, rendered via XSS-safe DOM (`textContent`) without losing editor cursor focus (#175).
+- **3D Surface Cutter Radius Compensation (`G41.2` / `G42.2` / `CUT3DF` / `LN` / `G40`):**
+  - Added 3D surface-normal vector `(I, J, K)` generation on 3D (`mold_3d.py`) and 5-axis (`five_axis_pro.py`) finishing toolpaths (`ToolpathBlock.surface_normal`, `comp_3d_mode`), postprocessing for Fanuc/Haas (`G41.2`/`G42.2 X.. Y.. Z.. I.. J.. K.. D..` + `G40`), Sinumerik (`CUT3DF` + `G41`/`G42` + `A4=.. B4=.. C4=..` + `G40`/`CUT2DF`), and Heidenhain (`LN X.. Y.. Z.. NX.. NY.. NZ.. R0` + `L R0`) (#175).
+  - Added geometric `±R_comp` surface-normal offset simulation in `gcode_simulator.py`, `ZERO_SURFACE_NORMAL` / balance checks in `verify_iso6983` & `CIMCO Light`, and REST/MCP `POST /api/cam/surface-comp-3d` ↔ `cam_generate_surface_comp_3d` (#175).
+- **4-Axis Wire EDM (`XYUV`) 3D Ruled-Surface Cut & Slug Drop Simulation (`opencam/cam/wire_edm.py`, `viewport3d.js`, `panels.js`):**
+  - Added `simulate_wire_edm_3d` computing the exact 4-axis ruled surface between lower (`XY`) and upper (`UV`) wire guides, splitting stock into a cut workpiece solid mesh and a closed 3D slug mesh with exact tetrahedral volume & center of mass, glue-tab retention (`held_by_tabs`) vs free drop (`slug_detached`), taper & `U/V` excursion limit checks, Three.js 3D viewer, and `POST /api/cam/wire-edm-4axis/simulate-3d` ↔ `cam_simulate_wire_edm_3d` (#175).
+- **WAAM / DED Analytical Thermal Interpass Control & 5X Support-Free Overhang Tilt (`opencam/robotics/waam.py`, `strategies.py`):**
+  - Added layer-by-layer thermal model (`Q = eta*U*I/v`, Stefan-Boltzmann radiation + convection + substrate conduction) with automatic cooling dwell insertion (`G04 P..` / `G4 F..` / `WAIT SEC` / `WaitTime`) when `T_interpass_C > max_interpass_temp_C`.
+  - Added overhang detection (`overhang_deg > max_overhang_deg`) with automatic 5X torch/positioner tilt reorientation for support-free deposition, integrated into 6–8X robotics WAAM and 5X CNC WAAM (`POST /api/robotics/waam-thermal` ↔ `cam_robotics_waam_thermal`, #175).
+
+### Fixed
+- **5-Axis Flowline Boundary Normals & `G93` Inverse-Time Feed Postprocessing (`five_axis_pro.py`, `fanuc.py`, `haas.py`, `sinumerik.py`, `gcode_simulator.py`):**
+  - Replaced one-sided forward differences at parametric `u=1` / `v=1` boundaries with central/clamped finite differences, eliminating degenerate horizontal boundary normals (`B85°` cliff) on 5X flowline finishing.
+  - Emitted modal `G93` (with mandatory per-block ISO-6983 `F` word) on inverse-time feed moves, restored `G94` on rapids/tool changes/operation end, and added native `G93` timing in `gcode_simulator.py`.
+- **CIMCO ISO Error Filter (`cimco_light.py`):** normalized severity check (`i.severity.lower() == "error"`) so all ISO-6983 errors surface accurately in debugger diagnostics.
+
+### Verified (`v0.9.5`)
+- `pytest -q --tb=short`: **`799 passed, 1 skipped, 0 failed`** (`800 passed` with headless Chrome E2E `test_studio_chrome.py`); `cargo test --features wasm --locked` **`17/17 PASS`**, `clippy -D warnings` `0` warnings, `desktop cargo check --locked` OK; `ruff` & `node --check` OK; **`133/133` (`100%`) REST ↔ MCP parity (`134` MCP tools)**; `CIMCO Light` **`36/36 PASS`** (`0` collisions); live industrial CAM oracle verification of `15/15` `v0.9.4–v0.9.5` novelties (splittered 5X impellers, 2–3CH Swiss-Type, custom DH KUKA/ABB + `E1+E2`, `G41.2`/`G42.2`, 4X Wire EDM, 5X WAAM) **`15/15 Calc+Sim OK`**, `0` gouges/collisions; `AFR 988` **`99.19%`** (`0` regressions); `hard988` **`988/988`** + `web1000` **`991/991`** (**`17,811/17,811`** NC programs PASS, `col_files=0`, `gouge_files=0`); Chrome `1440×900` (`--headless=new`, `v0.9.5`, `346` DOM IDs, `0` errors/overflow) verified.
+
 ## [0.9.4] - 2026-12-31 (Pre-1.0 Release Candidate)
 
 ### Added

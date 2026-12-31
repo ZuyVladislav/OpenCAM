@@ -1,4 +1,4 @@
-"""Milestone 10, 49 & 50 verification tests: v0.9.4 RC version parity, standalone sidecar completeness,
+"""Milestone 10, 49 & 50 verification tests: v0.9.5 RC version parity, standalone sidecar completeness,
 Windows/Linux packaging assets, and zero external footprint/license hygiene.
 """
 
@@ -31,12 +31,12 @@ def test_version_parity() -> None:
     tauri_conf = (ROOT / "desktop" / "src-tauri" / "tauri.conf.json").read_text(encoding="utf-8")
     main_rs = (ROOT / "desktop" / "src-tauri" / "src" / "main.rs").read_text(encoding="utf-8")
 
-    assert 'version = "0.9.4"' in pyproject
-    assert '__version__ = "0.9.4"' in init_py
-    assert 'version = "0.9.4"' in sim_cargo
-    assert 'version = "0.9.4"' in tauri_cargo
-    assert '"version": "0.9.4"' in tauri_conf
-    assert "v0.9.4" in main_rs
+    assert 'version = "0.9.5"' in pyproject
+    assert '__version__ = "0.9.5"' in init_py
+    assert 'version = "0.9.5"' in sim_cargo
+    assert 'version = "0.9.5"' in tauri_cargo
+    assert '"version": "0.9.5"' in tauri_conf
+    assert "v0.9.5" in main_rs
 
 
 def test_windows_nsis_and_linux_astra_redos_packaging_assets() -> None:
@@ -50,7 +50,7 @@ def test_windows_nsis_and_linux_astra_redos_packaging_assets() -> None:
     assert "opencam-desktop.exe" in nsi
     assert ".ocproj" in nsi and ".step" in nsi and ".nc" in nsi
     assert "WriteUninstaller" in nsi
-    assert "0.9.4" in nsi
+    assert "0.9.5" in nsi
 
     # Linux Astra Linux / RED OS packaging essentials
     assert "[Desktop Entry]" in desktop

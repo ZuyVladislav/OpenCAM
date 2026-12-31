@@ -61,7 +61,7 @@ def test_studio_ui_id_compatibility() -> None:
 
 def test_studio_versions_and_showcase() -> None:
     html = (WEB / "index.html").read_text(encoding="utf-8")
-    assert __version__ == "0.9.4"
+    assert __version__ == "0.9.5"
     assert json.loads((WEB / "package.json").read_text(encoding="utf-8"))["version"] == __version__
     assert f'id="engineStatus">v{__version__}<' in html
     for theme in ("light", "dark"):
