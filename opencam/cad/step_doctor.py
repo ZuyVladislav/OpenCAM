@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any, Literal, Optional
 
 import ezdxf
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 # ---------------------------------------------------------------------------
 # Pydantic Models
@@ -1103,13 +1103,15 @@ def export_2d_projections_dxf_svg(
 class HoleCapSpec(BaseModel):
     """Technological cap closing an internal cylindrical hole for 3D surface milling."""
 
+    model_config = ConfigDict(allow_inf_nan=False)
+
     hole_id: str
     center: tuple[float, float, float]
     axis: tuple[float, float, float] = (0.0, 0.0, 1.0)
-    diameter_mm: float
-    depth_mm: float
+    diameter_mm: float = Field(gt=0.0, le=5000.0)
+    depth_mm: float = Field(gt=0.0, le=5000.0)
     kind: Literal["through", "blind"] = "through"
-    cap_thickness_mm: float = 0.5
+    cap_thickness_mm: float = Field(default=0.5, gt=0.0, le=100.0)
     z_top: float = 0.0
 
 
@@ -1141,9 +1143,32 @@ def detect_and_cap_holes_step(
     """
     import math
 
+    for pname, pval in (
+        ("min_hole_diameter_mm", min_hole_diameter_mm),
+        ("max_hole_diameter_mm", max_hole_diameter_mm),
+        ("cap_thickness_mm", cap_thickness_mm),
+        ("recess_mm", recess_mm),
+    ):
+        if pval is None or not math.isfinite(float(pval)):
+            raise ValueError(f"Invalid or non-finite {pname} in detect_and_cap_holes_step")
+    min_d = float(min_hole_diameter_mm)
+    max_d = float(max_hole_diameter_mm)
+    cap_t_in = float(cap_thickness_mm)
+    rec_in = float(recess_mm)
+    if min_d <= 0.0 or max_d <= 0.0 or min_d > max_d or max_d > 5000.0:
+        raise ValueError("Hole diameter bounds must satisfy 0 < min_hole_diameter_mm <= max_hole_diameter_mm <= 5000.")
+    if cap_t_in < 0.05 or cap_t_in > 100.0:
+        raise ValueError("cap_thickness_mm must be between 0.05 and 100.0 mm.")
+    if rec_in < 0.0 or rec_in > 50.0:
+        raise ValueError("recess_mm must be between 0.0 and 50.0 mm.")
+    if axis_filter not in {"all", "z_only"}:
+        raise ValueError(f"Invalid axis_filter '{axis_filter}'; expected 'all' or 'z_only'.")
+
     src = Path(step_path)
-    if not src.exists():
-        raise FileNotFoundError(f"STEP file not found: {src}")
+    if src.suffix.lower() not in {".step", ".stp"}:
+        raise ValueError("STEP source file must have .step or .stp extension.")
+    if not src.is_file():
+        raise FileNotFoundError(f"STEP file not found: {src.name}")
 
     from OCP.Bnd import Bnd_Box
     from OCP.BRep import BRep_Builder
@@ -1322,6 +1347,8 @@ def detect_and_cap_holes_step(
 
 def apply_hole_caps_to_mesh(mesh: Any, caps: list[HoleCapSpec], *, sections: int = 24) -> Any:
     """Overlay thin cylindrical cap discs onto a `trimesh.Trimesh` for gouge-free 3D DropCutter milling."""
+    import math
+
     import numpy as np
     import trimesh
 
@@ -1329,6 +1356,13 @@ def apply_hole_caps_to_mesh(mesh: Any, caps: list[HoleCapSpec], *, sections: int
         return mesh
     parts = [mesh]
     for cap in caps:
+        if not (
+            math.isfinite(float(cap.diameter_mm))
+            and math.isfinite(float(cap.cap_thickness_mm))
+            and all(math.isfinite(float(v)) for v in cap.center)
+            and all(math.isfinite(float(v)) for v in cap.axis)
+        ):
+            raise ValueError("Non-finite HoleCapSpec parameters in apply_hole_caps_to_mesh")
         r = max(0.25, float(cap.diameter_mm) * 0.5)
         h = max(0.05, float(cap.cap_thickness_mm))
         cyl = trimesh.creation.cylinder(radius=r, height=h, sections=max(12, int(sections)))

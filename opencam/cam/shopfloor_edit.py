@@ -750,6 +750,8 @@ def compute_ipw_transfer_g54_to_g55(
 class ToolpathTrimSpec(BaseModel):
     """Manual toolpath segment trimming specification (by block indices or 3D bounding box)."""
 
+    model_config = ConfigDict(allow_inf_nan=False)
+
     mode: Literal["indices", "box", "contour_plane"] = "indices"
     block_indices: list[int] = Field(default_factory=list, max_length=20000)
     box_min: Optional[tuple[float, float, float]] = None
@@ -778,6 +780,12 @@ class ToolpathTrimSpec(BaseModel):
         if v is None:
             return None
         return _validate_coord(v, "safe_retract_z")
+
+    @model_validator(mode="after")
+    def _validate_box_required(self) -> ToolpathTrimSpec:
+        if self.mode == "box" and (self.box_min is None or self.box_max is None):
+            raise ValueError("ToolpathTrimSpec with mode='box' requires both box_min and box_max.")
+        return self
 
 
 def trim_toolpath_segments(
@@ -815,17 +823,22 @@ def trim_toolpath_segments(
     else:
         bx0 = bx1 = by0 = by1 = bz0 = bz1 = 0.0
 
-    max_z_seen = max((float(b.z) for b in op_tp.blocks if b.z is not None), default=0.0)
-    safe_z = float(spec.safe_retract_z) if spec.safe_retract_z is not None else max(fallback_safe_z, max_z_seen + 10.0)
-
     motion_types = {MotionType.LINEAR, MotionType.ARC_CW, MotionType.ARC_CCW, MotionType.RAPID}
     cut_types = {MotionType.LINEAR, MotionType.ARC_CW, MotionType.ARC_CCW}
+
+    max_z_seen = max((float(b.z) for b in op_tp.blocks if b.z is not None), default=0.0)
+    max_cut_z = max(
+        (float(b.z) for b in op_tp.blocks if b.motion in cut_types and b.z is not None),
+        default=0.0,
+    )
+    safe_z = float(spec.safe_retract_z) if spec.safe_retract_z is not None else max(fallback_safe_z, max_z_seen + 10.0)
 
     new_blocks: list[ToolpathBlock] = []
     removed = 0
     bridges = 0
     gap_open = False
     px, py, pz = 0.0, 0.0, safe_z
+    last_cut_z = safe_z
     last_feed: Optional[float] = None
 
     for idx, b in enumerate(op_tp.blocks):
@@ -841,12 +854,7 @@ def trim_toolpath_segments(
             if spec.mode == "indices" and idx in trim_set:
                 drop = True
             elif use_box:
-                mid_x = 0.5 * (px + nx)
-                mid_y = 0.5 * (py + ny)
-                mid_z = 0.5 * (pz + nz)
-                in_pt = bx0 <= nx <= bx1 and by0 <= ny <= by1 and bz0 <= nz <= bz1
-                in_mid = bx0 <= mid_x <= bx1 and by0 <= mid_y <= by1 and bz0 <= mid_z <= bz1
-                if in_pt or in_mid:
+                if _segment_intersects_aabb((px, py, pz), (nx, ny, nz), (bx0, by0, bz0), (bx1, by1, bz1)):
                     drop = True
             elif spec.mode == "contour_plane" and idx in trim_set:
                 drop = True
@@ -860,10 +868,31 @@ def trim_toolpath_segments(
             continue
 
         if gap_open and spec.reconnect_rapid and b.motion in cut_types:
+            # 1) Retract vertically to safe_z, 2) Rapid above the preserved segment's START point (px, py),
+            # 3) Rapid down to safe clearance above stock/cut layer and plunge to (px, py, pz),
+            # 4) Execute the preserved segment (px, py, pz) -> (nx, ny, nz) intact (preserving arcs & chords).
+            z_approach = min(safe_z, max(pz + 2.0, max(max_cut_z, 0.0) + 2.0))
+            eff_feed = float(b.feed) if (b.feed is not None and b.feed > 0) else (last_feed or 300.0)
+            plunge_feed = round(max(40.0, eff_feed * 0.5), 1)
             new_blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=round(safe_z, 3), comment="TRIM RETRACT"))
             new_blocks.append(
-                ToolpathBlock(motion=MotionType.RAPID, x=round(nx, 3), y=round(ny, 3), z=round(safe_z, 3))
+                ToolpathBlock(motion=MotionType.RAPID, x=round(px, 3), y=round(py, 3), z=round(safe_z, 3))
             )
+            if z_approach < safe_z - 1e-3:
+                new_blocks.append(
+                    ToolpathBlock(motion=MotionType.RAPID, x=round(px, 3), y=round(py, 3), z=round(z_approach, 3))
+                )
+            if abs(z_approach - pz) > 1e-4:
+                new_blocks.append(
+                    ToolpathBlock(
+                        motion=MotionType.LINEAR,
+                        x=round(px, 3),
+                        y=round(py, 3),
+                        z=round(pz, 3),
+                        feed=plunge_feed,
+                        comment="TRIM PLUNGE",
+                    )
+                )
             bridges += 1
             gap_open = False
             b_copy = b.model_copy(
@@ -871,7 +900,7 @@ def trim_toolpath_segments(
                     "x": round(nx, 3),
                     "y": round(ny, 3),
                     "z": round(nz, 3),
-                    "feed": b.feed if b.feed is not None else last_feed,
+                    "feed": eff_feed,
                     "comment": b.comment or "TRIM RECONNECT",
                 }
             )
@@ -881,7 +910,13 @@ def trim_toolpath_segments(
                 gap_open = False
             new_blocks.append(b)
 
+        if b.motion in motion_types:
+            last_cut_z = nz
         px, py, pz = nx, ny, nz
+
+    if gap_open and spec.reconnect_rapid and last_cut_z < safe_z - 1e-3:
+        new_blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=round(safe_z, 3), comment="TRIM RETRACT"))
+        bridges += 1
 
     updated = op_tp.model_copy(update={"blocks": new_blocks})
     updated.recompute_metrics()

@@ -4158,7 +4158,8 @@ class OpenCAMService:
             if pid not in self._parts:
                 raise KeyError(f"Unknown part_id '{pid}'")
             ps = self._parts[pid]
-            return Path(ps.file_path), str(data.get("part_name") or Path(ps.file_path).stem)
+            ps_path = Path(str(getattr(ps, "file_path", None) or ps.loaded.path))
+            return ps_path, str(data.get("part_name") or ps_path.stem)
         if data.get("step_content"):
             tmp_p = self.workspace_dir / f"step_doctor_in_{uuid.uuid4().hex[:8]}.step"
             tmp_p.write_text(str(data["step_content"]), encoding="utf-8")
@@ -4483,33 +4484,73 @@ class OpenCAMService:
 
         data = payload or {}
         step_path_raw = str(data.get("step_path") or "").strip()
+        from_project = False
         if not step_path_raw:
             project_id = str(data.get("project_id") or "").strip()
-            if project_id and project_id in self._projects:
-                step_path_raw = str(getattr(self._projects[project_id].project, "step_path", "") or "")
+            if project_id:
+                if project_id not in self._projects:
+                    raise KeyError(f"Unknown project_id '{project_id}'")
+                sess = self._projects[project_id]
+                if sess.part_id and sess.part_id in self._parts:
+                    step_path_raw = str(self._parts[sess.part_id].loaded.path)
+                    from_project = True
+                if not step_path_raw:
+                    cand = sess.project.part_file or getattr(sess.project, "step_path", "") or ""
+                    if cand:
+                        step_path_raw = str(cand)
+                        from_project = True
         if not step_path_raw:
             raise ValueError("Provide step_path or a project_id with an attached STEP model.")
 
-        step_p = Path(step_path_raw)
-        if not step_p.is_absolute():
-            step_p = (self.workspace_dir / step_p).resolve()
-        if not step_p.exists():
+        if any(ch in step_path_raw for ch in ("\x00", "\r", "\n")):
+            raise ValueError("Invalid control characters in step_path.")
+        raw_p = Path(step_path_raw)
+        if not from_project and ".." in raw_p.parts:
+            raise ValueError("Path traversal '..' is not permitted in step_path.")
+        if raw_p.suffix.lower() not in {".step", ".stp"}:
+            raise ValueError("Only .step or .stp files are supported for hole capping.")
+
+        ws_root = self.workspace_dir.resolve()
+        if not raw_p.is_absolute():
+            step_p = (ws_root / raw_p).resolve()
+            if not step_p.is_relative_to(ws_root):
+                raise ValueError("Relative step_path escapes workspace directory.")
+        else:
+            step_p = raw_p.resolve()
+        if not step_p.is_file():
             raise FileNotFoundError(f"STEP file not found: {step_p.name}")
+
+        axis_filter = str(data.get("axis_filter") or "all").strip().lower()
+        if axis_filter not in {"all", "z_only"}:
+            raise ValueError(f"Invalid axis_filter '{axis_filter}'; expected 'all' or 'z_only'.")
+
+        def _num(key: str, default: float) -> float:
+            raw_v = data.get(key)
+            val = default if raw_v is None else float(raw_v)
+            if not math.isfinite(val):
+                raise ValueError(f"Non-finite parameter '{key}'")
+            return val
+
+        min_d = _num("min_hole_diameter_mm", 1.0)
+        max_d = _num("max_hole_diameter_mm", 80.0)
+        cap_t = _num("cap_thickness_mm", 0.5)
+        rec = _num("recess_mm", 0.02)
 
         out_p: Optional[Path] = None
         if data.get("export_capped_step", True):
-            out_dir = self.workspace_dir / "hole_caps"
+            out_dir = ws_root / "hole_caps"
             out_dir.mkdir(parents=True, exist_ok=True)
-            out_p = out_dir / f"{step_p.stem}_capped.step"
+            safe_stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", step_p.stem).strip("._") or "part"
+            out_p = out_dir / f"{safe_stem}_capped.step"
 
         res = detect_and_cap_holes_step(
             step_p,
             output_path=out_p,
-            min_hole_diameter_mm=float(data.get("min_hole_diameter_mm", 1.0)),
-            max_hole_diameter_mm=float(data.get("max_hole_diameter_mm", 80.0)),
-            cap_thickness_mm=float(data.get("cap_thickness_mm", 0.5)),
-            axis_filter=str(data.get("axis_filter", "all")),  # type: ignore[arg-type]
-            recess_mm=float(data.get("recess_mm", 0.02)),
+            min_hole_diameter_mm=min_d,
+            max_hole_diameter_mm=max_d,
+            cap_thickness_mm=cap_t,
+            axis_filter=axis_filter,  # type: ignore[arg-type]
+            recess_mm=rec,
         )
         return res.model_dump()
 
@@ -4520,6 +4561,7 @@ class OpenCAMService:
             auto_tilt_and_rewind_5axis,
         )
         from opencam.models.machines import get_machine_profile
+        from opencam.models.tools import ToolCategory, ToolSpec
 
         data = payload or {}
         project_id = str(data.get("project_id") or "").strip()
@@ -4538,19 +4580,41 @@ class OpenCAMService:
         if op_idx is None:
             raise KeyError(f"Unknown operation_id '{op_id}'")
         op_tp = stp.operations[op_idx]
-        tool = next((t for t in sess.project.tools if t.number == op_tp.tool_number), sess.project.tools[0])
+        tool = next(
+            (t for t in sess.project.tools if t.id == op_tp.tool_id),
+            next((t for t in sess.project.tools if t.number == op_tp.tool_number), None),
+        )
+        if tool is None:
+            tool = (
+                sess.project.tools[0]
+                if sess.project.tools
+                else ToolSpec(id="t_default", number=1, offset=1, name="Endmill D10", category=ToolCategory.ENDMILL)
+            )
         machine = get_machine_profile(sess.project.machine_key)
+        part_mesh = (
+            self._parts[sess.part_id].loaded.mesh
+            if (sess.part_id and sess.part_id in self._parts)
+            else None
+        )
+
+        def _opt_num(key: str, default: float) -> float:
+            raw_v = data.get(key)
+            return default if raw_v is None else float(raw_v)
 
         cfg = ToolAxisOptimizationConfig(
-            max_tilt_change_deg=float(data.get("max_tilt_change_deg", 60.0)),
-            max_step_deg=float(data.get("max_step_deg", 12.0)),
-            safety_margin_mm=float(data.get("safety_margin_mm", 0.75)),
-            enable_rewind_retract=bool(data.get("enable_rewind_retract", True)),
-            rewind_retract_distance_mm=float(data.get("rewind_retract_distance_mm", 15.0)),
-            rewind_clearance_z_mm=float(data.get("rewind_clearance_z_mm", 10.0)),
-            max_rotary_jump_deg=float(data.get("max_rotary_jump_deg", 90.0)),
+            max_tilt_change_deg=_opt_num("max_tilt_change_deg", 60.0),
+            max_step_deg=_opt_num("max_step_deg", 12.0),
+            safety_margin_mm=_opt_num("safety_margin_mm", 0.75),
+            enable_rewind_retract=bool(
+                True if data.get("enable_rewind_retract") is None else data.get("enable_rewind_retract")
+            ),
+            rewind_retract_distance_mm=_opt_num("rewind_retract_distance_mm", 15.0),
+            rewind_clearance_z_mm=_opt_num("rewind_clearance_z_mm", 10.0),
+            max_rotary_jump_deg=_opt_num("max_rotary_jump_deg", 90.0),
         )
-        opt_tp, rep = auto_tilt_and_rewind_5axis(op_tp, setup, tool, machine, config=cfg)
+        opt_tp, rep = auto_tilt_and_rewind_5axis(
+            op_tp, setup, tool, machine, part_mesh=part_mesh, config=cfg
+        )
         stp.operations[op_idx] = opt_tp
         return {
             "project_id": project_id,
@@ -4566,24 +4630,42 @@ class OpenCAMService:
         from opencam.models.tools import ToolCategory, ToolSpec
 
         data = payload or {}
+
+        def _fval(key: str, default: float) -> float:
+            raw_v = data.get(key)
+            val = default if raw_v is None else float(raw_v)
+            if not math.isfinite(val):
+                raise ValueError(f"Non-finite parameter '{key}'")
+            return val
+
+        tool_diam = _fval("tool_diameter_mm", 12.0)
+        if tool_diam <= 0.0:
+            raise ValueError("tool_diameter_mm must be > 0")
+        overhang_opt = float(data["overhang_mm"]) if data.get("overhang_mm") is not None else None
+        if overhang_opt is not None and (not math.isfinite(overhang_opt) or overhang_opt <= 0.0):
+            raise ValueError("overhang_mm must be finite and > 0")
+        shank_opt = float(data["shank_diameter_mm"]) if data.get("shank_diameter_mm") is not None else None
+        if shank_opt is not None and (not math.isfinite(shank_opt) or shank_opt <= 0.0):
+            raise ValueError("shank_diameter_mm must be finite and > 0")
+
         tool = ToolSpec(
             id=str(data.get("tool_id") or "boring_bar_check"),
-            number=int(data.get("tool_number", 1)),
-            offset=int(data.get("tool_offset", 1)),
+            number=int(1 if data.get("tool_number") is None else data.get("tool_number")),
+            offset=int(1 if data.get("tool_offset") is None else data.get("tool_offset")),
             name=str(data.get("tool_name") or "Расточной резец"),
             category=ToolCategory.BORING,
-            diameter=float(data.get("tool_diameter_mm", 12.0)),
-            flute_length=float(data.get("overhang_mm", 35.0)),
+            diameter=tool_diam,
+            flute_length=overhang_opt if overhang_opt is not None else 35.0,
         )
         return check_boring_bar_clearance(
             tool,
-            min_bore_diameter_mm=float(data.get("min_bore_diameter_mm", 18.0)),
-            bore_depth_mm=float(data.get("bore_depth_mm", 25.0)),
-            shank_diameter_mm=float(data["shank_diameter_mm"]) if data.get("shank_diameter_mm") is not None else None,
-            overhang_mm=float(data["overhang_mm"]) if data.get("overhang_mm") is not None else None,
-            min_radial_clearance_mm=float(data.get("min_radial_clearance_mm", 0.75)),
-            max_ld_ratio=float(data.get("max_ld_ratio", 5.0)),
-            retract_radial_mm=float(data.get("retract_radial_mm", 0.5)),
+            min_bore_diameter_mm=_fval("min_bore_diameter_mm", 18.0),
+            bore_depth_mm=_fval("bore_depth_mm", 25.0),
+            shank_diameter_mm=shank_opt,
+            overhang_mm=overhang_opt,
+            min_radial_clearance_mm=_fval("min_radial_clearance_mm", 0.75),
+            max_ld_ratio=_fval("max_ld_ratio", 5.0),
+            retract_radial_mm=_fval("retract_radial_mm", 0.5),
         )
 
     def trim_operation_toolpath_segments(

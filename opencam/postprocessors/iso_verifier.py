@@ -391,6 +391,11 @@ def verify_iso6983(
             continue
         if re.search(r"\bWAITM\s*\(", code) or re.search(r"\bCOUPON\b|\bCOUPOF\b", code):
             continue
+        if is_sinumerik and (
+            re.match(r"^(?:N\d+\s+)?[A-Z_][A-Z0-9_]*:\s*$", code)
+            or re.match(r"^(?:N\d+\s+)?GOTO[FB]?\s+[A-Z_][A-Z0-9_]*", code)
+        ):
+            continue
 
         # Okuma / Balt-System / Fanuc non-numeric keyword directives (G137/G136/G138, V-vars, SUPA, etc.)
         is_supa = "SUPA" in code

@@ -1576,7 +1576,7 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
     def api_cad_hole_cap(req: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
         try:
             return svc.apply_hole_caps(req)
-        except FileNotFoundError as exc:
+        except (FileNotFoundError, KeyError) as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except (ValueError, TypeError, ValidationError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
