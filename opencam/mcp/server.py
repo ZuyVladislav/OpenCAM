@@ -937,6 +937,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "setup_id": {"type": "string"},
                     "postprocessor": {"type": "string"},
                     "out_dir": {"type": "string"},
+                    "allow_draft": {"type": "boolean", "default": False},
                     **post_override_props,
                 },
                 required=["project_id"],
@@ -967,6 +968,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "setup_id": {"type": "string"},
                     "postprocessor": {"type": "string"},
                     "out_path": {"type": "string"},
+                    "allow_draft": {"type": "boolean", "default": False},
                     **post_override_props,
                 },
                 required=["project_id", "setup_id"],
@@ -2574,6 +2576,7 @@ class OpenCAMMCPServer:
                 out_dir=args.get("out_dir"),
                 post_config=self._extract_post_config_overrides(args),
                 preset=args.get("preset"),
+                allow_draft=self._opt_bool(args, "allow_draft", False),
             ).model_dump()
         if name == "cam_preview_postprocess":
             return s.preview_postprocess(
@@ -2588,16 +2591,24 @@ class OpenCAMMCPServer:
         if name == "cam_download_gcode":
             project_id = self._req_str(args, "project_id")
             setup_id = self._req_str(args, "setup_id")
+            allow_draft = self._opt_bool(args, "allow_draft", False)
             res = s.postprocess(
                 project_id,
                 setup_id=setup_id,
                 postprocessor=args.get("postprocessor"),
                 post_config=self._extract_post_config_overrides(args),
                 preset=args.get("preset"),
+                allow_draft=allow_draft,
             )
             if not res.setups:
                 raise KeyError(f"Setup '{setup_id}' not found")
             st = res.setups[0]
+            if (st.release_gate != "PASS" or not res.all_valid) and not allow_draft:
+                raise ValueError(
+                    f"RELEASE_GATE_BLOCKED ({st.release_gate}): "
+                    f"{'; '.join(st.release_gate_reasons[:5]) or 'NC verification failed'}. "
+                    "Pass allow_draft=true only for unverified draft inspection."
+                )
             fname = f"{project_id}_{setup_id}{st.file_extension}"
             out_path = args.get("out_path")
             out_file: Optional[str] = None
@@ -2611,6 +2622,8 @@ class OpenCAMMCPServer:
                 "setup_id": setup_id,
                 "filename": fname,
                 "dialect": st.dialect,
+                "release_gate": st.release_gate,
+                "draft_export": bool(allow_draft and st.release_gate != "PASS"),
                 "output_file": out_file,
                 "gcode": st.gcode,
             }

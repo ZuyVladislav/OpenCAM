@@ -676,6 +676,7 @@ def check_fixture_assembly_collisions(
     flute_length_mm: float = 25.0,
     holder_length_mm: float = 55.0,
     safety_margin_mm: float = 0.5,
+    kinematics: str = "auto",
 ) -> FixtureCollisionReport:
     """Compile assembly into Rust MachineCollisionTree + per-component BVH and audit all toolpath frames."""
     for pname, pval, min_v, strict in (
@@ -717,14 +718,32 @@ def check_fixture_assembly_collisions(
         z = float(f.get("z", 0.0))
         if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
             raise ValueError("Non-finite frame coordinates in fixture collision check.")
-        raw_ax = float(f.get("ax", f.get("i", 0.0)) or 0.0)
-        raw_ay = float(f.get("ay", f.get("j", 0.0)) or 0.0)
-        raw_az = float(f.get("az", f.get("k", 1.0)) if ("az" in f or "k" in f) else 1.0)
-        ax_len = math.sqrt(raw_ax * raw_ax + raw_ay * raw_ay + raw_az * raw_az)
-        if not math.isfinite(ax_len) or ax_len < 1e-9:
-            ux, uy, uz = 0.0, 0.0, 1.0
+        from opencam.simulation.kinematics import forward_tool_axis
+
+        fa = float(f.get("a", 0.0) or 0.0)
+        fb = float(f.get("b", 0.0) or 0.0)
+        fc = float(f.get("c", 0.0) or 0.0)
+        has_explicit_axis = any(k in f and f[k] is not None for k in ("ax", "ay", "az", "i", "j", "k"))
+        eff_kin = (
+            kinematics
+            if (kinematics and kinematics != "auto")
+            else ("BC_TABLE" if (abs(fb) > 1e-4 and abs(fa) <= 1e-4) else "AC_TABLE")
+        )
+        if has_explicit_axis:
+            raw_ax = float(f.get("ax", f.get("i", 0.0)) or 0.0)
+            raw_ay = float(f.get("ay", f.get("j", 0.0)) or 0.0)
+            raw_az = float(f.get("az", f.get("k", 1.0)) if ("az" in f or "k" in f) else 1.0)
+            ax_len = math.sqrt(raw_ax * raw_ax + raw_ay * raw_ay + raw_az * raw_az)
+            if not math.isfinite(ax_len) or ax_len < 1e-9:
+                ux, uy, uz = 0.0, 0.0, 1.0
+            else:
+                ux, uy, uz = raw_ax / ax_len, raw_ay / ax_len, raw_az / ax_len
+        elif abs(fa) > 1e-4 or abs(fb) > 1e-4 or abs(fc) > 1e-4:
+            fk_ax = forward_tool_axis(fa, fb, fc, kinematics=eff_kin)
+            fk_len = math.sqrt(fk_ax[0] ** 2 + fk_ax[1] ** 2 + fk_ax[2] ** 2) or 1.0
+            ux, uy, uz = fk_ax[0] / fk_len, fk_ax[1] / fk_len, fk_ax[2] / fk_len
         else:
-            ux, uy, uz = raw_ax / ax_len, raw_ay / ax_len, raw_az / ax_len
+            ux, uy, uz = 0.0, 0.0, 1.0
 
         f_tr = float(f.get("tool_radius_mm", tool_radius_mm) or tool_radius_mm)
         f_hr = float(f.get("holder_radius_mm", holder_radius_mm) or holder_radius_mm)
@@ -735,12 +754,14 @@ def check_fixture_assembly_collisions(
                 "x": x,
                 "y": y,
                 "z": z,
-                "a": float(f.get("a", 0.0)),
-                "b": float(f.get("b", 0.0)),
-                "c": float(f.get("c", 0.0)),
+                "a": fa,
+                "b": fb,
+                "c": fc,
                 "ux": ux,
                 "uy": uy,
                 "uz": uz,
+                "explicit_axis": has_explicit_axis,
+                "kinematics": eff_kin,
                 "op_id": str(f.get("op_id", "")),
                 "frame_index": int(f.get("frame_index", idx)),
                 "tool_r": max(0.25, f_tr),
@@ -819,14 +840,31 @@ def check_fixture_assembly_collisions(
                     mx = prev["x"] + t * dx
                     my = prev["y"] + t * dy
                     mz = prev["z"] + t * dz
-                    mux = (1.0 - t) * prev["ux"] + t * cur["ux"]
-                    muy = (1.0 - t) * prev["uy"] + t * cur["uy"]
-                    muz = (1.0 - t) * prev["uz"] + t * cur["uz"]
-                    ml = math.sqrt(mux * mux + muy * muy + muz * muz)
-                    if ml > 1e-9:
-                        mux, muy, muz = mux / ml, muy / ml, muz / ml
+                    has_rot_step = (
+                        abs(cur["a"] - prev["a"]) > 1e-4
+                        or abs(cur["b"] - prev["b"]) > 1e-4
+                        or abs(cur["c"] - prev["c"]) > 1e-4
+                    )
+                    if has_rot_step and (not prev["explicit_axis"] or not cur["explicit_axis"]):
+                        from opencam.simulation.kinematics import forward_tool_axis
+
+                        fk_m = forward_tool_axis(
+                            prev["a"] + t * (cur["a"] - prev["a"]),
+                            prev["b"] + t * (cur["b"] - prev["b"]),
+                            prev["c"] + t * (cur["c"] - prev["c"]),
+                            kinematics=cur["kinematics"],
+                        )
+                        ml = math.sqrt(fk_m[0] ** 2 + fk_m[1] ** 2 + fk_m[2] ** 2) or 1.0
+                        mux, muy, muz = fk_m[0] / ml, fk_m[1] / ml, fk_m[2] / ml
                     else:
-                        mux, muy, muz = 0.0, 0.0, 1.0
+                        mux = (1.0 - t) * prev["ux"] + t * cur["ux"]
+                        muy = (1.0 - t) * prev["uy"] + t * cur["uy"]
+                        muz = (1.0 - t) * prev["uz"] + t * cur["uz"]
+                        ml = math.sqrt(mux * mux + muy * muy + muz * muz)
+                        if ml > 1e-9:
+                            mux, muy, muz = mux / ml, muy / ml, muz / ml
+                        else:
+                            mux, muy, muz = 0.0, 0.0, 1.0
                     swept_samples.append(
                         {
                             "x": mx,

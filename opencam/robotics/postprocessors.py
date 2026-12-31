@@ -369,21 +369,39 @@ def _post_urscript(
         "  set_payload(3.5)",
     ]
     if has_ext:
-        lines.extend(
-            [
-                "  def set_ext_positioner(e1_val, e2_val):",
-                "    write_output_float_register(0, e1_val)",
-                "    write_output_float_register(1, e2_val)",
-                "    sync()",
-                "  end",
-            ]
-        )
+        if ext.positioner_enabled and ext.track_enabled:
+            lines.extend(
+                [
+                    "  def set_ext_axes_3(track_mm, tilt_deg, rot_deg):",
+                    "    write_output_float_register(0, track_mm)",
+                    "    write_output_float_register(1, tilt_deg)",
+                    "    write_output_float_register(2, rot_deg)",
+                    "    sync()",
+                    "  end",
+                ]
+            )
+        else:
+            lines.extend(
+                [
+                    "  def set_ext_positioner(e1_val, e2_val):",
+                    "    write_output_float_register(0, e1_val)",
+                    "    write_output_float_register(1, e2_val)",
+                    "    sync()",
+                    "  end",
+                ]
+            )
     for idx, (wp, pose) in enumerate(zip(traj.waypoints, poses), start=1):
         x, y, z, rx, ry, rz = wp.pose_world
         rvx, rvy, rvz = matrix_to_rotvec(euler_zyx_to_matrix(rx, ry, rz))
         v_m_s = max(0.005, min(1.0, pose.feed_mm_min / 60000.0))
         if has_ext:
-            if ext.positioner_enabled:
+            if ext.positioner_enabled and ext.track_enabled:
+                e1_t = wp.e1_tilt_deg if wp.e1_tilt_deg is not None else 0.0
+                lines.append(
+                    f"  set_ext_axes_3({wp.e1_mm:.3f}, {e1_t:.3f}, {wp.e2_deg:.3f})  "
+                    f"# E1={wp.e1_mm:.2f} mm, E2={e1_t:.2f} deg, E3={wp.e2_deg:.2f} deg"
+                )
+            elif ext.positioner_enabled:
                 e1_v = wp.e1_tilt_deg if wp.e1_tilt_deg is not None else 0.0
                 lines.append(f"  set_ext_positioner({e1_v:.3f}, {wp.e2_deg:.3f})  # E1={e1_v:.2f} deg, E2={wp.e2_deg:.2f} deg")
             else:

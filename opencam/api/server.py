@@ -1157,7 +1157,7 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
             if not res.setups:
                 raise HTTPException(status_code=404, detail=f"Setup '{setup_id}' not found")
             s = res.setups[0]
-            if (s.release_gate in {"FAIL", "UNSUPPORTED"} or not res.all_valid) and not allow_draft:
+            if (s.release_gate != "PASS" or not res.all_valid) and not allow_draft:
                 raise HTTPException(
                     status_code=422,
                     detail={

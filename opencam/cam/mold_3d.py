@@ -353,6 +353,11 @@ def generate_steep_and_shallow_toolpath(
             if slope < cfg.steep_threshold_deg:
                 shallow_pts += 1
                 n3 = compute_surface_normal_3d(surface_fn, x, y) if cfg.enable_3d_comp else None
+                z_emit = (
+                    round(z, 4)
+                    if cfg.enable_3d_comp
+                    else math.ceil(_ball_env_z(surface_fn, x, y, cfg.tool_radius_mm) * 10000.0 - 1e-9) / 10000.0
+                )
                 if not in_cut:
                     blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=round(x, 4), y=round(y, 4), z=cfg.z_safe, live_tool=True))
                     blocks.append(
@@ -360,7 +365,7 @@ def generate_steep_and_shallow_toolpath(
                             motion=MotionType.LINEAR,
                             x=round(x, 4),
                             y=round(y, 4),
-                            z=round(z, 4),
+                            z=z_emit,
                             surface_normal=n3,
                             comp_3d_mode=cfg.comp_3d_side if cfg.enable_3d_comp else None,
                             comp_3d_offset_register=cfg.tool_number if cfg.enable_3d_comp else None,
@@ -376,7 +381,7 @@ def generate_steep_and_shallow_toolpath(
                             motion=MotionType.LINEAR,
                             x=round(x, 4),
                             y=round(y, 4),
-                            z=round(z, 4),
+                            z=z_emit,
                             surface_normal=n3,
                             comp_3d_mode=cfg.comp_3d_side if cfg.enable_3d_comp else None,
                             feed=cfg.feed_mm_min,
@@ -419,11 +424,19 @@ def generate_steep_and_shallow_toolpath(
             ]
             if len(steep_ring) >= 3:
                 p0x, p0y = steep_ring[0]
+                z0_st = max(
+                    round(z_lvl, 4),
+                    math.ceil(_ball_env_z(surface_fn, p0x, p0y, cfg.tool_radius_mm) * 10000.0 - 1e-9) / 10000.0,
+                )
                 blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=round(p0x, 4), y=round(p0y, 4), z=cfg.z_safe, live_tool=True))
-                blocks.append(ToolpathBlock(motion=MotionType.LINEAR, z=round(z_lvl, 4), feed=round(cfg.feed_mm_min * 0.6, 1), feed_mode="G98", live_tool=True))
+                blocks.append(ToolpathBlock(motion=MotionType.LINEAR, z=z0_st, feed=round(cfg.feed_mm_min * 0.6, 1), feed_mode="G98", live_tool=True))
                 for px, py in steep_ring[1:]:
                     steep_pts += 1
-                    blocks.append(ToolpathBlock(motion=MotionType.LINEAR, x=round(px, 4), y=round(py, 4), z=round(z_lvl, 4), feed=cfg.feed_mm_min, feed_mode="G98", live_tool=True))
+                    z_st = max(
+                        round(z_lvl, 4),
+                        math.ceil(_ball_env_z(surface_fn, px, py, cfg.tool_radius_mm) * 10000.0 - 1e-9) / 10000.0,
+                    )
+                    blocks.append(ToolpathBlock(motion=MotionType.LINEAR, x=round(px, 4), y=round(py, 4), z=z_st, feed=cfg.feed_mm_min, feed_mode="G98", live_tool=True))
                 blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=cfg.z_safe, live_tool=True))
 
     tp = OperationToolpath(
@@ -456,7 +469,11 @@ def generate_spiral_morph_finish_toolpath(
     ry_max = 0.45 * (cfg.y_max - cfg.y_min)
     total = max(2, turns) * max(8, points_per_turn)
 
-    z0 = round(surface_fn(cx, cy), 4)
+    z0 = (
+        round(surface_fn(cx, cy), 4)
+        if cfg.enable_3d_comp
+        else math.ceil(_ball_env_z(surface_fn, cx, cy, cfg.tool_radius_mm) * 10000.0 - 1e-9) / 10000.0
+    )
     n0 = compute_surface_normal_3d(surface_fn, cx, cy) if cfg.enable_3d_comp else None
     blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=round(cx, 4), y=round(cy, 4), z=cfg.z_safe, live_tool=True))
     blocks.append(
@@ -482,7 +499,11 @@ def generate_spiral_morph_finish_toolpath(
         r_blend = 0.08 + 0.92 * u
         x = cx + rx_max * r_blend * math.cos(ang)
         y = cy + ry_max * r_blend * math.sin(ang)
-        z = round(surface_fn(x, y), 4)
+        z = (
+            round(surface_fn(x, y), 4)
+            if cfg.enable_3d_comp
+            else math.ceil(_ball_env_z(surface_fn, x, y, cfg.tool_radius_mm) * 10000.0 - 1e-9) / 10000.0
+        )
         last_z = z
         n_pt = compute_surface_normal_3d(surface_fn, x, y) if cfg.enable_3d_comp else None
         blocks.append(

@@ -1235,8 +1235,9 @@ def plan_robot_joint_trajectory(
                 if had_initial_sing and not chosen.singularities:
                     avoided_count += 1
 
-        # Stage B: Automatic singularity & redundancy avoidance via 6th-axis tool-spin (rz) and slight tilt
-        if (avoid_singularities or optimize_redundancy) and (
+        # Stage B: Automatic redundancy avoidance via 6th-axis tool-spin (rz) and slight tilt
+        # Strictly gated on optimize_redundancy=True so 6-DOF locked TCP orientations are never altered.
+        if optimize_redundancy and (
             chosen is None or chosen.singularities or chosen.singularity_risk > 0.25
         ):
             best_alt = chosen
@@ -1419,7 +1420,7 @@ def plan_robot_joint_trajectory(
                 round(ry_w, 3),
                 round(rz_w, 3),
             ]
-            if ext.positioner_enabled
+            if (ext.positioner_enabled or avoidance_used)
             else [pose.x, pose.y, pose.z, pose.rx_deg, pose.ry_deg, round(_wrap_deg(pose.rz_deg + rz_adj), 3)]
         )
 
