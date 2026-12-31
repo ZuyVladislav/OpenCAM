@@ -137,8 +137,11 @@ def test_3plus2_tilted_plane_positions_xyz_together_after_g53_1(tmp_path: Path) 
     assert len(g53_indices) >= 1
     for idx in g53_indices:
         nxt = lines[idx + 1]
-        assert nxt.startswith("G00 ") and "X" in nxt and "Y" in nxt and "Z" in nxt, (
-            f"Expected safe XYZ rapid immediately after G53.1, got: {nxt}"
+        nxt2 = lines[idx + 2] if idx + 2 < len(lines) else ""
+        safe_z_then_xy = nxt.startswith("G00 Z") and ("X" in nxt2 and "Y" in nxt2)
+        safe_xyz = nxt.startswith("G00 ") and "X" in nxt and "Y" in nxt and "Z" in nxt
+        assert safe_z_then_xy or safe_xyz, (
+            f"Expected safe Z->XY or XYZ rapid immediately after G53.1, got: {nxt} / {nxt2}"
         )
 
 

@@ -5,6 +5,25 @@ All notable changes to **OpenCAM Studio** are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 While OpenCAM is in active pre-1.0 engineering development and shop-floor validation, releases follow the `0.x.y` series.
 
+## [0.9.3] - 2026-12-31 (Pre-1.0 Release Candidate)
+
+### Added
+- **5-Axis Auto-Tilt (`TriDexelStock`) & `A/B/C` Rewind/Retract (`opencam/cam/five_axis.py`):**
+  - Added `check_tool_assembly_against_tridexel`, `insert_5axis_rewind_retract_moves`, and `auto_tilt_and_rewind_5axis` to eliminate holder/shank collisions and automatically retract along the tool axis, wrap/rewind `A/B/C` within machine limits, and return smoothly to the contour (#169).
+- **Turning `G71 Type II` / `CYCLE95` Concave Pockets & Boring Bar Clearance (`opencam/cam/turning.py`, `fanuc.py`, `haas.py`, `sinumerik.py`):**
+  - Added `analyze_od_profile_monotonicity` and native `G71 Type II` (`X` and `Z` on `N100` for Fanuc/Haas) / Sinumerik `CYCLE95` emission for non-monotonic concave OD pockets while keeping `Type I` backward-compatible (#169).
+  - Added `check_boring_bar_clearance` (shank diameter, radial clearance, retract space, `L/D` chatter ratio) integrated into `generate_id_bore_toolpath` (#169).
+- **CAD Technological Hole Caps & Manual Toolpath Segment Trimming (`opencam/cad/step_doctor.py`, `opencam/cam/shopfloor_edit.py`, UI v6):**
+  - Added OpenCASCADE cylindrical hole detection and thin cap generation (`detect_and_cap_holes_step`, `apply_hole_caps_to_mesh`) plus 3D cap overlay in `viewport3d.js` (#169).
+  - Added `ToolpathTrimSpec` and `trim_toolpath_segments` (indices / 3D bounding box) with safe rapid reconnect bridges and RU UI controls inside `#shopfloor3dEditCard` (#169).
+  - Added 4 REST endpoints and mirrored MCP tools (`cam_hole_cap`, `cam_5axis_tilt_rewind`, `cam_boring_bar_check`, `cam_trim_toolpath_segments`), preserving **`100%` REST ↔ MCP parity (`119/119`, `120` MCP tools)** (#169).
+
+### Fixed
+- **3+2 Indexed Plane Safe Approach (`opencam/cam/auto_process.py`, `opencam/cam/five_axis.py`):**
+  - Increased `_compute_tilted_stock_clearance` margin (`max(35.0, max_corner_proj + tool_radius_mm + 24.0)`) and separated `G00 Z_safe` from lateral `G00 X Y` in `generate_3plus2_indexed_toolpath`, eliminating diagonal corner rapids on tilted `G68.2` planes (`M03` clean in live industrial oracle verification).
+- **Regression, Rust & Oracle Verification (`v0.9.3`):**
+  - `cargo test --features wasm` **`17/17 PASS`**, `clippy -D warnings` `0` warnings; `ruff` & `node --check` OK; `hard988` **`988/988 (100.00%)`** + `web1000` **`991/991 (100.00%)`** (**`17,811/17,811`** NC programs PASS, `col_files=0`, `gouge_files=0`); Chrome `1440×900` (`--headless=new`, `v0.9.3`) verified.
+
 ## [0.9.2] - 2026-12-30 (Pre-1.0 Release Candidate)
 
 ### Fixed

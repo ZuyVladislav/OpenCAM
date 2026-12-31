@@ -1598,7 +1598,9 @@ def generate_3plus2_indexed_toolpath(
         z_levels.append(round(z_bottom, 3))
 
         p0 = closed[0]
-        blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=p0[0], y=p0[1], z=round(z_safe, 3), live_tool=True))
+        # Retract strictly along tilted local +Z before lateral rapid to avoid diagonal corner clips
+        blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=round(z_safe, 3), live_tool=True))
+        blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=p0[0], y=p0[1], live_tool=True))
 
         first = True
         for zl in z_levels:
