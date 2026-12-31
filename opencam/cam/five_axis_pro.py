@@ -183,10 +183,10 @@ def generate_flowline_5axis_toolpath(
         for iu in us:
             u = iu / cfg.u_steps
             p = surface_fn(u, v)
-            pu = surface_fn(min(1.0, u + eps), v)
-            pv = surface_fn(u, min(1.0, v + eps))
-            tu = _v_norm(_v_sub(pu, p))
-            tv = _v_norm(_v_sub(pv, p))
+            u0, u1 = max(0.0, u - eps), min(1.0, u + eps)
+            v0, v1 = max(0.0, v - eps), min(1.0, v + eps)
+            tu = _v_norm(_v_sub(surface_fn(u1, v), surface_fn(u0, v)))
+            tv = _v_norm(_v_sub(surface_fn(u, v1), surface_fn(u, v0)))
             n = _v_norm(_v_cross(tu, tv))
             if n[2] < 0.0:
                 n = (-n[0], -n[1], -n[2])

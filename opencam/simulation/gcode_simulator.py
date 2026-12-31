@@ -985,6 +985,7 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
     abs_mode = True
     plane_mode = "G17"
     motion_mode = "rapid"
+    feed_mode = "G94"
     feed = 600.0
     rpm = 3000.0
     tool_num = 1
@@ -1030,7 +1031,7 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
             "arc_ccw": "G03",
             "cycle_drill": active_cycle or "G81",
         }.get(mot, "G01")
-        modes = [mot_code, plane_mode, "G90" if abs_mode else "G91", comp_mode]
+        modes = [mot_code, plane_mode, "G90" if abs_mode else "G91", feed_mode, comp_mode]
         if rtcp_active:
             modes.append(active_rtcp_code or "G43.4")
         if tilted_active:
@@ -1051,8 +1052,12 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
         if frames:
             prev = frames[-1]
             dist = math.sqrt((wx - prev.x) ** 2 + (wy - prev.y) ** 2 + (wz - prev.z) ** 2)
-            spd = 15000.0 if mot == "rapid" else max(cur_feed, 50.0)
-            total_time_s += (dist / spd) * 60.0
+            if mot == "rapid":
+                total_time_s += (dist / 15000.0) * 60.0
+            elif feed_mode == "G93" and cur_feed > 0.05:
+                total_time_s += 60.0 / cur_feed
+            else:
+                total_time_s += (dist / max(cur_feed, 50.0)) * 60.0
         frames.append(
             GCodeSimFrame(
                 frame_index=len(frames),
@@ -1450,6 +1455,10 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
                 abs_mode = True
             elif abs(g - 91.0) < 0.05:
                 abs_mode = False
+            elif abs(g - 93.0) < 0.05:
+                feed_mode = "G93"
+            elif abs(g - 94.0) < 0.05:
+                feed_mode = "G94"
             elif abs(g - 98.0) < 0.05:
                 retract_mode = "G98"
             elif abs(g - 99.0) < 0.05:

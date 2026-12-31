@@ -487,6 +487,7 @@ class PostContext:
     modal_c: Optional[float] = None
     modal_w: Optional[float] = None
     modal_f: Optional[float] = None
+    modal_feed_mode: Optional[str] = None
     coolant_on: bool = False
     spindle_on: bool = False
     live_spindle_on: bool = False

@@ -441,3 +441,35 @@ def test_milestone58_rest_mcp_roundtrip_and_100pct_parity(tmp_path: Path) -> Non
     assert r4.json()["iso_valid"] is True and r4.json()["support_free_ok"] is True
     m4 = _mcp_call("cam_robotics_waam_thermal", {"spec": {"layers": 6, "cnc_dialect": "sinumerik", "wall_flare_angle_deg": 35.0}})
     assert m4["iso_valid"] is True and "TRAORI" in m4["gcode"]
+
+
+def test_5axis_flowline_boundary_normals_and_g93_post_feed_mode() -> None:
+    """Regression guard: u=1/v=1 boundary normal must stay smooth (no 85 deg cliff) and G93/G94 must be emitted."""
+    def _gentle_dome(u: float, v: float) -> tuple[float, float, float]:
+        x = -25.0 + 50.0 * u
+        y = -20.0 + 40.0 * v
+        z = -2.0 - 4.0 * (1.0 - math.cos(x / 22.0) * math.cos(y / 22.0))
+        return (x, y, z)
+
+    op5, _ = generate_flowline_5axis_toolpath(
+        _gentle_dome,
+        FiveAxisProConfig(u_steps=12, v_passes=4, enable_3d_comp=True, comp_3d_side="right"),
+    )
+    # Boundary normals at u=1 / v=1 must remain smooth (K > 0.85, tilt B < 25 deg on a gentle dome)
+    linear_blocks = [b for b in op5.blocks if b.surface_normal is not None]
+    assert len(linear_blocks) >= 40
+    for b in linear_blocks:
+        assert b.surface_normal is not None and b.surface_normal[2] > 0.85
+        assert b.b is not None and abs(b.b) < 25.0
+
+    # Postprocessors must emit G93 on inverse-time feed blocks and restore G94 on rapid / end
+    setup5 = SetupToolpath(setup_id="g93_chk", setup_name="5X G93", program_number=5820, operations=[op5])
+    for dialect in ("fanuc", "haas", "sinumerik"):
+        nc = get_postprocessor(dialect).post_process(setup5, get_machine_profile("haas_umc750_5axis"), wcs_code="G54")
+        assert "G93" in nc and "G94" in nc
+        iso = verify_iso6983(nc, dialect=dialect)
+        assert iso.valid is True, f"G93/G94 ISO errors ({dialect}): {iso.issues}"
+        sim = simulate_gcode_kinematic(GCodeSimSpec(gcode=nc, dialect=dialect, run_tri_dexel=False))
+        assert sim.valid is True
+        assert sim.estimated_time_sec < 120.0  # G93 inverse-time must NOT be misread as slow mm/min
+

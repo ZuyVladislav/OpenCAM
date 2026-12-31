@@ -97,6 +97,10 @@ class SinumerikPostProcessor(PostProcessor):
                     ctx.lines.append("CUT2DF")
                 ctx.tnrc_active = False
                 ctx.comp_3d_active = False
+            if ctx.modal_feed_mode == "G93":
+                ctx.lines.append("G94")
+                ctx.modal_feed_mode = "G94"
+                ctx.modal_f = None
             if ctx.polar_active:
                 ctx.lines.append("TRAFOOF")
                 if not is_mill:
@@ -171,6 +175,10 @@ class SinumerikPostProcessor(PostProcessor):
                         ctx.lines.append("CUT2DF")
                     ctx.tnrc_active = False
                     ctx.comp_3d_active = False
+                if ctx.modal_feed_mode == "G93":
+                    ctx.lines.append("G94")
+                    ctx.modal_feed_mode = "G94"
+                    ctx.modal_f = None
                 if ctx.coolant_on:
                     ctx.lines.append("M9")
                     ctx.coolant_on = False
@@ -321,6 +329,10 @@ class SinumerikPostProcessor(PostProcessor):
                     ctx.lines.append("CUT2DF")
                 ctx.tnrc_active = False
                 ctx.comp_3d_active = False
+            if ctx.modal_feed_mode == "G93":
+                ctx.lines.append("G94")
+                ctx.modal_feed_mode = "G94"
+                ctx.modal_f = None
             if ctx.polar_active:
                 ctx.lines.append("TRAFOOF")
                 if not is_mill:
@@ -481,6 +493,16 @@ class SinumerikPostProcessor(PostProcessor):
             return
 
         words: list[str] = []
+        if is_mill and b.feed_mode in ("G93", "G94") and m != MotionType.RAPID:
+            if b.feed_mode != ctx.modal_feed_mode:
+                words.append(b.feed_mode)
+                ctx.modal_feed_mode = b.feed_mode
+                ctx.modal_f = None
+        elif is_mill and m == MotionType.RAPID and ctx.modal_feed_mode == "G93":
+            words.append("G94")
+            ctx.modal_feed_mode = "G94"
+            ctx.modal_f = None
+
         if g_code != ctx.modal_g or g_code == "G33":
             words.append(g_code)
             ctx.modal_g = g_code
@@ -591,7 +613,7 @@ class SinumerikPostProcessor(PostProcessor):
             words.append(f"K{fmt_num(b.feed)}")
         elif b.feed is not None and m != MotionType.RAPID:
             fv = round(b.feed, 3)
-            if ctx.modal_f is None or abs(fv - ctx.modal_f) > 1e-4:
+            if ctx.modal_feed_mode == "G93" or ctx.modal_f is None or abs(fv - ctx.modal_f) > 1e-4:
                 words.append(f"F{fmt_num(fv)}")
                 ctx.modal_f = fv
 

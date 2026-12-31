@@ -76,6 +76,10 @@ class HaasPostProcessor(PostProcessor):
                 ctx.lines.append("G40")
                 ctx.tnrc_active = False
                 ctx.comp_3d_active = False
+            if ctx.modal_feed_mode == "G93":
+                ctx.lines.append("G94")
+                ctx.modal_feed_mode = "G94"
+                ctx.modal_f = None
             if ctx.polar_active:
                 ctx.lines.append("G113")
                 ctx.lines.append("G18")
@@ -155,6 +159,10 @@ class HaasPostProcessor(PostProcessor):
                     ctx.lines.append("G40")
                     ctx.tnrc_active = False
                     ctx.comp_3d_active = False
+                if ctx.modal_feed_mode == "G93":
+                    ctx.lines.append("G94")
+                    ctx.modal_feed_mode = "G94"
+                    ctx.modal_f = None
                 if ctx.coolant_on:
                     ctx.lines.append("G00 M09")
                     ctx.coolant_on = False
@@ -413,6 +421,16 @@ class HaasPostProcessor(PostProcessor):
             words.append(ctx.wcs_code)
             ctx.wcs_emitted = True
 
+        if is_mill and b.feed_mode in ("G93", "G94") and m != MotionType.RAPID:
+            if b.feed_mode != ctx.modal_feed_mode:
+                words.append(b.feed_mode)
+                ctx.modal_feed_mode = b.feed_mode
+                ctx.modal_f = None
+        elif is_mill and m == MotionType.RAPID and ctx.modal_feed_mode == "G93":
+            words.append("G94")
+            ctx.modal_feed_mode = "G94"
+            ctx.modal_f = None
+
         if g_code != ctx.modal_g or g_code == "G32":
             words.append(g_code)
             ctx.modal_g = g_code
@@ -511,7 +529,7 @@ class HaasPostProcessor(PostProcessor):
 
         if b.feed is not None and m != MotionType.RAPID:
             fv = round(b.feed, 3)
-            if ctx.modal_f is None or abs(fv - ctx.modal_f) > 1e-4 or m == MotionType.THREAD_PASS:
+            if ctx.modal_feed_mode == "G93" or ctx.modal_f is None or abs(fv - ctx.modal_f) > 1e-4 or m == MotionType.THREAD_PASS:
                 words.append(f"F{fmt_num(fv)}")
                 ctx.modal_f = fv
 
