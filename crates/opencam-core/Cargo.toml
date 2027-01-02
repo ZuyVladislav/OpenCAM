@@ -1,0 +1,40 @@
+[package]
+name = "opencam-core"
+version = "0.9.7"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["Vladislav Zyuzin <vlados9597@mail.ru>"]
+description = "Pure Rust + WebAssembly CAM kernel, 2D offset/nesting, 9 CNC postprocessors, fail-closed ReleaseGate, DXF I/O, and HTTP/MCP server for OpenCAM"
+repository = "https://github.com/ZuyVladislav/OpenCAM"
+
+[lib]
+name = "opencam_core"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "opencam-server"
+path = "src/bin/opencam_server.rs"
+required-features = ["server"]
+
+[features]
+default = []
+wasm = ["dep:wasm-bindgen"]
+server = ["dep:axum", "dep:tokio"]
+
+[dependencies]
+opencam-sim = { path = "../opencam-sim" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+i_overlay = "9.5"
+wasm-bindgen = { version = "0.2", optional = true }
+axum = { version = "0.8", optional = true, default-features = false, features = ["http1", "json", "tokio"] }
+tokio = { version = "1.45", optional = true, default-features = false, features = ["rt-multi-thread", "macros", "net", "signal"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+
+[profile.release]
+strip = "symbols"
+lto = true
+codegen-units = 1
+opt-level = 3
