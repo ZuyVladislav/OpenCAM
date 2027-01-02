@@ -31,6 +31,7 @@ from .verifier import (
     GCodeVerificationReport,
     ReleaseGateStatus,
     evaluate_release_gate,
+    extract_expected_tap_specs,
     verify_gcode,
 )
 
@@ -59,6 +60,7 @@ __all__ = [
     "apply_post_config_transforms",
     "dump_post_definition_yaml",
     "evaluate_release_gate",
+    "extract_expected_tap_specs",
     "get_post_config_preset",
     "get_postprocessor",
     "list_post_config_presets",

@@ -1395,6 +1395,7 @@ def _parse_channel_program(
         "has_spindle_sync": False,
         "has_sub_clamp": False,
         "has_part_off": False,
+        "part_off_invalid_reasons": [],
         "has_cut": False,
         "rechuck_shifts": 0,
         "min_z_cut": 1e9,
@@ -1405,6 +1406,13 @@ def _parse_channel_program(
     cur_z = -25.0 if ch == 3 else (part_l + 90.0 if ch == 2 else 0.0)
     cur_w = part_l + 90.0
     cur_tool = f"T{ch}000"
+    cur_tool_is_parting = False
+    tool_roles: dict[str, str] = {}
+    modal_feed = 0.0
+    part_off_z_min = part_l - 0.5
+    part_off_z_max = part_l + 12.0
+    part_off_intervals: list[tuple[float, float]] = []
+    rapid_part_off_crash = False
     cur_zone_z_start = 0.0
     cur_zone_z_max = 0.0
     modal_g = 0
@@ -1490,12 +1498,33 @@ def _parse_channel_program(
         t_m = re.search(r"\b(T\d{2,4})\b", no_comment)
         if t_m:
             cur_tool = t_m.group(1)
+            t_station = cur_tool[:3] if len(cur_tool) >= 3 else cur_tool
+            has_parting_kw = any(k in upper for k in ("PARTING", "CUTOFF", "CUT-OFF", "PART-OFF", "PART_OFF"))
+            has_other_kw = any(
+                k in upper
+                for k in ("OD TURN", "TURNING", "FACE", "DRILL", "THREAD", "GROOV", "BORE", "BORING", "MILL", "CHAMFER")
+            )
+            prev_role = tool_roles.get(t_station)
+            if prev_role is None:
+                if has_other_kw and not has_parting_kw:
+                    tool_roles[t_station] = "other"
+                elif t_station == "T05" and not has_other_kw:
+                    tool_roles[t_station] = "parting"
+                elif has_parting_kw and not has_other_kw:
+                    tool_roles[t_station] = "parting"
+                else:
+                    tool_roles[t_station] = "other"
+            cur_tool_is_parting = (tool_roles.get(t_station) == "parting") and (
+                t_station == "T05" or has_parting_kw
+            )
             if "BACK" in upper or cur_tool.startswith("T2") or cur_tool == "T3200":
                 is_back_work = True
             elif ch == 3 and (cur_tool.startswith("T31") or "FRONT" in upper):
                 is_back_work = False
 
         words = {m.group(1).upper(): float(m.group(2)) for m in _RE_WORD.finditer(no_comment)}
+        if "F" in words:
+            modal_feed = words["F"]
         g_words = [int(round(float(gm.group(1)))) for gm in _RE_G_WORD.finditer(no_comment)]
         if 80 in g_words and modal_g in {83, 87, 92}:
             modal_g = 0
@@ -1519,6 +1548,16 @@ def _parse_channel_program(
 
             is_cut = g_code in _CUT_G_CODES
             is_part_off_cut = False
+            in_part_off_z = (
+                part_off_z_min <= nz <= part_off_z_max
+                and part_off_z_min <= cur_z <= part_off_z_max
+                and abs(nz - cur_z) <= 2.0
+            )
+            if ch == 1 and g_code == 0 and in_part_off_z and nx < min(cur_x - 1e-4, bar_d * 0.85):
+                rapid_part_off_crash = True
+                meta["part_off_invalid_reasons"].append(
+                    f"Line {line_no}: rapid G00 plunge into bar during part-off (X{cur_x:.2f} -> X{nx:.2f} at Z{nz:.2f})"
+                )
             if ch == 1 and is_cut:
                 meta["has_cut"] = True
                 meta["min_z_cut"] = min(meta["min_z_cut"], nz)
@@ -1526,9 +1565,48 @@ def _parse_channel_program(
                 # Part-off under sub-spindle support (in_pickoff=True) is dual-supported, not cantilevered stickout
                 if not in_pickoff_sync:
                     cur_zone_z_max = max(cur_zone_z_max, nz)
-            if ch == 1 and is_cut and nx <= 0.0 and nz >= part_l - 0.5:
-                meta["has_part_off"] = True
-                is_part_off_cut = True
+            if ch == 1 and is_cut and nx <= 0.0 and nz >= part_off_z_min:
+                # RE-P0-10: Strict physical material-removal proof for part-off confirmation
+                if not in_part_off_z:
+                    meta["part_off_invalid_reasons"].append(
+                        f"Line {line_no}: part-off Z={nz:.2f} outside part cutoff plane [{part_off_z_min:.2f}, {part_off_z_max:.2f}]"
+                    )
+                elif not cur_tool_is_parting:
+                    meta["part_off_invalid_reasons"].append(
+                        f"Line {line_no}: part-off attempted with non-parting tool {cur_tool}"
+                    )
+                elif modal_feed <= 1e-9:
+                    meta["part_off_invalid_reasons"].append(
+                        f"Line {line_no}: part-off move has non-positive feedrate F={modal_feed:g}"
+                    )
+                elif cur_x <= nx + 1e-4:
+                    meta["part_off_invalid_reasons"].append(
+                        f"Line {line_no}: zero-stroke part-off move (X{cur_x:.2f} -> X{nx:.2f})"
+                    )
+                elif rapid_part_off_crash:
+                    meta["part_off_invalid_reasons"].append(
+                        f"Line {line_no}: part-off invalidated by preceding G00 rapid plunge into workpiece"
+                    )
+                else:
+                    part_off_intervals.append((nx, cur_x))
+                    # Check continuous radial coverage from outer stock down to centerline X<=0
+                    req_outer_x = min(bar_d * 0.5, max(2.0, bar_d - 4.0))
+                    merged: list[list[float]] = []
+                    for lo, hi in sorted(part_off_intervals):
+                        if not merged or lo > merged[-1][1] + 0.2:
+                            merged.append([lo, hi])
+                        else:
+                            merged[-1][1] = max(merged[-1][1], hi)
+                    if any(seg[0] <= 0.0 + 1e-6 and seg[1] >= req_outer_x - 1e-6 for seg in merged):
+                        meta["has_part_off"] = True
+                        is_part_off_cut = True
+                    else:
+                        meta["part_off_invalid_reasons"].append(
+                            f"Line {line_no}: incomplete radial part-off sweep (need continuous X>={req_outer_x:.2f} to X<=0)"
+                        )
+            elif ch == 1 and is_cut and in_part_off_z and cur_tool_is_parting and modal_feed > 1e-9 and cur_x > nx + 1e-4 and not rapid_part_off_crash:
+                # Multi-peck part-off partial radial cut towards centerline
+                part_off_intervals.append((nx, cur_x))
 
             dist = math.hypot((nx - cur_x) * 0.5, nz - cur_z)
             dur = max(0.15, (dist / 150.0) if g_code == 0 else (dist / 18.0 + 0.35))
@@ -1883,8 +1961,10 @@ def simulate_swiss_multichannel(
     )
     if spindle_sync_ver and parsed_meta.get(2, {}).get("has_sub_clamp"):
         if not part_off_confirmed:
+            reasons = list(parsed_meta.get(1, {}).get("part_off_invalid_reasons") or [])
+            suffix = f" ({'; '.join(reasons[:3])})" if reasons else ""
             gb_warnings.append(
-                "Sub-spindle pickoff unsafe: CH1 has no confirmed part-off cutting move before sync release"
+                "Sub-spindle pickoff unsafe: CH1 has no confirmed part-off cutting move before sync release" + suffix
             )
         elif not sync_off_after_part_off:
             gb_warnings.append(

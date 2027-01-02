@@ -1284,20 +1284,91 @@ def detect_and_cap_holes_step(
 
     try:
         from OCP.BRepClass3d import BRepClass3d_SolidClassifier
+        from OCP.gp import gp_Lin
+        from OCP.IntCurvesFace import IntCurvesFace_ShapeIntersector
         from OCP.TopAbs import TopAbs_OUT
 
         _has_clf = True
+        _solid_clf = BRepClass3d_SolidClassifier(shape) if grouped else None
+        _ray_inter = None
+        if grouped:
+            _ray_inter = IntCurvesFace_ShapeIntersector()
+            _ray_inter.Load(shape, 1e-5)
     except Exception:
         _has_clf = False
+        _solid_clf = None
+        _ray_inter = None
 
-    def _end_is_open(pt: tuple[float, float, float]) -> bool:
-        if not _has_clf:
+    def _end_is_open(pt: tuple[float, float, float], tol: float = 1e-4) -> bool:
+        if not _has_clf or _solid_clf is None:
             return True
         try:
-            clf = BRepClass3d_SolidClassifier(shape, gp_Pnt(pt[0], pt[1], pt[2]), 1e-4)
-            return clf.State() == TopAbs_OUT
+            _solid_clf.Perform(gp_Pnt(pt[0], pt[1], pt[2]), tol)
+            return _solid_clf.State() == TopAbs_OUT
         except Exception:
             return True
+
+    def _ray_end_is_open(
+        p_end: tuple[float, float, float],
+        out_dir: tuple[float, float, float],
+        depth_mm: float,
+        radius_mm: float,
+    ) -> bool:
+        """Exact B-Rep ray + solid-classifier test catching thin blind bottoms down to micron scale."""
+        d_in = min(0.2, max(0.02, depth_mm * 0.25))
+        cap_window = d_in + max(0.5, radius_mm * 0.6)
+        ray_len = max(depth_mm * 4.0, 200.0)
+        # Orthonormal basis perpendicular to out_dir for 5-ray aperture check
+        odx, ody, odz = out_dir
+        ref = (0.0, 0.0, 1.0) if abs(odz) < 0.9 else (1.0, 0.0, 0.0)
+        ux = ref[1] * odz - ref[2] * ody
+        uy = ref[2] * odx - ref[0] * odz
+        uz = ref[0] * ody - ref[1] * odx
+        ul = math.sqrt(ux * ux + uy * uy + uz * uz) or 1.0
+        ux, uy, uz = ux / ul, uy / ul, uz / ul
+        vx = ody * uz - odz * uy
+        vy = odz * ux - odx * uz
+        vz = odx * uy - ody * ux
+        r_off = radius_mm * 0.5
+        offsets = (
+            (0.0, 0.0, 0.0),
+            (ux * r_off, uy * r_off, uz * r_off),
+            (-ux * r_off, -uy * r_off, -uz * r_off),
+            (vx * r_off, vy * r_off, vz * r_off),
+            (-vx * r_off, -vy * r_off, -vz * r_off),
+        )
+        if _ray_inter is not None:
+            for ox, oy, oz in offsets:
+                try:
+                    sx = p_end[0] + ox - odx * d_in
+                    sy = p_end[1] + oy - ody * d_in
+                    sz = p_end[2] + oz - odz * d_in
+                    _ray_inter.Perform(gp_Lin(gp_Pnt(sx, sy, sz), gp_Dir(odx, ody, odz)), 0.0, ray_len)
+                    if _ray_inter.IsDone() and _ray_inter.NbPnt() > 0:
+                        ws = sorted(
+                            float(_ray_inter.WParameter(i))
+                            for i in range(1, _ray_inter.NbPnt() + 1)
+                            if float(_ray_inter.WParameter(i)) >= d_in - 1e-4
+                        )
+                        if ws and ws[0] <= cap_window:
+                            if len(ws) >= 2 and (ws[1] - ws[0]) > 1e-6:
+                                mid_w = 0.5 * (ws[0] + ws[1])
+                                mp = (sx + odx * mid_w, sy + ody * mid_w, sz + odz * mid_w)
+                                if not _end_is_open(mp, tol=min(1e-5, 0.25 * (ws[1] - ws[0]))):
+                                    return False
+                                if ws[0] <= d_in + 0.05:
+                                    return False
+                            else:
+                                bw = ws[0] + 0.01
+                                bp = (sx + odx * bw, sy + ody * bw, sz + odz * bw)
+                                if not _end_is_open(bp, tol=1e-5):
+                                    return False
+                except Exception:
+                    pass
+        probe_step = min(0.25, max(0.05, depth_mm * 0.1))
+        return _end_is_open(
+            (p_end[0] + probe_step * odx, p_end[1] + probe_step * ody, p_end[2] + probe_step * odz)
+        )
 
     for idx, g in enumerate(grouped, 1):
         ax = g["axis"]
@@ -1306,10 +1377,10 @@ def detect_and_cap_holes_step(
         depth = max(0.5, t_max_g - t_min_g)
         p_lo = (loc_g[0] + t_min_g * ax[0], loc_g[1] + t_min_g * ax[1], loc_g[2] + t_min_g * ax[2])
         p_hi = (loc_g[0] + t_max_g * ax[0], loc_g[1] + t_max_g * ax[1], loc_g[2] + t_max_g * ax[2])
+        rad_g = float(g["radius"])
 
-        probe_step = min(0.25, max(0.08, depth * 0.1))
-        lo_open = _end_is_open((p_lo[0] - probe_step * ax[0], p_lo[1] - probe_step * ax[1], p_lo[2] - probe_step * ax[2]))
-        hi_open = _end_is_open((p_hi[0] + probe_step * ax[0], p_hi[1] + probe_step * ax[1], p_hi[2] + probe_step * ax[2]))
+        lo_open = _ray_end_is_open(p_lo, (-ax[0], -ax[1], -ax[2]), depth, rad_g)
+        hi_open = _ray_end_is_open(p_hi, (ax[0], ax[1], ax[2]), depth, rad_g)
         is_through = bool(lo_open and hi_open)
         kind: Literal["through", "blind"] = "through" if is_through else "blind"
 

@@ -21,6 +21,7 @@ from .base import (
     fmt_num,
     has_active_g43,
     register_postprocessor,
+    resolve_tap_rpm,
     restore_g94_if_g93,
     sanitize_comment,
     sync_mill_feed_mode,
@@ -235,15 +236,24 @@ class BrotherPostProcessor(PostProcessor):
                 ctx.spindle_on = True
             elif b.spindle_mode == SpindleMode.LIVE and not is_mill:
                 mcode = "M13" if (b.spindle_dir or "CW") == "CW" else "M14"
-                ctx.lines.append(f"G97 S{int(round(b.spindle_speed or 3000))} {mcode}")
+                rpm_val = int(round(b.spindle_speed or 3000))
+                ctx.lines.append(f"G97 S{rpm_val} {mcode}")
                 ctx.live_spindle_on = True
+                ctx.spindle_rpm = float(rpm_val)
             elif b.spindle_mode == SpindleMode.RPM or (b.spindle_mode == SpindleMode.LIVE and is_mill):
                 mcode = "M03" if (b.spindle_dir or "CW") == "CW" else "M04"
+                rpm_val = int(round(b.spindle_speed or (4000 if is_mill else 1200)))
                 if is_mill:
-                    ctx.lines.append(f"S{int(round(b.spindle_speed or 4000))} {mcode}")
+                    ctx.lines.append(f"S{rpm_val} {mcode}")
                 else:
-                    ctx.lines.append(f"G97 S{int(round(b.spindle_speed or 1200))} {mcode}")
+                    ctx.lines.append(f"G97 S{rpm_val} {mcode}")
                 ctx.spindle_on = True
+                ctx.spindle_rpm = float(rpm_val)
+            elif b.spindle_mode == SpindleMode.STOP:
+                ctx.lines.append("M05")
+                ctx.spindle_on = False
+                ctx.live_spindle_on = False
+                ctx.spindle_rpm = 0.0
             return
 
         if m == MotionType.RTCP_ON:
@@ -347,6 +357,8 @@ class BrotherPostProcessor(PostProcessor):
             restore_g94_if_g93(ctx)
             # Brother Speedio high-speed synchronous rigid tapping: G77 (RH) / G78 (LH) with pitch I & speed S
             tc = b.tap_cycle
+            eff_tap_rpm = resolve_tap_rpm(tc.rpm, ctx)
+            ctx.spindle_rpm = float(eff_tap_rpm)
             g_tap = "G77" if tc.right_hand else "G78"
             parts = [g_tap]
             if (is_mill or ctx.tilted_plane_active) and b.x is not None:
@@ -358,7 +370,7 @@ class BrotherPostProcessor(PostProcessor):
                     f"Z{fmt_num(tc.z_bottom)}",
                     f"R{fmt_num(tc.r_plane)}",
                     f"I{fmt_num(tc.pitch)}",
-                    f"S{int(tc.rpm)}",
+                    f"S{eff_tap_rpm}",
                 ]
             )
             if b.coolant == CoolantMode.FLOOD and not ctx.coolant_on:

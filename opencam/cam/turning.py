@@ -978,30 +978,48 @@ def generate_id_bore_toolpath(
     cone_z_end = float(params.get("cone_z_end", z_end))
     ap = float(params.get("depth_of_cut", 1.0))
 
+    # Always run physical boring-bar clearance audit; caller flags can NEVER silently emit
+    # a physically colliding or zero-clearance boring bar without marking BORING_BAR_COLLISION
+    # (which forces the unified release gate to FAIL / draft-only).
     bore_warnings: list[str] = []
+    min_bore_d = min(pilot_r * 2.0, target_r * 2.0, cone_bottom_r * 2.0)
+    bore_depth = abs(max(z_start - z_end, z_start - cone_z_end))
+    bb_rep = check_boring_bar_clearance(
+        tool,
+        min_bore_diameter_mm=min_bore_d,
+        bore_depth_mm=bore_depth,
+        shank_diameter_mm=params.get("boring_bar_shank_diameter_mm"),
+        overhang_mm=params.get("boring_bar_overhang_mm"),
+        min_radial_clearance_mm=float(params.get("min_radial_clearance_mm", 0.75)),
+        max_ld_ratio=float(params.get("max_ld_ratio", 5.0)),
+        retract_radial_mm=0.5,
+    )
+    has_critical_bore_violation = bool(
+        bb_rep["collision"]
+        or bb_rep["insufficient_clearance"]
+        or float(bb_rep.get("retract_clearance_mm", 0.0)) < 0.0
+    )
     if params.get("check_boring_bar_clearance", True):
-        min_bore_d = min(pilot_r * 2.0, target_r * 2.0, cone_bottom_r * 2.0)
-        bore_depth = abs(max(z_start - z_end, z_start - cone_z_end))
-        bb_rep = check_boring_bar_clearance(
-            tool,
-            min_bore_diameter_mm=min_bore_d,
-            bore_depth_mm=bore_depth,
-            shank_diameter_mm=params.get("boring_bar_shank_diameter_mm"),
-            overhang_mm=params.get("boring_bar_overhang_mm"),
-            min_radial_clearance_mm=float(params.get("min_radial_clearance_mm", 0.75)),
-            max_ld_ratio=float(params.get("max_ld_ratio", 5.0)),
-            retract_radial_mm=0.5,
-        )
         bore_warnings.extend(bb_rep["warnings"])
-        if params.get("strict_boring_clearance", True) and (
-            bb_rep["collision"]
-            or bb_rep["insufficient_clearance"]
-            or float(bb_rep.get("retract_clearance_mm", 0.0)) < 0.0
-        ):
-            raise ValueError(
-                "; ".join(bb_rep["warnings"])
-                or f"BORING_BAR_COLLISION: shank D{bb_rep['shank_diameter_mm']:.2f} mm cannot safely enter bore D{min_bore_d:.2f} mm."
+    elif has_critical_bore_violation:
+        # Even when check_boring_bar_clearance=False, preserve mandatory release-gate blocking marker
+        bore_warnings.extend(bb_rep["warnings"])
+        if not any("BORING_BAR_COLLISION" in w.upper() for w in bore_warnings):
+            bore_warnings.append(
+                f"BORING_BAR_COLLISION: shank D{bb_rep['shank_diameter_mm']:.2f} mm cannot safely clear "
+                f"bore D{min_bore_d:.2f} mm (draft-only; check_boring_bar_clearance=False override)."
             )
+    if has_critical_bore_violation and not any("BORING_BAR_COLLISION" in w.upper() for w in bore_warnings):
+        bore_warnings.append(
+            f"BORING_BAR_COLLISION: shank D{bb_rep['shank_diameter_mm']:.2f} mm has insufficient clearance "
+            f"in bore D{min_bore_d:.2f} mm (min_radial={bb_rep['radial_clearance_mm']:.2f} mm, "
+            f"retract={bb_rep['retract_clearance_mm']:.2f} mm)."
+        )
+    if params.get("strict_boring_clearance", True) and has_critical_bore_violation:
+        raise ValueError(
+            "; ".join(bore_warnings)
+            or f"BORING_BAR_COLLISION: shank D{bb_rep['shank_diameter_mm']:.2f} mm cannot safely enter bore D{min_bore_d:.2f} mm."
+        )
 
     cond = op.cutting or compute_cutting_conditions(tool, setup.stock.material, target_r * 2.0)
     blocks = _turning_header_blocks(op, tool, cond, same_tool_as_prev=same_tool_as_prev)

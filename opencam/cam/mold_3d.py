@@ -123,25 +123,37 @@ def _ball_env_z(fn: SurfaceFn, x: float, y: float, radius: float) -> float:
             z_best = z_cand
             best_dx, best_dy = cand_dx, cand_dy
 
-    # 2) Multi-ring polar global scan to avoid local optima on curved/discontinuous surfaces
-    for frac, n_ang in (
-        (0.25, 8),
-        (0.50, 12),
-        (0.7071067811865476, 16),
-        (0.86, 16),
-        (0.96, 16),
-        (1.0, 16),
-    ):
-        rr = r * frac
-        lift = math.sqrt(max(0.0, r2 - rr * rr)) - r
-        for k in range(n_ang):
-            ang = k * (math.tau / n_ang)
-            cdx = rr * math.cos(ang)
-            cdy = rr * math.sin(ang)
+    # 2) Dense uniform 2D disk grid scan (cell half-diagonal <= 0.25 mm) so narrow pins/bosses
+    # anywhere inside radius R (e.g. R=0.4 mm boss at (3.5, 0.45) under R5 ball) are never skipped.
+    grid_h = min(0.35, max(0.15, r / 14.0))
+    n_half = max(4, int(math.ceil(r / grid_h)))
+    step_g = r / n_half
+    for ix in range(-n_half, n_half + 1):
+        cdx = ix * step_g
+        cdx2 = cdx * cdx
+        if cdx2 > r2 + 1e-12:
+            continue
+        max_dy = math.sqrt(max(0.0, r2 - cdx2))
+        iy_max = int(math.floor(max_dy / step_g))
+        for iy in range(-iy_max, iy_max + 1):
+            cdy = iy * step_g
+            rr2 = cdx2 + cdy * cdy
+            if rr2 > r2 + 1e-12:
+                continue
+            lift = math.sqrt(max(0.0, r2 - rr2)) - r
             z_est = float(fn(x + cdx, y + cdy)) + lift
             if z_est > z_best:
                 z_best = z_est
                 best_dx, best_dy = cdx, cdy
+    # Also scan exact boundary rim at 32 angles for sharp vertical walls tangent to disk perimeter
+    for k in range(32):
+        ang = k * (math.tau / 32.0)
+        cdx = r * math.cos(ang)
+        cdy = r * math.sin(ang)
+        z_est = float(fn(x + cdx, y + cdy)) - r
+        if z_est > z_best:
+            z_best = z_est
+            best_dx, best_dy = cdx, cdy
 
     # 3) Adaptive local zoom refinement around the global leader inside r <= R
     step = r * 0.14

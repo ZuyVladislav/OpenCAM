@@ -95,7 +95,10 @@ def test_impeller_continuous_interframe_swept_zero_penetration(
     verts, indices, _ = _build_impeller_mesh(spec)
     bvh = _rust_sim.TriangleBvh(verts, indices)
     tr = tool_d * 0.5
-    poses: list[tuple[np.ndarray, np.ndarray]] = []
+    tan_taper = math.tan(math.radians(spec.tool_taper_half_angle_deg))
+    flute_l = spec.flute_length_mm
+    holder_r = max(spec.holder_diameter_mm * 0.5, tr + flute_l * tan_taper + 0.5)
+    poses: list[tuple[np.ndarray, float, float]] = []
     for ln in res.gcode.splitlines():
         m = re.search(
             r"G0[01]\s+X([-\d.]+)\s+Y([-\d.]+)\s+Z([-\d.]+)\s+A([-\d.]+)\s+C([-\d.]+)",
@@ -103,27 +106,49 @@ def test_impeller_continuous_interframe_swept_zero_penetration(
         )
         if m:
             x, y, z, a_d, c_d = map(float, m.groups())
-            poses.append((np.array([x, y, z], dtype=np.float64), _ac_deg_to_vector(a_d, c_d)))
+            poses.append((np.array([x, y, z], dtype=np.float64), a_d, c_d))
 
     assert len(poses) >= 80
+    # Strict RE-P2-03 check: full radius (no -0.02mm discount), <=0.005mm threshold,
+    # unbounded sub-stepping, direct unwrapped A/C rotary interpolation, full lower flute + cone + holder.
     swept_caps = []
     for i in range(1, len(poses)):
-        p0, ax0 = poses[i - 1]
-        p1, ax1 = poses[i]
+        p0, a0, c0 = poses[i - 1]
+        p1, a1, c1 = poses[i]
         dist = float(np.linalg.norm(p1 - p0))
-        n_sub = max(1, min(64, int(math.ceil(dist / max(0.5, tr * 0.4)))))
-        for s in range(1, n_sub):
+        da = a1 - a0
+        dc = ((c1 - c0 + 180.0) % 360.0) - 180.0
+        rot_span = max(abs(da), abs(dc))
+        n_sub = max(1, int(math.ceil(dist / 0.5)), int(math.ceil(rot_span / 1.5)))
+        for s in range(0, n_sub + 1):
+            if i > 1 and s == 0:
+                continue
             t = s / n_sub
             pm = p0 + t * (p1 - p0)
-            axm = ax0 * (1.0 - t) + ax1 * t
-            axm = axm / max(float(np.linalg.norm(axm)), 1e-12)
+            am = a0 + t * da
+            cm = c0 + t * dc
+            axm = _ac_deg_to_vector(am, cm)
+            # Full-radius ball tip + lower 22% flute + tapered cone + holder
             sc = pm + axm * tr
             swept_caps.append(
-                ((float(sc[0]), float(sc[1]), float(sc[2])), (float(sc[0]), float(sc[1]), float(sc[2])), tr - 0.02)
+                ((float(sc[0]), float(sc[1]), float(sc[2])), (float(sc[0]), float(sc[1]), float(sc[2])), tr)
+            )
+            h_f0 = tr + 0.5
+            h_f1 = min(flute_l * 0.25, tr + 3.0)
+            for hf in (h_f0, h_f1, flute_l * 0.5, flute_l):
+                p_c = pm + axm * hf
+                r_c = tr + max(0.0, hf - tr) * tan_taper
+                swept_caps.append(
+                    ((float(p_c[0]), float(p_c[1]), float(p_c[2])), (float(p_c[0]), float(p_c[1]), float(p_c[2])), r_c)
+                )
+            hp0 = pm + axm * (flute_l + 2.0)
+            hp1 = pm + axm * (flute_l + 26.0)
+            swept_caps.append(
+                ((float(hp0[0]), float(hp0[1]), float(hp0[2])), (float(hp1[0]), float(hp1[1]), float(hp1[2])), holder_r)
             )
     s_res = bvh.check_capsules_batch(swept_caps)
-    hits = [pen for hit, pen, _ in s_res if hit and pen > 0.03]
-    assert not hits, f"Impeller D{tool_d} B{blades} had {len(hits)} inter-frame swept hits (max={max(hits):.3f} mm)"
+    hits = [pen for hit, pen, _ in s_res if hit and pen > 0.005]
+    assert not hits, f"Impeller D{tool_d} B{blades} had {len(hits)} inter-frame swept hits (max={max(hits):.4f} mm)"
 
 
 @pytest.mark.parametrize(("bend_deg", "tool_d"), [(45.0, 8.0), (60.0, 10.0), (75.0, 10.0)])

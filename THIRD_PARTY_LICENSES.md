@@ -11,7 +11,9 @@ Third-party geometry, numerical, and packaging dependencies are consumed as exte
 | **Trimesh** | STL/OBJ/PLY mesh I/O, mesh validation, collision bounding helpers | MIT | https://github.com/mikedh/trimesh |
 | **Shapely** | 2D computational geometry, turning profile analysis, boolean clipping | BSD-3-Clause | https://github.com/shapely/shapely |
 | **ezdxf** | DXF 2D contour and engraving vector import/export | MIT | https://github.com/mozman/ezdxf |
-| **NumPy / SciPy (incl. bundled OpenBLAS / `libgfortran` runtime in wheels)** | Numerical kinematics, splines, profile sampling, voxel grids | BSD-3-Clause (wheels include OpenBLAS / GCC runtime under `GPL-3.0-or-later WITH GCC-exception-3.1`) | https://numpy.org |
+| **NumPy / SciPy** | Numerical kinematics, splines, profile sampling, voxel grids | BSD-3-Clause | https://numpy.org |
+| **OpenBLAS** *(bundled inside NumPy/SciPy binary wheels)* | BLAS / LAPACK linear algebra kernels | BSD-3-Clause | https://github.com/OpenMathLib/OpenBLAS |
+| **`libgfortran` / GCC Runtime** *(bundled inside NumPy/SciPy binary wheels)* | Fortran/GCC runtime support library required by compiled SciPy/OpenBLAS wheels | GPL-3.0-or-later WITH GCC-exception-3.1 | https://gcc.gnu.org |
 | **PyInstaller** *(optional standalone desktop bundle only)* | Packaging standalone `opencam-server` sidecar executable | GPL-2.0-or-later WITH Bootloader-exception | https://github.com/pyinstaller/pyinstaller |
 | **Matplotlib / Pillow** | Headless PNG snapshot rendering for batch CAM reports | PSF / HPND | https://matplotlib.org |
 | **FastAPI / Uvicorn / Pydantic / PyYAML** | REST API, MCP JSON-RPC host, schema validation (`.ocam.json`), YAML catalogs | MIT | https://fastapi.tiangolo.com |

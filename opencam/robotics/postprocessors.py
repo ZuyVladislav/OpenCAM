@@ -24,6 +24,7 @@ from .catalog import RobotControllerDialect, RobotSpec, get_robot_spec
 from .kinematics import (
     RobotPose,
     RobotTrajectorySolution,
+    compute_robot_poses_digest,
     euler_zyx_to_matrix,
     matrix_to_quaternion,
     matrix_to_rotvec,
@@ -108,7 +109,7 @@ def _post_kuka_krl(
     ]
 
     ext = traj.external_axes
-    for idx, (wp, pose) in enumerate(zip(traj.waypoints, poses), start=1):
+    for idx, (wp, pose) in enumerate(zip(traj.waypoints, poses, strict=True), start=1):
         x, y, z, rx, ry, rz = wp.pose_world
         # KUKA ZYX Euler convention: A = Rz, B = Ry, C = Rx
         st = _kuka_status_from_label(wp.config_label)
@@ -195,7 +196,7 @@ def _post_abb_rapid(
 
     lines.append("  PROC main()")
     lines.append("    ConfL \\Off;")
-    for idx, (wp, pose) in enumerate(zip(traj.waypoints, poses), start=1):
+    for idx, (wp, pose) in enumerate(zip(traj.waypoints, poses, strict=True), start=1):
         spd = max(5, min(2000, int(round(pose.feed_mm_min / 60.0))))
         if pose.process_flag in ("ARC_ON", "SPINDLE_ON", "SPRAY_ON"):
             lines.append(f"    SetDO doProcessOn, 1; ! {pose.process_flag}")
@@ -228,7 +229,7 @@ def _post_fanuc_ls(
     ]
     ln = 4
     pos_lines: list[str] = []
-    for idx, (wp, pose) in enumerate(zip(traj.waypoints, poses), start=1):
+    for idx, (wp, pose) in enumerate(zip(traj.waypoints, poses, strict=True), start=1):
         x, y, z, rx, ry, rz = wp.pose_world
         spd = max(5, min(2000, int(round(pose.feed_mm_min / 60.0))))
         if pose.process_flag in ("ARC_ON", "SPINDLE_ON", "SPRAY_ON"):
@@ -326,7 +327,7 @@ def _post_yaskawa_inform(
             "NOP",
         ]
     )
-    for idx, (wp, pose) in enumerate(zip(traj.waypoints, poses)):
+    for idx, (wp, pose) in enumerate(zip(traj.waypoints, poses, strict=True)):
         spd = max(5.0, min(1500.0, pose.feed_mm_min / 60.0))
         if pose.process_flag == "ARC_ON":
             lines.append("ARCON ASF#(1)")
@@ -390,7 +391,7 @@ def _post_urscript(
                     "  end",
                 ]
             )
-    for idx, (wp, pose) in enumerate(zip(traj.waypoints, poses), start=1):
+    for idx, (wp, pose) in enumerate(zip(traj.waypoints, poses, strict=True), start=1):
         x, y, z, rx, ry, rz = wp.pose_world
         rvx, rvy, rvz = matrix_to_rotvec(euler_zyx_to_matrix(rx, ry, rz))
         v_m_s = max(0.005, min(1.0, pose.feed_mm_min / 60000.0))
@@ -534,6 +535,41 @@ def postprocess_robot_trajectory(
     robot = custom_robot if custom_robot is not None else get_robot_spec(robot_key)
     dial: RobotControllerDialect = dialect or robot.controller
     pname = _sanitize_prog_name(program_name)
+
+    # Enforce strict 1-to-1 correspondence between requested poses and solved IK waypoints
+    # so a stale/shorter cached IK trajectory can NEVER silently drop an unreachable tail!
+    if len(traj.waypoints) != len(poses) or traj.waypoint_count != len(poses):
+        raise ValueError(
+            f"Robot trajectory waypoint mismatch for '{robot.key}' ({dial}): "
+            f"solved trajectory has {len(traj.waypoints)} waypoint(s) (waypoint_count={traj.waypoint_count}), "
+            f"but {len(poses)} target pose(s) were supplied."
+        )
+    if traj.target_poses_digest is not None:
+        actual_digest = compute_robot_poses_digest(poses)
+        if traj.target_poses_digest != actual_digest:
+            raise ValueError(
+                f"Robot trajectory pose mismatch for '{robot.key}' ({dial}): "
+                "supplied target poses do not match the poses used to solve IK trajectory."
+            )
+    else:
+        ext_cfg = traj.external_axes
+        has_ext = bool(
+            ext_cfg.positioner_enabled
+            or ext_cfg.e1_linear_rail_enabled
+            or ext_cfg.e2_rotary_table_enabled
+        )
+        if not has_ext:
+            for idx_chk, (wp_chk, pose_chk) in enumerate(zip(traj.waypoints, poses, strict=True)):
+                if len(wp_chk.pose_world) >= 3:
+                    dx_p = float(wp_chk.pose_world[0]) - float(pose_chk.x)
+                    dy_p = float(wp_chk.pose_world[1]) - float(pose_chk.y)
+                    dz_p = float(wp_chk.pose_world[2]) - float(pose_chk.z)
+                    if math.sqrt(dx_p * dx_p + dy_p * dy_p + dz_p * dz_p) > 2.0:
+                        raise ValueError(
+                            f"Robot trajectory pose mismatch at waypoint {idx_chk}: "
+                            f"IK solution pose ({wp_chk.pose_world[0]:.2f}, {wp_chk.pose_world[1]:.2f}, {wp_chk.pose_world[2]:.2f}) "
+                            f"does not match target pose ({pose_chk.x:.2f}, {pose_chk.y:.2f}, {pose_chk.z:.2f})."
+                        )
 
     unreachable_indices = [
         wp.index

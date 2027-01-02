@@ -106,9 +106,23 @@ def restore_g94_if_g93(ctx: PostContext) -> None:
         ctx.modal_f = None
 
 
+def resolve_tap_rpm(
+    tap_rpm: int | float | None,
+    ctx: PostContext,
+    *,
+    default_rpm: int = 400,
+) -> int:
+    """Resolve effective positive spindle RPM for rigid tapping (never zero)."""
+    if tap_rpm is not None and float(tap_rpm) > 0.0:
+        return max(1, int(round(float(tap_rpm))))
+    if ctx.spindle_rpm and float(ctx.spindle_rpm) > 0.0:
+        return max(1, int(round(float(ctx.spindle_rpm))))
+    return max(1, int(default_rpm))
+
+
 def compute_tap_feed(
     pitch: float,
-    tap_rpm: int | float,
+    tap_rpm: int | float | None,
     ctx: PostContext,
     *,
     is_mill: bool,
@@ -118,10 +132,8 @@ def compute_tap_feed(
     active_mode = (block_feed_mode or ctx.modal_feed_mode or "").upper()
     if (not is_mill) or active_mode in {"G95", "G99"}:
         return float(pitch)
-    rpm = float(tap_rpm) if (tap_rpm and tap_rpm > 0) else float(ctx.spindle_rpm or 0.0)
-    if rpm > 0.0:
-        return float(pitch) * rpm
-    return float(pitch)
+    rpm = float(resolve_tap_rpm(tap_rpm, ctx))
+    return float(pitch) * rpm
 
 
 def has_active_g43(lines: list[str]) -> bool:

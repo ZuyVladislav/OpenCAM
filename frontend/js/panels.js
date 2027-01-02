@@ -2673,7 +2673,7 @@ function _renderSpecialStrategiesCard(state) {
     <div id="specialStrategiesCard" class="stat-card gantt-card swiss-card">
       <div class="gantt-hdr">
         <strong>${isRu ? "Спец-стратегии цеха (5X / Эрозия / Зубья)" : "Special Shop Strategies (5X / EDM / Gear)"}</strong>
-        <span class="pill mono">v0.9.6</span>
+        <span class="pill mono">v0.9.7</span>
       </div>
       <div class="swiss-controls">
         <select id="specialStrategySelect" class="swiss-select">

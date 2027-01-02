@@ -21,6 +21,7 @@ from .base import (
     fmt_num,
     normalize_surface_normal,
     register_postprocessor,
+    resolve_tap_rpm,
     restore_g94_if_g93,
     sanitize_comment,
     sync_mill_feed_mode,
@@ -227,12 +228,21 @@ class SinumerikPostProcessor(PostProcessor):
                 ctx.spindle_on = True
             elif b.spindle_mode == SpindleMode.LIVE and not is_mill:
                 mcode = "M3" if (b.spindle_dir or "CW") == "CW" else "M4"
-                ctx.lines.append(f"G97 S{int(round(b.spindle_speed or 3000))} {mcode}")
+                rpm_val = int(round(b.spindle_speed or 3000))
+                ctx.lines.append(f"G97 S{rpm_val} {mcode}")
                 ctx.live_spindle_on = True
+                ctx.spindle_rpm = float(rpm_val)
             elif b.spindle_mode == SpindleMode.RPM or (b.spindle_mode == SpindleMode.LIVE and is_mill):
                 mcode = "M3" if (b.spindle_dir or "CW") == "CW" else "M4"
-                ctx.lines.append(f"G97 S{int(round(b.spindle_speed or 1000))} {mcode}")
+                rpm_val = int(round(b.spindle_speed or 1000))
+                ctx.lines.append(f"G97 S{rpm_val} {mcode}")
                 ctx.spindle_on = True
+                ctx.spindle_rpm = float(rpm_val)
+            elif b.spindle_mode == SpindleMode.STOP:
+                ctx.lines.append("M5")
+                ctx.spindle_on = False
+                ctx.live_spindle_on = False
+                ctx.spindle_rpm = 0.0
             return
 
         if m == MotionType.RTCP_ON:
@@ -385,8 +395,10 @@ class SinumerikPostProcessor(PostProcessor):
                     pos_words.append(f"Y{fmt_num(b.y)}")
                 ctx.lines.append(" ".join(pos_words))
             dir_code = 3 if tc.right_hand else 4
+            eff_tap_rpm = resolve_tap_rpm(tc.rpm, ctx)
+            ctx.spindle_rpm = float(eff_tap_rpm)
             ctx.lines.append(
-                f"CYCLE84({fmt_num(tc.r_plane)},0.,2.,{fmt_num(tc.z_bottom)},,0,{dir_code},,{fmt_num(tc.pitch)},0,{tc.rpm},{tc.rpm})"
+                f"CYCLE84({fmt_num(tc.r_plane)},0.,2.,{fmt_num(tc.z_bottom)},,0,{dir_code},,{fmt_num(tc.pitch)},0,{eff_tap_rpm},{eff_tap_rpm})"
             )
             ctx.reset_motion_modals()
             return

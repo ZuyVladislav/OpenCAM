@@ -12,6 +12,8 @@ Supports:
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 from typing import Optional
 
@@ -134,7 +136,29 @@ class RobotTrajectorySolution(BaseModel):
     max_gravity_angle_deg: float = 0.0
     mean_gravity_angle_deg: float = 0.0
     estimated_cycle_time_sec: float
+    target_poses_digest: Optional[str] = None
     waypoints: list[TrajectoryWaypointState] = Field(default_factory=list)
+
+
+def compute_robot_poses_digest(poses: list[RobotPose]) -> str:
+    """Canonical SHA-256 fingerprint of target robot poses binding IK solutions to exact post input."""
+    payload = [
+        [
+            round(float(p.x), 3),
+            round(float(p.y), 3),
+            round(float(p.z), 3),
+            round(float(p.rx_deg), 3),
+            round(float(p.ry_deg), 3),
+            round(float(p.rz_deg), 3),
+            None if p.e1_mm is None else round(float(p.e1_mm), 3),
+            None if p.e1_tilt_deg is None else round(float(p.e1_tilt_deg), 3),
+            None if p.e2_deg is None else round(float(p.e2_deg), 3),
+            str(p.motion),
+        ]
+        for p in poses
+    ]
+    raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
 
 
 class ReachabilityCell(BaseModel):
@@ -1488,6 +1512,7 @@ def plan_robot_joint_trajectory(
         max_gravity_angle_deg=round(max(grav_vals), 3),
         mean_gravity_angle_deg=round(sum(grav_vals) / max(len(grav_vals), 1), 3),
         estimated_cycle_time_sec=round(cycle_sec, 2),
+        target_poses_digest=compute_robot_poses_digest(poses),
         waypoints=waypoints,
     )
 

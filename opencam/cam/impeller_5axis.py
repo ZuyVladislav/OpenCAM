@@ -299,6 +299,9 @@ class ImpellerSpec(BaseModel):
 
     @model_validator(mode="after")
     def _validate_impeller_geometry_and_cutter_envelope(self) -> "ImpellerSpec":
+        if "name" not in self.model_fields_set:
+            diam_mm = int(round(self.shroud_radius_outlet_mm * 2.0))
+            self.name = f"Импеллер компрессора Ø{diam_mm} ({self.blade_count} лопаток)"
         if self.shroud_radius_inlet_mm <= self.hub_radius_inlet_mm + 2.0:
             raise ValueError("shroud_radius_inlet_mm must exceed hub_radius_inlet_mm by at least 2.0 mm.")
         if self.shroud_radius_outlet_mm <= self.hub_radius_outlet_mm + 2.0:
@@ -1501,6 +1504,14 @@ class PortMachiningSpec(BaseModel):
     spindle_rpm: int = Field(default=10000, ge=1000, le=36000)
     feed_mm_min: float = Field(default=1100.0, gt=50.0, le=12000.0)
     dialect: FiveAxisDialect = "sinumerik"
+
+    @model_validator(mode="after")
+    def _sync_default_port_name(self) -> "PortMachiningSpec":
+        if "name" not in self.model_fields_set:
+            self.name = (
+                f"Впускной порт ГБЦ (L={self.port_length_mm:g} мм, изгиб {self.bend_angle_deg:g}°)"
+            )
+        return self
 
 
 class PortMachiningResult(BaseModel):
