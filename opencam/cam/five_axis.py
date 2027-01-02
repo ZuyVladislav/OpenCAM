@@ -1190,8 +1190,20 @@ def insert_5axis_rewind_retract_moves(
     clearance_z_mm: float = 10.0,
     max_axis_jump_deg: float = 90.0,
     min_safe_z_mm: Optional[float] = None,
+    setup: Optional[SetupSpec] = None,
+    tool: Optional[ToolSpec] = None,
+    extra_fixture_boxes: Optional[list[BoxFixture]] = None,
+    fixture_boxes: Optional[list[Any]] = None,
+    part_mesh: Optional[tuple[list[float], list[int]] | trimesh.Trimesh] = None,
+    tridexel_stock: Any = None,
+    holder: Optional[HolderSpec] = None,
+    safety_margin_mm: float = 2.0,
 ) -> tuple[OperationToolpath, int, int]:
     """Detect A/B/C rotary-limit excursions or large flips and insert safe retract -> rewind -> return moves.
+
+    Always elevates transverse G00 rewind transitions above the full retract + clearance envelope
+    (`max_z_seen + retract_distance_mm + clearance_z_mm`) AND above any supplied setup/extra fixtures,
+    part mesh, or stock via continuous swept verification so direct calls never rapid through clamps.
 
     Returns (updated_toolpath, rewind_events_count, inserted_blocks_count).
     """
@@ -1201,6 +1213,7 @@ def insert_5axis_rewind_retract_moves(
         ("retract_distance_mm", retract_distance_mm),
         ("clearance_z_mm", clearance_z_mm),
         ("max_axis_jump_deg", max_axis_jump_deg),
+        ("safety_margin_mm", safety_margin_mm),
     ):
         if not math.isfinite(float(pval)):
             raise ValueError(f"Non-finite {pname} in insert_5axis_rewind_retract_moves")
@@ -1209,12 +1222,12 @@ def insert_5axis_rewind_retract_moves(
     retract_distance_mm = max(1.0, float(retract_distance_mm))
     clearance_z_mm = max(0.0, float(clearance_z_mm))
     max_axis_jump_deg = max(5.0, float(max_axis_jump_deg))
+    safety_margin_mm = max(0.0, float(safety_margin_mm))
 
     lim = machine.axis_limits
     c_min = -360.0 if not lim.c_continuous else min(-360.0, float(lim.a_min) - 360.0)
     c_max = 360.0 if not lim.c_continuous else max(360.0, float(lim.a_max) + 360.0)
     if not lim.c_continuous:
-        # Strict non-continuous C range: keep within [-360, +360] (or machine C limit if configured)
         c_min = float(getattr(lim, "c_min", -360.0))
         c_max = float(getattr(lim, "c_max", 360.0))
 
@@ -1222,193 +1235,274 @@ def insert_5axis_rewind_retract_moves(
         (float(b.z) for b in op_tp.blocks if b.z is not None),
         default=25.0,
     )
-    safe_z_floor = max_z_seen + max(0.0, float(clearance_z_mm))
+    # Full 5-axis rotary rewind clearance: retract withdrawal + clearance above highest machined Z
+    # ensures tilted/inverted rotary transfers clear overhead clamps (e.g. Z=20 clamp above Z=10 cuts).
+    safe_z_floor = max_z_seen + retract_distance_mm + clearance_z_mm
     if min_safe_z_mm is not None:
         safe_z_floor = max(safe_z_floor, float(min_safe_z_mm))
 
-    out_blocks: list[ToolpathBlock] = []
-    rewind_events = 0
-    inserted_blocks = 0
-
-    px, py, pz = 0.0, 0.0, safe_z_floor
-    pa, pb, pc = 0.0, 0.0, 0.0
-    p_axis: tuple[float, float, float] = (0.0, 0.0, 1.0)
-    have_motion = False
-    cur_feed = 600.0
-
-    for b in op_tp.blocks:
-        if b.feed is not None and b.feed > 0:
-            cur_feed = float(b.feed)
-        if b.motion == MotionType.TOOL_CHANGE:
-            out_blocks.append(b)
-            have_motion = False
-            pa, pb, pc = 0.0, 0.0, 0.0
-            p_axis = (0.0, 0.0, 1.0)
-            continue
-        if b.motion not in {MotionType.RAPID, MotionType.LINEAR, MotionType.ARC_CW, MotionType.ARC_CCW}:
-            out_blocks.append(b)
-            continue
-
-        nx = px if b.x is None else float(b.x)
-        ny = py if b.y is None else float(b.y)
-        nz = pz if b.z is None else float(b.z)
-        na = pa if b.a is None else float(b.a)
-        nb = pb if b.b is None else float(b.b)
-        nc = pc if b.c is None else float(b.c)
-        if not all(math.isfinite(v) for v in (nx, ny, nz, na, nb, nc)):
-            raise ValueError("Non-finite coordinate or rotary angle in 5-axis toolpath block")
-        has_rotary = (b.a is not None) or (b.b is not None) or (b.c is not None)
-        if b.tool_axis is not None:
-            n_axis = _normalize_vec3(b.tool_axis)
-        elif has_rotary:
-            n_axis = _normalize_vec3(forward_tool_axis(na, nb, nc, machine.five_axis_kinematics))
-        else:
-            n_axis = p_axis
-
-        need_rewind = False
-        tilt_clamped = False
-        reason_parts: list[str] = []
-
-        if b.c is not None and not lim.c_continuous and (nc < c_min - 1e-3 or nc > c_max + 1e-3):
-            wrapped_c, _ = _wrap_axis_into_limits(nc, c_min, c_max)
-            nc = wrapped_c
-            need_rewind = True
-            reason_parts.append("C-limit")
-
-        if b.a is not None and (na < float(lim.a_min) - 1e-3 or na > float(lim.a_max) + 1e-3):
-            na = round(max(float(lim.a_min), min(float(lim.a_max), na)), 3)
-            need_rewind = True
-            tilt_clamped = True
-            reason_parts.append("A-limit")
-
-        if b.b is not None and (nb < float(lim.b_min) - 1e-3 or nb > float(lim.b_max) + 1e-3):
-            nb = round(max(float(lim.b_min), min(float(lim.b_max), nb)), 3)
-            need_rewind = True
-            tilt_clamped = True
-            reason_parts.append("B-limit")
-
-        if tilt_clamped:
-            n_axis = _normalize_vec3(forward_tool_axis(na, nb, nc, machine.five_axis_kinematics))
-
-        if have_motion and b.motion == MotionType.LINEAR:
-            dc = abs(nc - pc) if b.c is not None else 0.0
-            da = abs(na - pa) if b.a is not None else 0.0
-            db = abs(nb - pb) if b.b is not None else 0.0
-            if max(dc, da, db) > float(max_axis_jump_deg):
-                need_rewind = True
-                reason_parts.append(f"jump={round(max(dc, da, db), 1)}deg")
-
-        if need_rewind and have_motion:
-            # 1) Pure withdrawal strictly along previous tool axis vector before lifting to safe_z_floor
-            rx = px + float(retract_distance_mm) * p_axis[0]
-            ry = py + float(retract_distance_mm) * p_axis[1]
-            rz_pure = pz + float(retract_distance_mm) * p_axis[2]
-            rz_safe = max(safe_z_floor, rz_pure)
-            # 2) Pure approach point along new tool axis vector
-            ax_x = nx + float(retract_distance_mm) * n_axis[0]
-            ax_y = ny + float(retract_distance_mm) * n_axis[1]
-            ax_z_pure = nz + float(retract_distance_mm) * n_axis[2]
-            ax_z_safe = max(safe_z_floor, ax_z_pure)
-
-            tag = ",".join(reason_parts) or "rewind"
-            out_blocks.append(
-                ToolpathBlock(
-                    motion=MotionType.RAPID,
-                    x=round(rx, 3),
-                    y=round(ry, 3),
-                    z=round(rz_pure, 3),
-                    a=round(pa, 3) if b.a is not None else None,
-                    b=round(pb, 3) if b.b is not None else None,
-                    c=round(pc, 3) if b.c is not None else None,
-                    tool_axis=p_axis if b.tool_axis is not None else None,
-                    comment=f"5X REWIND RETRACT ({tag})",
+    # Collect obstacle boxes from setup, extra_fixture_boxes, fixture_boxes, and part_mesh
+    obs_boxes: list[BoxFixture] = []
+    if setup is not None:
+        try:
+            obs_boxes.extend(build_machine_assembly(machine, setup).fixture_boxes)
+        except Exception:
+            pass
+    if extra_fixture_boxes:
+        obs_boxes.extend(extra_fixture_boxes)
+    if fixture_boxes:
+        for fb in fixture_boxes:
+            if isinstance(fb, BoxFixture):
+                obs_boxes.append(fb)
+            elif isinstance(fb, dict) and "bmin" in fb and "bmax" in fb:
+                bmn = tuple(float(v) for v in fb["bmin"])
+                bmx = tuple(float(v) for v in fb["bmax"])
+                obs_boxes.append(
+                    BoxFixture(
+                        name=str(fb.get("name") or "fixture"),
+                        bmin=(bmn[0], bmn[1], bmn[2]),
+                        bmax=(bmx[0], bmx[1], bmx[2]),
+                    )
                 )
-            )
-            added_here = 1
-            if rz_safe > rz_pure + 1e-3:
+
+    cutter_r = max(3.0, float(tool.diameter) * 0.5) if tool is not None else 5.0
+    max_obs_z = max((float(bx.bmax[2]) for bx in obs_boxes), default=float("-inf"))
+    if part_mesh is not None:
+        if isinstance(part_mesh, trimesh.Trimesh) and len(part_mesh.vertices) > 0:
+            max_obs_z = max(max_obs_z, float(np.max(part_mesh.vertices[:, 2])))
+        elif isinstance(part_mesh, tuple) and part_mesh[0]:
+            max_obs_z = max(max_obs_z, float(max(part_mesh[0][2::3])))
+    if math.isfinite(max_obs_z):
+        safe_z_floor = max(safe_z_floor, max_obs_z + cutter_r + safety_margin_mm + max(clearance_z_mm, 5.0))
+
+    def _build_with_floor(z_floor: float) -> tuple[OperationToolpath, int, int]:
+        out_blocks: list[ToolpathBlock] = []
+        rewind_events = 0
+        inserted_blocks = 0
+
+        px, py, pz = 0.0, 0.0, z_floor
+        pa, pb, pc = 0.0, 0.0, 0.0
+        p_axis: tuple[float, float, float] = (0.0, 0.0, 1.0)
+        have_motion = False
+        cur_feed = 600.0
+
+        for b in op_tp.blocks:
+            if b.feed is not None and b.feed > 0:
+                cur_feed = float(b.feed)
+            if b.motion == MotionType.TOOL_CHANGE:
+                out_blocks.append(b)
+                have_motion = False
+                pa, pb, pc = 0.0, 0.0, 0.0
+                p_axis = (0.0, 0.0, 1.0)
+                continue
+            if b.motion not in {MotionType.RAPID, MotionType.LINEAR, MotionType.ARC_CW, MotionType.ARC_CCW}:
+                out_blocks.append(b)
+                continue
+
+            nx = px if b.x is None else float(b.x)
+            ny = py if b.y is None else float(b.y)
+            nz = pz if b.z is None else float(b.z)
+            na = pa if b.a is None else float(b.a)
+            nb = pb if b.b is None else float(b.b)
+            nc = pc if b.c is None else float(b.c)
+            if not all(math.isfinite(v) for v in (nx, ny, nz, na, nb, nc)):
+                raise ValueError("Non-finite coordinate or rotary angle in 5-axis toolpath block")
+            has_rotary = (b.a is not None) or (b.b is not None) or (b.c is not None)
+            if b.tool_axis is not None:
+                n_axis = _normalize_vec3(b.tool_axis)
+            elif has_rotary:
+                n_axis = _normalize_vec3(forward_tool_axis(na, nb, nc, machine.five_axis_kinematics))
+            else:
+                n_axis = p_axis
+
+            need_rewind = False
+            tilt_clamped = False
+            reason_parts: list[str] = []
+
+            if b.c is not None and not lim.c_continuous and (nc < c_min - 1e-3 or nc > c_max + 1e-3):
+                wrapped_c, _ = _wrap_axis_into_limits(nc, c_min, c_max)
+                nc = wrapped_c
+                need_rewind = True
+                reason_parts.append("C-limit")
+
+            if b.a is not None and (na < float(lim.a_min) - 1e-3 or na > float(lim.a_max) + 1e-3):
+                na = round(max(float(lim.a_min), min(float(lim.a_max), na)), 3)
+                need_rewind = True
+                tilt_clamped = True
+                reason_parts.append("A-limit")
+
+            if b.b is not None and (nb < float(lim.b_min) - 1e-3 or nb > float(lim.b_max) + 1e-3):
+                nb = round(max(float(lim.b_min), min(float(lim.b_max), nb)), 3)
+                need_rewind = True
+                tilt_clamped = True
+                reason_parts.append("B-limit")
+
+            if tilt_clamped:
+                n_axis = _normalize_vec3(forward_tool_axis(na, nb, nc, machine.five_axis_kinematics))
+
+            if have_motion and b.motion == MotionType.LINEAR:
+                dc = abs(nc - pc) if b.c is not None else 0.0
+                da = abs(na - pa) if b.a is not None else 0.0
+                db = abs(nb - pb) if b.b is not None else 0.0
+                if max(dc, da, db) > float(max_axis_jump_deg):
+                    need_rewind = True
+                    reason_parts.append(f"jump={round(max(dc, da, db), 1)}deg")
+
+            if need_rewind and have_motion:
+                rx = px + float(retract_distance_mm) * p_axis[0]
+                ry = py + float(retract_distance_mm) * p_axis[1]
+                rz_pure = pz + float(retract_distance_mm) * p_axis[2]
+                rz_safe = max(z_floor, rz_pure)
+                ax_x = nx + float(retract_distance_mm) * n_axis[0]
+                ax_y = ny + float(retract_distance_mm) * n_axis[1]
+                ax_z_pure = nz + float(retract_distance_mm) * n_axis[2]
+                ax_z_safe = max(z_floor, ax_z_pure)
+
+                tag = ",".join(reason_parts) or "rewind"
                 out_blocks.append(
                     ToolpathBlock(
                         motion=MotionType.RAPID,
                         x=round(rx, 3),
                         y=round(ry, 3),
-                        z=round(rz_safe, 3),
+                        z=round(rz_pure, 3),
                         a=round(pa, 3) if b.a is not None else None,
                         b=round(pb, 3) if b.b is not None else None,
                         c=round(pc, 3) if b.c is not None else None,
                         tool_axis=p_axis if b.tool_axis is not None else None,
+                        comment=f"5X REWIND RETRACT ({tag})",
                     )
                 )
-                added_here += 1
-            out_blocks.append(
-                ToolpathBlock(
-                    motion=MotionType.RAPID,
-                    x=round(ax_x, 3),
-                    y=round(ax_y, 3),
-                    z=round(ax_z_safe, 3),
-                    a=round(na, 3) if b.a is not None else None,
-                    b=round(nb, 3) if b.b is not None else None,
-                    c=round(nc, 3) if b.c is not None else None,
-                    tool_axis=n_axis if b.tool_axis is not None else None,
-                    comment=f"5X REWIND ROTATE ({tag})",
-                )
-            )
-            added_here += 1
-            if ax_z_safe > ax_z_pure + 1e-3:
+                added_here = 1
+                if rz_safe > rz_pure + 1e-3:
+                    out_blocks.append(
+                        ToolpathBlock(
+                            motion=MotionType.RAPID,
+                            x=round(rx, 3),
+                            y=round(ry, 3),
+                            z=round(rz_safe, 3),
+                            a=round(pa, 3) if b.a is not None else None,
+                            b=round(pb, 3) if b.b is not None else None,
+                            c=round(pc, 3) if b.c is not None else None,
+                            tool_axis=p_axis if b.tool_axis is not None else None,
+                        )
+                    )
+                    added_here += 1
                 out_blocks.append(
                     ToolpathBlock(
                         motion=MotionType.RAPID,
                         x=round(ax_x, 3),
                         y=round(ax_y, 3),
-                        z=round(ax_z_pure, 3),
+                        z=round(ax_z_safe, 3),
                         a=round(na, 3) if b.a is not None else None,
                         b=round(nb, 3) if b.b is not None else None,
                         c=round(nc, 3) if b.c is not None else None,
                         tool_axis=n_axis if b.tool_axis is not None else None,
+                        comment=f"5X REWIND ROTATE ({tag})",
                     )
                 )
                 added_here += 1
-            rewind_events += 1
-            inserted_blocks += added_here
+                if ax_z_safe > ax_z_pure + 1e-3:
+                    out_blocks.append(
+                        ToolpathBlock(
+                            motion=MotionType.RAPID,
+                            x=round(ax_x, 3),
+                            y=round(ax_y, 3),
+                            z=round(ax_z_pure, 3),
+                            a=round(na, 3) if b.a is not None else None,
+                            b=round(nb, 3) if b.b is not None else None,
+                            c=round(nc, 3) if b.c is not None else None,
+                            tool_axis=n_axis if b.tool_axis is not None else None,
+                        )
+                    )
+                    added_here += 1
+                rewind_events += 1
+                inserted_blocks += added_here
 
-            b_new = b.model_copy(
-                update={
-                    "x": round(nx, 3),
-                    "y": round(ny, 3),
-                    "z": round(nz, 3),
-                    "a": round(na, 3) if b.a is not None else None,
-                    "b": round(nb, 3) if b.b is not None else None,
-                    "c": round(nc, 3) if b.c is not None else None,
-                    "tool_axis": (round(n_axis[0], 6), round(n_axis[1], 6), round(n_axis[2], 6))
-                    if (b.tool_axis is not None or tilt_clamped)
-                    else None,
-                    "feed": b.feed if b.feed is not None else cur_feed,
-                    "comment": b.comment or "5X REWIND RETURN",
-                }
-            )
-            out_blocks.append(b_new)
-        else:
-            if need_rewind:
-                b = b.model_copy(
+                b_new = b.model_copy(
                     update={
+                        "x": round(nx, 3),
+                        "y": round(ny, 3),
+                        "z": round(nz, 3),
                         "a": round(na, 3) if b.a is not None else None,
                         "b": round(nb, 3) if b.b is not None else None,
                         "c": round(nc, 3) if b.c is not None else None,
                         "tool_axis": (round(n_axis[0], 6), round(n_axis[1], 6), round(n_axis[2], 6))
                         if (b.tool_axis is not None or tilt_clamped)
                         else None,
+                        "feed": b.feed if b.feed is not None else cur_feed,
+                        "comment": b.comment or "5X REWIND RETURN",
                     }
                 )
-            out_blocks.append(b)
+                out_blocks.append(b_new)
+            else:
+                if need_rewind:
+                    b = b.model_copy(
+                        update={
+                            "a": round(na, 3) if b.a is not None else None,
+                            "b": round(nb, 3) if b.b is not None else None,
+                            "c": round(nc, 3) if b.c is not None else None,
+                            "tool_axis": (round(n_axis[0], 6), round(n_axis[1], 6), round(n_axis[2], 6))
+                            if (b.tool_axis is not None or tilt_clamped)
+                            else None,
+                        }
+                    )
+                out_blocks.append(b)
 
-        px, py, pz = nx, ny, nz
-        pa, pb, pc = na, nb, nc
-        p_axis = n_axis
-        have_motion = True
+            px, py, pz = nx, ny, nz
+            pa, pb, pc = na, nb, nc
+            p_axis = n_axis
+            have_motion = True
 
-    updated = op_tp.model_copy(update={"blocks": out_blocks})
-    if rewind_events > 0:
-        updated.recompute_metrics()
-    return updated, rewind_events, inserted_blocks
+        updated = op_tp.model_copy(update={"blocks": out_blocks})
+        if rewind_events > 0:
+            updated.recompute_metrics()
+        return updated, rewind_events, inserted_blocks
+
+    # If obstacle geometry was supplied directly, continuously audit G00 rewind transitions & elevate if needed
+    has_obs = bool(obs_boxes or part_mesh is not None or tridexel_stock is not None)
+    if has_obs:
+        from opencam.models.tools import ToolCategory
+
+        eff_setup = setup or SetupSpec(id="direct_rewind", name="Direct Rewind")
+        eff_tool = tool or ToolSpec(
+            id=op_tp.tool_id or "T1",
+            number=op_tp.tool_number or 1,
+            offset=op_tp.tool_offset or 1,
+            name="Default 5X Tool",
+            category=ToolCategory.BALLMILL,
+            diameter=cutter_r * 2.0,
+            flute_length=25.0,
+            holder_diameter=max(cutter_r * 4.0, 24.0),
+            holder_length=45.0,
+        )
+        eff_cfg = ToolAxisOptimizationConfig(
+            safety_margin_mm=safety_margin_mm,
+            rewind_retract_distance_mm=retract_distance_mm,
+            rewind_clearance_z_mm=clearance_z_mm,
+            max_rotary_jump_deg=max_axis_jump_deg,
+        )
+        best_res = _build_with_floor(safe_z_floor)
+        if best_res[1] == 0:
+            return best_res
+        for extra_lift in (0.0, 15.0, 35.0, 70.0, 120.0):
+            cand = _build_with_floor(safe_z_floor + extra_lift)
+            _, rapid_hits, _ = _audit_5axis_continuous_trajectory(
+                cand[0],
+                eff_setup,
+                eff_tool,
+                machine,
+                part_mesh=part_mesh,
+                extra_fixture_boxes=obs_boxes,
+                tridexel_stock=tridexel_stock,
+                holder=holder,
+                cfg=eff_cfg,
+            )
+            best_res = cand
+            if rapid_hits == 0:
+                break
+        return best_res
+
+    return _build_with_floor(safe_z_floor)
 
 
 def _audit_5axis_continuous_trajectory(

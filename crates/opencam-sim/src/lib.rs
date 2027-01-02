@@ -552,6 +552,37 @@ mod py_bindings {
             self.inner
                 .check_aabb_collision([bmin.0, bmin.1, bmin.2], [bmax.0, bmax.1, bmax.2])
         }
+
+        #[pyo3(signature = (segments, tolerance_mm=0.005))]
+        #[allow(clippy::type_complexity)]
+        fn check_mill_segments_gouge_json(
+            &self,
+            segments: Vec<(
+                (f64, f64, f64),
+                (f64, f64, f64),
+                (f64, f64, f64),
+                (f64, f64, f64),
+                f64,
+                f64,
+                bool,
+            )>,
+            tolerance_mm: f64,
+        ) -> String {
+            let queries: Vec<bvh::MillSegmentQuery> = segments
+                .into_iter()
+                .map(|(p0, p1, a0, a1, r, fl, is_ball)| bvh::MillSegmentQuery {
+                    p0: [p0.0, p0.1, p0.2],
+                    p1: [p1.0, p1.1, p1.2],
+                    axis0: [a0.0, a0.1, a0.2],
+                    axis1: [a1.0, a1.1, a1.2],
+                    tool_radius: r,
+                    flute_length: fl,
+                    is_ball,
+                })
+                .collect();
+            let rep = self.inner.check_mill_segments_gouge(&queries, tolerance_mm);
+            serde_json::to_string(&rep).unwrap_or_else(|_| "{}".into())
+        }
     }
 
     #[pyclass(name = "MachineCollisionTree")]

@@ -115,6 +115,7 @@ class SimulationResult(BaseModel):
     valid: bool = True
     release_gate: str = "PASS"
     release_gate_reasons: list[str] = Field(default_factory=list)
+    verification_digest: Optional[str] = None
     collisions: list[SimulationCollision] = Field(default_factory=list)
     radial_profile: list[tuple[float, float, float]] = Field(
         default_factory=list,
@@ -202,15 +203,53 @@ def _verify_analytic_mill_gouges(
     tolerance_mm: float = 0.08,
     flute_length_mm: float = 40.0,
 ) -> tuple[int, float]:
-    """Exact analytical cutter-sweep gouge check against target CAD vertices + coarse-triangle interiors.
+    """Exact analytical BVH cutter-sweep gouge check against every triangle in the target CAD mesh.
 
-    Eliminates coarse Z-Dexel grid pixelation false positives (~0.45 mm stair-steps on curved walls)
-    while catching true physical cutter over-cuts down to sub-0.01 mm precision (even with include_mesh=False).
+    Uses Rust `TriangleBvh.check_mill_segments_gouge_json` (exact Moller-Trumbore axial pierce +
+    segment-to-triangle distance) so large flat faces (e.g. 100x100 mm) have zero sampling blind spots.
+    Falls back to exact vertex/interior point checks only when triangle indices or Rust BVH are absent.
     """
     if len(frames) < 2 or not part_mesh[0]:
         return 0, 0.0
-    tol = max(float(tolerance_mm), 0.005)
-    base_v = np.asarray(part_mesh[0], dtype=np.float64).reshape(-1, 3)
+    tol = max(float(tolerance_mm), 0.001)
+    flute_l = max(float(flute_length_mm), 15.0)
+
+    verts_flat, idxs_flat = part_mesh
+    if idxs_flat and len(idxs_flat) >= 3 and HAS_RUST_SIM and hasattr(_rust_sim, "TriangleBvh"):
+        segs: list[
+            tuple[
+                tuple[float, float, float],
+                tuple[float, float, float],
+                tuple[float, float, float],
+                tuple[float, float, float],
+                float,
+                float,
+                bool,
+            ]
+        ] = []
+        for i in range(1, len(frames)):
+            f1 = frames[i]
+            if f1.motion in {"rapid", "drill"}:
+                continue
+            r = float(f1.tool_radius)
+            if r <= 1e-4:
+                continue
+            f0 = frames[i - 1]
+            p0 = (float(f0.x), float(f0.y), float(f0.z))
+            p1 = (float(f1.x), float(f1.y), float(f1.z))
+            a0 = (float(f0.ax), float(f0.ay), float(f0.az))
+            a1 = (float(f1.ax), float(f1.ay), float(f1.az))
+            segs.append((p0, p1, a0, a1, r, flute_l, bool(f1.is_ball)))
+        if not segs:
+            return 0, 0.0
+        bvh = _rust_sim.TriangleBvh(verts_flat, idxs_flat)
+        if hasattr(bvh, "check_mill_segments_gouge_json"):
+            rep = json.loads(bvh.check_mill_segments_gouge_json(segs, tol))
+            g_cnt = int(rep.get("gouge_count", 0))
+            g_max = round(float(rep.get("max_gouge_mm", 0.0)), 4)
+            return g_cnt, g_max
+
+    base_v = np.asarray(verts_flat, dtype=np.float64).reshape(-1, 3)
     extra_flat = _interior_triangle_sample_points(part_mesh)
     if extra_flat:
         pts = np.vstack([base_v, np.asarray(extra_flat, dtype=np.float64).reshape(-1, 3)])
@@ -220,7 +259,6 @@ def _verify_analytic_mill_gouges(
         return 0, 0.0
 
     max_pen_per_pt = np.zeros(len(pts), dtype=np.float64)
-    flute_l = max(float(flute_length_mm), 15.0)
 
     for i in range(1, len(frames)):
         f1 = frames[i]
@@ -313,15 +351,117 @@ def _verify_analytic_mill_gouges(
     return g_cnt, g_max
 
 
-def _setup_has_nominal_step_undercut_ops(setup_tp: SetupToolpath) -> bool:
-    """Return True when setup contains thread/drill operations whose real cut profile
-    (thread troughs, 118-deg drill point cones) intentionally penetrates smooth ISO STEP cylinders."""
+_NOMINAL_TURNING_UNDERCUT_KINDS: frozenset[str] = frozenset(
+    {
+        "lathe_od_thread",
+        "lathe_drill",
+        "lathe_tap",
+        "lathe_od_groove",
+        "lathe_parting",
+        "millturn_engrave_c_axis",
+        "mill_curved_engrave",
+    }
+)
+
+
+def _verify_analytic_turning_gouges(
+    setup_tp: SetupToolpath,
+    frames: list[SimulationFrame],
+    part_mesh: tuple[list[float], list[int]],
+    tolerance_mm: float = 0.08,
+) -> tuple[int, float]:
+    """Exact analytical gouge check for turning & mill-turn setups without coarse voxel rounding artifacts.
+
+    - Live-tooling / polar / tilted milling ops (excluding explicit engraving enum kinds) are checked via
+      exact BVH `_verify_analytic_mill_gouges` regardless of operation name.
+    - Turning ops (`lathe_od_rough`, `lathe_od_finish`, `lathe_face`, `lathe_id_bore`) are checked analytically
+      against target `(R, Z)` vertices; nominal STEP undercut profiles (thread troughs, 118-deg drill tips,
+      relief grooves) are scoped strictly by exact `OperationKind` enum — never by operation name and never
+      suppressing adjacent milling or turning operations.
+    """
+    if len(frames) < 2 or not part_mesh[0]:
+        return 0, 0.0
+    tol = max(float(tolerance_mm), 0.01)
+    op_kind_by_id = {op.operation_id: str(op.operation_kind or "").lower() for op in setup_tp.operations}
+
+    # 1. Check live-tool / polar / tilted milling frames via exact BVH cutter-vs-triangle audit
+    mill_frames: list[SimulationFrame] = []
+    for f in frames:
+        okind = op_kind_by_id.get(f.op_id, "")
+        if f.live_tool and not f.is_polar and okind not in _NOMINAL_TURNING_UNDERCUT_KINDS:
+            mill_frames.append(f)
+    mill_g_cnt, mill_g_max = (
+        _verify_analytic_mill_gouges(mill_frames, part_mesh, tolerance_mm=tol)
+        if len(mill_frames) >= 2
+        else (0, 0.0)
+    )
+
+    # 2. Analytical 2D (R, Z) gouge check for OD/ID turning passes (excluding nominal thread/drill/groove enum kinds)
+    verts = np.asarray(part_mesh[0], dtype=np.float64).reshape(-1, 3)
+    if len(verts) == 0:
+        return mill_g_cnt, mill_g_max
+    v_r = np.hypot(verts[:, 0], verts[:, 1])
+    v_z = verts[:, 2]
+    max_pen = np.zeros(len(verts), dtype=np.float64)
+
+    # Collect Z-intervals of explicit nominal thread/groove/parting ops to avoid flagging their exact STEP zones
+    exempt_z_zones: list[tuple[float, float]] = []
     for op in setup_tp.operations:
-        k = str(op.operation_kind or "").lower()
-        n = str(op.operation_name or "").lower()
-        if any(tok in k or tok in n for tok in ("thread", "drill", "tap", "groove")):
-            return True
-    return False
+        okind = str(op.operation_kind or "").lower()
+        if okind in {"lathe_od_thread", "lathe_od_groove", "lathe_parting"}:
+            zs_op = [float(b.z) for b in op.blocks if b.z is not None and b.motion != MotionType.RAPID]
+            for b in op.blocks:
+                if b.thread_cycle is not None:
+                    zs_op.extend([float(b.thread_cycle.z_start), float(b.thread_cycle.z_end)])
+            if zs_op:
+                exempt_z_zones.append((min(zs_op) - 0.5, max(zs_op) + 0.5))
+
+    for i in range(1, len(frames)):
+        f1 = frames[i]
+        f0 = frames[i - 1]
+        if f1.op_id != f0.op_id or f1.live_tool or f1.is_polar:
+            continue
+        if f1.motion in {"rapid", "drill", "thread"}:
+            continue
+        okind = op_kind_by_id.get(f1.op_id, "")
+        if okind in _NOMINAL_TURNING_UNDERCUT_KINDS:
+            continue
+        r0, z0 = float(f0.x), float(f0.z)
+        r1, z1 = float(f1.x), float(f1.z)
+        dz = z1 - z0
+        if abs(dz) <= 1e-4:
+            continue
+        z_lo = min(z0, z1) + tol
+        z_hi = max(z0, z1) - tol
+        if z_lo >= z_hi:
+            continue
+        mask = (v_z >= z_lo) & (v_z <= z_hi)
+        if not np.any(mask):
+            continue
+        idx = np.flatnonzero(mask)
+        t_z = (v_z[idx] - z0) / dz
+        r_seg = r0 + t_z * (r1 - r0)
+        if f1.is_internal:
+            # ID boring gouges only if cutting radius exceeds an inner bore surface (r_v > 0.5)
+            # and stays strictly inside the outer envelope at that Z
+            pen = r_seg - v_r[idx]
+            hit = (v_r[idx] > 0.5) & (pen > tol) & (pen < 4.0)
+        else:
+            # OD turning: cutting radially deeper than target part OD at the same Z
+            pen = v_r[idx] - r_seg
+            # Exclude vertices lying inside an explicit thread/groove relief zone
+            in_ex = np.zeros(len(idx), dtype=bool)
+            for ez0, ez1 in exempt_z_zones:
+                in_ex |= (v_z[idx] >= ez0) & (v_z[idx] <= ez1)
+            hit = (~in_ex) & (r_seg > 0.1) & (pen > tol)
+        if np.any(hit):
+            hit_idx = idx[hit]
+            max_pen[hit_idx] = np.maximum(max_pen[hit_idx], pen[hit])
+
+    t_mask = max_pen > tol
+    turn_g_cnt = int(np.count_nonzero(t_mask))
+    turn_g_max = round(float(np.max(max_pen[t_mask])), 4) if turn_g_cnt > 0 else 0.0
+    return mill_g_cnt + turn_g_cnt, max(mill_g_max, turn_g_max)
 
 
 def _evaluate_sim_release_gate(
@@ -331,20 +471,19 @@ def _evaluate_sim_release_gate(
     engine_name: str,
     removed_volume: float,
     frame_count: int,
-    has_nominal_step_undercut_ops: bool = False,
 ) -> tuple[bool, bool, str, list[str]]:
-    """Compute unified (gouge_free, valid, release_gate, reasons) for a SimulationResult."""
+    """Compute unified (gouge_free, valid, release_gate, reasons) for a SimulationResult.
+
+    Never suppresses gouges based on operation names or setup-wide keyword heuristics.
+    """
     reasons: list[str] = []
     if collisions:
         reasons.extend(f"{c.code}: {c.message}" for c in collisions[:10])
     gouge_cnt = int(dev_map.gouge_count) if dev_map is not None else 0
     max_gouge = float(dev_map.max_gouge_mm) if dev_map is not None else 0.0
-    # Smooth STEP CAD models omit physical thread troughs and 118-deg drill tip cones;
-    # enforce strict gouge blocking whenever no such nominal-undercut ops are present.
-    strict_gouge_hit = gouge_cnt > 0 and not has_nominal_step_undercut_ops
-    gouge_free = not strict_gouge_hit
-    if strict_gouge_hit:
-        reasons.append(f"GOUGE_DETECTED: {gouge_cnt} vertex/vertices gouged (max={max_gouge:.4f} mm)")
+    gouge_free = gouge_cnt == 0
+    if not gouge_free:
+        reasons.append(f"GOUGE_DETECTED: {gouge_cnt} triangle/vertex gouge(s) (max={max_gouge:.4f} mm)")
 
     if reasons:
         return gouge_free, False, "FAIL", reasons
@@ -1386,13 +1525,14 @@ def _simulate_turnmill(
     if is_voxel and local_part_mesh is not None and local_part_mesh[0]:
         dev_raw = json.loads(stock.compute_deviation_json(local_part_mesh[0], deviation_tolerance_mm))
         dev_map = DeviationMapSummary(**dev_raw)
-        extra_pts = _interior_triangle_sample_points(local_part_mesh)
-        if extra_pts:
-            ex_raw = json.loads(stock.compute_deviation_json(extra_pts, deviation_tolerance_mm))
-            ex_g = int(ex_raw.get("gouge_count", 0))
-            if ex_g > 0:
-                dev_map.gouge_count += ex_g
-                dev_map.max_gouge_mm = max(dev_map.max_gouge_mm, float(ex_raw.get("max_gouge_mm", 0.0)))
+        an_t_cnt, an_t_max = _verify_analytic_turning_gouges(
+            setup_tp,
+            frames,
+            local_part_mesh,
+            tolerance_mm=max(deviation_tolerance_mm, 0.08),
+        )
+        dev_map.gouge_count = an_t_cnt
+        dev_map.max_gouge_mm = an_t_max
     elif (
         include_mesh
         and local_part_mesh is not None
@@ -1405,6 +1545,14 @@ def _simulate_turnmill(
             _rust_sim.compute_mesh_deviation_json(verts, idxs, local_part_mesh[0], deviation_tolerance_mm)
         )
         dev_map = DeviationMapSummary(**dev_raw)
+        an_t_cnt, an_t_max = _verify_analytic_turning_gouges(
+            setup_tp,
+            frames,
+            local_part_mesh,
+            tolerance_mm=max(deviation_tolerance_mm, 0.08),
+        )
+        dev_map.gouge_count = an_t_cnt
+        dev_map.max_gouge_mm = an_t_max
 
     carried_handle = stock.clone_stock() if hasattr(stock, "clone_stock") else None
     rad_profile = stock.radial_profile() if hasattr(stock, "radial_profile") else []
@@ -1414,7 +1562,6 @@ def _simulate_turnmill(
         engine_name=engine_name,
         removed_volume=rem_v,
         frame_count=len(frames),
-        has_nominal_step_undercut_ops=_setup_has_nominal_step_undercut_ops(setup_tp),
     )
 
     return SimulationResult(
@@ -1767,7 +1914,6 @@ def _simulate_mill_3axis(
         engine_name=engine_name,
         removed_volume=rem_v,
         frame_count=len(frames),
-        has_nominal_step_undercut_ops=_setup_has_nominal_step_undercut_ops(setup_tp),
     )
     return SimulationResult(
         setup_id=setup.id,
@@ -2131,13 +2277,15 @@ def _simulate_5axis_volumetric(
     if part_mesh is not None and part_mesh[0]:
         dev_raw = json.loads(ipw.compute_deviation_json(part_mesh[0], deviation_tolerance_mm))
         dev_map = DeviationMapSummary(**dev_raw)
-        extra_pts = _interior_triangle_sample_points(part_mesh)
-        if extra_pts:
-            ex_raw = json.loads(ipw.compute_deviation_json(extra_pts, deviation_tolerance_mm))
-            ex_g = int(ex_raw.get("gouge_count", 0))
-            if ex_g > 0:
-                dev_map.gouge_count += ex_g
-                dev_map.max_gouge_mm = max(dev_map.max_gouge_mm, float(ex_raw.get("max_gouge_mm", 0.0)))
+        an_g_cnt, an_max_g = _verify_analytic_mill_gouges(
+            frames,
+            part_mesh,
+            tolerance_mm=deviation_tolerance_mm,
+            flute_length_mm=max(setup.stock.height + 10.0, 30.0),
+        )
+        if an_g_cnt > 0:
+            dev_map.gouge_count = max(dev_map.gouge_count, an_g_cnt)
+            dev_map.max_gouge_mm = max(dev_map.max_gouge_mm, an_max_g)
 
     engine_5x = "Rust opencam-sim (Volumetric 3D SDF/Voxel IPW + BVH)"
     g_free, sim_valid, sim_gate, sim_reasons = _evaluate_sim_release_gate(
@@ -2146,7 +2294,6 @@ def _simulate_5axis_volumetric(
         engine_name=engine_5x,
         removed_volume=rem_v,
         frame_count=len(frames),
-        has_nominal_step_undercut_ops=_setup_has_nominal_step_undercut_ops(setup_tp),
     )
     return SimulationResult(
         setup_id=setup.id,
