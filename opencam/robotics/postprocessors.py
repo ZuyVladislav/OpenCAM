@@ -570,7 +570,12 @@ def postprocess_robot_trajectory(
     # RE-P0-13: Always verify solved joint angles against actual target_poses via Forward Kinematics (FK)
     # across all 5 robot postprocessors — NEVER trust target_poses_digest or cached pose_world alone!
     ext_cfg = traj.external_axes
-    fk_tool_len = float(traj.tool_length_mm) if traj.tool_length_mm is not None else float(tool_length_mm)
+    if traj.tool_length_mm is not None and abs(float(traj.tool_length_mm) - float(tool_length_mm)) > 1e-3:
+        raise ValueError(
+            f"Robot trajectory tool_length_mm mismatch for '{robot.key}' ({dial}): "
+            f"IK solved with {float(traj.tool_length_mm):.3f} mm, but postprocessor received {float(tool_length_mm):.3f} mm."
+        )
+    fk_tool_len = float(tool_length_mm)
     for idx_chk, (wp_chk, pose_chk) in enumerate(zip(traj.waypoints, poses, strict=True)):
         if len(wp_chk.joints_deg) < 6:
             raise ValueError(
@@ -613,9 +618,11 @@ def postprocess_robot_trajectory(
             + r_fk[2, 2] * r_exp[2, 2]
         )
         ori_diff_deg = math.degrees(math.acos(max(-1.0, min(1.0, (tr_val - 1.0) * 0.5))))
-        if ori_diff_deg > 10.0 and not wp_chk.damped_singularity_step:
+        max_ori_tol = 18.0 if (wp_chk.damped_singularity_step or wp_chk.avoidance_applied) else 10.0
+        if ori_diff_deg > max_ori_tol:
             raise ValueError(
-                f"Robot trajectory FK orientation mismatch at waypoint {idx_chk} ({ori_diff_deg:.2f} deg)."
+                f"Robot trajectory FK orientation mismatch at waypoint {idx_chk} "
+                f"({ori_diff_deg:.2f} deg > {max_ori_tol:.1f} deg)."
             )
 
     if dial == "krl":

@@ -232,16 +232,88 @@ def tilted_plane_zyx_angles(
 
 
 _COOLANT_CODE_RE = re.compile(r"^(?:[Mm]\d{1,3}(?:\s+[Mm]\d{1,3})*)?$")
-_UNSAFE_MOTION_COORD_RE = re.compile(
-    r"(?<![A-Za-z0-9_])(?:G0*[0-3](?!\d)|G8[1-9](?!\d)|G7[0-9](?!\d)|[XYZABCUVWRIJKFS][+-]?\d)",
+_ANY_NC_WORD_RE = re.compile(
+    r"([A-Za-z])\s*=?\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+))"
+)
+_UNSAFE_MACRO_OR_FRAME_RE = re.compile(
+    r"(?:#\s*(?:\d+|\[)|\$P_|\b(?:TRANS|ATRANS|ROT|AROT|SCALE|ASCALE|MIRROR|AMIRROR|CYCLE\d+|GOTO|WHILE|IF)\b"
+    r"|\bCYCL\s+DEF\b|\bPLANE\s+(?:SPATIAL|EULER|RESET)\b|\bFUNCTION\s+TCPM\b|\bL\s+[XYZABC][+-]?\d)",
     re.IGNORECASE,
 )
-_SAFE_MACHINE_HOME_RE = re.compile(r"\b(?:G28|G30|G53|SUPA)\b", re.IGNORECASE)
+_SAFE_HEADER_G_CODES = {17, 18, 19, 21, 40, 49, 54, 64, 80, 90, 94, 98, 99, 103}
+_FORBIDDEN_COORD_LETTERS = set("XYZABCUVWRIJKFS")
 
 
 def _strip_nc_comments(line: str) -> str:
     no_paren = re.sub(r"\([^)]*\)", " ", line)
-    return no_paren.split(";", 1)[0].strip()
+    no_quotes = re.sub(r'"[^"]*"', '""', no_paren)
+    return no_quotes.split(";", 1)[0].strip()
+
+
+def find_unsafe_nc_injection(raw_line: str, *, allow_header_modals: bool = False) -> Optional[str]:
+    """Detect motion, coordinate, offset-shift, unit-switch, or Macro-B tokens (including spaceless/spaced ISO)."""
+    code = _strip_nc_comments(raw_line)
+    if not code:
+        return None
+    if _UNSAFE_MACRO_OR_FRAME_RE.search(code):
+        return f"macro/frame/cycle command in '{raw_line}'"
+
+    words = [(m.group(1).upper(), float(m.group(2))) for m in _ANY_NC_WORD_RE.finditer(code)]
+    if not words:
+        return None
+
+    if not allow_header_modals:
+        for let, val in words:
+            if let == "G" or let in _FORBIDDEN_COORD_LETTERS:
+                return f"geometry/mode token '{let}{val:g}' in '{raw_line}'"
+        return None
+
+    g_ints = [int(round(val)) for let, val in words if let == "G" and abs(val - round(val)) < 1e-3]
+    g_floats = [val for let, val in words if let == "G" and abs(val - round(val)) >= 1e-3]
+    if g_floats:
+        return f"non-integer G-code {g_floats[0]} in '{raw_line}'"
+
+    has_supa = bool(re.search(r"\bSUPA\b", code, re.IGNORECASE))
+    has_g53 = 53 in g_ints or has_supa
+    has_g28_30 = 28 in g_ints or 30 in g_ints
+
+    if has_g53:
+        # Allow pure zero-coordinate machine retract such as 'G53 G00 Z0' or 'SUPA G0 Z0 D0'
+        allowed_g = {0, 53, 90}
+        if any(g not in allowed_g for g in g_ints):
+            return f"unsafe G-code combination with G53/SUPA in '{raw_line}'"
+        for let, val in words:
+            if let in {"G", "N", "D", "M"}:
+                continue
+            if let in {"X", "Y", "Z"} and abs(val) <= 1e-6:
+                continue
+            return f"non-zero or unsafe axis '{let}{val:g}' with G53/SUPA in '{raw_line}'"
+        return None
+
+    if has_g28_30:
+        # G28/G30 in G90 (or without explicit G91) traverses an intermediate WCS coordinate and can crash!
+        if 91 not in g_ints or 90 in g_ints:
+            return f"G28/G30 requires explicit incremental G91 and zero intermediate axes in '{raw_line}'"
+        allowed_g28 = {0, 28, 30, 91}
+        if any(g not in allowed_g28 for g in g_ints):
+            return f"unsafe G-code combination with G28/G30 in '{raw_line}'"
+        for let, val in words:
+            if let in {"G", "N", "M"}:
+                continue
+            if let in {"X", "Y", "Z"} and abs(val) <= 1e-6:
+                continue
+            return f"non-zero intermediate axis '{let}{val:g}' in G28/G30 header/footer '{raw_line}'"
+        return None
+
+    for g in g_ints:
+        if g not in _SAFE_HEADER_G_CODES:
+            return f"disallowed G-code G{g} in header/footer '{raw_line}'"
+    for let, val in words:
+        if let in _FORBIDDEN_COORD_LETTERS:
+            return f"coordinate/feed/spindle token '{let}{val:g}' in header/footer '{raw_line}'"
+        if let in {"P", "Q", "L"} and 103 not in g_ints and 64 not in g_ints:
+            return f"parameter token '{let}{val:g}' in header/footer '{raw_line}'"
+    return None
 
 
 class PostProcessorConfig(BaseModel):
@@ -285,10 +357,10 @@ class PostProcessorConfig(BaseModel):
             raw = str(ln)
             if "\n" in raw or "\r" in raw:
                 raise ValueError("Header/footer lines must be single-line entries without embedded newlines")
-            code = _strip_nc_comments(raw)
-            if code and not _SAFE_MACHINE_HOME_RE.search(code) and _UNSAFE_MOTION_COORD_RE.search(code):
+            reason = find_unsafe_nc_injection(raw, allow_header_modals=True)
+            if reason is not None:
                 raise ValueError(
-                    f"Unsafe motion/coordinate command rejected in program header/footer: '{raw}'"
+                    f"Unsafe motion/coordinate/offset command rejected in program header/footer ({reason}): '{raw}'"
                 )
             cleaned.append(raw)
         return cleaned

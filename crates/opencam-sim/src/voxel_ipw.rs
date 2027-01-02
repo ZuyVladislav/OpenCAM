@@ -543,6 +543,57 @@ enum InitialStockShape {
 }
 
 impl InitialStockShape {
+    #[inline]
+    pub(crate) fn signed_distance(&self, p: Vec3) -> f64 {
+        match *self {
+            InitialStockShape::Box { bmin, bmax } => {
+                let dx = (bmin[0] - p[0]).max(p[0] - bmax[0]);
+                let dy = (bmin[1] - p[1]).max(p[1] - bmax[1]);
+                let dz = (bmin[2] - p[2]).max(p[2] - bmax[2]);
+                if dx <= 0.0 && dy <= 0.0 && dz <= 0.0 {
+                    dx.max(dy).max(dz)
+                } else {
+                    let ox = dx.max(0.0);
+                    let oy = dy.max(0.0);
+                    let oz = dz.max(0.0);
+                    (ox * ox + oy * oy + oz * oz).sqrt()
+                }
+            }
+            InitialStockShape::Cylinder {
+                z_min,
+                z_max,
+                radius,
+            } => {
+                let dr = p[0].hypot(p[1]) - radius;
+                let dz = (z_min - p[2]).max(p[2] - z_max);
+                if dr <= 0.0 && dz <= 0.0 {
+                    dr.max(dz)
+                } else {
+                    dr.max(0.0).hypot(dz.max(0.0))
+                }
+            }
+            InitialStockShape::HexBar {
+                z_min,
+                z_max,
+                apothem,
+                phase_deg,
+            } => {
+                let ph = phase_deg.to_radians();
+                let cp = ph.cos();
+                let sp = ph.sin();
+                let rx = p[0] * cp + p[1] * sp;
+                let ry = -p[0] * sp + p[1] * cp;
+                let dh = hex_sdf_2d(rx, ry, apothem);
+                let dz = (z_min - p[2]).max(p[2] - z_max);
+                if dh <= 0.0 && dz <= 0.0 {
+                    dh.max(dz)
+                } else {
+                    dh.max(0.0).hypot(dz.max(0.0))
+                }
+            }
+        }
+    }
+
     fn exact_tool_witness(
         &self,
         base: Vec3,
@@ -1112,10 +1163,11 @@ impl VoxelIpwStock {
             return false;
         }
 
-        // Exact analytical CSG edge & corner check (resolution-independent across 18/36/80+ grids):
-        // catches shallow edge clips (e.g. Y=24.98, 0.020mm penetration) and corner clips
-        // that fall between voxel centers due to trilinear SDF corner rounding.
-        if shrink < 0.05 && !self.has_turning_cut && !self.flipped {
+        // Exact analytical CSG edge, corner & freshly-machined IPW wall check (resolution-independent across 18/36/80+ grids):
+        // catches shallow edge clips (e.g. Y=24.98, 0.020mm), corner clips, and 0.005mm/0.020mm rapid hits into
+        // freshly carved internal walls where coarse trilinear voxel SDF smears the cut boundary.
+        let use_exact_csg = shrink < 0.05 && !self.has_turning_cut && !self.flipped;
+        if use_exact_csg {
             let eff_r = (radius - shrink).max(0.05);
             if let Some(q_witness) =
                 self.initial_shape
@@ -1135,10 +1187,11 @@ impl VoxelIpwStock {
         let cell_min = self.dx.min(self.dy).min(self.dz).max(0.25);
         let step_h = (cell_min * 0.85).min(radius * 0.6).max(0.5);
         let n_h = ((length / step_h).ceil() as usize).clamp(3, 24);
+        let csg_thresh = -0.0015_f64;
 
         for ih in 0..=n_h {
             let h = if ih == 0 {
-                (0.02 * length).min(0.05)
+                (0.005 * length).min(0.02)
             } else {
                 length * (ih as f64 / n_h as f64)
             };
@@ -1162,34 +1215,54 @@ impl VoxelIpwStock {
             {
                 continue;
             }
-            if self.sample_sdf(c) < sdf_thresh {
+            let c_in_stock = if use_exact_csg {
+                self.exact_csg_ipw_sdf(c) < csg_thresh
+            } else {
+                self.sample_sdf(c) < sdf_thresh
+            };
+            if c_in_stock {
                 return true;
             }
             let r_probe = (r_loc - shrink).max(0.0);
             if r_probe > 1e-4 {
-                for k in 0..16 {
-                    let ang = (k as f64) * (std::f64::consts::TAU / 16.0);
+                let n_ring = if use_exact_csg && !self.recorded_sweeps.is_empty() {
+                    72usize
+                } else {
+                    16usize
+                };
+                for k in 0..n_ring {
+                    let ang = (k as f64) * (std::f64::consts::TAU / n_ring as f64);
                     let (sa, ca) = ang.sin_cos();
                     let pt = [
                         c[0] + r_probe * (ca * e1[0] + sa * e2[0]),
                         c[1] + r_probe * (ca * e1[1] + sa * e2[1]),
                         c[2] + r_probe * (ca * e1[2] + sa * e2[2]),
                     ];
-                    if self.sample_sdf(pt) < sdf_thresh {
+                    let pt_hit = if use_exact_csg {
+                        self.exact_csg_ipw_sdf(pt) < csg_thresh
+                    } else {
+                        self.sample_sdf(pt) < sdf_thresh
+                    };
+                    if pt_hit {
                         return true;
                     }
                 }
-                if r_probe > cell_min {
+                if r_probe > cell_min || use_exact_csg {
                     let r_mid = r_probe * 0.5;
-                    for k in 0..8 {
-                        let ang = (k as f64) * (std::f64::consts::TAU / 8.0);
+                    for k in 0..16 {
+                        let ang = (k as f64) * (std::f64::consts::TAU / 16.0);
                         let (sa, ca) = ang.sin_cos();
                         let pt = [
                             c[0] + r_mid * (ca * e1[0] + sa * e2[0]),
                             c[1] + r_mid * (ca * e1[1] + sa * e2[1]),
                             c[2] + r_mid * (ca * e1[2] + sa * e2[2]),
                         ];
-                        if self.sample_sdf(pt) < sdf_thresh {
+                        let pt_hit = if use_exact_csg {
+                            self.exact_csg_ipw_sdf(pt) < csg_thresh
+                        } else {
+                            self.sample_sdf(pt) < sdf_thresh
+                        };
+                        if pt_hit {
                             return true;
                         }
                     }
@@ -1197,6 +1270,26 @@ impl VoxelIpwStock {
             }
         }
         false
+    }
+
+    #[inline]
+    fn exact_csg_ipw_sdf(&self, p: Vec3) -> f64 {
+        let mut d = self.initial_shape.signed_distance(p);
+        if d >= 0.0 {
+            return d;
+        }
+        for sw in &self.recorded_sweeps {
+            if sw.contains_point(p) {
+                let d_cut = -sw.signed_distance(p);
+                if d_cut > d {
+                    d = d_cut;
+                    if d >= 0.0 {
+                        return d;
+                    }
+                }
+            }
+        }
+        d
     }
 
     /// Subtract a simultaneous 5-axis oriented tool sweep from the volumetric IPW (supports undercuts!).
@@ -2384,6 +2477,78 @@ mod tests {
             assert!(
                 st_safe.collisions.is_empty(),
                 "VoxelIpw {nx}x{ny}x{nz} false-flagged safe Y=25.05 G00"
+            );
+
+            // 4. Freshly machined internal wall Y=15.0 (after G01 pass at Y=20, R=5):
+            //    0.005 mm and 0.020 mm rapid clips MUST be caught even on coarse 18x18x12 grid,
+            //    while +0.020 mm clearance at Y=20.02 MUST pass cleanly.
+            for &pen_mm in &[0.005_f64, 0.020_f64] {
+                let mut st_fresh = VoxelIpwStock::new_box(-20.0, 20.0, -20.0, 20.0, -20.0, 0.0, nx, ny, nz);
+                st_fresh.apply_5axis_sweep(
+                    ToolSweep5Axis {
+                        p0: [-30.0, 20.0, -10.0],
+                        axis0: [0.0, 0.0, 1.0],
+                        p1: [30.0, 20.0, -10.0],
+                        axis1: [0.0, 0.0, 1.0],
+                        tool_radius: 5.0,
+                        flute_length: 25.0,
+                        is_ball: false,
+                        is_rapid: false,
+                    },
+                    "cut_wall",
+                    1,
+                );
+                st_fresh.apply_5axis_sweep(
+                    ToolSweep5Axis {
+                        p0: [-30.0, 20.0 - pen_mm, -5.0],
+                        axis0: [0.0, 0.0, 1.0],
+                        p1: [30.0, 20.0 - pen_mm, -5.0],
+                        axis1: [0.0, 0.0, 1.0],
+                        tool_radius: 5.0,
+                        flute_length: 25.0,
+                        is_ball: false,
+                        is_rapid: true,
+                    },
+                    "graze_fresh",
+                    2,
+                );
+                assert!(
+                    st_fresh.collisions.iter().any(|c| c.code == "RAPID_IN_STOCK"),
+                    "VoxelIpw {nx}x{ny}x{nz} missed {pen_mm}mm rapid into freshly machined wall Y=15"
+                );
+            }
+            let mut st_fresh_ok = VoxelIpwStock::new_box(-20.0, 20.0, -20.0, 20.0, -20.0, 0.0, nx, ny, nz);
+            st_fresh_ok.apply_5axis_sweep(
+                ToolSweep5Axis {
+                    p0: [-30.0, 20.0, -10.0],
+                    axis0: [0.0, 0.0, 1.0],
+                    p1: [30.0, 20.0, -10.0],
+                    axis1: [0.0, 0.0, 1.0],
+                    tool_radius: 5.0,
+                    flute_length: 25.0,
+                    is_ball: false,
+                    is_rapid: false,
+                },
+                "cut_wall_ok",
+                1,
+            );
+            st_fresh_ok.apply_5axis_sweep(
+                ToolSweep5Axis {
+                    p0: [-30.0, 20.02, -5.0],
+                    axis0: [0.0, 0.0, 1.0],
+                    p1: [30.0, 20.02, -5.0],
+                    axis1: [0.0, 0.0, 1.0],
+                    tool_radius: 5.0,
+                    flute_length: 25.0,
+                    is_ball: false,
+                    is_rapid: true,
+                },
+                "clear_fresh_ok",
+                2,
+            );
+            assert!(
+                st_fresh_ok.collisions.is_empty(),
+                "VoxelIpw {nx}x{ny}x{nz} false-flagged safe +0.02mm pass along freshly machined wall"
             );
         }
     }

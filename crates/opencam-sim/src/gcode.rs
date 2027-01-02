@@ -314,7 +314,8 @@ pub fn parse_and_verify_gcode(gcode: &str, dialect: &str) -> FastGCodeStats {
         }
 
         if line_starts_brother_tap {
-            active_tap_cycle = Some(77);
+            let bro_g = if line_g_vals.contains(&78) { 78 } else { 77 };
+            active_tap_cycle = Some(bro_g);
             tap_initial_pitch = None;
             if feed_mode == 93 {
                 errors.push(format!(
@@ -329,12 +330,17 @@ pub fn parse_and_verify_gcode(gcode: &str, dialect: &str) -> FastGCodeStats {
                     idx + 1
                 ));
             }
-            if let Some(iv) = line_i {
-                if iv <= 0.0 {
-                    errors.push(format!(
-                        "Line {}: Brother G77/G78 tapping requires positive pitch I > 0 (got I={iv})",
-                        idx + 1
-                    ));
+            match line_i {
+                None => errors.push(format!(
+                    "Line {}: Brother G{bro_g} tapping missing required positive pitch I > 0",
+                    idx + 1
+                )),
+                Some(iv) if iv <= 0.0 => errors.push(format!(
+                    "Line {}: Brother G{bro_g} tapping requires positive pitch I > 0 (got I={iv})",
+                    idx + 1
+                )),
+                Some(iv) => {
+                    tap_initial_pitch = Some(iv);
                 }
             }
         } else if let Some(tap_g) = line_starts_tap {
@@ -391,25 +397,46 @@ pub fn parse_and_verify_gcode(gcode: &str, dialect: &str) -> FastGCodeStats {
                         idx + 1
                     ));
                 }
-                if tap_g != 77 {
-                    if let Some(fv) = eff_f {
-                        if fv > 0.0 && eff_s > 0.0 {
-                            let pitch = if feed_mode == 94 { fv / eff_s } else { fv };
-                            if feed_mode == 94 && !(0.15 - 1e-6..=15.0 + 1e-6).contains(&pitch) {
+                if matches!(tap_g, 77 | 78) {
+                    if let Some(iv) = line_i {
+                        if iv <= 0.0 {
+                            errors.push(format!(
+                                "Line {}: Modal Brother G{tap_g} pitch I={iv} must be > 0",
+                                idx + 1
+                            ));
+                        } else if let Some(prev_p) = tap_initial_pitch {
+                            if (iv - prev_p).abs() > (0.015_f64).max(0.01 * prev_p) {
                                 errors.push(format!(
-                                    "Line {}: Modal tapping G{tap_g} F={fv:.3} with S={eff_s:.1} yields implausible pitch {pitch:.4} mm/rev",
+                                    "Line {}: Modal Brother G{tap_g} pitch change alters pitch from {prev_p:.4} to {iv:.4} mm/rev",
                                     idx + 1
                                 ));
-                            } else if let Some(prev_p) = tap_initial_pitch {
-                                if (pitch - prev_p).abs() > (0.015_f64).max(0.01 * prev_p) {
-                                    errors.push(format!(
-                                        "Line {}: Modal tapping G{tap_g} feed/RPM change alters pitch from {prev_p:.4} to {pitch:.4} mm/rev",
-                                        idx + 1
-                                    ));
-                                }
-                            } else {
-                                tap_initial_pitch = Some(pitch);
                             }
+                        } else {
+                            tap_initial_pitch = Some(iv);
+                        }
+                    } else if tap_initial_pitch.is_none() {
+                        errors.push(format!(
+                            "Line {}: Modal Brother G{tap_g} missing required pitch I > 0",
+                            idx + 1
+                        ));
+                    }
+                } else if let Some(fv) = eff_f {
+                    if fv > 0.0 && eff_s > 0.0 {
+                        let pitch = if feed_mode == 94 { fv / eff_s } else { fv };
+                        if feed_mode == 94 && !(0.15 - 1e-6..=15.0 + 1e-6).contains(&pitch) {
+                            errors.push(format!(
+                                "Line {}: Modal tapping G{tap_g} F={fv:.3} with S={eff_s:.1} yields implausible pitch {pitch:.4} mm/rev",
+                                idx + 1
+                            ));
+                        } else if let Some(prev_p) = tap_initial_pitch {
+                            if (pitch - prev_p).abs() > (0.015_f64).max(0.01 * prev_p) {
+                                errors.push(format!(
+                                    "Line {}: Modal tapping G{tap_g} feed/RPM change alters pitch from {prev_p:.4} to {pitch:.4} mm/rev",
+                                    idx + 1
+                                ));
+                            }
+                        } else {
+                            tap_initial_pitch = Some(pitch);
                         }
                     }
                 }
@@ -592,5 +619,11 @@ mod tests {
         let clean = "%\nO1003\nG17 G21 G40 G80 G90 G94\nS1500 M03\nG93 G01 X25. F80.\nG94\nS400 M03\nG84 X30. Y15. Z-10. R3. F500.\nX40. Y15.\nG80\nM30\n%\n";
         let rep_ok = parse_and_verify_gcode(clean, "haas");
         assert!(rep_ok.valid, "Valid G93->G94->G84 must pass: {rep_ok:?}");
+
+        // 5. Brother G77 without I pitch or with modal I pitch drift must FAIL
+        let bro_no_i = "G17 G21 G90\nS400 M03\nG77 X30. Y15. Z-10. R3.\nG80\nM30\n";
+        assert!(!parse_and_verify_gcode(bro_no_i, "brother").valid);
+        let bro_modal_drift = "G17 G21 G90\nS400 M03\nG77 X30. Y15. Z-10. R3. I1.25\nX40. I0.5\nG80\nM30\n";
+        assert!(!parse_and_verify_gcode(bro_modal_drift, "brother").valid);
     }
 }

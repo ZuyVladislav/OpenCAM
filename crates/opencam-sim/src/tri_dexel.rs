@@ -378,37 +378,6 @@ impl TriDexelStock {
         (in_z as u8) + (in_x as u8) + (in_y as u8) >= 2
     }
 
-    /// Strict 3-axis consensus inside check (point lies inside remaining X, Y, and Z dexel spans).
-    fn is_point_inside_all3(&self, p: [f64; 3]) -> bool {
-        if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
-            return false;
-        }
-        if p[0] < self.x_min
-            || p[0] > self.x_max
-            || p[1] < self.y_min
-            || p[1] > self.y_max
-            || p[2] < self.z_min
-            || p[2] > self.z_max
-        {
-            return false;
-        }
-        let ix = (((p[0] - self.x_min) / self.dx).floor() as isize).clamp(0, self.nx as isize - 1) as usize;
-        let iy = (((p[1] - self.y_min) / self.dy).floor() as isize).clamp(0, self.ny as isize - 1) as usize;
-        let iz = (((p[2] - self.z_min) / self.dz).floor() as isize).clamp(0, self.nz as isize - 1) as usize;
-
-        let in_z = self.z_grid[ix * self.ny + iy]
-            .iter()
-            .any(|&(a, b)| p[2] >= a - 1e-6 && p[2] <= b + 1e-6);
-        let in_x = self.x_grid[iy * self.nz + iz]
-            .iter()
-            .any(|&(a, b)| p[0] >= a - 1e-6 && p[0] <= b + 1e-6);
-        let in_y = self.y_grid[ix * self.nz + iz]
-            .iter()
-            .any(|&(a, b)| p[1] >= a - 1e-6 && p[1] <= b + 1e-6);
-
-        in_z && in_x && in_y
-    }
-
     /// Subtract one 5-axis tool pose `(tip, u, radius, flute_length, is_ball)` from all three orthogonal grids.
     fn subtract_tool_pose(
         &mut self,
@@ -529,10 +498,11 @@ impl TriDexelStock {
             return false;
         }
 
-        // Exact analytical edge & corner intersection guard against remaining stock (resolution-independent):
-        // closes shallow edge (e.g. Y=24.98, 0.020mm penetration) and corner (0.080mm diagonal) blind spots
-        // that fall outside cell-center rays at 18/36/80 grid resolutions.
+        // Exact analytical CSG edge, corner & freshly-machined IPW wall check (resolution-independent):
+        // closes shallow edge (e.g. Y=24.98, 0.020mm), corner (0.080mm diagonal), and 0.005mm/0.020mm
+        // freshly-machined wall blind spots without false-flagging tilted 5X G00 vertical retracts.
         if min_overlap < 0.04 {
+            let csg_thresh = -0.0015_f64;
             if let Some(q_witness) = exact_tool_aabb_witness(
                 base,
                 u,
@@ -546,11 +516,86 @@ impl TriDexelStock {
                 let cut_away = self
                     .recorded_sweeps
                     .iter()
-                    .any(|sw| sw.contains_point(q_witness) && sw.signed_distance(q_witness) < -0.002);
-                if !cut_away && self.is_point_inside_all3(q_witness) {
+                    .any(|sw| sw.contains_point(q_witness) && sw.signed_distance(q_witness) <= -0.0005);
+                if !cut_away {
                     return true;
                 }
             }
+            let ref_v = if u[0].abs() < 0.9 {
+                [1.0, 0.0, 0.0]
+            } else {
+                [0.0, 1.0, 0.0]
+            };
+            let e1 = norm3([
+                u[1] * ref_v[2] - u[2] * ref_v[1],
+                u[2] * ref_v[0] - u[0] * ref_v[2],
+                u[0] * ref_v[1] - u[1] * ref_v[0],
+            ]);
+            let e2 = [
+                u[1] * e1[2] - u[2] * e1[1],
+                u[2] * e1[0] - u[0] * e1[2],
+                u[0] * e1[1] - u[1] * e1[0],
+            ];
+            let cell_min = self.dx.min(self.dy).min(self.dz).max(0.25);
+            let step_h = (cell_min * 0.85).min(radius * 0.6).max(0.5);
+            let n_h = ((length / step_h).ceil() as usize).clamp(3, 24);
+            let n_ring = if self.recorded_sweeps.is_empty() { 16usize } else { 72usize };
+            for ih in 0..=n_h {
+                let h = if ih == 0 {
+                    (0.005 * length).min(0.02)
+                } else {
+                    length * (ih as f64 / n_h as f64)
+                };
+                let r_loc = if is_ball && h < eff_r {
+                    let dh = eff_r - h;
+                    (eff_r * eff_r - dh * dh).max(0.0).sqrt()
+                } else {
+                    eff_r
+                };
+                let c = [base[0] + h * u[0], base[1] + h * u[1], base[2] + h * u[2]];
+                if c[0] + r_loc < self.x_min
+                    || c[0] - r_loc > self.x_max
+                    || c[1] + r_loc < self.y_min
+                    || c[1] - r_loc > self.y_max
+                    || c[2] + r_loc < self.z_min
+                    || c[2] - r_loc > self.z_max
+                {
+                    continue;
+                }
+                if self.exact_csg_ipw_sdf(c) < csg_thresh {
+                    return true;
+                }
+                if r_loc > 1e-4 {
+                    for k in 0..n_ring {
+                        let ang = (k as f64) * (std::f64::consts::TAU / n_ring as f64);
+                        let (sa, ca) = ang.sin_cos();
+                        let pt = [
+                            c[0] + r_loc * (ca * e1[0] + sa * e2[0]),
+                            c[1] + r_loc * (ca * e1[1] + sa * e2[1]),
+                            c[2] + r_loc * (ca * e1[2] + sa * e2[2]),
+                        ];
+                        if self.exact_csg_ipw_sdf(pt) < csg_thresh {
+                            return true;
+                        }
+                    }
+                    if r_loc > self.dx.min(self.dy).min(self.dz) * 0.5 {
+                        let r_mid = r_loc * 0.5;
+                        for k in 0..16 {
+                            let ang = (k as f64) * (std::f64::consts::TAU / 16.0);
+                            let (sa, ca) = ang.sin_cos();
+                            let pt = [
+                                c[0] + r_mid * (ca * e1[0] + sa * e2[0]),
+                                c[1] + r_mid * (ca * e1[1] + sa * e2[1]),
+                                c[2] + r_mid * (ca * e1[2] + sa * e2[2]),
+                            ];
+                            if self.exact_csg_ipw_sdf(pt) < csg_thresh {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            return false;
         }
 
         let ix0 = (((bx0 - self.x_min) / self.dx).floor() as isize).clamp(0, self.nx as isize - 1) as usize;
@@ -622,6 +667,36 @@ impl TriDexelStock {
         false
     }
 
+    #[inline]
+    fn exact_csg_ipw_sdf(&self, p: [f64; 3]) -> f64 {
+        let dx = (self.x_min - p[0]).max(p[0] - self.x_max);
+        let dy = (self.y_min - p[1]).max(p[1] - self.y_max);
+        let dz = (self.z_min - p[2]).max(p[2] - self.z_max);
+        let mut d = if dx <= 0.0 && dy <= 0.0 && dz <= 0.0 {
+            dx.max(dy).max(dz)
+        } else {
+            let ox = dx.max(0.0);
+            let oy = dy.max(0.0);
+            let oz = dz.max(0.0);
+            (ox * ox + oy * oy + oz * oz).sqrt()
+        };
+        if d >= 0.0 {
+            return d;
+        }
+        for sw in &self.recorded_sweeps {
+            if sw.contains_point(p) {
+                let d_cut = -sw.signed_distance(p);
+                if d_cut > d {
+                    d = d_cut;
+                    if d >= 0.0 {
+                        return d;
+                    }
+                }
+            }
+        }
+        d
+    }
+
     /// Apply a 5-axis (or 3-axis / robotics) linear tool sweep across all 3 orthogonal dexel grids.
     pub fn apply_5axis_sweep(&mut self, sweep: ToolSweep5Axis, op_id: &str, block_index: usize) {
         self.apply_5axis_sweep_with_assembly(sweep, ToolAssemblyExtra::default(), op_id, block_index);
@@ -690,8 +765,8 @@ impl TriDexelStock {
                     let cut_away = self
                         .recorded_sweeps
                         .iter()
-                        .any(|sw| sw.contains_point(q_witness) && sw.signed_distance(q_witness) < -0.002);
-                    if !cut_away && self.is_point_inside_all3(q_witness) {
+                        .any(|sw| sw.contains_point(q_witness) && sw.signed_distance(q_witness) <= -0.0005);
+                    if !cut_away {
                         rapid_hit = true;
                         rapid_hit_pt = [
                             sweep.p0[0] + t_hit * dp[0],
@@ -1225,6 +1300,78 @@ mod tests {
             assert!(
                 st_safe.collisions.is_empty(),
                 "TriDexel {nx}x{ny}x{nz} false-flagged safe Y=25.05 G00"
+            );
+
+            // 4. Freshly machined internal wall Y=15.0 (0.005 mm and 0.020 mm rapid clips)
+            for &pen_mm in &[0.005_f64, 0.020_f64] {
+                let mut st_fresh = TriDexelStock::new_box(-20.0, 20.0, -20.0, 20.0, -20.0, 0.0, nx, ny, nz);
+                st_fresh.apply_5axis_sweep(
+                    ToolSweep5Axis {
+                        p0: [-30.0, 20.0, -10.0],
+                        axis0: [0.0, 0.0, 1.0],
+                        p1: [30.0, 20.0, -10.0],
+                        axis1: [0.0, 0.0, 1.0],
+                        tool_radius: 5.0,
+                        flute_length: 25.0,
+                        is_ball: false,
+                        is_rapid: false,
+                    },
+                    "cut_wall",
+                    1,
+                );
+                st_fresh.apply_5axis_sweep(
+                    ToolSweep5Axis {
+                        p0: [-30.0, 20.0 - pen_mm, -5.0],
+                        axis0: [0.0, 0.0, 1.0],
+                        p1: [30.0, 20.0 - pen_mm, -5.0],
+                        axis1: [0.0, 0.0, 1.0],
+                        tool_radius: 5.0,
+                        flute_length: 25.0,
+                        is_ball: false,
+                        is_rapid: true,
+                    },
+                    "graze_fresh",
+                    2,
+                );
+                assert!(
+                    st_fresh.collisions.iter().any(|c| c.code == "RAPID_IN_STOCK"),
+                    "TriDexel {nx}x{ny}x{nz} missed {pen_mm}mm rapid into freshly machined wall Y=15"
+                );
+            }
+            // Safe +0.02mm pass along freshly machined wall AND vertical G00 retract from tilted 5X G01 top-plane exit
+            let mut st_fresh_ok = TriDexelStock::new_box(-50.0, 50.0, -50.0, 50.0, 0.0, 58.0, nx, ny, nz);
+            let tilt_axis = norm3([-0.4188, 0.1970, 0.8865]);
+            st_fresh_ok.apply_5axis_sweep(
+                ToolSweep5Axis {
+                    p0: [-35.616, 35.616, 43.35],
+                    axis0: tilt_axis,
+                    p1: [-42.534, 38.870, 58.0],
+                    axis1: tilt_axis,
+                    tool_radius: 5.0,
+                    flute_length: 25.0,
+                    is_ball: false,
+                    is_rapid: false,
+                },
+                "tilted_exit_g01",
+                1,
+            );
+            st_fresh_ok.apply_5axis_sweep(
+                ToolSweep5Axis {
+                    p0: [-42.534, 38.870, 58.0],
+                    axis0: tilt_axis,
+                    p1: [-42.534, 38.870, 70.0],
+                    axis1: tilt_axis,
+                    tool_radius: 5.0,
+                    flute_length: 25.0,
+                    is_ball: false,
+                    is_rapid: true,
+                },
+                "tilted_vertical_retract_g00",
+                2,
+            );
+            assert!(
+                st_fresh_ok.collisions.is_empty(),
+                "TriDexel {nx}x{ny}x{nz} false-flagged vertical G00 retract from tilted 5X G01 exit"
             );
         }
     }

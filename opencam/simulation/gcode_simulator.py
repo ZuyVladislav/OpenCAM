@@ -1121,6 +1121,8 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
     hh_datum_x, hh_datum_y, hh_datum_z = 0.0, 0.0, 0.0
     hh_cc_x, hh_cc_y = 0.0, 0.0
     hh_has_cc = False
+    g52_shift = [0.0, 0.0, 0.0]
+    g92_shift = [0.0, 0.0, 0.0]
 
     rtcp_modes: set[str] = set()
     tilted_modes: set[str] = set()
@@ -1813,6 +1815,27 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
             x, z = x_clear, z_start_th
             continue
 
+        # Model G52 (local work-coordinate shift) and G92 (workpiece datum shift) explicitly
+        if any(abs(g - 52.0) < 0.05 for g in g_codes):
+            for idx_s, ax_s in enumerate(("X", "Y", "Z")):
+                if ax_s in word_map:
+                    g52_shift[idx_s] = word_map[ax_s] * unit_scale
+            continue
+
+        if any(abs(g - 92.0) < 0.05 for g in g_codes) and any(k in word_map for k in ("X", "Y", "Z")):
+            if not frames:
+                if "X" in word_map:
+                    x = word_map["X"] * unit_scale
+                if "Y" in word_map:
+                    y = word_map["Y"] * unit_scale
+                if "Z" in word_map:
+                    z = word_map["Z"] * unit_scale
+            else:
+                for idx_s, (ax_s, cur_v) in enumerate((("X", x), ("Y", y), ("Z", z))):
+                    if ax_s in word_map:
+                        g92_shift[idx_s] = cur_v - (word_map[ax_s] * unit_scale) - g52_shift[idx_s]
+            continue
+
         # Model G53 (machine coordinates) and G28 (intermediate point -> machine home) explicitly
         if any(abs(g - 53.0) < 0.05 for g in g_codes):
             wcs_off = spec.wcs_machine_offset
@@ -1836,9 +1859,9 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
 
         if any(abs(g - 28.0) < 0.05 for g in g_codes):
             # ISO 6983 G28: Step 1 move to intermediate point (respecting G90/G91), Step 2 move named axes to machine home
-            ix = (word_map["X"] * unit_scale if abs_mode else x + word_map["X"] * unit_scale) if "X" in word_map else x
-            iy = (word_map["Y"] * unit_scale if abs_mode else y + word_map["Y"] * unit_scale) if "Y" in word_map else y
-            iz = (word_map["Z"] * unit_scale if abs_mode else z + word_map["Z"] * unit_scale) if "Z" in word_map else z
+            ix = ((word_map["X"] * unit_scale + g52_shift[0] + g92_shift[0]) if abs_mode else x + word_map["X"] * unit_scale) if "X" in word_map else x
+            iy = ((word_map["Y"] * unit_scale + g52_shift[1] + g92_shift[1]) if abs_mode else y + word_map["Y"] * unit_scale) if "Y" in word_map else y
+            iz = ((word_map["Z"] * unit_scale + g52_shift[2] + g92_shift[2]) if abs_mode else z + word_map["Z"] * unit_scale) if "Z" in word_map else z
             if abs(ix - x) > 1e-6 or abs(iy - y) > 1e-6 or abs(iz - z) > 1e-6:
                 x, y, z = ix, iy, iz
                 _emit(src_ln, "rapid", x, y, z, feed)
@@ -1871,19 +1894,19 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
         if active_cycle is not None and (has_axis or "L" in word_map or "R" in word_map):
             if "R" in word_map:
                 r_scaled = word_map["R"] * unit_scale
-                cycle_r = r_scaled if abs_mode else (initial_z + r_scaled)
+                cycle_r = (r_scaled + g52_shift[2] + g92_shift[2]) if abs_mode else (initial_z + r_scaled)
             if "Z" in word_map:
                 z_scaled = word_map["Z"] * unit_scale
-                cycle_z = z_scaled if abs_mode else (cycle_r + z_scaled)
+                cycle_z = (z_scaled + g52_shift[2] + g92_shift[2]) if abs_mode else (cycle_r + z_scaled)
             if "Q" in word_map:
                 q_val = abs(word_map["Q"])
                 cycle_q = (q_val / 1000.0 if (unit_scale == 1.0 and q_val > 100.0) else q_val) * unit_scale
             l_count = max(0, min(500, int(round(word_map["L"])))) if "L" in word_map else 1
             if l_count == 0:
                 if "X" in word_map:
-                    x = word_map["X"] * unit_scale if abs_mode else x + word_map["X"] * unit_scale
+                    x = (word_map["X"] * unit_scale + g52_shift[0] + g92_shift[0]) if abs_mode else x + word_map["X"] * unit_scale
                 if "Y" in word_map:
-                    y = word_map["Y"] * unit_scale if abs_mode else y + word_map["Y"] * unit_scale
+                    y = (word_map["Y"] * unit_scale + g52_shift[1] + g92_shift[1]) if abs_mode else y + word_map["Y"] * unit_scale
                 continue
             dx_inc = (word_map["X"] * unit_scale) if (not abs_mode and "X" in word_map) else 0.0
             dy_inc = (word_map["Y"] * unit_scale) if (not abs_mode and "Y" in word_map) else 0.0
@@ -1891,9 +1914,9 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
                 if abs_mode:
                     if rep_i == 0:
                         if "X" in word_map:
-                            x = word_map["X"] * unit_scale
+                            x = word_map["X"] * unit_scale + g52_shift[0] + g92_shift[0]
                         if "Y" in word_map:
-                            y = word_map["Y"] * unit_scale
+                            y = word_map["Y"] * unit_scale + g52_shift[1] + g92_shift[1]
                 else:
                     x += dx_inc
                     y += dy_inc
@@ -1909,11 +1932,11 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
                     issues.append(f"Line {src_ln}: Non-positive inverse-time feedrate F{word_map['F']} in G93 mode.")
             prev_pt = (x, y, z)
             if "X" in word_map:
-                x = word_map["X"] * unit_scale if abs_mode else x + word_map["X"] * unit_scale
+                x = (word_map["X"] * unit_scale + g52_shift[0] + g92_shift[0]) if abs_mode else x + word_map["X"] * unit_scale
             if "Y" in word_map:
-                y = word_map["Y"] * unit_scale if abs_mode else y + word_map["Y"] * unit_scale
+                y = (word_map["Y"] * unit_scale + g52_shift[1] + g92_shift[1]) if abs_mode else y + word_map["Y"] * unit_scale
             if "Z" in word_map:
-                z = word_map["Z"] * unit_scale if abs_mode else z + word_map["Z"] * unit_scale
+                z = (word_map["Z"] * unit_scale + g52_shift[2] + g92_shift[2]) if abs_mode else z + word_map["Z"] * unit_scale
             if "A" in word_map:
                 a_deg = word_map["A"] if abs_mode else a_deg + word_map["A"]
             if "B" in word_map:
