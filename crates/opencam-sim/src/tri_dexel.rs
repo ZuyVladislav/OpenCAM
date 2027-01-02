@@ -540,12 +540,18 @@ impl TriDexelStock {
             let step_h = (cell_min * 0.85).min(radius * 0.6).max(0.5);
             let n_h = ((length / step_h).ceil() as usize).clamp(3, 24);
             let n_ring = if self.recorded_sweeps.is_empty() { 16usize } else { 72usize };
-            for ih in 0..=n_h {
-                let h = if ih == 0 {
-                    (0.005 * length).min(0.02)
-                } else {
-                    length * (ih as f64 / n_h as f64)
-                };
+            // NEW-P0-04: Always probe the exact bottom face h = 0.0 (plus near-tip offset for ball/side rim)
+            // so shallow rapid floor penetrations (0.005..0.020 mm) on freshly machined floors are never missed.
+            let near_tip_h = (0.005 * length).min(0.02);
+            let mut h_levels: Vec<f64> = Vec::with_capacity(n_h + 2);
+            h_levels.push(0.0);
+            if near_tip_h > 1e-6 && near_tip_h < length {
+                h_levels.push(near_tip_h);
+            }
+            for ih in 1..=n_h {
+                h_levels.push(length * (ih as f64 / n_h as f64));
+            }
+            for h in h_levels {
                 let r_loc = if is_ball && h < eff_r {
                     let dh = eff_r - h;
                     (eff_r * eff_r - dh * dh).max(0.0).sqrt()

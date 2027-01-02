@@ -94,6 +94,17 @@ def _get_or_build_rust_bdc(mesh: trimesh.Trimesh) -> Any:
     return bdc
 
 
+def _validate_finite_xy_points(xy_points: Sequence[tuple[float, float]]) -> list[tuple[float, float]]:
+    """NEW-P1-05: Strictly reject any NaN or Inf XY coordinate instead of silently substituting fallback values."""
+    pts: list[tuple[float, float]] = []
+    for idx, pt in enumerate(xy_points):
+        fx, fy = float(pt[0]), float(pt[1])
+        if not (math.isfinite(fx) and math.isfinite(fy)):
+            raise ValueError(f"Non-finite XY coordinate at index {idx}: ({fx}, {fy}) (NaN/Inf rejected)")
+        pts.append((fx, fy))
+    return pts
+
+
 def _drop_cutter_ocl_or_numpy_fallback(
     mesh: trimesh.Trimesh,
     xy_points: Sequence[tuple[float, float]],
@@ -105,20 +116,12 @@ def _drop_cutter_ocl_or_numpy_fallback(
     """OpenCAMLib (if available) or NumPy fallback for 3D drop-cutter evaluation."""
     if not xy_points:
         return []
+    finite_pts = _validate_finite_xy_points(xy_points)
     if mesh is None or len(mesh.faces) == 0:
-        return [float(z_min)] * len(xy_points)
+        return [float(z_min)] * len(finite_pts)
 
-    # Filter non-finite XY queries safely (OCL does not sanitize NaN/Inf inputs)
-    finite_indices: list[int] = []
-    finite_pts: list[tuple[float, float]] = []
-    out = [float(z_min)] * len(xy_points)
-    for idx, (px, py) in enumerate(xy_points):
-        fx, fy = float(px), float(py)
-        if math.isfinite(fx) and math.isfinite(fy):
-            finite_indices.append(idx)
-            finite_pts.append((fx, fy))
-    if not finite_pts:
-        return out
+    finite_indices = list(range(len(finite_pts)))
+    out = [float(z_min)] * len(finite_pts)
 
     if HAS_OCL and ocl is not None:
         stl_surf = ocl.STLSurf()
@@ -134,9 +137,10 @@ def _drop_cutter_ocl_or_numpy_fallback(
             )
         diameter = 2.0 * radius
         length = max(40.0, diameter * 4.0)
-        if tool_type == "ball":
+        # NEW-P1-04: Match Rust drop_cutter.rs exactly — bullnose with corner_radius == radius is a BallCutter!
+        if tool_type == "ball" or (tool_type == "bullnose" and abs(corner_radius - radius) <= 1e-6):
             cutter = ocl.BallCutter(diameter, length)
-        elif tool_type == "bullnose" and 1e-6 < corner_radius < radius - 1e-6:
+        elif tool_type == "bullnose" and corner_radius > 1e-6:
             cutter = ocl.BullCutter(diameter, corner_radius, length)
         else:
             cutter = ocl.CylCutter(diameter, length)
@@ -162,7 +166,7 @@ def _drop_cutter_ocl_or_numpy_fallback(
         mask = d2 <= r2
         if not np.any(mask):
             continue
-        if tool_type == "ball":
+        if tool_type == "ball" or (tool_type == "bullnose" and abs(corner_radius - radius) <= 1e-6):
             z_tip = sz[mask] + np.sqrt(np.maximum(0.0, r2 - d2[mask])) - radius
         elif tool_type == "bullnose" and corner_radius > 1e-6:
             dist = np.sqrt(d2[mask])
@@ -206,10 +210,9 @@ def drop_cutter_batch_mesh(
 
     if not xy_points:
         return []
+    pts_list = _validate_finite_xy_points(xy_points)
     if mesh is None or not hasattr(mesh, "faces") or len(mesh.faces) == 0:
-        return [z_floor] * len(xy_points)
-
-    pts_list = [(float(p[0]), float(p[1])) for p in xy_points]
+        return [z_floor] * len(pts_list)
 
     if prefer_rust and HAS_RUST_DROP_CUTTER:
         if HAS_RUST_DROP_CUTTER_CLASS:
@@ -507,7 +510,7 @@ def compute_hsm_engagement_profile(
         if not all(math.isfinite(v) for v in (x0, x1, y0, y1)) or x1 <= x0 or y1 <= y0:
             raise ValueError(f"Invalid stock_bounds: {stock_bounds}")
 
-    pts = [(float(p[0]), float(p[1])) for p in points_xy]
+    pts = _validate_finite_xy_points(points_xy)
     if prefer_rust and HAS_RUST_HSM_ENGAGEMENT:
         res = dict(
             _rust_sim.rust_hsm_engagement_profile(

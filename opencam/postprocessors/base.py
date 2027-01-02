@@ -8,7 +8,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Literal, Optional
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from opencam.models.cldata import SetupToolpath
 from opencam.models.machines import MachineProfile
@@ -242,6 +242,10 @@ _UNSAFE_MACRO_OR_FRAME_RE = re.compile(
 )
 _SAFE_HEADER_G_CODES = {17, 18, 19, 21, 40, 49, 54, 64, 80, 90, 94, 98, 99, 103}
 _FORBIDDEN_COORD_LETTERS = set("XYZABCUVWRIJKFS")
+_FORBIDDEN_STATE_LETTERS = set("THD")
+_CRITICAL_STATE_M_CODES = {
+    0, 1, 2, 3, 4, 5, 6, 10, 11, 15, 16, 19, 23, 24, 29, 30, 98, 99, 110, 111, 203, 204,
+}
 
 
 def _strip_nc_comments(line: str) -> str:
@@ -251,7 +255,7 @@ def _strip_nc_comments(line: str) -> str:
 
 
 def find_unsafe_nc_injection(raw_line: str, *, allow_header_modals: bool = False) -> Optional[str]:
-    """Detect motion, coordinate, offset-shift, unit-switch, or Macro-B tokens (including spaceless/spaced ISO)."""
+    """Detect motion, coordinate, offset-shift, tool/spindle/offset state, unit-switch, or Macro-B tokens."""
     code = _strip_nc_comments(raw_line)
     if not code:
         return None
@@ -264,8 +268,10 @@ def find_unsafe_nc_injection(raw_line: str, *, allow_header_modals: bool = False
 
     if not allow_header_modals:
         for let, val in words:
-            if let == "G" or let in _FORBIDDEN_COORD_LETTERS:
-                return f"geometry/mode token '{let}{val:g}' in '{raw_line}'"
+            if let == "G" or let in _FORBIDDEN_COORD_LETTERS or let in _FORBIDDEN_STATE_LETTERS:
+                return f"geometry/tool/offset/mode token '{let}{val:g}' in '{raw_line}'"
+            if let == "M" and abs(val - round(val)) < 1e-3 and int(round(val)) in _CRITICAL_STATE_M_CODES:
+                return f"critical spindle/tool-change/program-control token 'M{int(round(val)):02d}' in '{raw_line}'"
         return None
 
     g_ints = [int(round(val)) for let, val in words if let == "G" and abs(val - round(val)) < 1e-3]
@@ -283,11 +289,15 @@ def find_unsafe_nc_injection(raw_line: str, *, allow_header_modals: bool = False
         if any(g not in allowed_g for g in g_ints):
             return f"unsafe G-code combination with G53/SUPA in '{raw_line}'"
         for let, val in words:
-            if let in {"G", "N", "D", "M"}:
+            if let in {"G", "N"}:
+                continue
+            if let == "D" and abs(val) <= 1e-6:
+                continue
+            if let == "M" and (abs(val - round(val)) >= 1e-3 or int(round(val)) not in _CRITICAL_STATE_M_CODES):
                 continue
             if let in {"X", "Y", "Z"} and abs(val) <= 1e-6:
                 continue
-            return f"non-zero or unsafe axis '{let}{val:g}' with G53/SUPA in '{raw_line}'"
+            return f"non-zero or unsafe axis/state '{let}{val:g}' with G53/SUPA in '{raw_line}'"
         return None
 
     if has_g28_30:
@@ -298,19 +308,23 @@ def find_unsafe_nc_injection(raw_line: str, *, allow_header_modals: bool = False
         if any(g not in allowed_g28 for g in g_ints):
             return f"unsafe G-code combination with G28/G30 in '{raw_line}'"
         for let, val in words:
-            if let in {"G", "N", "M"}:
+            if let in {"G", "N"}:
+                continue
+            if let == "M" and (abs(val - round(val)) >= 1e-3 or int(round(val)) not in _CRITICAL_STATE_M_CODES):
                 continue
             if let in {"X", "Y", "Z"} and abs(val) <= 1e-6:
                 continue
-            return f"non-zero intermediate axis '{let}{val:g}' in G28/G30 header/footer '{raw_line}'"
+            return f"non-zero intermediate axis/state '{let}{val:g}' in G28/G30 header/footer '{raw_line}'"
         return None
 
     for g in g_ints:
         if g not in _SAFE_HEADER_G_CODES:
             return f"disallowed G-code G{g} in header/footer '{raw_line}'"
     for let, val in words:
-        if let in _FORBIDDEN_COORD_LETTERS:
-            return f"coordinate/feed/spindle token '{let}{val:g}' in header/footer '{raw_line}'"
+        if let in _FORBIDDEN_COORD_LETTERS or let in _FORBIDDEN_STATE_LETTERS:
+            return f"coordinate/feed/spindle/tool/offset token '{let}{val:g}' in header/footer '{raw_line}'"
+        if let == "M" and abs(val - round(val)) < 1e-3 and int(round(val)) in {3, 4, 5, 6}:
+            return f"critical spindle/tool-change token 'M{int(round(val)):02d}' in header/footer '{raw_line}'"
         if let in {"P", "Q", "L"} and 103 not in g_ints and 64 not in g_ints:
             return f"parameter token '{let}{val:g}' in header/footer '{raw_line}'"
     return None
@@ -318,6 +332,8 @@ def find_unsafe_nc_injection(raw_line: str, *, allow_header_modals: bool = False
 
 class PostProcessorConfig(BaseModel):
     """Shop-customizable CNC postprocessor formatting, retract, arc & HSM smoothing options."""
+
+    model_config = ConfigDict(extra="forbid")
 
     arc_format: Literal["R", "IJ"] = "R"
     retract_mode: Literal["G28", "G53", "SUPA"] = "G28"
@@ -347,6 +363,13 @@ class PostProcessorConfig(BaseModel):
             raise ValueError(
                 f"Invalid coolant code '{raw}': only empty string or M-codes (e.g. 'M08', 'M09', 'M88') are allowed"
             )
+        for m in re.finditer(r"M(\d{1,3})", s):
+            mi = int(m.group(1))
+            if mi in _CRITICAL_STATE_M_CODES:
+                raise ValueError(
+                    f"Disallowed critical machine-state M-code 'M{mi:02d}' in coolant setting '{raw}' "
+                    "(spindle/tool-change/program-stop M-codes cannot be injected as coolant)"
+                )
         return s
 
     @field_validator("program_header_lines", "program_footer_lines")

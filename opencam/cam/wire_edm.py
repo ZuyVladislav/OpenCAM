@@ -322,9 +322,25 @@ def _sync_upper_lower(
                 pairs_xy.append((pl, pu))
         pairs_xy.append((lower_open[valid_pairs[0][0]], upper_open[valid_pairs[0][1]]))
     else:
+        # NEW-P0-08: Always include exact vertex arc-length parameters from BOTH lower and upper
+        # original contours in the synchronized sampling grid so corners are NEVER chord-clipped
+        # into the preserved part interior!
         n_samples = max(24, len(lower_open) * 4, len(upper_open) * 4)
-        for k in range(n_samples + 1):
-            t = k / n_samples
+        raw_ts: list[float] = [k / n_samples for k in range(n_samples + 1)]
+        perim_low = s_low[-1] if s_low and s_low[-1] > 1e-9 else 1.0
+        perim_up = s_up[-1] if s_up and s_up[-1] > 1e-9 else 1.0
+        for sv in s_low:
+            raw_ts.append(max(0.0, min(1.0, sv / perim_low)))
+        for sv in s_up:
+            raw_ts.append(max(0.0, min(1.0, sv / perim_up)))
+        raw_ts.sort()
+        t_grid: list[float] = []
+        for tv in raw_ts:
+            if not t_grid or tv - t_grid[-1] > 1e-7:
+                t_grid.append(tv)
+        if t_grid[-1] < 1.0 - 1e-7:
+            t_grid.append(1.0)
+        for t in t_grid:
             pl = _sample_poly_at_t(low_c, s_low, t)
             pu = _sample_poly_at_t(up_c, s_up, t)
             pairs_xy.append((pl, pu))
@@ -490,17 +506,37 @@ def _emit_wire_edm_gcode(
         wire_cut_cmd = "T95 (SODICK WIRE CUT)"
         wire_thread_cmd = "T94 (SODICK AWT THREAD)"
 
-    # RE-P1-04: Precompute closed contour polygon and outward unit normal so G40 lead-out
-    # ALWAYS moves strictly outward into waste material (0.000 mm intrusion into preserved part).
-    poly_pts = [(float(p.x), float(p.y)) for p in synced]
-    if len(poly_pts) >= 2 and math.hypot(poly_pts[0][0] - poly_pts[-1][0], poly_pts[0][1] - poly_pts[-1][1]) < 1e-6:
-        poly_ring = poly_pts[:-1]
+    # RE-P1-04 / NEW-P0-08: Precompute outward normal and strictly-outside checks against the
+    # ORIGINAL preserved part contour (`spec.lower_contour`), NOT resampled `synced`, so G40 lead-out
+    # ALWAYS moves strictly outside the preserved part (0.000 mm intrusion at corners & glue tabs).
+    orig_pts = [(float(p[0]), float(p[1])) for p in spec.lower_contour]
+    if len(orig_pts) >= 2 and math.hypot(orig_pts[0][0] - orig_pts[-1][0], orig_pts[0][1] - orig_pts[-1][1]) < 1e-6:
+        poly_ring = orig_pts[:-1]
     else:
-        poly_ring = poly_pts
+        poly_ring = orig_pts
     poly_area = _poly_signed_area_2d(poly_ring)
     ccw_sign = 1.0 if poly_area >= 0.0 else -1.0
 
-    def _point_strictly_inside_poly(px: float, py: float) -> bool:
+    def _dist_to_poly_edges(px: float, py: float) -> float:
+        best_d2 = float("inf")
+        n_v = len(poly_ring)
+        for i in range(n_v):
+            ax, ay = poly_ring[i]
+            bx, by = poly_ring[(i + 1) % n_v]
+            ex, ey = bx - ax, by - ay
+            elen2 = ex * ex + ey * ey
+            if elen2 <= 1e-12:
+                continue
+            t = max(0.0, min(1.0, ((px - ax) * ex + (py - ay) * ey) / elen2))
+            qx, qy = ax + t * ex, ay + t * ey
+            d2 = (px - qx) ** 2 + (py - qy) ** 2
+            if d2 < best_d2:
+                best_d2 = d2
+        return math.sqrt(best_d2) if best_d2 < float("inf") else 0.0
+
+    def _point_strictly_inside_poly(px: float, py: float, boundary_tol: float = 1e-6) -> bool:
+        if _dist_to_poly_edges(px, py) <= boundary_tol:
+            return False
         inside = False
         n_v = len(poly_ring)
         if n_v < 3:
@@ -515,13 +551,13 @@ def _emit_wire_edm_gcode(
         return inside
 
     def _local_lead_pt(pt: WireEdmSyncedPoint, lead_mm: float = 0.3) -> tuple[float, float]:
-        """Short safe lead-in/lead-out point directed strictly outward along the contour exterior normal."""
+        """Short safe lead-in/lead-out point directed strictly outward from the ORIGINAL preserved contour."""
         n_v = len(poly_ring)
         if n_v < 3:
             return (pt.x, pt.y)
-        # Find nearest contour edge (a -> b) to determine exact local outward normal
+        # Collect all edges within 1e-3 mm (handles corners where two edges meet via exterior bisector!)
+        edge_normals: list[tuple[float, float, float]] = []
         best_d2 = float("inf")
-        best_n = (1.0, 0.0)
         for i in range(n_v):
             ax, ay = poly_ring[i]
             bx, by = poly_ring[(i + 1) % n_v]
@@ -532,23 +568,40 @@ def _emit_wire_edm_gcode(
             t = max(0.0, min(1.0, ((pt.x - ax) * ex + (pt.y - ay) * ey) / elen2))
             qx, qy = ax + t * ex, ay + t * ey
             d2 = (pt.x - qx) ** 2 + (pt.y - qy) ** 2
+            elen = math.sqrt(elen2)
+            tx, ty = ex / elen, ey / elen
+            # CCW polygon exterior is to the RIGHT (ty, -tx); CW exterior is to the LEFT (-ty, tx)
+            edge_normals.append((d2, ccw_sign * ty, -ccw_sign * tx))
             if d2 < best_d2:
                 best_d2 = d2
-                elen = math.sqrt(elen2)
-                tx, ty = ex / elen, ey / elen
-                # CCW polygon exterior is to the RIGHT (ty, -tx); CW exterior is to the LEFT (-ty, tx)
-                best_n = (ccw_sign * ty, -ccw_sign * tx)
+        near_ns = [(nx, ny) for d2, nx, ny in edge_normals if d2 <= best_d2 + 1e-4]
+        sx_n = sum(n[0] for n in near_ns)
+        sy_n = sum(n[1] for n in near_ns)
+        sn_len = math.hypot(sx_n, sy_n)
+        if sn_len > 1e-9:
+            best_n = (sx_n / sn_len, sy_n / sn_len)
+        else:
+            best_n = (edge_normals[0][1], edge_normals[0][2]) if edge_normals else (1.0, 0.0)
+
         def _segment_strictly_outside(tx_e: float, ty_e: float) -> bool:
-            return not any(
-                _point_strictly_inside_poly(pt.x + frac * (tx_e - pt.x), pt.y + frac * (ty_e - pt.y))
-                for frac in (0.25, 0.5, 0.75, 1.0)
+            # Verify start, quarter, mid, three-quarter, and end points against ORIGINAL preserved polygon
+            if _point_strictly_inside_poly(pt.x, pt.y, boundary_tol=1e-4):
+                return False
+            for frac in (0.05, 0.25, 0.5, 0.75, 1.0):
+                mx = pt.x + frac * (tx_e - pt.x)
+                my = pt.y + frac * (ty_e - pt.y)
+                if _point_strictly_inside_poly(mx, my, boundary_tol=1e-7):
+                    return False
+            # Also confirm end point actually moved strictly outside the boundary (not sliding along an edge inward)
+            return (not _point_strictly_inside_poly(tx_e, ty_e, boundary_tol=1e-9)) and (
+                _dist_to_poly_edges(tx_e, ty_e) >= min(0.05, lead_mm * 0.2)
             )
 
         nx_o, ny_o = best_n
         cx_out, cy_out = pt.x + nx_o * lead_mm, pt.y + ny_o * lead_mm
         if _segment_strictly_outside(cx_out, cy_out):
             return (cx_out, cy_out)
-        # Fallback for concave corners / narrow slots: probe shorter steps and 16 exterior angles
+        # Fallback for concave corners / narrow slots: probe shorter steps and 32 exterior angles
         base_ang = math.atan2(ny_o, nx_o)
         for step_scale in (1.0, 0.5, 0.25):
             eff_lead = lead_mm * step_scale

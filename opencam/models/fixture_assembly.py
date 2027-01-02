@@ -739,7 +739,7 @@ def expand_arc_segment_points(
         int(math.ceil(math.degrees(abs(delta)) / 5.0)),
         int(math.ceil(abs(delta) / max(d_theta_chord, 1e-4))),
     )
-    n_seg = min(n_seg, 1440)
+    n_seg = min(n_seg, 8192)
     pts: list[tuple[float, float, float]] = []
     for s in range(1, n_seg):
         t = s / n_seg

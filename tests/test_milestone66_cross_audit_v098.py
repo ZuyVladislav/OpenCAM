@@ -677,13 +677,28 @@ def test_m66_swiss_unclamp_robots_fk_tool_len_brother_g77_and_strict_bool(tmp_pa
         with pytest.raises(ValueError, match="orientation"):
             postprocess_robot_trajectory("kuka_kr210_r2700", forged_traj, flipped_poses, dialect=dialect, tool_length_mm=140.0)  # type: ignore[arg-type]
 
-    # Authentic J5=0 singularity avoidance (ry_deg=180, <=12 deg auto-tilt) must continue to postprocess cleanly
-    sing_poses = [
-        RobotPose(x=1350.0, y=0.0, z=1100.0, rx_deg=0.0, ry_deg=180.0, rz_deg=0.0),
-        RobotPose(x=1450.0, y=50.0, z=1100.0, rx_deg=0.0, ry_deg=180.0, rz_deg=0.0),
-    ]
-    sing_traj = plan_robot_joint_trajectory("kuka_kr210_r2700", sing_poses, tool_length_mm=140.0)
-    assert postprocess_robot_trajectory("kuka_kr210_r2700", sing_traj, sing_poses, dialect="krl", tool_length_mm=140.0).verification.valid
+    # NEW-P2-01 / NEW-P0-07: Authentic J5=0 wrist singularity constructed via FK on KR210 (|J5| == 0.0 deg < 1 deg)
+    from opencam.robotics.catalog import get_robot_spec
+    from opencam.robotics.kinematics import forward_kinematics, matrix_to_euler_zyx
+
+    kr210 = get_robot_spec("kuka_kr210_r2700")
+    sing_poses = []
+    for q_s in ([0.0, -60.0, 80.0, 0.0, 5.0, 0.0], [0.0, -60.0, 80.0, 0.0, 0.0, 0.0], [2.0, -60.0, 80.0, 0.0, 0.0, 0.0]):
+        T_s, _ = forward_kinematics(kr210, q_s, tool_length_mm=140.0)
+        rx_s, ry_s, rz_s = matrix_to_euler_zyx(T_s[:3, :3])
+        sing_poses.append(
+            RobotPose(x=float(T_s[0, 3]), y=float(T_s[1, 3]), z=float(T_s[2, 3]), rx_deg=rx_s, ry_deg=ry_s, rz_deg=rz_s)
+        )
+    sing_traj_no_avoid = plan_robot_joint_trajectory(
+        "kuka_kr210_r2700", sing_poses, tool_length_mm=140.0, avoid_singularities=False
+    )
+    assert sing_traj_no_avoid.min_abs_j5_deg < 1.0
+    assert sing_traj_no_avoid.singularity_warnings_final >= 1
+    assert sing_traj_no_avoid.singularity_blocked is True
+    with pytest.raises(ValueError, match="wrist singularity"):
+        postprocess_robot_trajectory(
+            "kuka_kr210_r2700", sing_traj_no_avoid, sing_poses, dialect="krl", tool_length_mm=140.0
+        )
 
     # 3) Rust verify_gcode_fast & Python verify_gcode parity on Brother G77 missing/drifting I and modal G84 S-drift
     for nc_bad, dial in [

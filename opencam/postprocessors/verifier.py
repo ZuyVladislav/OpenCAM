@@ -449,6 +449,12 @@ def verify_gcode(
     active_tap_expected: Optional[dict[str, float]] = None
     comment_hint_pitch: Optional[float] = None
     comment_hint_rpm: Optional[float] = None
+    spindle_stopped = False
+    active_tool_num: Optional[int] = None
+    pending_tool_num: Optional[int] = None
+    pending_tool_line: Optional[int] = None
+    pending_tool_suspect = False
+    seen_n_label_lines: dict[int, int] = {}
     prev_rotary: dict[str, float] = {}
     max_rotary_step_deg = 0.0
     tilted_pose_sig = "BASE"
@@ -506,6 +512,7 @@ def verify_gcode(
                     )
                 )
             seen_n_labels.add(n_val)
+            seen_n_label_lines.setdefault(n_val, idx)
 
         if is_okuma:
             m_g85 = re.search(r"\bG85\b.*\bN(\d+)\b", code)
@@ -598,6 +605,15 @@ def verify_gcode(
                         pass
         if "CYCLE84" in code:
             cycles.add("CYCLE84")
+            if spindle_stopped:
+                issues.append(
+                    GCodeIssue(
+                        severity="error",
+                        line=idx,
+                        code="SPINDLE_STOPPED_DURING_CUT",
+                        message="Sinumerik CYCLE84 rigid tapping executed while spindle is stopped (M05)",
+                    )
+                )
             if modal_feed_mode == "G93":
                 issues.append(
                     GCodeIssue(
@@ -676,9 +692,10 @@ def verify_gcode(
                 cycles.add(cyc_tok)
         if "CYCLE97" in code:
             cycles.add("CYCLE97")
-        m_pq = re.search(r"\bG7[12]\b[^\n]*?\bP(\d+)\b[^\n]*?\bQ(\d+)\b", code)
-        if m_pq:
-            pq_cycle_refs.append((idx, int(m_pq.group(1)), int(m_pq.group(2))))
+        if not (is_sinumerik or is_baltsystem):
+            m_pq = re.search(r"\bG7[012]\b[^\n]*?\bP(\d+)\b[^\n]*?\bQ(\d+)\b", code)
+            if m_pq:
+                pq_cycle_refs.append((idx, int(m_pq.group(1)), int(m_pq.group(2))))
         if "COUPON" in raw:
             cycles.add("COUPON")
         if "COUPOF" in raw:
@@ -738,7 +755,12 @@ def verify_gcode(
         line_f_val: Optional[float] = None
         line_s_val: Optional[float] = None
         line_i_val: Optional[float] = None
+        line_t_val: Optional[int] = None
+        line_h_val: Optional[int] = None
+        line_d_val: Optional[int] = None
+        line_m_vals: set[int] = set()
         line_has_canned = False
+        line_has_rotary = False
         line_g_vals: set[int] = set()
         line_is_css_or_clamp = False
         if is_sinumerik:
@@ -845,6 +867,8 @@ def verify_gcode(
                     cycles.add(f"G{int(val)}")
             elif letter == "M":
                 mi = int(round(val))
+                if abs(val - mi) < 1e-3:
+                    line_m_vals.add(mi)
                 if mi == 8:
                     coolant_on = True
                 elif mi == 9:
@@ -868,6 +892,14 @@ def verify_gcode(
                 elif 200 <= mi <= 399:
                     cycles.add("M_SYNC")
                     sync_codes.append(mi - 200)
+            elif letter == "T":
+                line_t_val = int(round(val))
+            elif letter == "H":
+                line_h_val = int(round(val))
+            elif letter == "D":
+                line_d_val = int(round(val))
+            elif letter in {"A", "B", "C"}:
+                line_has_rotary = True
             elif letter == "S":
                 line_s_val = val
             elif letter == "I":
@@ -895,6 +927,143 @@ def verify_gcode(
 
         if line_s_val is not None and not line_is_css_or_clamp:
             modal_spindle_rpm = line_s_val
+
+        # Track physical spindle & live-tool state (M03/M04/M13/M14/M133/M134/M203/M204/M1=3/M2=3 vs M05)
+        has_spindle_on_v = bool(
+            line_m_vals & {3, 4, 13, 14, 23, 24, 33, 34, 133, 134, 203, 204}
+        ) or bool(re.search(r"\bM[123]\s*=\s*[34]\b", code))
+        has_m05_v = 5 in line_m_vals or bool(re.search(r"\bM1\s*=\s*5\b", code))
+        has_m06_v = 6 in line_m_vals
+        if has_spindle_on_v:
+            spindle_stopped = False
+        elif has_m05_v:
+            spindle_stopped = True
+            if pending_tool_num is not None and active_tool_num is not None and pending_tool_num != active_tool_num:
+                pending_tool_suspect = True
+
+        is_strict_lathe_machine = machine is not None and bool(machine.diameter_programming)
+        if not is_sinumerik and not is_strict_lathe_machine:
+            if line_t_val is not None:
+                if line_t_val >= 100:
+                    active_tool_num = line_t_val // 100
+                    pending_tool_num = None
+                    pending_tool_line = None
+                    pending_tool_suspect = False
+                elif has_m06_v:
+                    active_tool_num = line_t_val
+                    pending_tool_num = None
+                    pending_tool_line = None
+                    pending_tool_suspect = False
+                else:
+                    pending_tool_num = line_t_val
+                    pending_tool_line = idx
+                    if (
+                        active_tool_num is None
+                        or bool(line_m_vals & {0, 1, 3, 4})
+                        or line_h_val is not None
+                        or line_s_val is not None
+                    ):
+                        pending_tool_suspect = True
+            elif has_m06_v and pending_tool_num is not None:
+                active_tool_num = pending_tool_num
+                pending_tool_num = None
+                pending_tool_line = None
+                pending_tool_suspect = False
+
+            if 43 in line_g_vals and line_h_val is not None and line_h_val > 0:
+                if pending_tool_num is not None and line_h_val == pending_tool_num and (
+                    active_tool_num is None or pending_tool_num != active_tool_num
+                ):
+                    issues.append(
+                        GCodeIssue(
+                            severity="error",
+                            line=idx,
+                            code="MISSING_TOOL_CHANGE_M06",
+                            message=(
+                                f"G43 H{line_h_val:02d} requested for T{pending_tool_num:02d} (line {pending_tool_line}) "
+                                f"without M06 tool change; spindle still holds T{active_tool_num or 0:02d}"
+                            ),
+                        )
+                    )
+                    pending_tool_suspect = False
+                elif active_tool_num is not None and line_h_val != active_tool_num:
+                    issues.append(
+                        GCodeIssue(
+                            severity="error",
+                            line=idx,
+                            code="TOOL_OFFSET_MISMATCH",
+                            message=f"G43 H{line_h_val:02d} does not match active spindle tool T{active_tool_num:02d}",
+                        )
+                    )
+            if (41 in line_g_vals or 42 in line_g_vals) and line_d_val is not None and line_d_val > 0:
+                if pending_tool_num is not None and line_d_val == pending_tool_num and (
+                    active_tool_num is None or pending_tool_num != active_tool_num
+                ):
+                    issues.append(
+                        GCodeIssue(
+                            severity="error",
+                            line=idx,
+                            code="MISSING_TOOL_CHANGE_M06",
+                            message=(
+                                f"G41/G42 D{line_d_val:02d} requested for T{pending_tool_num:02d} (line {pending_tool_line}) "
+                                "without M06 tool change"
+                            ),
+                        )
+                    )
+                    pending_tool_suspect = False
+                elif active_tool_num is not None and line_d_val != active_tool_num and line_d_val < 100:
+                    issues.append(
+                        GCodeIssue(
+                            severity="error",
+                            line=idx,
+                            code="TOOL_OFFSET_MISMATCH",
+                            message=f"G41/G42 D{line_d_val:02d} does not match active spindle tool T{active_tool_num:02d}",
+                        )
+                    )
+
+        # Synchronized G93 inline-F and spindle-stopped cutting checks (parity with Rust gcode.rs & gcode_simulator.py)
+        has_move_coord_v = (
+            bool(re.search(r"\b[XYZ][+-]?\d", code)) or line_has_rotary
+        )
+        has_cutting_g_v = bool(line_g_vals & {1, 2, 3}) or (not line_g_vals and modal_motion_g in {1, 2, 3})
+        if (
+            modal_feed_mode == "G93"
+            and has_cutting_g_v
+            and has_move_coord_v
+            and not line_has_canned
+            and not is_supa
+            and line_f_val is None
+        ):
+            issues.append(
+                GCodeIssue(
+                    severity="error",
+                    line=idx,
+                    code="G93_MISSING_INLINE_F",
+                    message="G93 inverse-time cutting move missing mandatory inline F word",
+                )
+            )
+        if spindle_stopped and not is_supa and ((has_cutting_g_v and has_move_coord_v) or line_has_canned):
+            issues.append(
+                GCodeIssue(
+                    severity="error",
+                    line=idx,
+                    code="SPINDLE_STOPPED_DURING_CUT",
+                    message="Cutting move or canned cycle executed while spindle is stopped (M05)",
+                )
+            )
+        if pending_tool_num is not None and pending_tool_suspect and not is_supa and ((has_cutting_g_v and has_move_coord_v) or line_has_canned):
+            issues.append(
+                GCodeIssue(
+                    severity="error",
+                    line=idx,
+                    code="MISSING_TOOL_CHANGE_M06",
+                    message=(
+                        f"Cutting executed after T{pending_tool_num:02d} (line {pending_tool_line}) "
+                        f"without M06 tool change; spindle still holds T{active_tool_num or 0:02d}"
+                    ),
+                )
+            )
+            pending_tool_suspect = False
 
         # Cancel active modal tapping cycle on G80 / explicit motion G00..G03 / other canned cycle
         if (
@@ -1084,6 +1253,15 @@ def verify_gcode(
                         line=idx,
                         code="TAP_ZERO_SPINDLE_RPM",
                         message=f"Modal rigid tapping G{active_tap_cycle} has no active positive spindle speed (S={eff_s})",
+                    )
+                )
+            if spindle_stopped:
+                issues.append(
+                    GCodeIssue(
+                        severity="error",
+                        line=idx,
+                        code="SPINDLE_STOPPED_DURING_CUT",
+                        message=f"Modal rigid tapping G{active_tap_cycle} executed while spindle is stopped (M05)",
                     )
                 )
             if active_tap_cycle in {77, 78}:
@@ -1330,7 +1508,19 @@ def verify_gcode(
                     severity="error",
                     line=ref_line,
                     code="G71_MISSING_PQ_LABEL",
-                    message=f"Turning cycle G71/G72 references undefined block labels P{p_lbl}/Q{q_lbl}",
+                    message=f"Turning cycle G70/G71/G72 references undefined block labels P{p_lbl}/Q{q_lbl}",
+                )
+            )
+        elif seen_n_label_lines.get(q_lbl, 0) < seen_n_label_lines.get(p_lbl, 0):
+            issues.append(
+                GCodeIssue(
+                    severity="error",
+                    line=ref_line,
+                    code="G71_REVERSED_PQ_LABEL",
+                    message=(
+                        f"Turning cycle G70/G71/G72 contour labels reversed: "
+                        f"N{q_lbl} (line {seen_n_label_lines.get(q_lbl)}) precedes N{p_lbl} (line {seen_n_label_lines.get(p_lbl)})"
+                    ),
                 )
             )
     if not has_safety_header:

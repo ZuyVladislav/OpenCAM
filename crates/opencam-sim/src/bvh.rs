@@ -193,6 +193,43 @@ impl Aabb {
         }
     }
 
+    #[inline]
+    pub fn contains_point(&self, p: Vec3) -> bool {
+        p[0] >= self.min[0]
+            && p[0] <= self.max[0]
+            && p[1] >= self.min[1]
+            && p[1] <= self.max[1]
+            && p[2] >= self.min[2]
+            && p[2] <= self.max[2]
+    }
+
+    /// Slab intersection test between ray `origin + h * dir` (`h in [h_min, h_max]`) and this AABB.
+    #[inline]
+    pub fn intersects_ray(&self, origin: Vec3, dir: Vec3, h_min: f64, h_max: f64) -> bool {
+        let mut tmin = h_min;
+        let mut tmax = h_max;
+        for i in 0..3 {
+            if dir[i].abs() < 1e-12 {
+                if origin[i] < self.min[i] || origin[i] > self.max[i] {
+                    return false;
+                }
+            } else {
+                let inv = 1.0 / dir[i];
+                let mut t1 = (self.min[i] - origin[i]) * inv;
+                let mut t2 = (self.max[i] - origin[i]) * inv;
+                if t1 > t2 {
+                    std::mem::swap(&mut t1, &mut t2);
+                }
+                tmin = tmin.max(t1);
+                tmax = tmax.min(t2);
+                if tmin > tmax {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     /// Slab intersection test between segment p0..p1 and this AABB.
     pub fn intersects_segment(&self, p0: Vec3, p1: Vec3) -> bool {
         let dir = v_sub(p1, p0);
@@ -435,6 +472,18 @@ pub struct MillSegmentQuery {
     pub is_ball: bool,
 }
 
+/// Single conical twist-drill / tap plunge segment for exact analytical cone+cylinder gouge verification.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct DrillSegmentQuery {
+    pub p0: Vec3,
+    pub p1: Vec3,
+    pub axis0: Vec3,
+    pub axis1: Vec3,
+    pub tool_radius: f64,
+    pub flute_length: f64,
+    pub tip_angle_deg: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MillGougeContact {
     pub triangle_index: usize,
@@ -512,6 +561,7 @@ fn eval_pose_triangle_gouge(
     is_ball: bool,
     t: &TriData,
     tol: f64,
+    tip_inside_solid: bool,
 ) -> (f64, Vec3) {
     let mut best_pen = 0.0_f64;
     let mut best_pt = t.centroid;
@@ -522,7 +572,9 @@ fn eval_pose_triangle_gouge(
         ray_triangle_intersect(tip, u, t.a, t.b, t.c, tol, (flute_length - tol).max(tol))
     {
         let axial_rem = (flute_length - h_hit).max(0.0);
-        let pen_pierce = if un > 0.25 {
+        let pen_pierce = if tip_inside_solid {
+            if un > 0.25 { h_hit * un } else { h_hit }
+        } else if un > 0.25 {
             (h_hit * un).min(axial_rem)
         } else {
             h_hit.min(axial_rem)
@@ -577,7 +629,11 @@ fn eval_pose_triangle_gouge(
                 let pen_vol = (radius - r_perp).min(h_q).min(flute_length - h_q);
                 if pen_vol > tol {
                     return if un > 0.5 {
-                        pen_vol.max((h_q * un).min(flute_length - h_q))
+                        if tip_inside_solid {
+                            pen_vol.max(h_q * un)
+                        } else {
+                            pen_vol.max((h_q * un).min(flute_length - h_q))
+                        }
                     } else {
                         pen_vol
                     };
@@ -617,7 +673,11 @@ fn eval_pose_triangle_gouge(
                 if let Some((h_rim, hit_rim)) =
                     ray_triangle_intersect(p_ray, u, t.a, t.b, t.c, tol, h_max_ray)
                 {
-                    let pen_rim = (h_rim * un).min(flute_length - h_rim);
+                    let pen_rim = if tip_inside_solid {
+                        h_rim * un
+                    } else {
+                        (h_rim * un).min(flute_length - h_rim)
+                    };
                     if pen_rim > tol && pen_rim > best_pen {
                         best_pen = pen_rim;
                         best_pt = hit_rim;
@@ -630,17 +690,198 @@ fn eval_pose_triangle_gouge(
     (best_pen, best_pt)
 }
 
+/// Exact analytical penetration depth of a conical twist drill / tap `(tip, u, radius, flute_length, cone_h)`
+/// into triangle `t`, where local radius is `r(h) = min(radius, h * (radius / cone_h))` for `h in [0, flute_length]`.
+#[allow(clippy::too_many_arguments)]
+fn eval_drill_pose_triangle_gouge(
+    tip: Vec3,
+    u: Vec3,
+    radius: f64,
+    flute_length: f64,
+    cone_h: f64,
+    t: &TriData,
+    tol: f64,
+    tip_inside_solid: bool,
+) -> (f64, Vec3) {
+    if cone_h <= 1e-6 {
+        return eval_pose_triangle_gouge(tip, u, radius, flute_length, false, t, tol, tip_inside_solid);
+    }
+    let tan_half = radius / cone_h;
+    let mut best_pen = 0.0_f64;
+    let mut best_pt = t.centroid;
+    let un = v_dot(u, t.normal).abs();
+
+    // 1. Axial centerline ray piercing triangle
+    if let Some((h_hit, hit_pt)) =
+        ray_triangle_intersect(tip, u, t.a, t.b, t.c, tol, (flute_length - tol).max(tol))
+    {
+        let axial_rem = (flute_length - h_hit).max(0.0);
+        let pen_pierce = if tip_inside_solid {
+            if un > 0.25 { h_hit * un } else { h_hit }
+        } else if un > 0.25 {
+            (h_hit * un).min(axial_rem)
+        } else {
+            h_hit.min(axial_rem)
+        };
+        if pen_pierce > best_pen {
+            best_pen = pen_pierce;
+            best_pt = hit_pt;
+        }
+    }
+
+    let mut eval_pt = |q: Vec3| {
+        let rel = v_sub(q, tip);
+        let h = v_dot(rel, u);
+        if h <= tol || h >= flute_length - tol {
+            return;
+        }
+        let perp = v_sub(rel, v_scale(u, h));
+        let r_perp = v_len_sq(perp).sqrt();
+        let r_loc = if h < cone_h { h * tan_half } else { radius };
+        let rad_pen = r_loc - r_perp;
+        if rad_pen > tol {
+            let axial_cap = if tip_inside_solid {
+                h
+            } else {
+                h.min(flute_length - h)
+            };
+            let pen = rad_pen.min(axial_cap);
+            if pen > best_pen {
+                best_pen = pen;
+                best_pt = q;
+            }
+        }
+    };
+
+    // 2. Vertices & exact analytical optimum on all 3 edges (split at h=0, h=cone_h, h=flute_length)
+    eval_pt(t.a);
+    eval_pt(t.b);
+    eval_pt(t.c);
+
+    let edges = [(t.a, t.b), (t.b, t.c), (t.c, t.a)];
+    let mut cone_cross_pts: [Vec3; 4] = [[0.0; 3]; 4];
+    let mut n_cone_cross = 0usize;
+
+    for &(ea, eb) in &edges {
+        let ra = v_sub(ea, tip);
+        let rb = v_sub(eb, tip);
+        let ha = v_dot(ra, u);
+        let hb = v_dot(rb, u);
+        let dh = hb - ha;
+
+        // Collect splits along edge s in [0, 1]
+        let mut splits = [0.0_f64; 6];
+        let mut n_sp = 0usize;
+        splits[n_sp] = 0.0;
+        n_sp += 1;
+        splits[n_sp] = 1.0;
+        n_sp += 1;
+        if dh.abs() > 1e-12 {
+            for &h_cut in &[0.0_f64, cone_h, flute_length] {
+                let s = (h_cut - ha) / dh;
+                if s > 1e-9 && s < 1.0 - 1e-9 {
+                    splits[n_sp] = s;
+                    n_sp += 1;
+                    if (h_cut - cone_h).abs() < 1e-9 && n_cone_cross < 4 {
+                        cone_cross_pts[n_cone_cross] = v_add(ea, v_scale(v_sub(eb, ea), s));
+                        n_cone_cross += 1;
+                    }
+                }
+            }
+        } else if (ha - cone_h).abs() < 1e-6 && n_cone_cross < 3 {
+            cone_cross_pts[n_cone_cross] = ea;
+            n_cone_cross += 1;
+            cone_cross_pts[n_cone_cross] = eb;
+            n_cone_cross += 1;
+        }
+        splits[..n_sp].sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+
+        let wa = v_sub(ra, v_scale(u, ha));
+        let wb = v_sub(rb, v_scale(u, hb));
+        let dw = v_sub(wb, wa);
+        let dw_sq = v_len_sq(dw);
+        let de = v_sub(eb, ea);
+
+        for k in 0..(n_sp - 1) {
+            let s0 = splits[k];
+            let s1 = splits[k + 1];
+            if s1 - s0 <= 1e-12 {
+                continue;
+            }
+            let sm = 0.5 * (s0 + s1);
+            let hm = ha + sm * dh;
+            eval_pt(v_add(ea, v_scale(de, s0)));
+            eval_pt(v_add(ea, v_scale(de, s1)));
+            if hm <= 0.0 || hm >= flute_length {
+                continue;
+            }
+            if dw_sq > 1e-14 {
+                // Closest radial point to axis on the edge
+                let s_c = -v_dot(wa, dw) / dw_sq;
+                if s_c > s0 && s_c < s1 {
+                    eval_pt(v_add(ea, v_scale(de, s_c)));
+                }
+                // Closed-form stationary point of f(s) = tan_half * (ha + s*dh) - |wa + s*dw| on cone span
+                if hm < cone_h && dh.abs() > 1e-12 {
+                    let v_len = dw_sq.sqrt();
+                    let slope = tan_half * dh;
+                    if slope.abs() < v_len - 1e-12 {
+                        let wc = v_add(wa, v_scale(dw, s_c));
+                        let d_min = v_len_sq(wc).sqrt();
+                        let s_opt = s_c + slope * d_min / (v_len * (v_len * v_len - slope * slope).sqrt());
+                        if s_opt > s0 && s_opt < s1 {
+                            eval_pt(v_add(ea, v_scale(de, s_opt)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Intersection segment of triangle with plane h = cone_h (junction of cone and cylinder)
+    if n_cone_cross >= 2 {
+        let p_c0 = cone_cross_pts[0];
+        let p_c1 = cone_cross_pts[1];
+        let tip_at_cone = v_add(tip, v_scale(u, cone_h));
+        let q_min = closest_point_on_segment(tip_at_cone, p_c0, p_c1);
+        eval_pt(q_min);
+    }
+
+    // 4. Cylindrical body above cone_h: [tip + cone_h*u, tip + (flute_length - tol)*u]
+    if flute_length > cone_h + tol {
+        let s0 = v_add(tip, v_scale(u, cone_h));
+        let s1 = v_add(tip, v_scale(u, (flute_length - tol).max(cone_h + 1e-6)));
+        let (d_cyl, q_cyl) = segment_triangle_distance(s0, s1, t.a, t.b, t.c);
+        if d_cyl < radius - tol {
+            eval_pt(q_cyl);
+        }
+    }
+
+    (best_pen, best_pt)
+}
+
 /// Fast AABB Bounding Volume Hierarchy over a 3D triangle mesh.
 #[derive(Debug, Clone)]
 pub struct TriangleBvh {
     tris: Vec<TriData>,
     nodes: Vec<BvhNode>,
+    is_closed_solid: bool,
 }
 
 impl TriangleBvh {
     pub fn build(vertices: &[f32], indices: &[u32]) -> Self {
         let n_tris = indices.len() / 3;
         let mut tris = Vec::with_capacity(n_tris);
+        let mut edge_counts: std::collections::HashMap<([i64; 3], [i64; 3]), u32> =
+            std::collections::HashMap::with_capacity(n_tris * 3 / 2);
+        let quant = |p: Vec3| -> [i64; 3] {
+            [
+                (p[0] * 1000.0).round() as i64,
+                (p[1] * 1000.0).round() as i64,
+                (p[2] * 1000.0).round() as i64,
+            ]
+        };
+        let mut global_bb = Aabb::empty();
         for t in 0..n_tris {
             let i0 = indices[t * 3] as usize * 3;
             let i1 = indices[t * 3 + 1] as usize * 3;
@@ -658,6 +899,13 @@ impl TriangleBvh {
             if v_len_sq(cr) <= 1e-18 {
                 continue;
             }
+            let qa = quant(a);
+            let qb = quant(b);
+            let qc = quant(c);
+            for (u_v, v_v) in [(qa, qb), (qb, qc), (qc, qa)] {
+                let key = if u_v <= v_v { (u_v, v_v) } else { (v_v, u_v) };
+                *edge_counts.entry(key).or_insert(0) += 1;
+            }
             let normal = v_norm(cr);
             let centroid = [
                 (a[0] + b[0] + c[0]) / 3.0,
@@ -665,6 +913,7 @@ impl TriangleBvh {
                 (a[2] + b[2] + c[2]) / 3.0,
             ];
             let bbox = Aabb::from_triangle(a, b, c);
+            global_bb.expand_aabb(&bbox);
             tris.push(TriData {
                 a,
                 b,
@@ -675,9 +924,16 @@ impl TriangleBvh {
             });
         }
 
+        let ext = v_sub(global_bb.max, global_bb.min);
+        let non_flat = tris.len() >= 4 && ext[0] > 1e-3 && ext[1] > 1e-3 && ext[2] > 1e-3;
+        let total_edges = edge_counts.len();
+        let shared_edges = edge_counts.values().filter(|&&cnt| cnt >= 2).count();
+        let is_closed_solid = non_flat && total_edges > 0 && shared_edges * 100 >= total_edges * 85;
+
         let mut bvh = Self {
             tris,
             nodes: Vec::new(),
+            is_closed_solid,
         };
         if !bvh.tris.is_empty() {
             let total = bvh.tris.len();
@@ -688,6 +944,213 @@ impl TriangleBvh {
 
     pub fn triangle_count(&self) -> usize {
         self.tris.len()
+    }
+
+    pub fn is_closed_solid(&self) -> bool {
+        self.is_closed_solid
+    }
+
+    /// Count unique positive ray-mesh intersections (`h > 1e-7`) via BVH traversal.
+    fn ray_intersection_count(&self, origin: Vec3, dir: Vec3) -> usize {
+        if self.nodes.is_empty() {
+            return 0;
+        }
+        let mut hits: Vec<f64> = Vec::with_capacity(8);
+        let mut stack = [0usize; 96];
+        let mut sp = 0usize;
+        if self.node_bbox(0).intersects_ray(origin, dir, 1e-7, f64::INFINITY) {
+            stack[sp] = 0;
+            sp += 1;
+        }
+        while sp > 0 {
+            sp -= 1;
+            let ni = stack[sp];
+            match self.nodes[ni] {
+                BvhNode::Leaf { start, count, .. } => {
+                    for t in &self.tris[start..start + count] {
+                        if !t.bbox.intersects_ray(origin, dir, 1e-7, f64::INFINITY) {
+                            continue;
+                        }
+                        if let Some((h, _)) =
+                            ray_triangle_intersect(origin, dir, t.a, t.b, t.c, 1e-7, f64::INFINITY)
+                        {
+                            hits.push(h);
+                        }
+                    }
+                }
+                BvhNode::Internal { left, right, .. } => {
+                    if self.node_bbox(left).intersects_ray(origin, dir, 1e-7, f64::INFINITY)
+                        && sp < stack.len()
+                    {
+                        stack[sp] = left;
+                        sp += 1;
+                    }
+                    if self.node_bbox(right).intersects_ray(origin, dir, 1e-7, f64::INFINITY)
+                        && sp < stack.len()
+                    {
+                        stack[sp] = right;
+                        sp += 1;
+                    }
+                }
+            }
+        }
+        if hits.len() <= 1 {
+            return hits.len();
+        }
+        hits.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let mut uniq = 1usize;
+        let mut prev = hits[0];
+        for &h in &hits[1..] {
+            if (h - prev).abs() > 1e-5 {
+                uniq += 1;
+                prev = h;
+            }
+        }
+        uniq
+    }
+
+    /// Find the closest ray-triangle hit along `origin + h * dir` for `h in [h_min, h_max]`.
+    pub fn ray_first_hit(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        h_min: f64,
+        h_max: f64,
+    ) -> Option<(f64, usize, Vec3)> {
+        if self.nodes.is_empty() {
+            return None;
+        }
+        let mut best_h = h_max;
+        let mut best_hit: Option<(f64, usize, Vec3)> = None;
+        let mut stack = [0usize; 96];
+        let mut sp = 0usize;
+        if self.node_bbox(0).intersects_ray(origin, dir, h_min, best_h) {
+            stack[sp] = 0;
+            sp += 1;
+        }
+        while sp > 0 {
+            sp -= 1;
+            let ni = stack[sp];
+            match self.nodes[ni] {
+                BvhNode::Leaf { start, count, .. } => {
+                    for (offset, t) in self.tris[start..start + count].iter().enumerate() {
+                        if !t.bbox.intersects_ray(origin, dir, h_min, best_h) {
+                            continue;
+                        }
+                        if let Some((h, pt)) =
+                            ray_triangle_intersect(origin, dir, t.a, t.b, t.c, h_min, best_h)
+                        {
+                            if h < best_h {
+                                best_h = h;
+                                best_hit = Some((h, start + offset, pt));
+                            }
+                        }
+                    }
+                }
+                BvhNode::Internal { left, right, .. } => {
+                    if self.node_bbox(left).intersects_ray(origin, dir, h_min, best_h)
+                        && sp < stack.len()
+                    {
+                        stack[sp] = left;
+                        sp += 1;
+                    }
+                    if self.node_bbox(right).intersects_ray(origin, dir, h_min, best_h)
+                        && sp < stack.len()
+                    {
+                        stack[sp] = right;
+                        sp += 1;
+                    }
+                }
+            }
+        }
+        best_hit
+    }
+
+    /// Exact closed-solid point containment via 3 perturbed opposite-ray pairs (6 rays, majority vote).
+    /// Immune to triangle-edge degeneracies and open planar shells.
+    pub fn is_point_inside_mesh(&self, p: Vec3) -> bool {
+        if !self.is_closed_solid || self.nodes.is_empty() {
+            return false;
+        }
+        if !self.node_bbox(0).contains_point(p) {
+            return false;
+        }
+        let dirs: [Vec3; 3] = [
+            v_norm([1.0, 0.137291, 0.271828]),
+            v_norm([-0.193711, 1.0, 0.314159]),
+            v_norm([0.251327, -0.179431, 1.0]),
+        ];
+        let mut inside_votes = 0usize;
+        for d in dirs {
+            let neg = [-d[0], -d[1], -d[2]];
+            let c_pos = self.ray_intersection_count(p, d);
+            let c_neg = self.ray_intersection_count(p, neg);
+            if (c_pos % 2 == 1) && (c_neg % 2 == 1) {
+                inside_votes += 1;
+                if inside_votes >= 2 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Record exact gouge depth when cutter tip or flute body sits wholly inside a closed solid mesh.
+    #[allow(clippy::too_many_arguments)]
+    fn record_interior_pose_gouge(
+        &self,
+        tip: Vec3,
+        u: Vec3,
+        fl: f64,
+        tol: f64,
+        seg_idx: usize,
+        tri_max_pen: &mut [f64],
+        tri_best_seg: &mut [usize],
+        tri_best_pt: &mut [Vec3],
+    ) {
+        if !self.is_closed_solid {
+            return;
+        }
+        let tip_probe = v_add(tip, v_scale(u, tol + 1e-3));
+        if self.is_point_inside_mesh(tip_probe) {
+            if let Some((h_exit, exit_ti, hit_pt)) = self.ray_first_hit(tip, u, tol, f64::INFINITY) {
+                let un = v_dot(u, self.tris[exit_ti].normal).abs();
+                let pen = if un > 0.25 { h_exit * un } else { h_exit };
+                if pen > tol && pen > tri_max_pen[exit_ti] {
+                    tri_max_pen[exit_ti] = pen;
+                    tri_best_seg[exit_ti] = seg_idx;
+                    tri_best_pt[exit_ti] = hit_pt;
+                }
+                return;
+            }
+            let (d_surf, _) = self.nearest_surface_distance(tip);
+            if d_surf.is_finite() && d_surf > tol && d_surf > tri_max_pen[0] {
+                tri_max_pen[0] = d_surf;
+                tri_best_seg[0] = seg_idx;
+                tri_best_pt[0] = tip;
+            }
+            return;
+        }
+        // Tip is outside, check if mid-flute is embedded inside the solid (e.g. entering from below/side)
+        let mid_probe = v_add(tip, v_scale(u, 0.5 * fl));
+        if self.is_point_inside_mesh(mid_probe) {
+            let neg_u = [-u[0], -u[1], -u[2]];
+            if let Some((h_down, enter_ti, hit_pt)) = self.ray_first_hit(mid_probe, neg_u, 0.0, 0.5 * fl) {
+                let pen = (0.5 * fl - h_down).max(0.0);
+                if pen > tol && pen > tri_max_pen[enter_ti] {
+                    tri_max_pen[enter_ti] = pen;
+                    tri_best_seg[enter_ti] = seg_idx;
+                    tri_best_pt[enter_ti] = hit_pt;
+                }
+            } else if let Some((h_up, exit_ti, hit_pt)) = self.ray_first_hit(mid_probe, u, 0.0, f64::INFINITY) {
+                let pen = (0.5 * fl + h_up).max(0.0);
+                if pen > tol && pen > tri_max_pen[exit_ti] {
+                    tri_max_pen[exit_ti] = pen;
+                    tri_best_seg[exit_ti] = seg_idx;
+                    tri_best_pt[exit_ti] = hit_pt;
+                }
+            }
+        }
     }
 
     fn build_recursive(&mut self, start: usize, count: usize) -> usize {
@@ -958,17 +1421,56 @@ impl TriangleBvh {
                 p_max[2].max(p_max[2] + fl * u_max[2]) + pad,
             ];
 
-            cand_tris.clear();
-            self.collect_aabb_tris(0, bmin, bmax, &mut cand_tris);
-            if cand_tris.is_empty() {
-                continue;
-            }
-
             let d_seg = v_sub(seg.p1, seg.p0);
             let seg_len_sq = v_len_sq(d_seg);
             let seg_len = seg_len_sq.sqrt();
             let ang_deg = v_dot(u0, u1).clamp(-1.0, 1.0).acos().to_degrees();
             let is_5x_tilt = ang_deg > 1e-4;
+
+            // NEW-P0-09: Closed-solid interior check BEFORE `cand_tris.is_empty()` pruning!
+            // Catches any cutter wholly embedded inside a closed target solid (even when flute_length
+            // is shorter than the distance to surface triangles so zero triangle AABBs overlap).
+            if self.is_closed_solid && self.node_bbox(0).intersects_aabb(bmin, bmax) {
+                let n_int = if seg_len <= 1e-7 && !is_5x_tilt {
+                    0usize
+                } else {
+                    ((seg_len / (r * 0.75).clamp(1.0, 4.0)).ceil() as usize).clamp(2, 32)
+                };
+                if n_int == 0 {
+                    self.record_interior_pose_gouge(
+                        seg.p0,
+                        u0,
+                        fl,
+                        tol,
+                        seg_idx,
+                        &mut tri_max_pen,
+                        &mut tri_best_seg,
+                        &mut tri_best_pt,
+                    );
+                } else {
+                    for s_i in 0..=n_int {
+                        let tv = s_i as f64 / n_int as f64;
+                        let tip_i = v_add(seg.p0, v_scale(d_seg, tv));
+                        let u_i = if is_5x_tilt { slerp_unit(u0, u1, tv) } else { u0 };
+                        self.record_interior_pose_gouge(
+                            tip_i,
+                            u_i,
+                            fl,
+                            tol,
+                            seg_idx,
+                            &mut tri_max_pen,
+                            &mut tri_best_seg,
+                            &mut tri_best_pt,
+                        );
+                    }
+                }
+            }
+
+            cand_tris.clear();
+            self.collect_aabb_tris(0, bmin, bmax, &mut cand_tris);
+            if cand_tris.is_empty() {
+                continue;
+            }
 
             for &ti in &cand_tris {
                 let tri = &self.tris[ti];
@@ -1117,7 +1619,16 @@ impl TriangleBvh {
                     if !tri_rad.intersects_segment(tip, top) {
                         continue;
                     }
-                    let (pen, pt) = eval_pose_triangle_gouge(tip, u, r, fl, seg.is_ball, tri, tol);
+                    let (pen, pt) = eval_pose_triangle_gouge(
+                        tip,
+                        u,
+                        r,
+                        fl,
+                        seg.is_ball,
+                        tri,
+                        tol,
+                        self.is_closed_solid && self.is_point_inside_mesh(v_add(tip, v_scale(u, tol + 1e-3))),
+                    );
                     if pen > tol && pen > local_best {
                         local_best = pen;
                         local_pt = pt;
@@ -1136,7 +1647,9 @@ impl TriangleBvh {
                         let eval_t = |tv: f64| -> (f64, Vec3) {
                             let tip = v_add(seg.p0, v_scale(d_seg, tv));
                             let u = slerp_unit(u0, u1, tv);
-                            eval_pose_triangle_gouge(tip, u, r, fl, seg.is_ball, tri, tol)
+                            let inside_s = self.is_closed_solid
+                                && self.is_point_inside_mesh(v_add(tip, v_scale(u, tol + 1e-3)));
+                            eval_pose_triangle_gouge(tip, u, r, fl, seg.is_ball, tri, tol, inside_s)
                         };
                         let (p1, q1) = eval_t(m1);
                         let (p2, q2) = eval_t(m2);
@@ -1154,6 +1667,202 @@ impl TriangleBvh {
                             hi = m2;
                         } else {
                             lo = m1;
+                        }
+                    }
+                }
+
+                if updated {
+                    tri_max_pen[ti] = local_best;
+                    tri_best_seg[ti] = seg_idx;
+                    tri_best_pt[ti] = local_pt;
+                }
+            }
+        }
+
+        let mut gouge_count = 0usize;
+        let mut max_gouge = 0.0_f64;
+        let mut contacts: Vec<MillGougeContact> = Vec::new();
+        for ti in 0..n_tris {
+            let pen = tri_max_pen[ti];
+            if pen > tol {
+                gouge_count += 1;
+                if pen > max_gouge {
+                    max_gouge = pen;
+                }
+                contacts.push(MillGougeContact {
+                    triangle_index: ti,
+                    segment_index: tri_best_seg[ti],
+                    penetration_mm: (pen * 10000.0).round() / 10000.0,
+                    contact_point: tri_best_pt[ti],
+                });
+            }
+        }
+        contacts.sort_by(|a, b| {
+            b.penetration_mm
+                .partial_cmp(&a.penetration_mm)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        contacts.truncate(64);
+
+        MillGougeReport {
+            triangle_count: n_tris,
+            gouge_count,
+            max_gouge_mm: (max_gouge * 10000.0).round() / 10000.0,
+            contacts,
+        }
+    }
+
+    /// Exact BVH-accelerated analytical conical-drill / tap gouge audit (`r(h) = min(R, h * tan(tip_angle/2))`).
+    pub fn check_drill_segments_gouge(
+        &self,
+        segments: &[DrillSegmentQuery],
+        tolerance_mm: f64,
+    ) -> MillGougeReport {
+        let n_tris = self.tris.len();
+        if self.nodes.is_empty() || segments.is_empty() {
+            return MillGougeReport {
+                triangle_count: n_tris,
+                gouge_count: 0,
+                max_gouge_mm: 0.0,
+                contacts: Vec::new(),
+            };
+        }
+        let tol = tolerance_mm.max(0.001);
+        let mut tri_max_pen = vec![0.0_f64; n_tris];
+        let mut tri_best_seg = vec![0usize; n_tris];
+        let mut tri_best_pt = vec![[0.0_f64; 3]; n_tris];
+        let mut cand_tris: Vec<usize> = Vec::with_capacity(64);
+
+        for (seg_idx, seg) in segments.iter().enumerate() {
+            if !seg.tool_radius.is_finite()
+                || !seg.flute_length.is_finite()
+                || seg.tool_radius <= 1e-4
+                || seg.flute_length <= 1e-4
+                || !seg.p0.iter().all(|v| v.is_finite())
+                || !seg.p1.iter().all(|v| v.is_finite())
+            {
+                continue;
+            }
+            let u0 = v_norm(seg.axis0);
+            let u1 = v_norm(seg.axis1);
+            let r = seg.tool_radius;
+            let fl = seg.flute_length.max(r + 1.0);
+            let tip_ang = if seg.tip_angle_deg.is_finite() {
+                seg.tip_angle_deg
+            } else {
+                118.0
+            };
+            let cone_h = if (30.0..175.0).contains(&tip_ang) {
+                r / (0.5 * tip_ang).to_radians().tan().max(0.1)
+            } else {
+                0.0
+            };
+
+            let (u_min, u_max) = swept_axis_arc_bounds(u0, u1);
+            let p_min = [
+                seg.p0[0].min(seg.p1[0]),
+                seg.p0[1].min(seg.p1[1]),
+                seg.p0[2].min(seg.p1[2]),
+            ];
+            let p_max = [
+                seg.p0[0].max(seg.p1[0]),
+                seg.p0[1].max(seg.p1[1]),
+                seg.p0[2].max(seg.p1[2]),
+            ];
+            let pad = r + 0.05;
+            let bmin = [
+                p_min[0].min(p_min[0] + fl * u_min[0]) - pad,
+                p_min[1].min(p_min[1] + fl * u_min[1]) - pad,
+                p_min[2].min(p_min[2] + fl * u_min[2]) - pad,
+            ];
+            let bmax = [
+                p_max[0].max(p_max[0] + fl * u_max[0]) + pad,
+                p_max[1].max(p_max[1] + fl * u_max[1]) + pad,
+                p_max[2].max(p_max[2] + fl * u_max[2]) + pad,
+            ];
+
+            let d_seg = v_sub(seg.p1, seg.p0);
+            let seg_len = v_len_sq(d_seg).sqrt();
+            let ang_deg = v_dot(u0, u1).clamp(-1.0, 1.0).acos().to_degrees();
+            let is_5x_tilt = ang_deg > 1e-4;
+
+            if self.is_closed_solid && self.node_bbox(0).intersects_aabb(bmin, bmax) {
+                self.record_interior_pose_gouge(
+                    seg.p1,
+                    u1,
+                    fl,
+                    tol,
+                    seg_idx,
+                    &mut tri_max_pen,
+                    &mut tri_best_seg,
+                    &mut tri_best_pt,
+                );
+                if seg_len > 1e-7 {
+                    self.record_interior_pose_gouge(
+                        seg.p0,
+                        u0,
+                        fl,
+                        tol,
+                        seg_idx,
+                        &mut tri_max_pen,
+                        &mut tri_best_seg,
+                        &mut tri_best_pt,
+                    );
+                }
+            }
+
+            cand_tris.clear();
+            self.collect_aabb_tris(0, bmin, bmax, &mut cand_tris);
+            if cand_tris.is_empty() {
+                continue;
+            }
+
+            // Drill plunge reaches deepest geometry at p1 (and along p0->p1 if lateral/tilted)
+            let n_steps = if seg_len <= 1e-7 && !is_5x_tilt {
+                0usize
+            } else {
+                ((seg_len / (r * 0.5).clamp(0.5, 3.0)).ceil() as usize).clamp(1, 32)
+            };
+
+            for &ti in &cand_tris {
+                let tri = &self.tris[ti];
+                let mut local_best = tri_max_pen[ti];
+                let mut local_pt = tri_best_pt[ti];
+                let mut updated = false;
+                let tri_rad = tri.bbox.expanded(r + 0.02);
+
+                if n_steps == 0 {
+                    let top = v_add(seg.p1, v_scale(u1, fl));
+                    if tri_rad.intersects_segment(seg.p1, top) {
+                        let inside_s = self.is_closed_solid
+                            && self.is_point_inside_mesh(v_add(seg.p1, v_scale(u1, tol + 1e-3)));
+                        let (pen, pt) = eval_drill_pose_triangle_gouge(
+                            seg.p1, u1, r, fl, cone_h, tri, tol, inside_s,
+                        );
+                        if pen > tol && pen > local_best {
+                            local_best = pen;
+                            local_pt = pt;
+                            updated = true;
+                        }
+                    }
+                } else {
+                    for s_i in 0..=n_steps {
+                        let tv = s_i as f64 / n_steps as f64;
+                        let tip = v_add(seg.p0, v_scale(d_seg, tv));
+                        let u = if is_5x_tilt { slerp_unit(u0, u1, tv) } else { u0 };
+                        let top = v_add(tip, v_scale(u, fl));
+                        if !tri_rad.intersects_segment(tip, top) {
+                            continue;
+                        }
+                        let inside_s = self.is_closed_solid
+                            && self.is_point_inside_mesh(v_add(tip, v_scale(u, tol + 1e-3)));
+                        let (pen, pt) = eval_drill_pose_triangle_gouge(
+                            tip, u, r, fl, cone_h, tri, tol, inside_s,
+                        );
+                        if pen > tol && pen > local_best {
+                            local_best = pen;
+                            local_pt = pt;
+                            updated = true;
                         }
                     }
                 }

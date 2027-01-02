@@ -8,7 +8,7 @@ import re
 from pathlib import Path
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from opencam.models.cldata import SetupToolpath
 from opencam.models.machines import MachineProfile
@@ -42,6 +42,8 @@ _DEFAULT_EXT_BY_DIALECT: dict[str, str] = {
 
 class DeclarativePostDefinition(BaseModel):
     """Shop-configurable postprocessor profile defined declaratively in YAML or JSON."""
+
+    model_config = ConfigDict(extra="forbid")
 
     key: str = Field(description="Unique machine postprocessor key (e.g. 'haas_st20y_tsc')")
     name: str = Field(min_length=2, max_length=120)
@@ -98,6 +100,8 @@ class DeclarativePostDefinition(BaseModel):
     @classmethod
     def _validate_replacements(cls, v: dict[str, str]) -> dict[str, str]:
         num_only_re = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$")
+        # Standard Heidenhain / shop spindle+coolant combined aliases that preserve spindle direction (CW->CW, CCW->CCW)
+        safe_spindle_coolant_pairs = {("M3", "M13"), ("M03", "M13"), ("M4", "M14"), ("M04", "M14")}
         cleaned: dict[str, str] = {}
         for src, dst in v.items():
             s_src = str(src).strip()
@@ -108,6 +112,9 @@ class DeclarativePostDefinition(BaseModel):
                 raise ValueError("code_replacements keys/values must be single-line tokens without ';'")
             if num_only_re.match(s_src) or num_only_re.match(s_dst):
                 raise ValueError(f"code_replacements cannot rewrite bare numeric literals: '{s_src}' -> '{s_dst}'")
+            if (s_src.upper(), s_dst.upper()) in safe_spindle_coolant_pairs:
+                cleaned[s_src] = s_dst
+                continue
             bad_src = find_unsafe_nc_injection(s_src, allow_header_modals=False)
             bad_dst = find_unsafe_nc_injection(s_dst, allow_header_modals=False)
             if bad_src is not None or bad_dst is not None:

@@ -79,26 +79,41 @@ def _cmd_demo(args: argparse.Namespace) -> int:
             )
         ]
         verify_dial = getattr(post, "base_dialect", post_key)
-        try:
-            baseline_nc = get_postprocessor(verify_dial).post_process(stp, machine, wcs_code=setup.wcs.code)
-            if OpenCAMService._extract_gcode_geometry_signature(nc, dialect=verify_dial) != OpenCAMService._extract_gcode_geometry_signature(baseline_nc, dialect=verify_dial):
-                extra_fail.append("FINAL_GCODE_GEOMETRY_MISMATCH: emitted NC diverges from verified toolpath baseline")
-        except Exception as exc:
-            extra_fail.append(f"FINAL_GCODE_BASELINE_AUDIT_ERROR: {exc}")
+        # NEW-P0-05 / NEW-P0-09: Run the EXACT SAME final emitted-NC physical audit as OpenCAMService.postprocess
+        # (baseline signature + kinematic simulation + TriangleBvh mill/drill cone gouge + stock + fixture assembly)
+        cli_svc = OpenCAMService(workspace_dir=out_dir)
+        from opencam.service import _PartSession, _ProjectSession
+
+        part_key_cli = "__cli_part__"
+        cli_svc._parts[part_key_cli] = _PartSession(part_id=part_key_cli, loaded=loaded, analysis=afr)
+        cli_sess = _ProjectSession(project_id="__cli_proj__", project=proj, part_id=part_key_cli)
+        final_nc_fails, final_nc_not_ver, final_nc_incomp = cli_svc._audit_final_emitted_gcode_geometry(
+            cli_sess, setup, stp, machine, nc, verify_dial, None
+        )
+        extra_fail.extend(final_nc_fails)
+        sim_run_cli = bool(getattr(sim, "native_rust_verified", True)) and sim.release_gate != "NOT_VERIFIED"
+        up_gate_cli: str = sim.release_gate
+        up_reasons_cli = list(sim.release_gate_reasons)
+        if final_nc_not_ver:
+            sim_run_cli = False
+            if up_gate_cli != "FAIL":
+                up_gate_cli = "NOT_VERIFIED"
+            up_reasons_cli.extend(final_nc_not_ver)
         gate_status, gate_reasons = evaluate_release_gate(
             syntax_valid=rep.valid,
             syntax_errors=syntax_errs,
             iso_valid=iso_rep.valid,
             iso_errors=iso_errs,
-            simulation_run=bool(getattr(sim, "native_rust_verified", True)) and sim.release_gate != "NOT_VERIFIED",
+            simulation_run=sim_run_cli,
             collision_free=bool(sim.collision_free) and len(sim.collisions) == 0,
             collision_messages=[f"{c.code}: {c.message}" for c in sim.collisions[:10]],
             gouge_free=bool(sim.gouge_free),
             gouge_count=int(sim.deviation_map.gouge_count) if sim.deviation_map is not None else 0,
             max_gouge_mm=float(sim.deviation_map.max_gouge_mm) if sim.deviation_map is not None else 0.0,
+            incomplete_reasons=final_nc_incomp,
             extra_fail_reasons=extra_fail,
-            upstream_gate=sim.release_gate,  # type: ignore[arg-type]
-            upstream_reasons=list(sim.release_gate_reasons),
+            upstream_gate=up_gate_cli,  # type: ignore[arg-type]
+            upstream_reasons=up_reasons_cli,
         )
         blocked = (gate_status != "PASS") and not allow_draft
         snap = render_simulation_snapshot(sim, out_dir / f"fitting_m27_{setup.id}.png")
@@ -180,26 +195,41 @@ def _cmd_process(args: argparse.Namespace) -> int:
             )
         ]
         verify_dial = getattr(post, "base_dialect", post_key)
-        try:
-            baseline_nc = get_postprocessor(verify_dial).post_process(stp, machine, wcs_code=setup.wcs.code)
-            if OpenCAMService._extract_gcode_geometry_signature(nc, dialect=verify_dial) != OpenCAMService._extract_gcode_geometry_signature(baseline_nc, dialect=verify_dial):
-                extra_fail.append("FINAL_GCODE_GEOMETRY_MISMATCH: emitted NC diverges from verified toolpath baseline")
-        except Exception as exc:
-            extra_fail.append(f"FINAL_GCODE_BASELINE_AUDIT_ERROR: {exc}")
+        # NEW-P0-05 / NEW-P0-09: Run the EXACT SAME final emitted-NC physical audit as OpenCAMService.postprocess
+        # (baseline signature + kinematic simulation + TriangleBvh mill/drill cone gouge + stock + fixture assembly)
+        cli_svc = OpenCAMService(workspace_dir=out_dir)
+        from opencam.service import _PartSession, _ProjectSession
+
+        part_key_cli = "__cli_part__"
+        cli_svc._parts[part_key_cli] = _PartSession(part_id=part_key_cli, loaded=loaded, analysis=afr)
+        cli_sess = _ProjectSession(project_id="__cli_proj__", project=proj, part_id=part_key_cli)
+        final_nc_fails, final_nc_not_ver, final_nc_incomp = cli_svc._audit_final_emitted_gcode_geometry(
+            cli_sess, setup, stp, machine, nc, verify_dial, None
+        )
+        extra_fail.extend(final_nc_fails)
+        sim_run_cli = bool(getattr(sim, "native_rust_verified", True)) and sim.release_gate != "NOT_VERIFIED"
+        up_gate_cli: str = sim.release_gate
+        up_reasons_cli = list(sim.release_gate_reasons)
+        if final_nc_not_ver:
+            sim_run_cli = False
+            if up_gate_cli != "FAIL":
+                up_gate_cli = "NOT_VERIFIED"
+            up_reasons_cli.extend(final_nc_not_ver)
         gate_status, gate_reasons = evaluate_release_gate(
             syntax_valid=rep.valid,
             syntax_errors=syntax_errs,
             iso_valid=iso_rep.valid,
             iso_errors=iso_errs,
-            simulation_run=bool(getattr(sim, "native_rust_verified", True)) and sim.release_gate != "NOT_VERIFIED",
+            simulation_run=sim_run_cli,
             collision_free=bool(sim.collision_free) and len(sim.collisions) == 0,
             collision_messages=[f"{c.code}: {c.message}" for c in sim.collisions[:10]],
             gouge_free=bool(sim.gouge_free),
             gouge_count=int(sim.deviation_map.gouge_count) if sim.deviation_map is not None else 0,
             max_gouge_mm=float(sim.deviation_map.max_gouge_mm) if sim.deviation_map is not None else 0.0,
+            incomplete_reasons=final_nc_incomp,
             extra_fail_reasons=extra_fail,
-            upstream_gate=sim.release_gate,  # type: ignore[arg-type]
-            upstream_reasons=list(sim.release_gate_reasons),
+            upstream_gate=up_gate_cli,  # type: ignore[arg-type]
+            upstream_reasons=up_reasons_cli,
         )
         blocked = (gate_status != "PASS") and not allow_draft
         nc_written: str | None = None

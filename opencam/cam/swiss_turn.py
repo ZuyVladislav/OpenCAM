@@ -2013,15 +2013,24 @@ def simulate_swiss_multichannel(
         if prior_ev and prior_ev[-1][1] and not unclamp_mid:
             sub_held_during_part_off = True
             ch2_clamp_z = prior_ev[-1][2]
+    # NEW-P0-06: Require genuine physical collet overlap onto the workpiece body [0.0, part_length_mm - min_grip_mm]
+    # (minimum 2.0 mm grip length, or 20% for micro-parts < 10 mm). Clamping in air beyond the part end-face
+    # (e.g. B65/B85 for L=60) MUST fail pickoff verification!
+    min_grip_mm = min(2.0, max(0.5, 0.2 * float(part_length_mm)))
+    max_valid_clamp_z = float(part_length_mm) - min_grip_mm
     sub_clamp_in_reach = bool(
         ch2_clamp_z is not None
-        and (-5.0 <= float(ch2_clamp_z) <= part_length_mm + 25.0)
+        and (0.0 <= float(ch2_clamp_z) <= max_valid_clamp_z + 1e-6)
     )
     if spindle_sync_ver and parsed_meta.get(2, {}).get("has_sub_clamp"):
         if not sub_clamp_in_reach:
+            actual_overlap = (
+                (float(part_length_mm) - float(ch2_clamp_z)) if ch2_clamp_z is not None else float("nan")
+            )
             gb_warnings.append(
-                f"Sub-spindle pickoff unsafe: CH2 collet clamp at Z/B={ch2_clamp_z} mm is outside "
-                f"physical workpiece grip envelope [-5.0, {part_length_mm + 25.0:.1f}] mm for L={part_length_mm:.1f} mm"
+                f"Sub-spindle pickoff unsafe: CH2 collet clamp at Z/B={ch2_clamp_z} mm yields "
+                f"grip overlap {actual_overlap:.2f} mm (< min {min_grip_mm:.2f} mm; valid envelope "
+                f"[0.0, {max_valid_clamp_z:.2f}] mm for L={part_length_mm:.1f} mm)"
             )
         if not part_off_confirmed:
             reasons = list(parsed_meta.get(1, {}).get("part_off_invalid_reasons") or [])

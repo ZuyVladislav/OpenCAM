@@ -590,6 +590,41 @@ mod py_bindings {
             let rep = self.inner.check_mill_segments_gouge(&queries, tolerance_mm);
             serde_json::to_string(&rep).unwrap_or_else(|_| "{}".into())
         }
+
+        #[pyo3(signature = (segments, tolerance_mm=0.05))]
+        #[allow(clippy::type_complexity)]
+        fn check_drill_segments_gouge_json(
+            &self,
+            segments: Vec<(
+                (f64, f64, f64),
+                (f64, f64, f64),
+                (f64, f64, f64),
+                (f64, f64, f64),
+                f64,
+                f64,
+                f64,
+            )>,
+            tolerance_mm: f64,
+        ) -> String {
+            let queries: Vec<bvh::DrillSegmentQuery> = segments
+                .into_iter()
+                .map(|(p0, p1, a0, a1, r, fl, tip_angle_deg)| bvh::DrillSegmentQuery {
+                    p0: [p0.0, p0.1, p0.2],
+                    p1: [p1.0, p1.1, p1.2],
+                    axis0: [a0.0, a0.1, a0.2],
+                    axis1: [a1.0, a1.1, a1.2],
+                    tool_radius: r,
+                    flute_length: fl,
+                    tip_angle_deg,
+                })
+                .collect();
+            let rep = self.inner.check_drill_segments_gouge(&queries, tolerance_mm);
+            serde_json::to_string(&rep).unwrap_or_else(|_| "{}".into())
+        }
+
+        fn is_point_inside_mesh(&self, p: (f64, f64, f64)) -> bool {
+            self.inner.is_point_inside_mesh([p.0, p.1, p.2])
+        }
     }
 
     #[pyclass(name = "MachineCollisionTree")]
@@ -861,8 +896,8 @@ mod py_bindings {
             }
             let tool = DropCutterTool::from_params(tool_type, radius, corner_radius)
                 .map_err(pyo3::exceptions::PyValueError::new_err)?;
-            let out = py.allow_threads(|| self.inner.drop_cutter_batch(&points_xy, tool, z_min));
-            Ok(out)
+            py.allow_threads(|| self.inner.try_drop_cutter_batch(&points_xy, tool, z_min))
+                .map_err(pyo3::exceptions::PyValueError::new_err)
         }
     }
 
@@ -886,11 +921,11 @@ mod py_bindings {
         }
         let tool = DropCutterTool::from_params(tool_type, radius, corner_radius)
             .map_err(pyo3::exceptions::PyValueError::new_err)?;
-        let out = py.allow_threads(|| {
+        py.allow_threads(|| {
             let bdc = RustBatchDropCutter::from_mesh(&vertices, &indices);
-            bdc.drop_cutter_batch(&points_xy, tool, z_min)
-        });
-        Ok(out)
+            bdc.try_drop_cutter_batch(&points_xy, tool, z_min)
+        })
+        .map_err(pyo3::exceptions::PyValueError::new_err)
     }
 
     #[pyfunction]

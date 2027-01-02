@@ -28,6 +28,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import sys
 from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -35,6 +36,19 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from opencam.simulation.backplotter import SUPPORTED_BACKPLOT_DIALECTS
 from opencam.simulation.engine import HAS_RUST_SIM, _rust_sim
 from opencam.simulation.kinematics import forward_tool_axis
+
+
+def _resolve_rust_sim() -> Any:
+    """Resolve native Rust opencam_sim dynamically (fail-closed if disabled or unavailable)."""
+    import opencam.simulation.engine as _eng
+
+    if not HAS_RUST_SIM or _rust_sim is None:
+        return None
+    if not getattr(_eng, "HAS_RUST_SIM", True) or getattr(_eng, "_rust_sim", None) is None:
+        return None
+    if "opencam_sim" in sys.modules and sys.modules["opencam_sim"] is None:
+        return None
+    return _rust_sim
 
 
 def _euler_zxz_basis(
@@ -1014,13 +1028,13 @@ def _interpolate_arc_points(
             while sweep <= 1e-7:
                 sweep += 2.0 * math.pi
 
-    # NEW-P0-07: Adaptive chordal arc discretization so sagitta <= chord_tol_mm (<= 0.002 mm)
-    # regardless of arc radius (e.g. R=100 mm full circle uses ~0.72 deg step instead of coarse 6 deg).
+    # NEW-P0-07 / NEW-P1-03: Adaptive chordal arc discretization so sagitta <= chord_tol_mm (<= 0.002 mm)
+    # even on large arcs (e.g. R=1000 mm full circle requires >= 1571 segments; cap at 8192).
     eff_chord_tol = max(1e-4, float(chord_tol_mm))
     cos_arg = max(-1.0, min(1.0, 1.0 - eff_chord_tol / max(rad, 1e-6)))
     d_theta_chord = 2.0 * math.acos(cos_arg) if rad > eff_chord_tol else math.radians(max(0.5, max_step_deg))
     d_theta = min(math.radians(min(5.0, max(0.5, max_step_deg))), max(d_theta_chord, 1e-4))
-    n_seg = max(2, min(1440, int(math.ceil(abs(sweep) / max(d_theta, 1e-5)))))
+    n_seg = max(2, min(8192, int(math.ceil(abs(sweep) / max(d_theta, 1e-5)))))
     r1 = math.hypot(u1 - cu, v1 - cv)
     pts: list[tuple[float, float, float]] = []
     for k in range(1, n_seg + 1):
@@ -1052,7 +1066,18 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
     macro_used = bool(
         re.search(r"(#\d+|WHILE\s*\[|IF\s*\[|GOTO\s*\d+|G65\s+P|M98\s+P)", masked_gcode, re.IGNORECASE)
     )
-    exp = expand_macro_b(masked_gcode, initial_variables=spec.initial_variables)
+    if macro_used:
+        exp = expand_macro_b(masked_gcode, initial_variables=spec.initial_variables)
+    else:
+        raw_split = masked_gcode.splitlines()
+        plain_lines = [ln for ln in raw_split if ln.strip() and ln.strip() != "%"]
+        plain_map = [i for i, ln in enumerate(raw_split, start=1) if ln.strip() and ln.strip() != "%"]
+        exp = MacroBExpandResult(
+            expanded_gcode="\n".join(plain_lines),
+            expanded_lines=plain_lines,
+            source_line_map=plain_map,
+            variables={f"#{int(k)}": float(v) for k, v in (spec.initial_variables or {}).items()},
+        )
     issues: list[str] = list(exp.errors)
 
     # Modal kinematic machine state
@@ -1066,6 +1091,12 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
     feed = 600.0
     rpm = 3000.0
     tool_num = 1
+    has_active_tool_in_spindle = False
+    pending_tool_num: Optional[int] = None
+    pending_tool_line: Optional[int] = None
+    pending_tool_suspect = False
+    spindle_running: Optional[bool] = None
+    incomplete_reasons: list[str] = []
     comp_mode = "G40"
     comp_used = False
     comp_3d_active = False
@@ -1211,6 +1242,9 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
             if cyc in ("G84", "CYCLE84", "CYCL_207"):
                 # Rigid tapping reverse feed out
                 _emit(src_ln, "cycle_drill", cx, cy, cr, feed)
+            elif cyc in ("G85", "CYCLE85"):
+                # NEW-P1-02: ISO 6983 G85 boring cycle retracts at programmed feedrate F, not rapid
+                _emit(src_ln, "linear", cx, cy, cr, feed)
             else:
                 _emit(src_ln, "rapid", cx, cy, cr, feed)
         _emit(src_ln, "rapid", cx, cy, z_ret, feed)
@@ -1469,6 +1503,10 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
         if m_scyc:
             cname = f"CYCLE{m_scyc.group(1)}"
             canned_cycles.add(cname)
+            if spindle_running is False:
+                issues.append(
+                    f"Line {src_ln}: SPINDLE_STOPPED_DURING_CUT: {cname} executed while spindle is stopped (M05)"
+                )
             sargs = [a.strip() for a in m_scyc.group(2).split(",")]
             def _sarg(i: int, default: float) -> float:
                 if i < len(sargs) and sargs[i]:
@@ -1509,6 +1547,7 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
             continue
 
         g_codes = [v for w, v in words if w == "G"]
+        m_codes = [int(round(v)) for w, v in words if w == "M" and abs(v - round(v)) < 1e-3]
         word_map = {w: v for w, v in words if w != "G"}
 
         # RTCP / TCPM & modal state detection (evaluated before G68.2 so 'G90 G68.2 ...' never leaves G91 sticky)
@@ -1629,9 +1668,83 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
             tilted_origin = (0.0, 0.0, 0.0)
             a_deg = b_deg = c_deg = 0.0
 
+        # NEW-P0-01: Track physical machine state (M06 tool change, M03/M04/M05 spindle, G43 H / G41-42 D offsets)
+        has_m06 = 6 in m_codes
+        has_spindle_on = any(mc in {3, 4, 13, 14, 23, 24, 33, 34, 133, 134, 203, 204} for mc in m_codes) or bool(
+            re.search(r"\bM[123]\s*=\s*[34]\b", parse_line)
+        )
+        has_m05 = 5 in m_codes or bool(re.search(r"\bM1\s*=\s*5\b", parse_line))
+        if has_spindle_on:
+            spindle_running = True
+        elif has_m05:
+            spindle_running = False
+            if pending_tool_num is not None and pending_tool_num != tool_num:
+                pending_tool_suspect = True
+
         if "T" in word_map:
             t_raw = int(round(word_map["T"]))
-            tool_num = t_raw // 100 if t_raw >= 100 else t_raw
+            if t_raw >= 100:
+                # 4-digit lathe turret index T0101 activates tool immediately without M06
+                tool_num = t_raw // 100
+                has_active_tool_in_spindle = True
+                pending_tool_num = None
+                pending_tool_line = None
+                pending_tool_suspect = False
+            elif has_m06:
+                tool_num = t_raw
+                has_active_tool_in_spindle = True
+                pending_tool_num = None
+                pending_tool_line = None
+                pending_tool_suspect = False
+            else:
+                # Milling ISO T<n> without M06 only pre-stages magazine; spindle physically keeps previous tool!
+                pending_tool_num = t_raw
+                pending_tool_line = src_ln
+                if (
+                    (not has_active_tool_in_spindle)
+                    or any(mc in {0, 1, 3, 4} for mc in m_codes)
+                    or ("H" in word_map)
+                    or ("S" in word_map)
+                ):
+                    pending_tool_suspect = True
+        elif has_m06 and pending_tool_num is not None:
+            tool_num = pending_tool_num
+            has_active_tool_in_spindle = True
+            pending_tool_num = None
+            pending_tool_line = None
+            pending_tool_suspect = False
+
+        if any(abs(g - 43.0) < 0.05 for g in g_codes) and "H" in word_map:
+            h_num = int(round(word_map["H"]))
+            if h_num > 0:
+                if pending_tool_num is not None and h_num == pending_tool_num and (
+                    (not has_active_tool_in_spindle) or pending_tool_num != tool_num
+                ):
+                    issues.append(
+                        f"Line {src_ln}: MISSING_TOOL_CHANGE_M06: G43 H{h_num:02d} requested for T{pending_tool_num:02d} "
+                        f"(line {pending_tool_line}) without M06 tool change; spindle still holds T{tool_num:02d}"
+                    )
+                    pending_tool_suspect = False
+                elif has_active_tool_in_spindle and h_num != tool_num:
+                    issues.append(
+                        f"Line {src_ln}: TOOL_OFFSET_MISMATCH: G43 H{h_num:02d} does not match active spindle tool T{tool_num:02d}"
+                    )
+        if any(abs(g - 41.0) < 0.05 or abs(g - 42.0) < 0.05 for g in g_codes) and "D" in word_map:
+            d_num = int(round(word_map["D"]))
+            if d_num > 0:
+                if pending_tool_num is not None and d_num == pending_tool_num and (
+                    (not has_active_tool_in_spindle) or pending_tool_num != tool_num
+                ):
+                    issues.append(
+                        f"Line {src_ln}: MISSING_TOOL_CHANGE_M06: G41/G42 D{d_num:02d} requested for T{pending_tool_num:02d} "
+                        f"(line {pending_tool_line}) without M06 tool change; spindle still holds T{tool_num:02d}"
+                    )
+                    pending_tool_suspect = False
+                elif has_active_tool_in_spindle and d_num != tool_num and d_num < 100:
+                    issues.append(
+                        f"Line {src_ln}: TOOL_OFFSET_MISMATCH: G41/G42 D{d_num:02d} does not match active spindle tool T{tool_num:02d}"
+                    )
+
         if "S" in word_map:
             rpm = word_map["S"]
         if "F" in word_map:
@@ -1892,6 +2005,16 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
         has_axis = any(k in word_map for k in ("X", "Y", "Z", "A", "B", "C"))
         has_arc_param = motion_mode in ("arc_cw", "arc_ccw") and any(k in word_map for k in ("I", "J", "K", "R"))
         if active_cycle is not None and (has_axis or "L" in word_map or "R" in word_map):
+            if spindle_running is False:
+                issues.append(
+                    f"Line {src_ln}: SPINDLE_STOPPED_DURING_CUT: canned cycle {active_cycle} executed while spindle is stopped (M05)"
+                )
+            if pending_tool_num is not None and pending_tool_suspect:
+                issues.append(
+                    f"Line {src_ln}: MISSING_TOOL_CHANGE_M06: canned cycle {active_cycle} executed after T{pending_tool_num:02d} "
+                    f"(line {pending_tool_line}) without M06; spindle still holds T{tool_num:02d}"
+                )
+                pending_tool_suspect = False
             if "R" in word_map:
                 r_scaled = word_map["R"] * unit_scale
                 cycle_r = (r_scaled + g52_shift[2] + g92_shift[2]) if abs_mode else (initial_z + r_scaled)
@@ -1901,7 +2024,20 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
             if "Q" in word_map:
                 q_val = abs(word_map["Q"])
                 cycle_q = (q_val / 1000.0 if (unit_scale == 1.0 and q_val > 100.0) else q_val) * unit_scale
-            l_count = max(0, min(500, int(round(word_map["L"])))) if "L" in word_map else 1
+            # NEW-P0-10: Never silently clamp L > 500 to PASS! Simulate honestly up to 5000 repeats;
+            # if L exceeds 5000, mark release_gate = INCOMPLETE so unverified repeats can never PASS.
+            max_cycle_repeat_l = 5000
+            raw_l = int(round(word_map["L"])) if "L" in word_map else 1
+            if raw_l < 0:
+                issues.append(f"Line {src_ln}: Negative canned cycle repeat count L{raw_l}")
+                continue
+            if raw_l > max_cycle_repeat_l:
+                incomplete_reasons.append(
+                    f"Line {src_ln}: CYCLE_REPEAT_LIMIT_EXCEEDED: L={raw_l} exceeds simulator limit {max_cycle_repeat_l}"
+                )
+                l_count = max_cycle_repeat_l
+            else:
+                l_count = raw_l
             if l_count == 0:
                 if "X" in word_map:
                     x = (word_map["X"] * unit_scale + g52_shift[0] + g92_shift[0]) if abs_mode else x + word_map["X"] * unit_scale
@@ -1925,6 +2061,17 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
             continue
 
         if has_axis or has_arc_param:
+            if motion_mode != "rapid":
+                if spindle_running is False:
+                    issues.append(
+                        f"Line {src_ln}: SPINDLE_STOPPED_DURING_CUT: cutting motion ({motion_mode}) executed while spindle is stopped (M05)"
+                    )
+                if pending_tool_num is not None and pending_tool_suspect:
+                    issues.append(
+                        f"Line {src_ln}: MISSING_TOOL_CHANGE_M06: cutting executed after T{pending_tool_num:02d} "
+                        f"(line {pending_tool_line}) without M06; spindle still holds T{tool_num:02d}"
+                    )
+                    pending_tool_suspect = False
             if feed_mode == "G93" and motion_mode != "rapid":
                 if "F" not in word_map:
                     issues.append(f"Line {src_ln}: G93 inverse-time feed block missing mandatory non-modal F word.")
@@ -2007,13 +2154,14 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
         }
 
     # --- Optional Rust 5X Tri-Dexel IPW material removal & ±0.005 mm deviation map ---
+    rsim = _resolve_rust_sim()
     tri_used = False
     tri_summary: Optional[dict[str, Any]] = None
     dev_map: Optional[dict[str, Any]] = None
     collisions: list[dict[str, Any]] = []
     eff_flute_for_bvh = float(spec.tool_flute_length_mm)
 
-    if spec.run_tri_dexel and HAS_RUST_SIM and hasattr(_rust_sim, "TriDexelStock") and len(frames) >= 1:
+    if spec.run_tri_dexel and rsim is not None and hasattr(rsim, "TriDexelStock") and len(frames) >= 1:
         if spec.stock_box is not None:
             bx0, bx1, by0, by1, bz0, bz1 = spec.stock_box
         else:
@@ -2043,7 +2191,7 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
                 bz0 = bz1 - 6.0
 
         nx, ny, nz = spec.tri_dexel_resolution
-        td = _rust_sim.TriDexelStock(bx0, bx1, by0, by1, bz0, bz1, nx, ny, nz)
+        td = rsim.TriDexelStock(bx0, bx1, by0, by1, bz0, bz1, nx, ny, nz)
         tr = spec.tool_diameter_mm * 0.5
         if "tool_flute_length_mm" in spec.model_fields_set:
             eff_flute = spec.tool_flute_length_mm
@@ -2110,118 +2258,129 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
             )
 
     # Exact analytical BVH cutter-vs-triangle gouge check (zero sampling blind spots on coarse flat faces)
-    if spec.target_vertices and len(frames) >= 1 and HAS_RUST_SIM and hasattr(_rust_sim, "TriangleBvh"):
-        n_tv = len(spec.target_vertices) // 3
-        tri_indices: Optional[list[int]] = None
-        if spec.target_indices and len(spec.target_indices) >= 3:
-            tri_indices = list(spec.target_indices)
-        elif n_tv == 3:
-            tri_indices = [0, 1, 2]
-        elif n_tv >= 4:
-            # Infer planar face triangulation only when all supplied target vertices are coplanar
-            pts_t = [
-                (
-                    float(spec.target_vertices[3 * k]),
-                    float(spec.target_vertices[3 * k + 1]),
-                    float(spec.target_vertices[3 * k + 2]),
-                )
-                for k in range(n_tv)
-            ]
-            p0t, p1t = pts_t[0], pts_t[1]
-            e1t = (p1t[0] - p0t[0], p1t[1] - p0t[1], p1t[2] - p0t[2])
-            plane_n: Optional[tuple[float, float, float]] = None
-            for cand_p in pts_t[2:]:
-                e2t = (cand_p[0] - p0t[0], cand_p[1] - p0t[1], cand_p[2] - p0t[2])
-                cr = (
-                    e1t[1] * e2t[2] - e1t[2] * e2t[1],
-                    e1t[2] * e2t[0] - e1t[0] * e2t[2],
-                    e1t[0] * e2t[1] - e1t[1] * e2t[0],
-                )
-                cl = math.sqrt(cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2])
-                if cl > 1e-6:
-                    plane_n = (cr[0] / cl, cr[1] / cl, cr[2] / cl)
-                    break
-            if plane_n is not None:
-                max_off = max(
-                    abs(
-                        (pt[0] - p0t[0]) * plane_n[0]
-                        + (pt[1] - p0t[1]) * plane_n[1]
-                        + (pt[2] - p0t[2]) * plane_n[2]
+    target_mesh_requested = bool(spec.target_vertices)
+    bvh_verified = False
+    if target_mesh_requested and rsim is not None and hasattr(rsim, "TriangleBvh"):
+        if len(frames) == 0:
+            bvh_verified = True
+        else:
+            n_tv = len(spec.target_vertices) // 3
+            tri_indices: Optional[list[int]] = None
+            if spec.target_indices and len(spec.target_indices) >= 3:
+                tri_indices = list(spec.target_indices)
+            elif n_tv == 3:
+                tri_indices = [0, 1, 2]
+            elif n_tv >= 4:
+                # Infer planar face triangulation only when all supplied target vertices are coplanar
+                pts_t = [
+                    (
+                        float(spec.target_vertices[3 * k]),
+                        float(spec.target_vertices[3 * k + 1]),
+                        float(spec.target_vertices[3 * k + 2]),
                     )
-                    for pt in pts_t
-                )
-                if max_off <= 1e-4:
-                    # Sort vertices cyclically around centroid in the plane to form a clean triangle fan
-                    cx_p = sum(p[0] for p in pts_t) / n_tv
-                    cy_p = sum(p[1] for p in pts_t) / n_tv
-                    cz_p = sum(p[2] for p in pts_t) / n_tv
-                    ref_v = (1.0, 0.0, 0.0) if abs(plane_n[0]) < 0.85 else (0.0, 1.0, 0.0)
-                    u_p = (
-                        plane_n[1] * ref_v[2] - plane_n[2] * ref_v[1],
-                        plane_n[2] * ref_v[0] - plane_n[0] * ref_v[2],
-                        plane_n[0] * ref_v[1] - plane_n[1] * ref_v[0],
+                    for k in range(n_tv)
+                ]
+                p0t, p1t = pts_t[0], pts_t[1]
+                e1t = (p1t[0] - p0t[0], p1t[1] - p0t[1], p1t[2] - p0t[2])
+                plane_n: Optional[tuple[float, float, float]] = None
+                for cand_p in pts_t[2:]:
+                    e2t = (cand_p[0] - p0t[0], cand_p[1] - p0t[1], cand_p[2] - p0t[2])
+                    cr = (
+                        e1t[1] * e2t[2] - e1t[2] * e2t[1],
+                        e1t[2] * e2t[0] - e1t[0] * e2t[2],
+                        e1t[0] * e2t[1] - e1t[1] * e2t[0],
                     )
-                    ul = math.sqrt(u_p[0] ** 2 + u_p[1] ** 2 + u_p[2] ** 2) or 1.0
-                    u_p = (u_p[0] / ul, u_p[1] / ul, u_p[2] / ul)
-                    v_p = (
-                        plane_n[1] * u_p[2] - plane_n[2] * u_p[1],
-                        plane_n[2] * u_p[0] - plane_n[0] * u_p[2],
-                        plane_n[0] * u_p[1] - plane_n[1] * u_p[0],
+                    cl = math.sqrt(cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2])
+                    if cl > 1e-6:
+                        plane_n = (cr[0] / cl, cr[1] / cl, cr[2] / cl)
+                        break
+                if plane_n is not None:
+                    max_off = max(
+                        abs(
+                            (pt[0] - p0t[0]) * plane_n[0]
+                            + (pt[1] - p0t[1]) * plane_n[1]
+                            + (pt[2] - p0t[2]) * plane_n[2]
+                        )
+                        for pt in pts_t
                     )
-                    order = sorted(
-                        range(n_tv),
-                        key=lambda idx_v: math.atan2(
-                            (pts_t[idx_v][0] - cx_p) * v_p[0]
-                            + (pts_t[idx_v][1] - cy_p) * v_p[1]
-                            + (pts_t[idx_v][2] - cz_p) * v_p[2],
-                            (pts_t[idx_v][0] - cx_p) * u_p[0]
-                            + (pts_t[idx_v][1] - cy_p) * u_p[1]
-                            + (pts_t[idx_v][2] - cz_p) * u_p[2],
-                        ),
-                    )
-                    tri_indices = []
-                    for k_f in range(1, n_tv - 1):
-                        tri_indices.extend([order[0], order[k_f], order[k_f + 1]])
+                    if max_off <= 1e-4:
+                        # Sort vertices cyclically around centroid in the plane to form a clean triangle fan
+                        cx_p = sum(p[0] for p in pts_t) / n_tv
+                        cy_p = sum(p[1] for p in pts_t) / n_tv
+                        cz_p = sum(p[2] for p in pts_t) / n_tv
+                        ref_v = (1.0, 0.0, 0.0) if abs(plane_n[0]) < 0.85 else (0.0, 1.0, 0.0)
+                        u_p = (
+                            plane_n[1] * ref_v[2] - plane_n[2] * ref_v[1],
+                            plane_n[2] * ref_v[0] - plane_n[0] * ref_v[2],
+                            plane_n[0] * ref_v[1] - plane_n[1] * ref_v[0],
+                        )
+                        ul = math.sqrt(u_p[0] ** 2 + u_p[1] ** 2 + u_p[2] ** 2) or 1.0
+                        u_p = (u_p[0] / ul, u_p[1] / ul, u_p[2] / ul)
+                        v_p = (
+                            plane_n[1] * u_p[2] - plane_n[2] * u_p[1],
+                            plane_n[2] * u_p[0] - plane_n[0] * u_p[2],
+                            plane_n[0] * u_p[1] - plane_n[1] * u_p[0],
+                        )
+                        order = sorted(
+                            range(n_tv),
+                            key=lambda idx_v: math.atan2(
+                                (pts_t[idx_v][0] - cx_p) * v_p[0]
+                                + (pts_t[idx_v][1] - cy_p) * v_p[1]
+                                + (pts_t[idx_v][2] - cz_p) * v_p[2],
+                                (pts_t[idx_v][0] - cx_p) * u_p[0]
+                                + (pts_t[idx_v][1] - cy_p) * u_p[1]
+                                + (pts_t[idx_v][2] - cz_p) * u_p[2],
+                            ),
+                        )
+                        tri_indices = []
+                        for k_f in range(1, n_tv - 1):
+                            tri_indices.extend([order[0], order[k_f], order[k_f + 1]])
 
-        if tri_indices:
-            tr_bvh = spec.tool_diameter_mm * 0.5
-            cut_segs = []
-            if frames and frames[0].motion != "rapid":
-                f0 = frames[0]
-                cut_segs.append(
-                    ((f0.x, f0.y, f0.z), (f0.x, f0.y, f0.z), f0.tool_axis, f0.tool_axis, tr_bvh, eff_flute_for_bvh, spec.is_ball_end)
-                )
-            for i in range(1, len(frames)):
-                f0, f1 = frames[i - 1], frames[i]
-                if f1.motion == "rapid":
-                    continue
-                cut_segs.append(
-                    ((f0.x, f0.y, f0.z), (f1.x, f1.y, f1.z), f0.tool_axis, f1.tool_axis, tr_bvh, eff_flute_for_bvh, spec.is_ball_end)
-                )
-            if cut_segs:
-                bvh_t = _rust_sim.TriangleBvh(spec.target_vertices, tri_indices)
-                if hasattr(bvh_t, "check_mill_segments_gouge_json"):
-                    g_rep = json.loads(
-                        bvh_t.check_mill_segments_gouge_json(cut_segs, spec.deviation_tolerance_mm)
+            if tri_indices:
+                tr_bvh = spec.tool_diameter_mm * 0.5
+                cut_segs = []
+                if frames and frames[0].motion != "rapid":
+                    f0 = frames[0]
+                    cut_segs.append(
+                        ((f0.x, f0.y, f0.z), (f0.x, f0.y, f0.z), f0.tool_axis, f0.tool_axis, tr_bvh, eff_flute_for_bvh, spec.is_ball_end)
                     )
-                    b_cnt = int(g_rep.get("gouge_count", 0))
-                    b_max = round(float(g_rep.get("max_gouge_mm", 0.0)), 4)
-                    if b_cnt > 0:
-                        if dev_map is None:
-                            dev_map = {
-                                "tolerance_mm": spec.deviation_tolerance_mm,
-                                "vertex_count": n_tv,
-                                "in_tolerance_count": max(0, n_tv - b_cnt),
-                                "in_tolerance_percent": round(100.0 * max(0, n_tv - b_cnt) / max(1, n_tv), 2),
-                                "gouge_count": b_cnt,
-                                "rest_count": 0,
-                                "max_gouge_mm": b_max,
-                                "max_rest_mm": 0.0,
-                                "vertex_colors": [],
-                            }
-                        else:
-                            dev_map["gouge_count"] = max(int(dev_map.get("gouge_count", 0)), b_cnt)
-                            dev_map["max_gouge_mm"] = max(float(dev_map.get("max_gouge_mm", 0.0)), b_max)
+                for i in range(1, len(frames)):
+                    f0, f1 = frames[i - 1], frames[i]
+                    if f1.motion == "rapid":
+                        continue
+                    cut_segs.append(
+                        ((f0.x, f0.y, f0.z), (f1.x, f1.y, f1.z), f0.tool_axis, f1.tool_axis, tr_bvh, eff_flute_for_bvh, spec.is_ball_end)
+                    )
+                if not cut_segs:
+                    bvh_verified = True
+                else:
+                    bvh_t = rsim.TriangleBvh(spec.target_vertices, tri_indices)
+                    if hasattr(bvh_t, "check_mill_segments_gouge_json"):
+                        g_rep = json.loads(
+                            bvh_t.check_mill_segments_gouge_json(cut_segs, spec.deviation_tolerance_mm)
+                        )
+                        bvh_verified = True
+                        b_cnt = int(g_rep.get("gouge_count", 0))
+                        b_max = round(float(g_rep.get("max_gouge_mm", 0.0)), 4)
+                        if b_cnt > 0:
+                            if dev_map is None:
+                                dev_map = {
+                                    "tolerance_mm": spec.deviation_tolerance_mm,
+                                    "vertex_count": n_tv,
+                                    "in_tolerance_count": max(0, n_tv - b_cnt),
+                                    "in_tolerance_percent": round(100.0 * max(0, n_tv - b_cnt) / max(1, n_tv), 2),
+                                    "gouge_count": b_cnt,
+                                    "rest_count": 0,
+                                    "max_gouge_mm": b_max,
+                                    "max_rest_mm": 0.0,
+                                    "vertex_colors": [],
+                                }
+                            else:
+                                dev_map["gouge_count"] = max(int(dev_map.get("gouge_count", 0)), b_cnt)
+                                dev_map["max_gouge_mm"] = max(float(dev_map.get("max_gouge_mm", 0.0)), b_max)
+            elif tri_used:
+                # Vertex-only target point cloud without face triangulation: evaluated via TriDexel deviation map
+                bvh_verified = True
 
     cutting_moves = sum(1 for f in frames if f.motion != "rapid")
     rapid_moves = sum(1 for f in frames if f.motion == "rapid")
@@ -2243,9 +2402,20 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
 
     if gate_reasons:
         release_gate: Literal["PASS", "FAIL", "NOT_VERIFIED", "UNSUPPORTED", "INCOMPLETE"] = "FAIL"
-    elif (spec.run_tri_dexel and not tri_used) or (spec.stock_box is not None and not tri_used):
+    elif incomplete_reasons:
+        release_gate = "INCOMPLETE"
+        gate_reasons.extend(incomplete_reasons)
+        issues.extend(incomplete_reasons)
+    elif (
+        (spec.run_tri_dexel and not tri_used)
+        or (spec.stock_box is not None and not tri_used)
+        or (target_mesh_requested and not bvh_verified)
+    ):
         release_gate = "NOT_VERIFIED"
-        gate_reasons.append("MATERIAL_SIMULATION_NOT_EXECUTED")
+        if target_mesh_requested and not bvh_verified:
+            gate_reasons.append("TARGET_MESH_VERIFICATION_NOT_EXECUTED")
+        else:
+            gate_reasons.append("MATERIAL_SIMULATION_NOT_EXECUTED")
     else:
         release_gate = "PASS"
 

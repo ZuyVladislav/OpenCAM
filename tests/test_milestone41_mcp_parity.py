@@ -220,7 +220,7 @@ def test_mcp_all_new_tool_groups_end_to_end(tmp_path: Path) -> None:
         "name": "MCP Custom Fanuc",
         "base_dialect": "fanuc",
         "comment_banner": "MCP PARITY POST",
-        "post_config": {"arc_format": "ijk", "use_line_numbers": True, "line_number_step": 10},
+        "config": {"arc_format": "IJ", "use_line_numbers": True, "line_number_step": 10},
     }
     call("cam_upsert_post_definition", {"definition": post_def})
     assert any(d["key"] == "mcp_custom_fanuc" for d in call("cam_list_post_definitions")["definitions"])
