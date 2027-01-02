@@ -336,7 +336,7 @@ fn main() {
     }
 
     if args.len() >= 2 && (args[1] == "--version" || args[1] == "-V") {
-        println!("OpenCAM Studio Desktop v0.9.7 (Apache-2.0)");
+        println!("OpenCAM Studio Desktop v0.9.8 (Apache-2.0)");
         return;
     }
 
@@ -351,7 +351,7 @@ fn main() {
     };
     let url = format!("http://127.0.0.1:{port}");
 
-    println!("Starting OpenCAM Studio Desktop v0.9.7 on {url} ...");
+    println!("Starting OpenCAM Studio Desktop v0.9.8 on {url} ...");
     let mut server_child = if !wait_for_port(port, 1) {
         match spawn_backend(port) {
             Ok((child, mode)) => {

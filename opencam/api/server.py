@@ -34,9 +34,15 @@ from opencam.service import OpenCAMService
 def _resolve_frontend_dir() -> Path:
     if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
         bundled = Path(sys._MEIPASS) / "frontend"
-        if bundled.exists():
+        if (bundled / "index.html").is_file():
             return bundled
-    return Path(__file__).resolve().parent.parent.parent / "frontend"
+    repo_fe = Path(__file__).resolve().parent.parent.parent / "frontend"
+    if (repo_fe / "index.html").is_file():
+        return repo_fe
+    pkg_fe = Path(__file__).resolve().parent.parent / "_frontend"
+    if (pkg_fe / "index.html").is_file():
+        return pkg_fe
+    return repo_fe
 
 
 _FRONTEND_DIR = _resolve_frontend_dir()
@@ -219,8 +225,12 @@ def _strict_bool(
     raise ValueError(f"Parameter '{key}' must be a boolean, got {type(val).__name__}")
 
 
-def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
-    svc = OpenCAMService(workspace_dir=workspace_dir)
+def create_app(
+    workspace_dir: str | Path = "out/studio_workspace",
+    *,
+    service: Optional[OpenCAMService] = None,
+) -> FastAPI:
+    svc = service if service is not None else OpenCAMService(workspace_dir=workspace_dir)
     mcp_srv = OpenCAMMCPServer(svc)
 
     app = FastAPI(

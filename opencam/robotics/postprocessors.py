@@ -27,6 +27,7 @@ from .kinematics import (
     _workpiece_to_world_transform,
     compute_robot_poses_digest,
     euler_zyx_to_matrix,
+    forward_kinematics,
     matrix_to_quaternion,
     matrix_to_rotvec,
     pose_to_matrix,
@@ -553,54 +554,6 @@ def postprocess_robot_trajectory(
                 f"Robot trajectory pose mismatch for '{robot.key}' ({dial}): "
                 "supplied target poses do not match the poses used to solve IK trajectory."
             )
-    else:
-        ext_cfg = traj.external_axes
-        for idx_chk, (wp_chk, pose_chk) in enumerate(zip(traj.waypoints, poses, strict=True)):
-            if len(wp_chk.pose_world) >= 3:
-                p_adj = pose_chk.model_copy(
-                    update={"rz_deg": float(pose_chk.rz_deg) + float(wp_chk.rz_adjustment_deg)}
-                )
-                if ext_cfg.positioner_enabled or wp_chk.avoidance_applied:
-                    t_exp = _workpiece_to_world_transform(
-                        ext_cfg, float(wp_chk.e2_deg), wp_chk.e1_tilt_deg
-                    ) @ pose_to_matrix(p_adj)
-                    exp_x, exp_y, exp_z = float(t_exp[0, 3]), float(t_exp[1, 3]), float(t_exp[2, 3])
-                else:
-                    t_exp = pose_to_matrix(p_adj)
-                    exp_x, exp_y, exp_z = float(pose_chk.x), float(pose_chk.y), float(pose_chk.z)
-                dx_p = float(wp_chk.pose_world[0]) - exp_x
-                dy_p = float(wp_chk.pose_world[1]) - exp_y
-                dz_p = float(wp_chk.pose_world[2]) - exp_z
-                if math.sqrt(dx_p * dx_p + dy_p * dy_p + dz_p * dz_p) > 2.5:
-                    raise ValueError(
-                        f"Robot trajectory pose mismatch at waypoint {idx_chk}: "
-                        f"IK solution pose ({wp_chk.pose_world[0]:.2f}, {wp_chk.pose_world[1]:.2f}, {wp_chk.pose_world[2]:.2f}) "
-                        f"does not match target pose ({exp_x:.2f}, {exp_y:.2f}, {exp_z:.2f})."
-                    )
-                if len(wp_chk.pose_world) >= 6:
-                    r_wp = euler_zyx_to_matrix(
-                        float(wp_chk.pose_world[3]),
-                        float(wp_chk.pose_world[4]),
-                        float(wp_chk.pose_world[5]),
-                    )
-                    r_exp = t_exp[:3, :3]
-                    # Trace of R_wp^T * R_exp = 1 + 2*cos(theta)
-                    tr_val = float(
-                        r_wp[0, 0] * r_exp[0, 0]
-                        + r_wp[1, 0] * r_exp[1, 0]
-                        + r_wp[2, 0] * r_exp[2, 0]
-                        + r_wp[0, 1] * r_exp[0, 1]
-                        + r_wp[1, 1] * r_exp[1, 1]
-                        + r_wp[2, 1] * r_exp[2, 1]
-                        + r_wp[0, 2] * r_exp[0, 2]
-                        + r_wp[1, 2] * r_exp[1, 2]
-                        + r_wp[2, 2] * r_exp[2, 2]
-                    )
-                    ori_diff_deg = math.degrees(math.acos(max(-1.0, min(1.0, (tr_val - 1.0) * 0.5))))
-                    if ori_diff_deg > 10.0 and not wp_chk.damped_singularity_step:
-                        raise ValueError(
-                            f"Robot trajectory orientation mismatch at waypoint {idx_chk} ({ori_diff_deg:.2f} deg)."
-                        )
 
     unreachable_indices = [
         wp.index
@@ -613,6 +566,57 @@ def postprocess_robot_trajectory(
             f"{traj.reachable_count}/{traj.waypoint_count} reachable, "
             f"unreachable waypoints={unreachable_indices[:10]}"
         )
+
+    # RE-P0-13: Always verify solved joint angles against actual target_poses via Forward Kinematics (FK)
+    # across all 5 robot postprocessors — NEVER trust target_poses_digest or cached pose_world alone!
+    ext_cfg = traj.external_axes
+    fk_tool_len = float(traj.tool_length_mm) if traj.tool_length_mm is not None else float(tool_length_mm)
+    for idx_chk, (wp_chk, pose_chk) in enumerate(zip(traj.waypoints, poses, strict=True)):
+        if len(wp_chk.joints_deg) < 6:
+            raise ValueError(
+                f"Robot trajectory waypoint {idx_chk} missing 6 joint angles for FK verification."
+            )
+        p_adj = pose_chk.model_copy(
+            update={"rz_deg": float(pose_chk.rz_deg) + float(wp_chk.rz_adjustment_deg)}
+        )
+        t_exp = _workpiece_to_world_transform(
+            ext_cfg, float(wp_chk.e2_deg), wp_chk.e1_tilt_deg
+        ) @ pose_to_matrix(p_adj)
+        exp_x, exp_y, exp_z = float(t_exp[0, 3]), float(t_exp[1, 3]), float(t_exp[2, 3])
+
+        t_fk, _ = forward_kinematics(
+            robot,
+            [float(q) for q in wp_chk.joints_deg[:6]],
+            external_axes=ext_cfg,
+            e1_mm=float(wp_chk.e1_mm),
+            tool_length_mm=fk_tool_len,
+        )
+        fk_x, fk_y, fk_z = float(t_fk[0, 3]), float(t_fk[1, 3]), float(t_fk[2, 3])
+        fk_pos_err = math.sqrt((fk_x - exp_x) ** 2 + (fk_y - exp_y) ** 2 + (fk_z - exp_z) ** 2)
+        if fk_pos_err > 2.5:
+            raise ValueError(
+                f"Robot trajectory FK pose mismatch at waypoint {idx_chk}: "
+                f"FK(joints) TCP ({fk_x:.2f}, {fk_y:.2f}, {fk_z:.2f}) does not match "
+                f"target pose ({exp_x:.2f}, {exp_y:.2f}, {exp_z:.2f}) (err={fk_pos_err:.2f} mm)."
+            )
+        r_fk = t_fk[:3, :3]
+        r_exp = t_exp[:3, :3]
+        tr_val = float(
+            r_fk[0, 0] * r_exp[0, 0]
+            + r_fk[1, 0] * r_exp[1, 0]
+            + r_fk[2, 0] * r_exp[2, 0]
+            + r_fk[0, 1] * r_exp[0, 1]
+            + r_fk[1, 1] * r_exp[1, 1]
+            + r_fk[2, 1] * r_exp[2, 1]
+            + r_fk[0, 2] * r_exp[0, 2]
+            + r_fk[1, 2] * r_exp[1, 2]
+            + r_fk[2, 2] * r_exp[2, 2]
+        )
+        ori_diff_deg = math.degrees(math.acos(max(-1.0, min(1.0, (tr_val - 1.0) * 0.5))))
+        if ori_diff_deg > 10.0 and not wp_chk.damped_singularity_step:
+            raise ValueError(
+                f"Robot trajectory FK orientation mismatch at waypoint {idx_chk} ({ori_diff_deg:.2f} deg)."
+            )
 
     if dial == "krl":
         files = _post_kuka_krl(robot, pname, traj, poses, tool_length_mm, process_kind)

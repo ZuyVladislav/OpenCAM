@@ -143,9 +143,9 @@ def check_boring_bar_clearance(
         else:
             d_shank = d_tool * 0.65
     else:
-        # Prevent physically impossible thin-needle shank spoofing (< 0.75 * cutting head D) on boring bars
-        # while preserving standard ISO boring holders (e.g. S12 shank with D_min=14 mm cutting head).
-        d_shank = max(d_tool * 0.75, float(raw_shank)) if is_boring_cat else float(raw_shank)
+        # Prevent physically impossible thin-needle shank spoofing (< 0.84 * cutting head D) on boring bars
+        # while preserving standard ISO boring holders (e.g. S12 shank with D_min=14 mm cutting head: 12/14 = 0.857).
+        d_shank = max(d_tool * 0.84, float(raw_shank)) if is_boring_cat else float(raw_shank)
 
     if overhang_mm is None or float(overhang_mm) <= 0.0:
         raw_flute = float(getattr(tool, "flute_length", 0.0) or 0.0)
@@ -158,6 +158,8 @@ def check_boring_bar_clearance(
     ld_ratio = round(eff_overhang / max(d_shank, 0.1), 2)
     min_required_bore = round(d_shank + 2.0 * float(min_radial_clearance_mm), 3)
 
+    # RE-P0-12: Both effective shank diameter (bounded below by 0.84*d_tool against shank spoofing)
+    # and physical bore clearance must pass — e.g. D12 boring bar can NEVER pass a D10 bore even with shank=2, clearance=0.
     collision = d_shank >= d_bore - 0.05 or radial_clearance < 0.0
     insufficient_clearance = (not collision) and (radial_clearance < float(min_radial_clearance_mm))
     retract_collision = (not collision) and (retract_clearance < 0.0)
@@ -167,7 +169,8 @@ def check_boring_bar_clearance(
     warnings: list[str] = []
     if collision:
         warnings.append(
-            f"BORING_BAR_COLLISION: shank D{d_shank:.2f} mm interferes with bore D{d_bore:.2f} mm."
+            f"BORING_BAR_COLLISION: boring bar shank D{d_shank:.2f} mm (tool D{d_tool:.2f}) "
+            f"interferes with bore D{d_bore:.2f} mm."
         )
     elif insufficient_clearance:
         warnings.append(
@@ -600,17 +603,259 @@ def generate_face_toolpath(
     return tp
 
 
+def _sample_g18_arc_rz(
+    r0: float,
+    z0: float,
+    r1: float,
+    z1: float,
+    arc_r: float,
+    is_cw: bool,
+    hint_rc: Optional[float] = None,
+    hint_zc: Optional[float] = None,
+    max_step_mm: float = 0.35,
+) -> list[tuple[float, float]]:
+    """Sample intermediate (r, z) points (excluding start, including end) along a G18 turning arc."""
+    i_off, k_off, r_eff = _solve_arc_ik_from_endpoints(
+        r0, z0, r1, z1, arc_r, is_cw=is_cw, hint_rc=hint_rc, hint_zc=hint_zc
+    )
+    rc = r0 + i_off
+    zc = z0 + k_off
+    if r_eff <= 1e-4:
+        return [(round(r1, 3), round(z1, 3))]
+    a0 = math.atan2(r0 - rc, z0 - zc)
+    a1 = math.atan2(r1 - rc, z1 - zc)
+    da = a1 - a0
+    if is_cw:
+        while da > 1e-6:
+            da -= 2.0 * math.pi
+        if da < -math.pi - 1e-3:
+            da += 2.0 * math.pi
+    else:
+        while da < -1e-6:
+            da += 2.0 * math.pi
+        if da > math.pi + 1e-3:
+            da -= 2.0 * math.pi
+    arc_len = abs(da) * r_eff
+    n_seg = max(2, min(48, int(math.ceil(max(arc_len / max(max_step_mm, 0.1), abs(da) / math.radians(6.0))))))
+    pts: list[tuple[float, float]] = []
+    for k in range(1, n_seg):
+        ang = a0 + da * (k / n_seg)
+        pts.append((round(rc + r_eff * math.sin(ang), 3), round(zc + r_eff * math.cos(ang), 3)))
+    pts.append((round(r1, 3), round(z1, 3)))
+    return pts
+
+
+def _expand_raw_profile_arcs_to_rz(
+    raw_profile: list[Any],
+    max_step_mm: float = 0.35,
+) -> list[tuple[float, float]]:
+    """Expand mixed turning profile items (including G02/G03 convex/concave arcs) into dense (r, z) polyline."""
+    if not raw_profile:
+        return []
+    out: list[tuple[float, float]] = [_pt_rz(raw_profile[0])]
+    for item in raw_profile[1:]:
+        r1, z1 = _pt_rz(item)
+        if isinstance(item, dict) and item.get("arc") in {"cw", "ccw"} and item.get("arc_r"):
+            r0, z0 = out[-1]
+            arc_pts = _sample_g18_arc_rz(
+                r0,
+                z0,
+                r1,
+                z1,
+                float(item["arc_r"]),
+                is_cw=(item["arc"] == "cw"),
+                hint_rc=float(item["arc_rc"]) if item.get("arc_rc") is not None else None,
+                hint_zc=float(item["arc_zc"]) if item.get("arc_zc") is not None else None,
+                max_step_mm=max_step_mm,
+            )
+            out.extend(arc_pts)
+        else:
+            out.append((r1, z1))
+    return out
+
+
+def _guard_turning_profile_against_mesh(
+    items: list[Any],
+    setup: SetupSpec,
+    mesh: Any,
+    z_min_limit: float,
+    *,
+    as_items: bool = False,
+) -> list[Any]:
+    """Ensure OD turning profile never gouges non-analytic/curved 3D CAD surfaces (e.g. spheres/toroids/B-splines).
+
+    Transforms `mesh` into setup-local lathe coordinates and compares every profile segment against the exact
+    triangle-edge radial envelope R_mesh(z). Clean segments (including G02/G03 arcs) stay untouched; any segment
+    passing > 0.03 mm inside the actual 3D part is subdivided and lifted strictly onto the outer 3D envelope.
+    """
+    if mesh is None or not items or len(items) < 2:
+        return items
+    try:
+        import numpy as np
+
+        verts = np.asarray(mesh.vertices, dtype=np.float64).reshape(-1, 3).copy()
+        faces = np.asarray(mesh.faces, dtype=np.int64).reshape(-1, 3)
+        if len(verts) == 0 or len(faces) == 0:
+            return items
+    except Exception:
+        return items
+
+    z_min_v = float(np.min(verts[:, 2]))
+    z_max_v = float(np.max(verts[:, 2]))
+    orig_z = float(setup.wcs.origin_z)
+    if setup.wcs.flipped:
+        ref_z = orig_z if (abs(orig_z) > 1e-6 or z_max_v <= 1e-3) else float(setup.wcs.part_z_length)
+        verts[:, 2] -= ref_z
+    elif z_max_v <= 1e-3 and z_min_v < -1e-3 and abs(orig_z) <= 1e-6:
+        verts[:, 2] -= z_max_v
+    else:
+        verts[:, 0] = -verts[:, 0]
+        verts[:, 2] = orig_z - verts[:, 2]
+
+    vz = verts[:, 2]
+    vr = np.hypot(verts[:, 0], verts[:, 1])
+    z_part_min = float(np.min(vz))
+    z_part_max = float(np.max(vz))
+
+    # Build sorted unique triangle edge intervals (eza <= ezb) for exact plane-Z slicing
+    edges = np.vstack([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]])
+    e_lo = np.minimum(edges[:, 0], edges[:, 1])
+    e_hi = np.maximum(edges[:, 0], edges[:, 1])
+    _, uniq_idx = np.unique(e_lo * len(verts) + e_hi, return_index=True)
+    edges = edges[uniq_idx]
+    za_raw = vz[edges[:, 0]]
+    zb_raw = vz[edges[:, 1]]
+    ra_raw = vr[edges[:, 0]]
+    rb_raw = vr[edges[:, 1]]
+    swap = za_raw > zb_raw
+    eza = np.where(swap, zb_raw, za_raw)
+    ezb = np.where(swap, za_raw, zb_raw)
+    era = np.where(swap, rb_raw, ra_raw)
+    erb = np.where(swap, ra_raw, rb_raw)
+
+    def _slice_max_r(zq: float) -> float:
+        m = (eza <= zq + 1e-6) & (ezb >= zq - 1e-6)
+        if not np.any(m):
+            return 0.0
+        dz_m = ezb[m] - eza[m]
+        flat = dz_m <= 1e-9
+        r_i = np.where(
+            flat,
+            np.maximum(era[m], erb[m]),
+            era[m] + np.clip((zq - eza[m]) / np.where(flat, 1.0, dz_m), 0.0, 1.0) * (erb[m] - era[m]),
+        )
+        return float(np.max(r_i))
+
+    def _safe_mesh_r(zq: float) -> float:
+        if zq <= z_part_min + 0.08 or zq >= z_part_max - 0.08:
+            return 0.0
+        # Minimum across [zq - 0.08, zq, zq + 0.08] preserves crisp vertical shoulders without false inflation
+        return min(_slice_max_r(zq - 0.08), _slice_max_r(zq), _slice_max_r(zq + 0.08))
+
+    def _mk_pt(r_val: float, z_val: float) -> Any:
+        return [round(r_val, 3), round(z_val, 3)] if as_items else (round(r_val, 3), round(z_val, 3))
+
+    r_first, z_first = _pt_rz(items[0])
+    rm0 = _safe_mesh_r(z_first)
+    if rm0 > r_first + 0.03:
+        out: list[Any] = [_mk_pt(rm0 + 0.02, z_first)]
+        prev_r, prev_z = round(rm0 + 0.02, 3), z_first
+    else:
+        out = [items[0]]
+        prev_r, prev_z = r_first, z_first
+
+    for item in items[1:]:
+        r1, z1 = _pt_rz(item)
+        if as_items and isinstance(item, dict) and item.get("arc") in {"cw", "ccw"} and item.get("arc_r"):
+            arc_pts = _sample_g18_arc_rz(
+                prev_r,
+                prev_z,
+                r1,
+                z1,
+                float(item["arc_r"]),
+                is_cw=(item["arc"] == "cw"),
+                hint_rc=float(item["arc_rc"]) if item.get("arc_rc") is not None else None,
+                hint_zc=float(item["arc_zc"]) if item.get("arc_zc") is not None else None,
+                max_step_mm=0.4,
+            )
+            arc_gouges = any(_safe_mesh_r(pz) > pr + 0.035 for pr, pz in arc_pts)
+            if not arc_gouges:
+                out.append(item)
+                prev_r, prev_z = r1, z1
+                continue
+            for pr, pz in arc_pts:
+                rm = _safe_mesh_r(pz)
+                r_safe = max(pr, rm + 0.02) if rm > pr + 0.03 else pr
+                out.append(_mk_pt(r_safe, pz))
+            prev_r, prev_z = _pt_rz(out[-1])
+            continue
+
+        dz = z1 - prev_z
+        if abs(dz) <= 1e-4:
+            rm = _safe_mesh_r(z1)
+            if rm > min(prev_r, r1) + 0.03:
+                r1_safe = max(r1, rm + 0.02)
+                if rm > prev_r + 0.03:
+                    out[-1] = _mk_pt(max(prev_r, rm + 0.02), prev_z)
+                out.append(_mk_pt(r1_safe, z1))
+                prev_r, prev_z = round(r1_safe, 3), z1
+            else:
+                out.append(item)
+                prev_r, prev_z = r1, z1
+            continue
+
+        n_s = max(2, min(96, int(math.ceil(abs(dz) / 0.15))))
+        samples: list[tuple[float, float, float]] = []
+        any_gouge = False
+        for k in range(1, n_s + 1):
+            frac = k / n_s
+            zq = prev_z + frac * dz
+            rq = prev_r + frac * (r1 - prev_r)
+            rm = _safe_mesh_r(zq)
+            if rm > rq + 0.03:
+                any_gouge = True
+            samples.append((rq, zq, rm))
+        if not any_gouge:
+            out.append(item)
+            prev_r, prev_z = r1, z1
+        else:
+            sub_pts: list[tuple[float, float]] = [(prev_r, prev_z)]
+            for rq, zq, rm in samples:
+                r_safe = max(rq, rm + 0.02) if rm > rq + 0.03 else rq
+                sub_pts.append((round(r_safe, 3), round(zq, 3)))
+            # Safe L-step bridge on steep convex lifts/drops so diagonal chords never clip curved bosses
+            refined_sub: list[tuple[float, float]] = [sub_pts[0]]
+            for a_pt, b_pt in zip(sub_pts, sub_pts[1:]):
+                if abs(b_pt[0] - a_pt[0]) > 0.18 and abs(b_pt[1] - a_pt[1]) > 0.015:
+                    zm = 0.5 * (a_pt[1] + b_pt[1])
+                    rm_mid = _safe_mesh_r(zm)
+                    r_lin = 0.5 * (a_pt[0] + b_pt[0])
+                    if rm_mid > r_lin + 0.02:
+                        r_hi = round(max(a_pt[0], b_pt[0], rm_mid + 0.02), 3)
+                        if b_pt[0] >= a_pt[0]:
+                            refined_sub.append((r_hi, a_pt[1]))
+                        else:
+                            refined_sub.append((r_hi, b_pt[1]))
+                refined_sub.append(b_pt)
+            for rp, zp in refined_sub[1:]:
+                out.append(_mk_pt(rp, zp))
+            prev_r, prev_z = _pt_rz(out[-1])
+
+    return out
+
+
 def generate_od_rough_toolpath(
     op: OperationSpec,
     setup: SetupSpec,
     tool: ToolSpec,
     same_tool_as_prev: bool = False,
+    mesh: Any = None,
 ) -> OperationToolpath:
     """OD longitudinal rough turning: either explicit step-down passes or canned G71 cycle."""
     params = op.params
     stock_r = _effective_stock_radius(setup, params.get("stock_radius"))
     raw_profile: list[Any] = params.get("profile", [])
-    profile = [_pt_rz(p) for p in raw_profile]
+    profile = _expand_raw_profile_arcs_to_rz(raw_profile, max_step_mm=0.35)
     if not profile:
         # Fallback simple step profile
         profile = [(13.5, 0.0), (13.5, -19.0), (18.5, -19.0), (18.5, -27.0)]
@@ -627,6 +872,10 @@ def generate_od_rough_toolpath(
 
     # Clip strictly to z_min_limit first so grooves/back shoulders beyond limit never leak into roughing
     clipped_profile = _clip_profile_to_z_limit(profile, z_min_limit)
+    if mesh is not None:
+        clipped_profile = _guard_turning_profile_against_mesh(
+            clipped_profile, setup, mesh, z_min_limit, as_items=False
+        )
     no_plunge = bool(params.get("no_plunge", True))
     base_profile = (
         _filter_no_plunge_profile(clipped_profile, tool.lead_angle_deg, tool.clearance_angle_deg)
@@ -773,6 +1022,7 @@ def generate_od_finish_toolpath(
     setup: SetupSpec,
     tool: ToolSpec,
     same_tool_as_prev: bool = False,
+    mesh: Any = None,
 ) -> OperationToolpath:
     """OD finish contour turning supporting linear chamfers and G02/G03 fillet arcs."""
     params = op.params
@@ -791,6 +1041,10 @@ def generate_od_finish_toolpath(
         max_drop_deg = 46.0 if tool.category.value == "turning_finish" else None
         raw_profile = _filter_no_plunge_profile_items(
             raw_profile, tool.lead_angle_deg, tool.clearance_angle_deg, max_accessible_drop_deg=max_drop_deg
+        )
+    if mesh is not None:
+        raw_profile = _guard_turning_profile_against_mesh(
+            raw_profile, setup, mesh, z_min_limit, as_items=True
         )
 
     if use_tnrc:
@@ -932,11 +1186,89 @@ def generate_id_bore_toolpath(
 ) -> OperationToolpath:
     """Internal boring rough + finish operation (cylindrical, tapered bores, and micro-chamfers)."""
     params = op.params
-    if params.get("chamfer_only", False):
+
+    # Always run physical boring-bar clearance audit BEFORE any early branch (including chamfer_only);
+    # caller flags can NEVER silently emit a physically colliding boring bar without BORING_BAR_COLLISION.
+    def _bore_bool(raw_v: Any, default: bool) -> bool:
+        if raw_v is None:
+            return default
+        if isinstance(raw_v, bool):
+            return raw_v
+        if isinstance(raw_v, str):
+            low = raw_v.strip().lower()
+            if low in {"false", "0", "no", "off", "f", "n", ""}:
+                return False
+            if low in {"true", "1", "yes", "on", "t", "y"}:
+                return True
+        raise ValueError(f"Expected boolean flag in ID boring operation params, got {raw_v!r}")
+
+    chamfer_only = _bore_bool(params.get("chamfer_only"), False)
+    z_start = float(params.get("z_start", 0.0))
+    if chamfer_only:
         r_out = float(params.get("outer_diameter", 18.4)) / 2.0
         r_in = float(params.get("inner_diameter", 18.0)) / 2.0
-        z_front = float(params.get("z_start", 0.0))
         z_end = float(params.get("z_end", -0.2))
+        pilot_d_cand = float(params.get("pilot_diameter", r_in * 2.0))
+        min_bore_d = min(pilot_d_cand, r_in * 2.0)
+        bore_depth = abs(z_start - z_end)
+    else:
+        pilot_r = float(params.get("pilot_diameter", 10.0)) / 2.0
+        target_r = float(params.get("target_diameter", 18.0)) / 2.0
+        z_end = float(params.get("z_end", -15.5))
+        cone_bottom_r = float(params.get("cone_bottom_diameter", target_r * 2.0)) / 2.0
+        cone_z_end = float(params.get("cone_z_end", z_end))
+        ap = float(params.get("depth_of_cut", 1.0))
+        min_bore_d = min(pilot_r * 2.0, target_r * 2.0, cone_bottom_r * 2.0)
+        bore_depth = abs(max(z_start - z_end, z_start - cone_z_end))
+
+    bore_warnings: list[str] = []
+    raw_user_shank = params.get("boring_bar_shank_diameter_mm")
+    eff_shank_param = (
+        max(float(tool.diameter or 0.0), float(raw_user_shank))
+        if raw_user_shank is not None
+        else max(2.0, float(tool.diameter or 8.0))
+    )
+    eff_min_rad_clr = max(0.5, float(params.get("min_radial_clearance_mm", 0.75)))
+    bb_rep = check_boring_bar_clearance(
+        tool,
+        min_bore_diameter_mm=min_bore_d,
+        bore_depth_mm=bore_depth,
+        shank_diameter_mm=eff_shank_param,
+        overhang_mm=params.get("boring_bar_overhang_mm"),
+        min_radial_clearance_mm=eff_min_rad_clr,
+        max_ld_ratio=float(params.get("max_ld_ratio", 5.0)),
+        retract_radial_mm=0.5,
+    )
+    has_critical_bore_violation = bool(
+        bb_rep["collision"]
+        or bb_rep["insufficient_clearance"]
+        or float(bb_rep.get("retract_clearance_mm", 0.0)) < 0.0
+    )
+    chk_enabled = _bore_bool(params.get("check_boring_bar_clearance"), True)
+    strict_enabled = _bore_bool(params.get("strict_boring_clearance"), True)
+    if chk_enabled:
+        bore_warnings.extend(bb_rep["warnings"])
+    elif has_critical_bore_violation:
+        bore_warnings.extend(bb_rep["warnings"])
+        if not any("BORING_BAR_COLLISION" in w.upper() for w in bore_warnings):
+            bore_warnings.append(
+                f"BORING_BAR_COLLISION: shank D{bb_rep['shank_diameter_mm']:.2f} mm cannot safely clear "
+                f"bore D{min_bore_d:.2f} mm (draft-only; check_boring_bar_clearance=False override)."
+            )
+    if has_critical_bore_violation and not any("BORING_BAR_COLLISION" in w.upper() for w in bore_warnings):
+        bore_warnings.append(
+            f"BORING_BAR_COLLISION: shank D{bb_rep['shank_diameter_mm']:.2f} mm has insufficient clearance "
+            f"in bore D{min_bore_d:.2f} mm (min_radial={bb_rep['radial_clearance_mm']:.2f} mm, "
+            f"retract={bb_rep['retract_clearance_mm']:.2f} mm)."
+        )
+    if strict_enabled and has_critical_bore_violation:
+        raise ValueError(
+            "; ".join(bore_warnings)
+            or f"BORING_BAR_COLLISION: tool D{tool.diameter:.2f} cannot clear bore D{min_bore_d:.2f} mm"
+        )
+
+    if chamfer_only:
+        z_front = z_start
         max_rpm = int(params.get("max_rpm", 3000))
         r_clear = round(max(0.4, r_in - 0.5), 3)
         cond = op.cutting or compute_cutting_conditions(
@@ -969,82 +1301,10 @@ def generate_id_bore_toolpath(
             tool_offset=tool.offset,
             tool_comment=tool.comment or tool.name,
             blocks=blocks,
+            warnings=bore_warnings,
         )
         tp.recompute_metrics()
         return tp
-
-    pilot_r = float(params.get("pilot_diameter", 10.0)) / 2.0
-    target_r = float(params.get("target_diameter", 18.0)) / 2.0
-    z_start = float(params.get("z_start", 0.0))
-    z_end = float(params.get("z_end", -15.5))
-    cone_bottom_r = float(params.get("cone_bottom_diameter", target_r * 2.0)) / 2.0
-    cone_z_end = float(params.get("cone_z_end", z_end))
-    ap = float(params.get("depth_of_cut", 1.0))
-
-    # Always run physical boring-bar clearance audit; caller flags can NEVER silently emit
-    # a physically colliding or zero-clearance boring bar without marking BORING_BAR_COLLISION
-    # (which forces the unified release gate to FAIL / draft-only).
-    def _bore_bool(raw_v: Any, default: bool) -> bool:
-        if raw_v is None:
-            return default
-        if isinstance(raw_v, bool):
-            return raw_v
-        if isinstance(raw_v, str):
-            low = raw_v.strip().lower()
-            if low in {"false", "0", "no", "off", "f", "n", ""}:
-                return False
-            if low in {"true", "1", "yes", "on", "t", "y"}:
-                return True
-        raise ValueError(f"Expected boolean flag in ID boring operation params, got {raw_v!r}")
-
-    bore_warnings: list[str] = []
-    min_bore_d = min(pilot_r * 2.0, target_r * 2.0, cone_bottom_r * 2.0)
-    bore_depth = abs(max(z_start - z_end, z_start - cone_z_end))
-    raw_user_shank = params.get("boring_bar_shank_diameter_mm")
-    eff_shank_param = (
-        max(float(tool.diameter or 0.0), float(raw_user_shank))
-        if raw_user_shank is not None
-        else max(2.0, float(tool.diameter or 8.0))
-    )
-    eff_min_rad_clr = max(0.5, float(params.get("min_radial_clearance_mm", 0.75)))
-    bb_rep = check_boring_bar_clearance(
-        tool,
-        min_bore_diameter_mm=min_bore_d,
-        bore_depth_mm=bore_depth,
-        shank_diameter_mm=eff_shank_param,
-        overhang_mm=params.get("boring_bar_overhang_mm"),
-        min_radial_clearance_mm=eff_min_rad_clr,
-        max_ld_ratio=float(params.get("max_ld_ratio", 5.0)),
-        retract_radial_mm=0.5,
-    )
-    has_critical_bore_violation = bool(
-        bb_rep["collision"]
-        or bb_rep["insufficient_clearance"]
-        or float(bb_rep.get("retract_clearance_mm", 0.0)) < 0.0
-    )
-    chk_enabled = _bore_bool(params.get("check_boring_bar_clearance"), True)
-    strict_enabled = _bore_bool(params.get("strict_boring_clearance"), True)
-    if chk_enabled:
-        bore_warnings.extend(bb_rep["warnings"])
-    elif has_critical_bore_violation:
-        # Even when check_boring_bar_clearance=False, preserve mandatory release-gate blocking marker
-        bore_warnings.extend(bb_rep["warnings"])
-        if not any("BORING_BAR_COLLISION" in w.upper() for w in bore_warnings):
-            bore_warnings.append(
-                f"BORING_BAR_COLLISION: shank D{bb_rep['shank_diameter_mm']:.2f} mm cannot safely clear "
-                f"bore D{min_bore_d:.2f} mm (draft-only; check_boring_bar_clearance=False override)."
-            )
-    if has_critical_bore_violation and not any("BORING_BAR_COLLISION" in w.upper() for w in bore_warnings):
-        bore_warnings.append(
-            f"BORING_BAR_COLLISION: shank D{bb_rep['shank_diameter_mm']:.2f} mm has insufficient clearance "
-            f"in bore D{min_bore_d:.2f} mm (min_radial={bb_rep['radial_clearance_mm']:.2f} mm, "
-            f"retract={bb_rep['retract_clearance_mm']:.2f} mm)."
-        )
-    if strict_enabled and has_critical_bore_violation:
-        raise ValueError(
-            "; ".join(bore_warnings)
-            or f"BORING_BAR_COLLISION: shank D{bb_rep['shank_diameter_mm']:.2f} mm cannot safely enter bore D{min_bore_d:.2f} mm."
-        )
 
     cond = op.cutting or compute_cutting_conditions(tool, setup.stock.material, target_r * 2.0)
     blocks = _turning_header_blocks(op, tool, cond, same_tool_as_prev=same_tool_as_prev)
@@ -1181,16 +1441,25 @@ def generate_od_groove_toolpath(
     if (has_hi_taper or has_lo_taper) and full_w >= ins_w + 0.2:
         # Right/front wall taper (leading edge of insert at eff_hi - ins_w -> z_hi - ins_w)
         if has_hi_taper:
+            dz_hi = eff_hi - z_hi
+            r_chamf_hi = max(bottom_r, round(outer_r - dz_hi, 3))
+            z_hi_end = round(max(eff_lo, z_hi - ins_w), 3)
             blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=safe_r, z=round(eff_hi - ins_w, 3)))
             blocks.append(ToolpathBlock(motion=MotionType.LINEAR, x=round(outer_r + 0.2, 3), z=round(eff_hi - ins_w, 3)))
-            blocks.append(ToolpathBlock(motion=MotionType.LINEAR, x=round(bottom_r, 3), z=round(max(eff_lo, z_hi - ins_w), 3)))
+            blocks.append(ToolpathBlock(motion=MotionType.LINEAR, x=round(r_chamf_hi, 3), z=z_hi_end))
+            if r_chamf_hi > bottom_r + 0.05:
+                blocks.append(ToolpathBlock(motion=MotionType.LINEAR, x=round(bottom_r, 3), z=z_hi_end))
             blocks.append(ToolpathBlock(motion=MotionType.LINEAR, x=round(bottom_r, 3), z=round(z_lo, 3)))
             blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=safe_r))
         # Left/back wall taper (left edge of insert at eff_lo -> z_lo)
         if has_lo_taper:
+            dz_lo = z_lo - eff_lo
+            r_chamf_lo = max(bottom_r, round(outer_r - dz_lo, 3))
             blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=safe_r, z=round(eff_lo, 3)))
             blocks.append(ToolpathBlock(motion=MotionType.LINEAR, x=round(outer_r + 0.2, 3), z=round(eff_lo, 3)))
-            blocks.append(ToolpathBlock(motion=MotionType.LINEAR, x=round(bottom_r, 3), z=round(z_lo, 3)))
+            blocks.append(ToolpathBlock(motion=MotionType.LINEAR, x=round(r_chamf_lo, 3), z=round(z_lo, 3)))
+            if r_chamf_lo > bottom_r + 0.05:
+                blocks.append(ToolpathBlock(motion=MotionType.LINEAR, x=round(bottom_r, 3), z=round(z_lo, 3)))
             blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=safe_r))
 
     tp = OperationToolpath(

@@ -17,9 +17,54 @@ from opencam.models.project import (
     WorkpieceCoordinateSystem,
 )
 from opencam.models.tools import (
+    ToolCategory,
+    ToolSpec,
     default_mill_tool_library,
     default_turnmill_tool_library,
 )
+
+
+def _select_boring_tool_for_bore(tools: list[ToolSpec], min_bore_d: float) -> Optional[str]:
+    """Select an existing or auto-sized carbide boring bar that physically clears `min_bore_d`."""
+    if min_bore_d < 3.6:
+        return None
+    if min_bore_d >= 13.6:
+        return "T09_BORING_12"
+    d_bar = max(2.0, round(min(min_bore_d - 1.6, min_bore_d * 0.70), 1))
+    tid = f"T_BORE_D{str(d_bar).replace('.', '_')}"
+    if any(t.id == tid for t in tools):
+        return tid
+    base = next((t for t in tools if t.id == "T09_BORING_12"), None)
+    next_num = max((t.number for t in tools), default=12) + 1
+    if base is not None:
+        new_tool = base.model_copy(
+            update={
+                "id": tid,
+                "number": next_num,
+                "offset": next_num,
+                "turret_station": next_num,
+                "name": f"Micro Boring Bar D{d_bar:g}",
+                "diameter": d_bar,
+                "nose_radius": min(0.2, base.nose_radius),
+                "flute_length": round(min(30.0, d_bar * 4.0), 1),
+                "comment": f"Carbide Micro Boring Bar D{d_bar:g}",
+            }
+        )
+    else:
+        new_tool = ToolSpec(
+            id=tid,
+            number=next_num,
+            offset=next_num,
+            turret_station=next_num,
+            name=f"Micro Boring Bar D{d_bar:g}",
+            category=ToolCategory.BORING,
+            diameter=d_bar,
+            nose_radius=0.2,
+            flute_length=round(min(30.0, d_bar * 4.0), 1),
+            comment=f"Carbide Micro Boring Bar D{d_bar:g}",
+        )
+    tools.append(new_tool)
+    return tid
 
 
 def _to_local_z(z_global: float, origin_is_max_z: bool, min_z: float, max_z: float) -> float:
@@ -875,30 +920,46 @@ def build_auto_project(
         op_idx += 1
 
     # Internal entry micro-chamfers accessible from Setup 1 front face (Z ~ 0)
+    u1_axial_hole_ds = [
+        float(h.diameter)
+        for h in analysis.holes
+        if h.is_axial
+        and max(
+            _to_local_z(h.z_start, u1_at_max_z, analysis.min_z, analysis.max_z),
+            _to_local_z(h.z_end, u1_at_max_z, analysis.min_z, analysis.max_z),
+        )
+        >= -1.0
+    ]
     for ch in analysis.chamfers:
         if not ch.is_internal or ch.is_planar:
+            continue
+        # Only chamfer genuine central bore openings matching an actual axial bore at this face
+        # (never bore into solid inner bearing races or recessed annular grooves).
+        if u1_axial_hole_ds and not any(d >= float(ch.diameter_inner) - 0.6 for d in u1_axial_hole_ds):
             continue
         ca = _to_local_z(ch.z_start, u1_at_max_z, analysis.min_z, analysis.max_z)
         cb = _to_local_z(ch.z_end, u1_at_max_z, analysis.min_z, analysis.max_z)
         c_hi, c_lo = max(ca, cb), min(ca, cb)
         if abs(c_hi) <= 0.15 and c_lo < c_hi - 0.05:
-            u1_ops.append(
-                OperationSpec(
-                    id=f"u1_op{op_idx:02d}_id_chamfer_{int(round(ch.diameter_inner))}",
-                    name=f"{op_idx:02d} ID Chamfer D{ch.diameter_inner:g} {ch.width:g}x{ch.angle_deg:g}deg",
-                    kind=OperationKind.LATHE_ID_BORE,
-                    tool_id="T09_BORING_12",
-                    params={
-                        "chamfer_only": True,
-                        "outer_diameter": ch.diameter_outer,
-                        "inner_diameter": ch.diameter_inner,
-                        "z_start": c_hi,
-                        "z_end": c_lo,
-                        "max_rpm": max_rpm,
-                    },
+            bore_tid = _select_boring_tool_for_bore(tools, float(ch.diameter_inner))
+            if bore_tid is not None:
+                u1_ops.append(
+                    OperationSpec(
+                        id=f"u1_op{op_idx:02d}_id_chamfer_{int(round(ch.diameter_inner))}",
+                        name=f"{op_idx:02d} ID Chamfer D{ch.diameter_inner:g} {ch.width:g}x{ch.angle_deg:g}deg",
+                        kind=OperationKind.LATHE_ID_BORE,
+                        tool_id=bore_tid,
+                        params={
+                            "chamfer_only": True,
+                            "outer_diameter": ch.diameter_outer,
+                            "inner_diameter": ch.diameter_inner,
+                            "z_start": c_hi,
+                            "z_end": c_lo,
+                            "max_rpm": max_rpm,
+                        },
+                    )
                 )
-            )
-            op_idx += 1
+                op_idx += 1
 
     # Autonomous B-Axis feature planning for B_HEAD_TURNMILL centers (Integrex, MULTUS, dual-turret)
     supports_baxis = machine.five_axis_kinematics == "B_HEAD_TURNMILL"
@@ -1133,30 +1194,44 @@ def build_auto_project(
             idx2 += 1
 
         # Internal entry micro-chamfers accessible from Setup 2 front face (Z ~ 0)
+        u2_axial_hole_ds = [
+            float(h.diameter)
+            for h in analysis.holes
+            if h.is_axial
+            and max(
+                _to_local_z(h.z_start, u2_at_max_z, analysis.min_z, analysis.max_z),
+                _to_local_z(h.z_end, u2_at_max_z, analysis.min_z, analysis.max_z),
+            )
+            >= -1.0
+        ]
         for ch in analysis.chamfers:
             if not ch.is_internal or ch.is_planar:
+                continue
+            if u2_axial_hole_ds and not any(d >= float(ch.diameter_inner) - 0.6 for d in u2_axial_hole_ds):
                 continue
             ca = _to_local_z(ch.z_start, u2_at_max_z, analysis.min_z, analysis.max_z)
             cb = _to_local_z(ch.z_end, u2_at_max_z, analysis.min_z, analysis.max_z)
             c_hi, c_lo = max(ca, cb), min(ca, cb)
             if abs(c_hi) <= 0.15 and c_lo < c_hi - 0.05:
-                u2_ops.append(
-                    OperationSpec(
-                        id=f"u2_op{idx2:02d}_id_chamfer_{int(round(ch.diameter_inner))}",
-                        name=f"{idx2:02d} ID Chamfer D{ch.diameter_inner:g} {ch.width:g}x{ch.angle_deg:g}deg",
-                        kind=OperationKind.LATHE_ID_BORE,
-                        tool_id="T09_BORING_12",
-                        params={
-                            "chamfer_only": True,
-                            "outer_diameter": ch.diameter_outer,
-                            "inner_diameter": ch.diameter_inner,
-                            "z_start": c_hi,
-                            "z_end": c_lo,
-                            "max_rpm": max_rpm,
-                        },
+                bore_tid2 = _select_boring_tool_for_bore(tools, float(ch.diameter_inner))
+                if bore_tid2 is not None:
+                    u2_ops.append(
+                        OperationSpec(
+                            id=f"u2_op{idx2:02d}_id_chamfer_{int(round(ch.diameter_inner))}",
+                            name=f"{idx2:02d} ID Chamfer D{ch.diameter_inner:g} {ch.width:g}x{ch.angle_deg:g}deg",
+                            kind=OperationKind.LATHE_ID_BORE,
+                            tool_id=bore_tid2,
+                            params={
+                                "chamfer_only": True,
+                                "outer_diameter": ch.diameter_outer,
+                                "inner_diameter": ch.diameter_inner,
+                                "z_start": c_hi,
+                                "z_end": c_lo,
+                                "max_rpm": max_rpm,
+                            },
+                        )
                     )
-                )
-                idx2 += 1
+                    idx2 += 1
 
         # Prefer real 3D engraving contours extracted from STEP faces over fallback text
         step_engraving = None

@@ -1409,7 +1409,9 @@ def _parse_channel_program(
     cur_tool_is_parting = False
     tool_roles: dict[str, str] = {}
     modal_feed = 0.0
+    modal_spindle_rpm: Optional[float] = None
     spindle_running = True
+    sub_clamp_positions: list[float] = []
     part_off_z_min = part_l - 0.5
     part_off_z_max = part_l + 12.0
     part_off_intervals: list[tuple[float, float]] = []
@@ -1487,9 +1489,19 @@ def _parse_channel_program(
             spindle_running = True
         elif re.search(r"\bM0?5\b", no_comment) or "M1=5" in no_comment:
             spindle_running = False
+        # Track active spindle speed S (S0 / M03 S0 / S1=0 invalidates cutting & part-off)
+        m_s_sin = re.search(r"\bS1\s*=\s*([+-]?\d+(?:\.\d*)?)", no_comment)
+        m_s_iso = re.search(r"\bS([+-]?\d+(?:\.\d*)?)", no_comment)
+        if m_s_sin:
+            modal_spindle_rpm = float(m_s_sin.group(1))
+        elif m_s_iso and not re.search(r"\bG(?:50|92)\b", no_comment):
+            modal_spindle_rpm = float(m_s_iso.group(1))
         if re.search(r"\bM(10|15|110)\b", no_comment):
             meta["has_sub_clamp"] = True
-            ops.append({"kind": "motion", "dur": 0.5, "x0": cur_x, "x1": cur_x, "z0": cur_z, "z1": cur_z, "tool": cur_tool, "is_cut": False, "in_pickoff": True, "is_back": False, "is_sub_clamp": True, "line": line_no})
+            clamp_z_pos = cur_w if ch == 2 else cur_z
+            sub_clamp_positions.append(clamp_z_pos)
+            meta["sub_clamp_z_mm"] = clamp_z_pos
+            ops.append({"kind": "motion", "dur": 0.5, "x0": cur_x, "x1": cur_x, "z0": cur_z, "z1": cur_z, "tool": cur_tool, "is_cut": False, "in_pickoff": True, "is_back": False, "is_sub_clamp": True, "clamp_z_mm": clamp_z_pos, "line": line_no})
             continue
         if "RECHUCK" in upper or (ch == 1 and re.search(r"\bW-\d", no_comment)):
             if cur_zone_z_max > cur_zone_z_start:
@@ -1580,9 +1592,9 @@ def _parse_channel_program(
                     meta["part_off_invalid_reasons"].append(
                         f"Line {line_no}: part-off attempted with non-parting tool {cur_tool}"
                     )
-                elif not spindle_running:
+                elif not spindle_running or (modal_spindle_rpm is not None and modal_spindle_rpm <= 0.0):
                     meta["part_off_invalid_reasons"].append(
-                        f"Line {line_no}: part-off attempted with stopped main spindle (M05)"
+                        f"Line {line_no}: part-off attempted with stopped/zero-RPM main spindle (running={spindle_running}, S={modal_spindle_rpm})"
                     )
                 elif modal_feed <= 1e-9:
                     meta["part_off_invalid_reasons"].append(
@@ -1613,7 +1625,7 @@ def _parse_channel_program(
                         meta["part_off_invalid_reasons"].append(
                             f"Line {line_no}: incomplete radial part-off sweep (need continuous X>={req_outer_x:.2f} to X<=0)"
                         )
-            elif ch == 1 and is_cut and in_part_off_z and cur_tool_is_parting and spindle_running and modal_feed > 1e-9 and cur_x > nx + 1e-4 and not rapid_part_off_crash:
+            elif ch == 1 and is_cut and in_part_off_z and cur_tool_is_parting and spindle_running and (modal_spindle_rpm is None or modal_spindle_rpm > 0.0) and modal_feed > 1e-9 and cur_x > nx + 1e-4 and not rapid_part_off_crash:
                 # Multi-peck part-off partial radial cut towards centerline
                 part_off_intervals.append((nx, cur_x))
 
@@ -1979,7 +1991,19 @@ def simulate_swiss_multichannel(
         part_off_confirmed
         and (sub_retract_t is None or sub_retract_t >= float(part_off_end_t) - 1e-3)
     )
+    # RE-P0-10: Verify sub-spindle collet clamp coordinate B/W/Z physically reaches the workpiece
+    # (rejects air-clamping when CH2 approach is shifted far past part_length_mm, e.g. B150 Z150 on L=60 mm).
+    ch2_clamp_z = parsed_meta.get(2, {}).get("sub_clamp_z_mm")
+    sub_clamp_in_reach = bool(
+        ch2_clamp_z is not None
+        and (-5.0 <= float(ch2_clamp_z) <= part_length_mm + 25.0)
+    )
     if spindle_sync_ver and parsed_meta.get(2, {}).get("has_sub_clamp"):
+        if not sub_clamp_in_reach:
+            gb_warnings.append(
+                f"Sub-spindle pickoff unsafe: CH2 collet clamp at Z/B={ch2_clamp_z} mm is outside "
+                f"physical workpiece grip envelope [-5.0, {part_length_mm + 25.0:.1f}] mm for L={part_length_mm:.1f} mm"
+            )
         if not part_off_confirmed:
             reasons = list(parsed_meta.get(1, {}).get("part_off_invalid_reasons") or [])
             suffix = f" ({'; '.join(reasons[:3])})" if reasons else ""
@@ -2004,6 +2028,7 @@ def simulate_swiss_multichannel(
     pickoff_ver = bool(
         spindle_sync_ver
         and parsed_meta.get(2, {}).get("has_sub_clamp")
+        and sub_clamp_in_reach
         and part_off_confirmed
         and sub_clamp_before_part_off
         and sync_off_after_part_off

@@ -1429,7 +1429,10 @@ def generate_impeller_blade_5axis(spec: ImpellerSpec) -> ImpellerMachiningResult
         if not gouge_verified
         else ("PASS" if (bvh_collisions == 0 and gouge_count == 0 and tridexel_holder_hits == 0) else "FAIL")
     )
-    gcode_blocked = (release_gate != "PASS") and not spec.allow_draft
+    from opencam.models.cldata import parse_strict_bool
+
+    allow_draft_eff = parse_strict_bool(spec.allow_draft, False, "allow_draft")
+    gcode_blocked = (release_gate != "PASS") and not allow_draft_eff
 
     gcode = (
         ""
@@ -1895,7 +1898,10 @@ def generate_port_machining_5axis(spec: PortMachiningSpec) -> PortMachiningResul
         if not gouge_verified
         else ("PASS" if (bvh_collisions == 0 and gouge_count == 0 and shank_collisions == 0) else "FAIL")
     )
-    gcode_blocked = (release_gate != "PASS") and not spec.allow_draft
+    from opencam.models.cldata import parse_strict_bool
+
+    allow_draft_eff = parse_strict_bool(spec.allow_draft, False, "allow_draft")
+    gcode_blocked = (release_gate != "PASS") and not allow_draft_eff
 
     safe_z = round(max(35.0, float(inlet_portal_target[2]) + 25.0), 2)
     gcode = (

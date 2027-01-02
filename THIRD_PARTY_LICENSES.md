@@ -5,7 +5,8 @@ Third-party geometry, numerical, and packaging dependencies are consumed as exte
 
 | Library / Project | Role in OpenCAM | License | Upstream |
 |---|---|---|---|
-| **Open CASCADE Technology (OCP / `cadquery-ocp`)** | B-Rep CAD kernel, STEP AP203/AP214 import/export, analytical surface recognition, triangulation | LGPL-2.1 + OCCT Exception | https://github.com/CadQuery/OCP |
+| **`cadquery-ocp` (OCP Python bindings)** | Python binding layer exposing Open CASCADE Technology to Python | Apache-2.0 | https://github.com/CadQuery/OCP |
+| **Open CASCADE Technology (OCCT)** *(native C++ kernel loaded via `cadquery-ocp`)* | B-Rep CAD kernel, STEP AP203/AP214 import/export, analytical surface recognition, triangulation | LGPL-2.1 + OCCT Exception | https://github.com/Open-Cascade-SAS/OCCT |
 | **OpenCAMLib (`opencamlib`)** | 3D surface milling (`PathDropCutter`, `Waterline`) | LGPL-2.1 | https://github.com/aewallin/opencamlib |
 | **Clipper2 (`pyclipr`)** | 2D polygon offsetting, pocket clearing, contour compensation | Boost Software License 1.0 / MIT | https://github.com/drlukeparry/pyclipr |
 | **Trimesh** | STL/OBJ/PLY mesh I/O, mesh validation, collision bounding helpers | MIT | https://github.com/mikedh/trimesh |
@@ -13,7 +14,8 @@ Third-party geometry, numerical, and packaging dependencies are consumed as exte
 | **ezdxf** | DXF 2D contour and engraving vector import/export | MIT | https://github.com/mozman/ezdxf |
 | **NumPy / SciPy** | Numerical kinematics, splines, profile sampling, voxel grids | BSD-3-Clause | https://numpy.org |
 | **OpenBLAS** *(bundled inside NumPy/SciPy binary wheels)* | BLAS / LAPACK linear algebra kernels | BSD-3-Clause | https://github.com/OpenMathLib/OpenBLAS |
-| **`libgfortran` / GCC Runtime** *(bundled inside NumPy/SciPy binary wheels)* | Fortran/GCC runtime support library required by compiled SciPy/OpenBLAS wheels | GPL-3.0-or-later WITH GCC-exception-3.1 | https://gcc.gnu.org |
+| **`libgfortran` / GCC Runtime** (`libgcc` / `libgcc_s`, *bundled inside NumPy/SciPy binary wheels*) | Fortran & GCC runtime support libraries required by compiled SciPy/OpenBLAS wheels | GPL-3.0-or-later WITH GCC-exception-3.1 | https://gcc.gnu.org |
+| **Rayon / Serde / PyO3** *(Rust `opencam-sim` crate dependencies)* | Multi-threaded 3D Drop-Cutter parallelism, JSON serialization, Python FFI | Apache-2.0 / MIT | https://github.com/rayon-rs/rayon |
 | **PyInstaller** *(optional standalone desktop bundle only)* | Packaging standalone `opencam-server` sidecar executable | GPL-2.0-or-later WITH Bootloader-exception | https://github.com/pyinstaller/pyinstaller |
 | **Matplotlib / Pillow** | Headless PNG snapshot rendering for batch CAM reports | PSF / HPND | https://matplotlib.org |
 | **FastAPI / Uvicorn / Pydantic / PyYAML** | REST API, MCP JSON-RPC host, schema validation (`.ocam.json`), YAML catalogs | MIT | https://fastapi.tiangolo.com |

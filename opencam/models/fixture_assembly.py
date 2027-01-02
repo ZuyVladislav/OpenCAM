@@ -730,12 +730,16 @@ def expand_arc_segment_points(
 
     arc_len = abs(delta) * r_arc
     eff_step = max(0.25, float(step_mm))
+    chord_tol = 0.002
+    cos_arg = max(-1.0, min(1.0, 1.0 - chord_tol / max(r_arc, 1e-6)))
+    d_theta_chord = 2.0 * math.acos(cos_arg) if r_arc > chord_tol else math.radians(5.0)
     n_seg = max(
         4,
         int(math.ceil(arc_len / eff_step)),
         int(math.ceil(math.degrees(abs(delta)) / 5.0)),
+        int(math.ceil(abs(delta) / max(d_theta_chord, 1e-4))),
     )
-    n_seg = min(n_seg, 1024)
+    n_seg = min(n_seg, 1440)
     pts: list[tuple[float, float, float]] = []
     for s in range(1, n_seg):
         t = s / n_seg

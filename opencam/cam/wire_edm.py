@@ -490,15 +490,67 @@ def _emit_wire_edm_gcode(
         wire_cut_cmd = "T95 (SODICK WIRE CUT)"
         wire_thread_cmd = "T94 (SODICK AWT THREAD)"
 
+    # RE-P1-04: Precompute closed contour polygon and outward unit normal so G40 lead-out
+    # ALWAYS moves strictly outward into waste material (0.000 mm intrusion into preserved part).
+    poly_pts = [(float(p.x), float(p.y)) for p in synced]
+    if len(poly_pts) >= 2 and math.hypot(poly_pts[0][0] - poly_pts[-1][0], poly_pts[0][1] - poly_pts[-1][1]) < 1e-6:
+        poly_ring = poly_pts[:-1]
+    else:
+        poly_ring = poly_pts
+    poly_area = _poly_signed_area_2d(poly_ring)
+    ccw_sign = 1.0 if poly_area >= 0.0 else -1.0
+
+    def _point_strictly_inside_poly(px: float, py: float) -> bool:
+        inside = False
+        n_v = len(poly_ring)
+        if n_v < 3:
+            return False
+        j = n_v - 1
+        for i in range(n_v):
+            xi, yi = poly_ring[i]
+            xj, yj = poly_ring[j]
+            if ((yi > py) != (yj > py)) and (px < (xj - xi) * (py - yi) / ((yj - yi) or 1e-12) + xi):
+                inside = not inside
+            j = i
+        return inside
+
     def _local_lead_pt(pt: WireEdmSyncedPoint, lead_mm: float = 0.3) -> tuple[float, float]:
-        """Short safe lead-in/lead-out point within <= lead_mm of contour (never crosses interior)."""
-        dx = sx - pt.x
-        dy = sy - pt.y
-        dist = math.hypot(dx, dy)
-        if dist <= 1e-6:
+        """Short safe lead-in/lead-out point directed strictly outward along the contour exterior normal."""
+        n_v = len(poly_ring)
+        if n_v < 3:
             return (pt.x, pt.y)
-        step = min(lead_mm, dist * 0.25)
-        return (pt.x + dx * (step / dist), pt.y + dy * (step / dist))
+        # Find nearest contour edge (a -> b) to determine exact local outward normal
+        best_d2 = float("inf")
+        best_n = (1.0, 0.0)
+        for i in range(n_v):
+            ax, ay = poly_ring[i]
+            bx, by = poly_ring[(i + 1) % n_v]
+            ex, ey = bx - ax, by - ay
+            elen2 = ex * ex + ey * ey
+            if elen2 <= 1e-12:
+                continue
+            t = max(0.0, min(1.0, ((pt.x - ax) * ex + (pt.y - ay) * ey) / elen2))
+            qx, qy = ax + t * ex, ay + t * ey
+            d2 = (pt.x - qx) ** 2 + (pt.y - qy) ** 2
+            if d2 < best_d2:
+                best_d2 = d2
+                elen = math.sqrt(elen2)
+                tx, ty = ex / elen, ey / elen
+                # CCW polygon exterior is to the RIGHT (ty, -tx); CW exterior is to the LEFT (-ty, tx)
+                best_n = (ccw_sign * ty, -ccw_sign * tx)
+        nx_o, ny_o = best_n
+        cx_out, cy_out = pt.x + nx_o * lead_mm, pt.y + ny_o * lead_mm
+        if not _point_strictly_inside_poly(cx_out, cy_out):
+            return (cx_out, cy_out)
+        # Fallback for concave corners: probe 16 angles and pick the closest exterior point
+        base_ang = math.atan2(ny_o, nx_o)
+        for k in range(1, 17):
+            for sgn in (1.0, -1.0):
+                ang = base_ang + sgn * k * (math.pi / 16.0)
+                tx_o, ty_o = pt.x + math.cos(ang) * lead_mm, pt.y + math.sin(ang) * lead_mm
+                if not _point_strictly_inside_poly(tx_o, ty_o):
+                    return (tx_o, ty_o)
+        return (pt.x, pt.y)
 
     # Emit rough + skim passes with exact arc-length glue-tab intervals (P1-16 / RE-P1-04)
     cum_s: list[float] = [0.0]
@@ -594,7 +646,10 @@ def _emit_wire_edm_gcode(
             lines.append(f"G01 {comp_on} X{first.x:.4f} Y{first.y:.4f} U{first.u:.4f} V{first.v:.4f}")
             for pt in synced[1:]:
                 lines.append(f"G01 X{pt.x:.4f} Y{pt.y:.4f} U{pt.u:.4f} V{pt.v:.4f}")
-            lines.append(f"G01 G40 X{sx:.4f} Y{sy:.4f} U0.0000 V0.0000")
+            skim_lo_x, skim_lo_y = _local_lead_pt(synced[-1])
+            lines.append(f"G01 G40 X{skim_lo_x:.4f} Y{skim_lo_y:.4f} U{synced[-1].u:.4f} V{synced[-1].v:.4f}")
+            lines.append(wire_cut_cmd)
+            wire_threaded = False
 
     # Wire cut & program end
     if wire_threaded:
