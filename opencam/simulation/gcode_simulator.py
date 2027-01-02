@@ -941,7 +941,8 @@ def _interpolate_arc_points(
     plane: str,
     ijk: tuple[Optional[float], Optional[float], Optional[float]],
     r_word: Optional[float],
-    max_step_deg: float = 6.0,
+    max_step_deg: float = 5.0,
+    chord_tol_mm: float = 0.002,
 ) -> list[tuple[float, float, float]]:
     """Interpolate G02/G03 circular/helical arc in G17 (XY), G18 (XZ), or G19 (YZ) into chord points."""
     if plane == "G18":
@@ -1013,7 +1014,13 @@ def _interpolate_arc_points(
             while sweep <= 1e-7:
                 sweep += 2.0 * math.pi
 
-    n_seg = max(2, min(144, int(math.ceil(math.degrees(abs(sweep)) / max(1.0, max_step_deg)))))
+    # NEW-P0-07: Adaptive chordal arc discretization so sagitta <= chord_tol_mm (<= 0.002 mm)
+    # regardless of arc radius (e.g. R=100 mm full circle uses ~0.72 deg step instead of coarse 6 deg).
+    eff_chord_tol = max(1e-4, float(chord_tol_mm))
+    cos_arg = max(-1.0, min(1.0, 1.0 - eff_chord_tol / max(rad, 1e-6)))
+    d_theta_chord = 2.0 * math.acos(cos_arg) if rad > eff_chord_tol else math.radians(max(0.5, max_step_deg))
+    d_theta = min(math.radians(min(5.0, max(0.5, max_step_deg))), max(d_theta_chord, 1e-4))
+    n_seg = max(2, min(1440, int(math.ceil(abs(sweep) / max(d_theta, 1e-5)))))
     r1 = math.hypot(u1 - cu, v1 - cv)
     pts: list[tuple[float, float, float]] = []
     for k in range(1, n_seg + 1):
@@ -1648,6 +1655,12 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
             q_lbl = int(round(word_map.get("Q", 0)))
             idx_p = n_label_to_idx.get(p_lbl)
             idx_q = n_label_to_idx.get(q_lbl)
+            if idx_p is None or idx_q is None or idx_q < idx_p:
+                issues.append(
+                    f"Line {src_ln}: Unresolved G71 contour labels N{p_lbl}..N{q_lbl} "
+                    f"(P={p_lbl}, Q={q_lbl} not found or invalid order)"
+                )
+                continue
             if idx_p is not None and idx_q is not None and idx_q >= idx_p:
                 prof_pts: list[tuple[float, float]] = []
                 px_cur, pz_cur = x, z
@@ -1659,6 +1672,10 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
                         px_cur = (c_words["X"] * unit_scale) if "X" in c_words else px_cur
                         pz_cur = (c_words["Z"] * unit_scale) if "Z" in c_words else pz_cur
                         prof_pts.append((px_cur, pz_cur))
+                if not prof_pts:
+                    issues.append(
+                        f"Line {src_ln}: G71 contour N{p_lbl}..N{q_lbl} contains no X/Z geometry moves"
+                    )
                 if prof_pts:
                     x_start_g71, z_start_g71 = x, z
                     prof_xs = [pt[0] for pt in prof_pts]
@@ -1722,6 +1739,12 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
             q_lbl = int(round(word_map["Q"]))
             idx_p = n_label_to_idx.get(p_lbl)
             idx_q = n_label_to_idx.get(q_lbl)
+            if idx_p is None or idx_q is None or idx_q < idx_p:
+                issues.append(
+                    f"Line {src_ln}: Unresolved G70 contour labels N{p_lbl}..N{q_lbl} "
+                    f"(P={p_lbl}, Q={q_lbl} not found or invalid order)"
+                )
+                continue
             if idx_p is not None and idx_q is not None and idx_q >= idx_p:
                 x_s70, z_s70 = x, z
                 px_cur, pz_cur = x, z
@@ -2016,25 +2039,26 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
             if spec.tool_holder_diameter_mm is not None
             else (max(tr * 2.0, 18.0) if holder_l > 0.0 else 0.0)
         )
-        if len(frames) == 1:
-            f0 = frames[0]
+        # RE-P1-06: Always check frame 0 first (even when len(frames) >= 2) so an initial
+        # rapid crash into stock (e.g. G00 X5 Y0 Z-4 followed by G01 Z5) is never skipped.
+        if frames:
+            f_init = frames[0]
             td.apply_5axis_sweep(
-                [f0.x, f0.y, f0.z],
-                [f0.x, f0.y, f0.z],
-                list(f0.tool_axis),
-                list(f0.tool_axis),
+                [f_init.x, f_init.y, f_init.z],
+                [f_init.x, f_init.y, f_init.z],
+                list(f_init.tool_axis),
+                list(f_init.tool_axis),
                 tr,
                 eff_flute,
                 spec.is_ball_end,
-                f0.motion == "rapid",
-                f"nc_line_{f0.source_line}",
-                f0.source_line,
+                f_init.motion == "rapid",
+                f"nc_line_{f_init.source_line}",
+                f_init.source_line,
                 shank_l,
                 shank_r,
                 holder_r,
                 holder_l,
             )
-        else:
             for i in range(1, len(frames)):
                 f0, f1 = frames[i - 1], frames[i]
                 td.apply_5axis_sweep(
@@ -2139,20 +2163,18 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
         if tri_indices:
             tr_bvh = spec.tool_diameter_mm * 0.5
             cut_segs = []
-            if len(frames) == 1:
-                if frames[0].motion != "rapid":
-                    f0 = frames[0]
-                    cut_segs.append(
-                        ((f0.x, f0.y, f0.z), (f0.x, f0.y, f0.z), f0.tool_axis, f0.tool_axis, tr_bvh, eff_flute_for_bvh, spec.is_ball_end)
-                    )
-            else:
-                for i in range(1, len(frames)):
-                    f0, f1 = frames[i - 1], frames[i]
-                    if f1.motion == "rapid":
-                        continue
-                    cut_segs.append(
-                        ((f0.x, f0.y, f0.z), (f1.x, f1.y, f1.z), f0.tool_axis, f1.tool_axis, tr_bvh, eff_flute_for_bvh, spec.is_ball_end)
-                    )
+            if frames and frames[0].motion != "rapid":
+                f0 = frames[0]
+                cut_segs.append(
+                    ((f0.x, f0.y, f0.z), (f0.x, f0.y, f0.z), f0.tool_axis, f0.tool_axis, tr_bvh, eff_flute_for_bvh, spec.is_ball_end)
+                )
+            for i in range(1, len(frames)):
+                f0, f1 = frames[i - 1], frames[i]
+                if f1.motion == "rapid":
+                    continue
+                cut_segs.append(
+                    ((f0.x, f0.y, f0.z), (f1.x, f1.y, f1.z), f0.tool_axis, f1.tool_axis, tr_bvh, eff_flute_for_bvh, spec.is_ball_end)
+                )
             if cut_segs:
                 bvh_t = _rust_sim.TriangleBvh(spec.target_vertices, tri_indices)
                 if hasattr(bvh_t, "check_mill_segments_gouge_json"):

@@ -1198,6 +1198,7 @@ def insert_5axis_rewind_retract_moves(
     tridexel_stock: Any = None,
     holder: Optional[HolderSpec] = None,
     safety_margin_mm: float = 2.0,
+    strict: bool = False,
 ) -> tuple[OperationToolpath, int, int]:
     """Detect A/B/C rotary-limit excursions or large flips and insert safe retract -> rewind -> return moves.
 
@@ -1484,9 +1485,11 @@ def insert_5axis_rewind_retract_moves(
         best_res = _build_with_floor(safe_z_floor)
         if best_res[1] == 0:
             return best_res
+        best_rapid_hits = 10**9
+        best_total_hits = 10**9
         for extra_lift in (0.0, 15.0, 35.0, 70.0, 120.0):
             cand = _build_with_floor(safe_z_floor + extra_lift)
-            _, rapid_hits, _ = _audit_5axis_continuous_trajectory(
+            total_hits, rapid_hits, _ = _audit_5axis_continuous_trajectory(
                 cand[0],
                 eff_setup,
                 eff_tool,
@@ -1497,9 +1500,27 @@ def insert_5axis_rewind_retract_moves(
                 holder=holder,
                 cfg=eff_cfg,
             )
-            best_res = cand
-            if rapid_hits == 0:
+            if (rapid_hits, total_hits) < (best_rapid_hits, best_total_hits):
+                best_rapid_hits = rapid_hits
+                best_total_hits = total_hits
+                best_res = cand
+            if rapid_hits == 0 and total_hits == 0:
                 break
+        if best_rapid_hits > 0 or best_total_hits > 0:
+            warn_msg = (
+                f"REWIND_COLLISION_BLOCKED: 5-axis rewind retract still collides with obstacle/fixture "
+                f"across all tested clearance heights (rapid_hits={best_rapid_hits}, total_hits={best_total_hits})"
+            )
+            if strict:
+                raise ValueError(warn_msg)
+            flagged_tp = best_res[0].model_copy(
+                update={
+                    "collision_free": False,
+                    "rewind_blocked": True,
+                    "warnings": [*best_res[0].warnings, warn_msg],
+                }
+            )
+            return flagged_tp, best_res[1], best_res[2]
         return best_res
 
     return _build_with_floor(safe_z_floor)

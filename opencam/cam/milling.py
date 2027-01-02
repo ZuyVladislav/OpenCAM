@@ -665,8 +665,8 @@ def generate_2d_contour_toolpath(
                 blocks.append(ToolpathBlock(motion=MotionType.RAPID, z=z_safe, live_tool=True))
                 continue
             for zl in z_passes:
-                raw_pts = [(float(dense_poly[k][0]), float(dense_poly[k][1]), max(float(zl), cl_z[k] + 0.05)) for k in range(len(dense_poly))]
-                safe_pts = _refine_cl_path_gouge_free(raw_pts, surf, guard_cutter, zl, margin_mm=0.05, max_iters=1, skip_initial_clamp=True)
+                raw_pts = [(float(dense_poly[k][0]), float(dense_poly[k][1]), max(float(zl), cl_z[k] + 0.08)) for k in range(len(dense_poly))]
+                safe_pts = _refine_cl_path_gouge_free(raw_pts, surf, guard_cutter, zl, margin_mm=0.08, max_iters=4, skip_initial_clamp=True)
                 if not safe_pts:
                     continue
                 p0 = safe_pts[0]
@@ -834,8 +834,8 @@ def generate_2d_pocket_toolpath(
                 if is_flat_clear:
                     safe_pts = [(float(px), float(py), float(zl)) for px, py in ring]
                 else:
-                    raw_pts = [(float(dense_ring[k][0]), float(dense_ring[k][1]), max(float(zl), cl_z[k] + 0.05)) for k in range(len(dense_ring))]
-                    safe_pts = _refine_cl_path_gouge_free(raw_pts, surf, guard_cutter, zl, margin_mm=0.05, max_iters=1, skip_initial_clamp=True)
+                    raw_pts = [(float(dense_ring[k][0]), float(dense_ring[k][1]), max(float(zl), cl_z[k] + 0.08)) for k in range(len(dense_ring))]
+                    safe_pts = _refine_cl_path_gouge_free(raw_pts, surf, guard_cutter, zl, margin_mm=0.08, max_iters=4, skip_initial_clamp=True)
                 # Skip passes completely blocked by solid part geometry (no real cavity below z_top)
                 if not safe_pts or min(pt[2] for pt in safe_pts) >= z_top - 0.05:
                     continue
@@ -1073,7 +1073,8 @@ def _refine_cl_path_gouge_free(
         x1, y1, z1 = pts[i + 1]
         dxy = math.hypot(x1 - x0, y1 - y0)
         if (abs(z1 - z0) > 0.015 or dxy > 0.15) and dxy > 1e-4:
-            for frac in (0.25, 0.5, 0.75):
+            fracs = (0.05, 0.15, 0.25, 0.5, 0.75, 0.85, 0.95) if abs(z1 - z0) > 0.25 else (0.25, 0.5, 0.75)
+            for frac in fracs:
                 check_segs.append(
                     (i, x0 + frac * (x1 - x0), y0 + frac * (y1 - y0), z0 + frac * (z1 - z0))
                 )

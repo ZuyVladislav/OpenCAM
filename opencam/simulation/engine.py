@@ -113,6 +113,7 @@ class SimulationResult(BaseModel):
     collision_free: bool
     gouge_free: bool = True
     valid: bool = True
+    native_rust_verified: bool = True
     release_gate: str = "PASS"
     release_gate_reasons: list[str] = Field(default_factory=list)
     verification_digest: Optional[str] = None
@@ -209,7 +210,7 @@ def _verify_analytic_mill_gouges(
     segment-to-triangle distance) so large flat faces (e.g. 100x100 mm) have zero sampling blind spots.
     Falls back to exact vertex/interior point checks only when triangle indices or Rust BVH are absent.
     """
-    if len(frames) < 2 or not part_mesh[0]:
+    if not frames or not part_mesh[0]:
         return 0, 0.0
     tol = max(float(tolerance_mm), 0.001)
     flute_l = max(float(flute_length_mm), 15.0)
@@ -227,6 +228,30 @@ def _verify_analytic_mill_gouges(
                 bool,
             ]
         ] = []
+        # NEW-P0-11: Also check a standalone cutting/drilling frame at index 0 (e.g. single-block G01)
+        f_first = frames[0]
+        if f_first.motion != "rapid":
+            r_first = float(f_first.tool_radius)
+            if r_first > 1e-4:
+                p_first = (float(f_first.x), float(f_first.y), float(f_first.z))
+                a_first = (float(f_first.ax), float(f_first.ay), float(f_first.az))
+                r_eff0 = (
+                    max(0.15, r_first - min(0.03, tol * 0.35))
+                    if f_first.motion == "drill"
+                    else r_first
+                )
+                segs.append(
+                    (
+                        p_first,
+                        p_first,
+                        a_first,
+                        a_first,
+                        r_eff0,
+                        flute_l,
+                        bool(f_first.is_ball) and f_first.motion != "drill",
+                    )
+                )
+
         for i in range(1, len(frames)):
             f1 = frames[i]
             if f1.motion == "rapid":
@@ -240,19 +265,38 @@ def _verify_analytic_mill_gouges(
             a0 = (float(f0.ax), float(f0.ay), float(f0.az))
             a1 = (float(f1.ax), float(f1.ay), float(f1.az))
             if f1.motion == "drill":
+                # NEW-P0-05: True twist-drill / tap geometry from tip p1 along tool axis:
+                # 1) Full-depth tip core from h=0 catches 1-2 mm plunges into solid faces/bottoms;
+                # 2) Mid-cone tier (when conical tip_angle < 175 deg) guards tapered drill point;
+                # 3) Full-diameter cylinder from h=cone_h upward catches full bore-wall/clamp interference
+                #    without false square-corner hits on authentic 118 deg conical blind-hole bottoms.
                 un_len = math.sqrt(a1[0] * a1[0] + a1[1] * a1[1] + a1[2] * a1[2])
                 u_d = (a1[0] / un_len, a1[1] / un_len, a1[2] / un_len) if un_len > 1e-9 else (0.0, 0.0, 1.0)
-                depth_ax = (p0[0] - p1[0]) * u_d[0] + (p0[1] - p1[1]) * u_d[1] + (p0[2] - p1[2]) * u_d[2]
-                tip_allow = min(depth_ax * 0.45, max(0.8 * r + 0.6, 1.5))
-                core_len = depth_ax - tip_allow
-                if core_len > 0.8:
-                    p_core = (
-                        p1[0] + u_d[0] * tip_allow,
-                        p1[1] + u_d[1] * tip_allow,
-                        p1[2] + u_d[2] * tip_allow,
+                depth_ax = max(0.0, (p0[0] - p1[0]) * u_d[0] + (p0[1] - p1[1]) * u_d[1] + (p0[2] - p1[2]) * u_d[2])
+                r_drill = max(0.15, r - min(0.03, tol * 0.35))
+                drill_len = max(flute_l, depth_ax + 1.0)
+                tip_ang = float(getattr(f1, "tip_angle_deg", 118.0) or 118.0)
+                if 30.0 <= tip_ang < 175.0:
+                    cone_h = r_drill / max(0.1, math.tan(math.radians(tip_ang * 0.5)))
+                else:
+                    cone_h = 0.0
+                if cone_h > tol:
+                    r_tip_core = max(0.15, min(r_drill, 0.28 * r_drill))
+                    segs.append((p1, p1, u_d, u_d, r_tip_core, drill_len, False))
+                    p_mid = (
+                        p1[0] + u_d[0] * (0.5 * cone_h),
+                        p1[1] + u_d[1] * (0.5 * cone_h),
+                        p1[2] + u_d[2] * (0.5 * cone_h),
                     )
-                    r_core = max(0.12, min(r * 0.32, max(0.12, r - 0.4)))
-                    segs.append((p_core, p_core, u_d, u_d, r_core, core_len, False))
+                    segs.append((p_mid, p_mid, u_d, u_d, max(0.15, 0.5 * r_drill), max(1.0, drill_len - 0.5 * cone_h), False))
+                    p_cyl = (
+                        p1[0] + u_d[0] * cone_h,
+                        p1[1] + u_d[1] * cone_h,
+                        p1[2] + u_d[2] * cone_h,
+                    )
+                    segs.append((p_cyl, p_cyl, u_d, u_d, r_drill, max(1.0, drill_len - cone_h), False))
+                else:
+                    segs.append((p1, p1, u_d, u_d, r_drill, drill_len, False))
                 continue
             segs.append((p0, p1, a0, a1, r, flute_l, bool(f1.is_ball)))
         if not segs:
@@ -275,14 +319,21 @@ def _verify_analytic_mill_gouges(
 
     max_pen_per_pt = np.zeros(len(pts), dtype=np.float64)
 
+    iter_pairs: list[tuple[SimulationFrame, SimulationFrame]] = []
+    if frames[0].motion != "rapid":
+        iter_pairs.append((frames[0], frames[0]))
     for i in range(1, len(frames)):
-        f1 = frames[i]
-        if f1.motion in {"rapid", "drill"}:
+        iter_pairs.append((frames[i - 1], frames[i]))
+
+    for f0, f1 in iter_pairs:
+        if f1.motion == "rapid":
             continue
-        f0 = frames[i - 1]
         r = float(f1.tool_radius)
         if r <= 1e-4:
             continue
+        if f1.motion == "drill":
+            r = max(0.15, r - min(0.03, tol * 0.35))
+            f0 = f1
         p0 = np.array([float(f0.x), float(f0.y), float(f0.z)], dtype=np.float64)
         p1 = np.array([float(f1.x), float(f1.y), float(f1.z)], dtype=np.float64)
         u = np.array([float(f1.ax), float(f1.ay), float(f1.az)], dtype=np.float64)
@@ -394,7 +445,7 @@ def _verify_analytic_turning_gouges(
       relief grooves) are scoped strictly by exact `OperationKind` enum — never by operation name and never
       suppressing adjacent milling or turning operations.
     """
-    if len(frames) < 2 or not part_mesh[0]:
+    if not frames or not part_mesh[0]:
         return 0, 0.0
     tol = max(float(tolerance_mm), 0.01)
     op_kind_by_id = {op.operation_id: str(op.operation_kind or "").lower() for op in setup_tp.operations}
@@ -411,23 +462,34 @@ def _verify_analytic_turning_gouges(
                 mill_frames.append(f)
     mill_g_cnt, mill_g_max = (
         _verify_analytic_mill_gouges(mill_frames, part_mesh, tolerance_mm=tol)
-        if len(mill_frames) >= 2
+        if mill_frames
         else (0, 0.0)
     )
-    if len(engrave_frames) >= 2:
+    if engrave_frames:
         eng_cnt, eng_max = _verify_analytic_mill_gouges(
             engrave_frames, part_mesh, tolerance_mm=max(tol, 1.5)
         )
         mill_g_cnt += eng_cnt
         mill_g_max = max(mill_g_max, eng_max)
 
-    # 2. Analytical 2D (R, Z) gouge check for OD/ID turning passes.
-    # Sibling groove/thread operations NEVER suppress gouges in rough/finish turning operations;
-    # groove/thread passes themselves are checked against local CAD envelope with relief allowance.
+    # 2. Analytical 2D (R, Z) gouge check for OD/ID turning passes (NEW-P0-04).
+    # Evaluates exact continuous outer/inner target envelope R(Z) by intersecting all mesh edges with
+    # each queried Z slice — invariant to segment subdivision (0.1 mm / 0.01 mm), catches radial plunges,
+    # and removes the fixed 2.5 mm groove exemption (threads retain only nominal thread-depth allowance).
     verts = np.asarray(part_mesh[0], dtype=np.float64).reshape(-1, 3)
     if len(verts) == 0:
         return mill_g_cnt, mill_g_max
-    pts_all = verts
+
+    v_r_all = np.hypot(verts[:, 0], verts[:, 1])
+    v_z_all = verts[:, 2]
+    z_part_min = float(np.min(v_z_all))
+    z_part_max = float(np.max(v_z_all))
+
+    # Build unique edge array (za, zb, ra, rb) with za <= zb for exact continuous slice queries
+    edge_za = np.empty(0, dtype=np.float64)
+    edge_zb = np.empty(0, dtype=np.float64)
+    edge_ra = np.empty(0, dtype=np.float64)
+    edge_rb = np.empty(0, dtype=np.float64)
     if part_mesh[1]:
         raw_idx = np.asarray(part_mesh[1], dtype=np.int64)
         n_tri = len(raw_idx) // 3
@@ -438,23 +500,87 @@ def _verify_analytic_turning_gouges(
                 edges = np.vstack([tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]])
                 edges.sort(axis=1)
                 edges = np.unique(edges, axis=0)
-                pa = verts[edges[:, 0]]
-                pb = verts[edges[:, 1]]
-                dz_abs = np.abs(pb[:, 2] - pa[:, 2])
-                long_mask = dz_abs > 1.5
-                if np.any(long_mask):
-                    pa_l = pa[long_mask]
-                    pb_l = pb[long_mask]
-                    max_span = float(np.max(dz_abs[long_mask]))
-                    n_sub = max(4, min(64, int(math.ceil(max_span / 1.0))))
-                    ts = np.linspace(1.0 / (n_sub + 1), n_sub / (n_sub + 1), n_sub, dtype=np.float64)
-                    edge_pts = (
-                        pa_l[:, None, :] + ts[None, :, None] * (pb_l - pa_l)[:, None, :]
-                    ).reshape(-1, 3)
-                    pts_all = np.vstack([verts, edge_pts])
-    v_r = np.hypot(pts_all[:, 0], pts_all[:, 1])
-    v_z = pts_all[:, 2]
-    max_pen = np.zeros(len(pts_all), dtype=np.float64)
+                za_raw = v_z_all[edges[:, 0]]
+                zb_raw = v_z_all[edges[:, 1]]
+                ra_raw = v_r_all[edges[:, 0]]
+                rb_raw = v_r_all[edges[:, 1]]
+                swap = za_raw > zb_raw
+                edge_za = np.where(swap, zb_raw, za_raw)
+                edge_zb = np.where(swap, za_raw, zb_raw)
+                edge_ra = np.where(swap, rb_raw, ra_raw)
+                edge_rb = np.where(swap, ra_raw, rb_raw)
+
+    def _slice_radii(z_q: float) -> tuple[Optional[float], Optional[float]]:
+        """Return (outer_max_r, inner_min_r) of target part at exact plane Z = z_q."""
+        rs_list: list[np.ndarray] = []
+        if len(edge_za) > 0:
+            m = (edge_za <= z_q + 1e-6) & (edge_zb >= z_q - 1e-6)
+            if np.any(m):
+                za_m = edge_za[m]
+                zb_m = edge_zb[m]
+                ra_m = edge_ra[m]
+                rb_m = edge_rb[m]
+                dz_m = zb_m - za_m
+                flat = dz_m <= 1e-9
+                r_interp = np.where(
+                    flat,
+                    np.maximum(ra_m, rb_m),
+                    ra_m + np.clip((z_q - za_m) / np.where(flat, 1.0, dz_m), 0.0, 1.0) * (rb_m - ra_m),
+                )
+                rs_list.append(r_interp)
+                if np.any(flat):
+                    rs_list.append(np.minimum(ra_m[flat], rb_m[flat]))
+        vm = np.abs(v_z_all - z_q) <= 1e-4
+        if np.any(vm):
+            rs_list.append(v_r_all[vm])
+        if not rs_list:
+            return None, None
+        all_r = np.concatenate(rs_list)
+        outer_r = float(np.max(all_r))
+        inner_cand = all_r[(all_r > 0.25) & (all_r < outer_r - 0.25)]
+        inner_r = float(np.min(inner_cand)) if len(inner_cand) > 0 else None
+        return outer_r, inner_r
+
+    def _safe_od_target_r(z_q: float) -> Optional[float]:
+        """Minimum outer envelope radius across [z_q - tol, z_q + tol] so shoulders never false-flag."""
+        vals: list[float] = []
+        for dz_s in (-tol, 0.0, tol):
+            zs = z_q + dz_s
+            if zs <= z_part_min + 1e-5 or zs >= z_part_max - 1e-5:
+                return 0.0
+            o_r, _ = _slice_radii(zs)
+            if o_r is not None:
+                vals.append(o_r)
+        return min(vals) if vals else None
+
+    def _safe_id_target_r(z_q: float) -> Optional[float]:
+        """Maximum inner bore radius across [z_q - tol, z_q + tol] for ID boring verification."""
+        vals: list[float] = []
+        for dz_s in (-tol, 0.0, tol):
+            zs = z_q + dz_s
+            if zs <= z_part_min + 1e-5 or zs >= z_part_max - 1e-5:
+                return None
+            _, i_r = _slice_radii(zs)
+            if i_r is not None:
+                vals.append(i_r)
+        return max(vals) if vals else None
+
+    # Estimate nominal thread depth allowance per thread operation (STEP models often omit helical thread grooves)
+    thread_allow_by_op: dict[str, float] = {}
+    for op in setup_tp.operations:
+        if str(op.operation_kind or "").lower() == "lathe_od_thread":
+            pitches: list[float] = []
+            for b in op.blocks:
+                if b.thread_cycle is not None and float(b.thread_cycle.pitch) > 0.0:
+                    pitches.append(float(b.thread_cycle.pitch))
+                elif b.motion == MotionType.THREAD_PASS:
+                    if b.feed is not None and float(b.feed) > 0.0:
+                        pitches.append(float(b.feed))
+            max_p = max(pitches) if pitches else 2.0
+            thread_allow_by_op[op.operation_id] = min(3.2, max(tol, 0.68 * max_p + tol))
+
+    turn_g_cnt = 0
+    turn_g_max = 0.0
 
     for i in range(1, len(frames)):
         f1 = frames[i]
@@ -466,50 +592,67 @@ def _verify_analytic_turning_gouges(
         okind = op_kind_by_id.get(f1.op_id, "")
         if okind in {"lathe_drill", "lathe_tap", "lathe_parting"}:
             continue
-        is_relief_kind = okind in {"lathe_od_thread", "lathe_od_groove"} or f1.motion == "thread"
-        eff_tol = max(tol, 2.5) if is_relief_kind else tol
+        is_thread_op = okind == "lathe_od_thread" or f1.motion == "thread"
+        eff_tol = thread_allow_by_op.get(f1.op_id, min(2.0, max(tol, 1.35))) if is_thread_op else tol
         r0, z0 = float(f0.x), float(f0.z)
         r1, z1 = float(f1.x), float(f1.z)
         dz = z1 - z0
-        if abs(dz) <= 1e-4:
-            # Radial plunge check for grooving into un-grooved solid shaft
-            if is_relief_kind and (not f1.is_internal) and r1 < r0 - 1e-4 and r1 > 0.1:
-                z_win = max(1.25, tol * 4.0)
-                mask_p = np.abs(v_z - z0) <= z_win
-                if np.any(mask_p):
-                    idx_p = np.flatnonzero(mask_p)
-                    min_target_r = float(np.min(v_r[idx_p]))
-                    pen_rad = min_target_r - r1
-                    if pen_rad > eff_tol:
-                        argmin_local = int(idx_p[int(np.argmin(v_r[idx_p]))])
-                        max_pen[argmin_local] = max(max_pen[argmin_local], pen_rad)
+        dr = r1 - r0
+        seg_len = math.hypot(dr, dz)
+        if seg_len <= 1e-6:
             continue
-        z_lo = min(z0, z1) + tol
-        z_hi = max(z0, z1) - tol
-        if z_lo >= z_hi:
-            continue
-        mask = (v_z >= z_lo) & (v_z <= z_hi)
-        if not np.any(mask):
-            continue
-        idx = np.flatnonzero(mask)
-        t_z = (v_z[idx] - z0) / dz
-        r_seg = r0 + t_z * (r1 - r0)
-        if f1.is_internal:
-            # ID boring gouges only if cutting radius exceeds an inner bore surface (r_v > 0.5)
-            # and stays strictly inside the outer envelope at that Z
-            pen = r_seg - v_r[idx]
-            hit = (v_r[idx] > 0.5) & (pen > eff_tol) & (pen < 4.0)
-        else:
-            # OD turning: cutting radially deeper than target part OD at the same Z
-            pen = v_r[idx] - r_seg
-            hit = (r_seg > 0.1) & (pen > eff_tol)
-        if np.any(hit):
-            hit_idx = idx[hit]
-            max_pen[hit_idx] = np.maximum(max_pen[hit_idx], pen[hit])
 
-    t_mask = max_pen > tol
-    turn_g_cnt = int(np.count_nonzero(t_mask))
-    turn_g_max = round(float(np.max(max_pen[t_mask])), 4) if turn_g_cnt > 0 else 0.0
+        # Dense sampling along every cutting segment (including pure radial plunges and 0.1mm micro-segments)
+        if abs(dz) <= 1e-4:
+            # Pure radial move (e.g. facing, shoulder climb, grooving plunge, or radial crash G01 X24)
+            if z0 <= z_part_min + tol or z0 >= z_part_max - tol:
+                continue
+            if not f1.is_internal:
+                r_deepest = min(r0, r1)
+                if r_deepest > 0.05:
+                    tgt_r = _safe_od_target_r(z0)
+                    if tgt_r is not None and tgt_r > 0.05:
+                        pen = tgt_r - r_deepest
+                        if pen > eff_tol:
+                            turn_g_cnt += 1
+                            turn_g_max = max(turn_g_max, pen)
+            else:
+                r_widest = max(r0, r1)
+                tgt_ir = _safe_id_target_r(z0)
+                if tgt_ir is not None and r_widest > tgt_ir + eff_tol:
+                    pen = r_widest - tgt_ir
+                    if pen < 4.0:
+                        turn_g_cnt += 1
+                        turn_g_max = max(turn_g_max, pen)
+            continue
+
+        n_samples = max(2, min(120, int(math.ceil(abs(dz) / 0.5))))
+        seg_max_pen = 0.0
+        for s_k in range(n_samples + 1):
+            frac = s_k / n_samples
+            zq = z0 + frac * dz
+            if zq <= z_part_min + tol or zq >= z_part_max - tol:
+                continue
+            rq = r0 + frac * dr
+            if f1.is_internal:
+                tgt_ir = _safe_id_target_r(zq)
+                if tgt_ir is not None and rq > tgt_ir + eff_tol:
+                    pen = rq - tgt_ir
+                    if pen < 4.0 and pen > seg_max_pen:
+                        seg_max_pen = pen
+            else:
+                if rq <= 0.05:
+                    continue
+                tgt_r = _safe_od_target_r(zq)
+                if tgt_r is not None and tgt_r > 0.05:
+                    pen = tgt_r - rq
+                    if pen > eff_tol and pen > seg_max_pen:
+                        seg_max_pen = pen
+        if seg_max_pen > eff_tol:
+            turn_g_cnt += 1
+            turn_g_max = max(turn_g_max, seg_max_pen)
+
+    turn_g_max = round(turn_g_max, 4)
     return mill_g_cnt + turn_g_cnt, max(mill_g_max, turn_g_max)
 
 
@@ -520,10 +663,13 @@ def _evaluate_sim_release_gate(
     engine_name: str,
     removed_volume: float,
     frame_count: int,
+    native_rust_verified: bool = True,
 ) -> tuple[bool, bool, str, list[str]]:
     """Compute unified (gouge_free, valid, release_gate, reasons) for a SimulationResult.
 
     Never suppresses gouges based on operation names or setup-wide keyword heuristics.
+    Enforces explicit `native_rust_verified` boolean (NEW-P0-03): without native Rust verification,
+    production release gate is ALWAYS `NOT_VERIFIED` (blocked unless `allow_draft=True`).
     """
     reasons: list[str] = []
     if collisions:
@@ -536,8 +682,10 @@ def _evaluate_sim_release_gate(
 
     if reasons:
         return gouge_free, False, "FAIL", reasons
+    if not native_rust_verified:
+        return True, False, "NOT_VERIFIED", ["NATIVE_RUST_SIM_REQUIRED"]
     if "fallback" in engine_name.lower() and removed_volume <= 0.0 and frame_count > 0:
-        return True, True, "NOT_VERIFIED", ["RUST_SIM_FALLBACK_NO_MATERIAL_REMOVAL"]
+        return True, False, "NOT_VERIFIED", ["RUST_SIM_FALLBACK_NO_MATERIAL_REMOVAL"]
     return True, True, "PASS", []
 
 
@@ -1639,12 +1787,14 @@ def _simulate_turnmill(
 
     carried_handle = stock.clone_stock() if hasattr(stock, "clone_stock") else None
     rad_profile = stock.radial_profile() if hasattr(stock, "radial_profile") else []
+    native_rust_ok = bool(HAS_RUST_SIM and not isinstance(stock, _FallbackLatheStock))
     g_free, sim_valid, sim_gate, sim_reasons = _evaluate_sim_release_gate(
         collisions=collisions,
         dev_map=dev_map,
         engine_name=engine_name,
         removed_volume=rem_v,
         frame_count=len(frames),
+        native_rust_verified=native_rust_ok,
     )
 
     return SimulationResult(
@@ -1660,6 +1810,7 @@ def _simulate_turnmill(
         collision_free=len(collisions) == 0,
         gouge_free=g_free,
         valid=sim_valid,
+        native_rust_verified=native_rust_ok,
         release_gate=sim_gate,
         release_gate_reasons=sim_reasons,
         collisions=collisions,
@@ -2013,7 +2164,7 @@ def _simulate_mill_3axis(
             frames,
             part_mesh,
             tolerance_mm=deviation_tolerance_mm,
-            flute_length_mm=max(setup.stock.height + 10.0, 30.0),
+            flute_length_mm=max(setup.stock.height * 2.0 + 10.0, 40.0),
         )
         if (
             include_mesh
@@ -2043,12 +2194,14 @@ def _simulate_mill_3axis(
             )
 
     pct = round(100.0 * rem_v / max(init_v, 1.0), 2)
+    native_rust_ok = bool(HAS_RUST_SIM and stock is not None)
     g_free, sim_valid, sim_gate, sim_reasons = _evaluate_sim_release_gate(
         collisions=collisions,
         dev_map=dev_map,
         engine_name=engine_name,
         removed_volume=rem_v,
         frame_count=len(frames),
+        native_rust_verified=native_rust_ok,
     )
     return SimulationResult(
         setup_id=setup.id,
@@ -2063,6 +2216,7 @@ def _simulate_mill_3axis(
         collision_free=len(collisions) == 0,
         gouge_free=g_free,
         valid=sim_valid,
+        native_rust_verified=native_rust_ok,
         release_gate=sim_gate,
         release_gate_reasons=sim_reasons,
         collisions=collisions,
@@ -2468,19 +2622,21 @@ def _simulate_5axis_volumetric(
             frames,
             part_mesh,
             tolerance_mm=deviation_tolerance_mm,
-            flute_length_mm=max(setup.stock.height + 10.0, 30.0),
+            flute_length_mm=max(setup.stock.height * 2.0 + 10.0, 40.0),
         )
         if an_g_cnt > 0:
             dev_map.gouge_count = max(dev_map.gouge_count, an_g_cnt)
             dev_map.max_gouge_mm = max(dev_map.max_gouge_mm, an_max_g)
 
     engine_5x = "Rust opencam-sim (Volumetric 3D SDF/Voxel IPW + BVH)"
+    native_rust_ok = bool(HAS_RUST_SIM and ipw is not None)
     g_free, sim_valid, sim_gate, sim_reasons = _evaluate_sim_release_gate(
         collisions=collisions,
         dev_map=dev_map,
         engine_name=engine_5x,
         removed_volume=rem_v,
         frame_count=len(frames),
+        native_rust_verified=native_rust_ok,
     )
     return SimulationResult(
         setup_id=setup.id,
@@ -2495,6 +2651,7 @@ def _simulate_5axis_volumetric(
         collision_free=len(collisions) == 0,
         gouge_free=g_free,
         valid=sim_valid,
+        native_rust_verified=native_rust_ok,
         release_gate=sim_gate,
         release_gate_reasons=sim_reasons,
         collisions=collisions,

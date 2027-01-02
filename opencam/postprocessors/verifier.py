@@ -444,6 +444,9 @@ def verify_gcode(
     modal_feed_mode: str = "G95" if is_lathe_dialect else "G94"
     modal_f: Optional[float] = None
     tap_cycle_idx: int = 0
+    active_tap_cycle: Optional[int] = None
+    active_tap_first_pitch: Optional[float] = None
+    active_tap_expected: Optional[dict[str, float]] = None
     comment_hint_pitch: Optional[float] = None
     comment_hint_rpm: Optional[float] = None
     prev_rotary: dict[str, float] = {}
@@ -595,6 +598,15 @@ def verify_gcode(
                         pass
         if "CYCLE84" in code:
             cycles.add("CYCLE84")
+            if modal_feed_mode == "G93":
+                issues.append(
+                    GCodeIssue(
+                        severity="error",
+                        line=idx,
+                        code="TAP_INVERSE_TIME_MODE",
+                        message="Sinumerik CYCLE84 rigid tapping executed while G93 inverse-time feed mode is active",
+                    )
+                )
             c84_m = re.search(r"CYCLE84\(([^)]*)\)", raw)
             if c84_m:
                 c84_args = [a.strip() for a in c84_m.group(1).split(",")]
@@ -681,6 +693,18 @@ def verify_gcode(
             tool_changes += 1
             comment_hint_pitch = None
             comment_hint_rpm = None
+            active_tap_cycle = None
+            active_tap_first_pitch = None
+            active_tap_expected = None
+            if modal_feed_mode == "G93":
+                issues.append(
+                    GCodeIssue(
+                        severity="error",
+                        line=idx,
+                        code="G93_UNBALANCED_NO_G94",
+                        message="G93 inverse-time feed mode was not cancelled with G94 before tool change",
+                    )
+                )
 
         # Skip machine-coordinate retracts (SUPA, G28, G53) for WCS axis checks
         is_supa = "SUPA" in code or "G28" in code or "G53" in code
@@ -827,6 +851,18 @@ def verify_gcode(
                     coolant_on = False
                 elif mi in {2, 30}:
                     has_m30 = True
+                    active_tap_cycle = None
+                    active_tap_first_pitch = None
+                    active_tap_expected = None
+                    if modal_feed_mode == "G93":
+                        issues.append(
+                            GCodeIssue(
+                                severity="error",
+                                line=idx,
+                                code="G93_UNBALANCED_NO_G94",
+                                message="G93 inverse-time feed mode was left active at program end without G94 cancel",
+                            )
+                        )
                 elif mi == 199:
                     cycles.add("M199")
                 elif 200 <= mi <= 399:
@@ -860,9 +896,35 @@ def verify_gcode(
         if line_s_val is not None and not line_is_css_or_clamp:
             modal_spindle_rpm = line_s_val
 
+        # Cancel active modal tapping cycle on G80 / explicit motion G00..G03 / other canned cycle
+        if (
+            (80 in line_g_vals)
+            or bool(line_g_vals & {0, 1, 2, 3, 81, 82, 83, 85, 86, 87, 88, 89})
+        ) and not (84 in line_g_vals or (is_brother and bool(line_g_vals & {77, 78}))):
+            active_tap_cycle = None
+            active_tap_first_pitch = None
+            active_tap_expected = None
+
         # RE-P0-09: Verify rigid tapping S/F consistency directly in final NC G-code
+        # (including Brother G77/G78, Sinumerik CYCLE84, and EVERY modal position of an active G84/G74 cycle!)
         if is_brother and (77 in line_g_vals or 78 in line_g_vals):
+            active_tap_cycle = 77 if 77 in line_g_vals else 78
+            active_tap_first_pitch = line_i_val
+            active_tap_expected = (
+                expected_tap_specs[tap_cycle_idx]
+                if (expected_tap_specs and tap_cycle_idx < len(expected_tap_specs))
+                else None
+            )
             eff_s = line_s_val if line_s_val is not None else modal_spindle_rpm
+            if modal_feed_mode == "G93":
+                issues.append(
+                    GCodeIssue(
+                        severity="error",
+                        line=idx,
+                        code="TAP_INVERSE_TIME_MODE",
+                        message="Brother G77/G78 sync tapping executed while G93 inverse-time feed mode is active",
+                    )
+                )
             if eff_s <= 0.0:
                 issues.append(
                     GCodeIssue(
@@ -881,8 +943,8 @@ def verify_gcode(
                         message=f"Brother G77/G78 sync tapping requires I > 0 (got I={line_i_val})",
                     )
                 )
-            if expected_tap_specs and tap_cycle_idx < len(expected_tap_specs):
-                exp = expected_tap_specs[tap_cycle_idx]
+            if active_tap_expected is not None:
+                exp = active_tap_expected
                 exp_rpm = float(exp.get("rpm", 0.0))
                 exp_pitch = float(exp.get("pitch", 0.0))
                 if exp_rpm > 0.0 and abs(eff_s - exp_rpm) > 1.5:
@@ -915,8 +977,19 @@ def verify_gcode(
                 )
             )
         ):
+            active_tap_cycle = 84 if 84 in line_g_vals else 74
+            active_tap_first_pitch = None
             eff_s = line_s_val if line_s_val is not None else modal_spindle_rpm
             eff_f = line_f_val if line_f_val is not None else modal_f
+            exp_spec: Optional[dict[str, float]] = None
+            if expected_tap_specs and tap_cycle_idx < len(expected_tap_specs):
+                exp_spec = expected_tap_specs[tap_cycle_idx]
+            elif comment_hint_pitch is not None or comment_hint_rpm is not None:
+                exp_spec = {
+                    "pitch": float(comment_hint_pitch or 0.0),
+                    "rpm": float(comment_hint_rpm or 0.0),
+                }
+            active_tap_expected = exp_spec
             if modal_feed_mode == "G93":
                 issues.append(
                     GCodeIssue(
@@ -946,6 +1019,7 @@ def verify_gcode(
                 )
             elif eff_s > 0.0:
                 actual_pitch = (eff_f / eff_s) if modal_feed_mode == "G94" else eff_f
+                active_tap_first_pitch = actual_pitch
                 if modal_feed_mode == "G94" and (actual_pitch < 0.15 - 1e-6 or actual_pitch > 15.0 + 1e-6):
                     issues.append(
                         GCodeIssue(
@@ -958,14 +1032,6 @@ def verify_gcode(
                             ),
                         )
                     )
-                exp_spec: Optional[dict[str, float]] = None
-                if expected_tap_specs and tap_cycle_idx < len(expected_tap_specs):
-                    exp_spec = expected_tap_specs[tap_cycle_idx]
-                elif comment_hint_pitch is not None or comment_hint_rpm is not None:
-                    exp_spec = {
-                        "pitch": float(comment_hint_pitch or 0.0),
-                        "rpm": float(comment_hint_rpm or 0.0),
-                    }
                 if exp_spec is not None:
                     exp_rpm = float(exp_spec.get("rpm", 0.0))
                     exp_pitch = float(exp_spec.get("pitch", 0.0))
@@ -990,6 +1056,126 @@ def verify_gcode(
                                 message=(
                                     f"Rigid tapping G84/G74 effective pitch {actual_pitch:.4f} mm/rev "
                                     f"!= expected {exp_pitch:.4f} mm/rev (F={eff_f:.3f}, S={eff_s:.1f}, {modal_feed_mode})"
+                                ),
+                            )
+                        )
+            tap_cycle_idx += 1
+        elif (
+            active_tap_cycle is not None
+            and not is_supa
+            and bool(re.search(r"\b[XYZ][+-]?\d", code))
+        ):
+            # RE-P0-09: Audit every modal position executed while G84/G74/G77/G78 tapping cycle remains active
+            eff_s = line_s_val if line_s_val is not None else modal_spindle_rpm
+            eff_f = line_f_val if line_f_val is not None else modal_f
+            if modal_feed_mode == "G93":
+                issues.append(
+                    GCodeIssue(
+                        severity="error",
+                        line=idx,
+                        code="TAP_INVERSE_TIME_MODE",
+                        message=f"Modal rigid tapping G{active_tap_cycle} executed while G93 inverse-time feed mode is active",
+                    )
+                )
+            if eff_s <= 0.0:
+                issues.append(
+                    GCodeIssue(
+                        severity="error",
+                        line=idx,
+                        code="TAP_ZERO_SPINDLE_RPM",
+                        message=f"Modal rigid tapping G{active_tap_cycle} has no active positive spindle speed (S={eff_s})",
+                    )
+                )
+            if active_tap_cycle in {77, 78}:
+                if line_i_val is not None and line_i_val <= 0.0:
+                    issues.append(
+                        GCodeIssue(
+                            severity="error",
+                            line=idx,
+                            code="BROTHER_TAP_INVALID_PITCH",
+                            message=f"Modal Brother G{active_tap_cycle} pitch I={line_i_val} must be > 0",
+                        )
+                    )
+                eff_pitch = line_i_val if line_i_val is not None else active_tap_first_pitch
+                if (
+                    eff_pitch is not None
+                    and active_tap_first_pitch is not None
+                    and abs(eff_pitch - active_tap_first_pitch) > max(0.015, 0.01 * active_tap_first_pitch)
+                ):
+                    issues.append(
+                        GCodeIssue(
+                            severity="error",
+                            line=idx,
+                            code="TAP_FEED_RPM_MISMATCH",
+                            message=f"Modal Brother G{active_tap_cycle} pitch I={eff_pitch:.4f} != cycle pitch {active_tap_first_pitch:.4f}",
+                        )
+                    )
+            else:
+                if eff_f is None or eff_f <= 0.0:
+                    issues.append(
+                        GCodeIssue(
+                            severity="error",
+                            line=idx,
+                            code="TAP_MISSING_FEED",
+                            message=f"Modal rigid tapping G{active_tap_cycle} missing positive feed rate F",
+                        )
+                    )
+                elif eff_s > 0.0:
+                    actual_pitch = (eff_f / eff_s) if modal_feed_mode == "G94" else eff_f
+                    if modal_feed_mode == "G94" and (actual_pitch < 0.15 - 1e-6 or actual_pitch > 15.0 + 1e-6):
+                        issues.append(
+                            GCodeIssue(
+                                severity="error",
+                                line=idx,
+                                code="TAP_FEED_RPM_MISMATCH",
+                                message=(
+                                    f"Modal rigid tapping G{active_tap_cycle} F={eff_f:.3f} with S={eff_s:.1f} yields "
+                                    f"implausible pitch F/S={actual_pitch:.4f} mm/rev in G94"
+                                ),
+                            )
+                        )
+                    ref_exp = active_tap_expected
+                    if expected_tap_specs and tap_cycle_idx < len(expected_tap_specs):
+                        ref_exp = expected_tap_specs[tap_cycle_idx]
+                    if ref_exp is not None:
+                        exp_rpm = float(ref_exp.get("rpm", 0.0))
+                        exp_pitch = float(ref_exp.get("pitch", 0.0))
+                        if exp_rpm > 0.0 and abs(eff_s - exp_rpm) > 1.5:
+                            issues.append(
+                                GCodeIssue(
+                                    severity="error",
+                                    line=idx,
+                                    code="TAP_RPM_MISMATCH",
+                                    message=(
+                                        f"Modal rigid tapping G{active_tap_cycle} active S={eff_s:.1f} "
+                                        f"!= expected RPM={exp_rpm:.1f}"
+                                    ),
+                                )
+                            )
+                        if exp_pitch > 0.0 and abs(actual_pitch - exp_pitch) > max(0.015, 0.01 * exp_pitch):
+                            issues.append(
+                                GCodeIssue(
+                                    severity="error",
+                                    line=idx,
+                                    code="TAP_FEED_RPM_MISMATCH",
+                                    message=(
+                                        f"Modal rigid tapping G{active_tap_cycle} effective pitch {actual_pitch:.4f} mm/rev "
+                                        f"!= expected {exp_pitch:.4f} mm/rev (F={eff_f:.3f}, S={eff_s:.1f}, {modal_feed_mode})"
+                                    ),
+                                )
+                            )
+                    if (
+                        active_tap_first_pitch is not None
+                        and abs(actual_pitch - active_tap_first_pitch) > max(0.015, 0.01 * active_tap_first_pitch)
+                    ):
+                        issues.append(
+                            GCodeIssue(
+                                severity="error",
+                                line=idx,
+                                code="TAP_FEED_RPM_MISMATCH",
+                                message=(
+                                    f"Modal rigid tapping G{active_tap_cycle} feed/RPM change shifted pitch "
+                                    f"from {active_tap_first_pitch:.4f} to {actual_pitch:.4f} mm/rev"
                                 ),
                             )
                         )
