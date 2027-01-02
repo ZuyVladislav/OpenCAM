@@ -194,6 +194,21 @@ class SwissPlanRequest(BaseModel):
     part_spec: dict[str, Any] = Field(default_factory=dict)
 
 
+def _strict_bool(val: Any, default: bool, key: str = "flag", *, strict: bool = False) -> bool:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in {"false", "0", "no"}:
+            return False
+        if not strict and low in {"true", "1", "yes"}:
+            return True
+        raise ValueError(f"Parameter '{key}' must be a boolean, got {val!r}")
+    raise ValueError(f"Parameter '{key}' must be a boolean, got {type(val).__name__}")
+
+
 def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
     svc = OpenCAMService(workspace_dir=workspace_dir)
     mcp_srv = OpenCAMMCPServer(svc)
@@ -1073,6 +1088,7 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
         tool_change_style: Optional[str] = None,
         coolant_on_code: Optional[str] = None,
         coolant_off_code: Optional[str] = None,
+        allow_draft: bool = False,
     ) -> dict[str, Any]:
         try:
             overrides = {
@@ -1093,6 +1109,7 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
                 postprocessor=postprocessor,
                 post_config=p_cfg or None,
                 preset=preset,
+                allow_draft=allow_draft,
             ).model_dump()
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -1208,7 +1225,7 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
                 dialect=str(req.get("dialect") or "citizen"),
                 bar_diameter_mm=float(req.get("bar_diameter_mm", 16.0)),
                 part_length_mm=float(req.get("part_length_mm", 58.0)),
-                guide_bushing_enabled=bool(req.get("guide_bushing_enabled", True)),
+                guide_bushing_enabled=_strict_bool(req.get("guide_bushing_enabled"), True, "guide_bushing_enabled"),
                 guide_bushing_z_mm=float(req.get("guide_bushing_z_mm", 2.0)),
                 max_stickout_mm=float(req["max_stickout_mm"]) if req.get("max_stickout_mm") is not None else None,
                 material=str(req.get("material") or "steel_45"),
@@ -1283,8 +1300,8 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
                 poses,
                 external_axes=req.get("external_axes"),
                 tool_length_mm=float(req.get("tool_length_mm", 140.0)),
-                optimize_redundancy=bool(req.get("optimize_redundancy", True)),
-                avoid_singularities=bool(req.get("avoid_singularities", True)),
+                optimize_redundancy=_strict_bool(req.get("optimize_redundancy"), True, "optimize_redundancy"),
+                avoid_singularities=_strict_bool(req.get("avoid_singularities"), True, "avoid_singularities"),
                 custom_robot=req.get("custom_robot"),
                 wrist_singularity_threshold_deg=float(req.get("wrist_singularity_threshold_deg", 8.0)),
             )
@@ -1305,10 +1322,10 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
                 tool_length_mm=float(req.get("tool_length_mm", 140.0)),
                 tool_radius_mm=float(req.get("tool_radius_mm", 24.0)),
                 obstacle_boxes=req.get("obstacle_boxes"),
-                optimize_redundancy=bool(req.get("optimize_redundancy", True)),
-                avoid_singularities=bool(req.get("avoid_singularities", True)),
+                optimize_redundancy=_strict_bool(req.get("optimize_redundancy"), True, "optimize_redundancy"),
+                avoid_singularities=_strict_bool(req.get("avoid_singularities"), True, "avoid_singularities"),
                 wrist_singularity_threshold_deg=float(req.get("wrist_singularity_threshold_deg", 8.0)),
-                check_collisions=bool(req.get("check_collisions", True)),
+                check_collisions=_strict_bool(req.get("check_collisions"), True, "check_collisions"),
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -1350,7 +1367,7 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
                 tool_length_mm=float(req.get("tool_length_mm", 140.0)),
                 tool_radius_mm=float(req.get("tool_radius_mm", 24.0)),
                 obstacle_boxes=req.get("obstacle_boxes"),
-                check_self_collision=bool(req.get("check_self_collision", True)),
+                check_self_collision=_strict_bool(req.get("check_self_collision"), True, "check_self_collision"),
                 custom_robot=req.get("custom_robot"),
             )
         except KeyError as exc:
@@ -1425,7 +1442,7 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
                 machine_key=str(req.get("machine_key") or "auto"),
                 postprocessor=req.get("postprocessor"),
                 material=str(req.get("material") or "steel_45"),
-                auto_calculate=bool(req.get("auto_calculate", True)),
+                auto_calculate=_strict_bool(req.get("auto_calculate"), True, "auto_calculate"),
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc

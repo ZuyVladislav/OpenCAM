@@ -14,7 +14,9 @@
 use serde::Serialize;
 
 use crate::dexel::{CollisionEvent, MeshData};
-use crate::voxel_ipw::{DeviationMapReport, ToolAssemblyExtra, ToolSweep5Axis};
+use crate::voxel_ipw::{
+    exact_tool_aabb_witness, DeviationMapReport, RecordedSweep, ToolAssemblyExtra, ToolSweep5Axis,
+};
 
 #[inline]
 fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
@@ -214,6 +216,7 @@ pub struct TriDexelStock {
     pub y_grid: Vec<Vec<(f64, f64)>>,
     pub initial_volume_mm3: f64,
     pub collisions: Vec<CollisionEvent>,
+    recorded_sweeps: Vec<RecordedSweep>,
 }
 
 impl TriDexelStock {
@@ -277,6 +280,7 @@ impl TriDexelStock {
             y_grid,
             initial_volume_mm3,
             collisions: Vec::new(),
+            recorded_sweeps: Vec::new(),
         }
     }
 
@@ -370,6 +374,37 @@ impl TriDexelStock {
             .any(|&(a, b)| p[1] >= a - 1e-6 && p[1] <= b + 1e-6);
 
         (in_z as u8) + (in_x as u8) + (in_y as u8) >= 2
+    }
+
+    /// Strict 3-axis consensus inside check (point lies inside remaining X, Y, and Z dexel spans).
+    fn is_point_inside_all3(&self, p: [f64; 3]) -> bool {
+        if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+            return false;
+        }
+        if p[0] < self.x_min
+            || p[0] > self.x_max
+            || p[1] < self.y_min
+            || p[1] > self.y_max
+            || p[2] < self.z_min
+            || p[2] > self.z_max
+        {
+            return false;
+        }
+        let ix = (((p[0] - self.x_min) / self.dx).floor() as isize).clamp(0, self.nx as isize - 1) as usize;
+        let iy = (((p[1] - self.y_min) / self.dy).floor() as isize).clamp(0, self.ny as isize - 1) as usize;
+        let iz = (((p[2] - self.z_min) / self.dz).floor() as isize).clamp(0, self.nz as isize - 1) as usize;
+
+        let in_z = self.z_grid[ix * self.ny + iy]
+            .iter()
+            .any(|&(a, b)| p[2] >= a - 1e-6 && p[2] <= b + 1e-6);
+        let in_x = self.x_grid[iy * self.nz + iz]
+            .iter()
+            .any(|&(a, b)| p[0] >= a - 1e-6 && p[0] <= b + 1e-6);
+        let in_y = self.y_grid[ix * self.nz + iz]
+            .iter()
+            .any(|&(a, b)| p[1] >= a - 1e-6 && p[1] <= b + 1e-6);
+
+        in_z && in_x && in_y
     }
 
     /// Subtract one 5-axis tool pose `(tip, u, radius, flute_length, is_ball)` from all three orthogonal grids.
@@ -492,6 +527,30 @@ impl TriDexelStock {
             return false;
         }
 
+        // Exact analytical edge & corner intersection guard against remaining stock (resolution-independent):
+        // closes shallow edge (e.g. Y=24.9, Z=-0.1) and corner (X=23.4, Y=23.4, Z=-6) blind spots
+        // that fall outside cell-center rays at 18/36/80 grid resolutions.
+        if min_overlap < 0.04 {
+            if let Some(q_witness) = exact_tool_aabb_witness(
+                base,
+                u,
+                eff_r,
+                length,
+                is_ball,
+                [self.x_min, self.y_min, self.z_min],
+                [self.x_max, self.y_max, self.z_max],
+                0.015,
+            ) {
+                let cut_away = self
+                    .recorded_sweeps
+                    .iter()
+                    .any(|sw| sw.contains_point(q_witness) && sw.signed_distance(q_witness) < -0.005);
+                if !cut_away && self.is_point_inside_all3(q_witness) {
+                    return true;
+                }
+            }
+        }
+
         let ix0 = (((bx0 - self.x_min) / self.dx).floor() as isize).clamp(0, self.nx as isize - 1) as usize;
         let ix1 = (((bx1 - self.x_min) / self.dx).ceil() as isize).clamp(0, self.nx as isize - 1) as usize;
         let iy0 = (((by0 - self.y_min) / self.dy).floor() as isize).clamp(0, self.ny as isize - 1) as usize;
@@ -600,6 +659,10 @@ impl TriDexelStock {
 
         // Pure retract along +tool_axis does not false-flag RAPID_IN_STOCK at the starting contact point
         let is_pure_retract = sweep.is_rapid && dist > 1e-4 && (dot3(dp, u0) / dist) > 0.96 && ang_deg < 1.0;
+
+        if !sweep.is_rapid {
+            self.recorded_sweeps.push(RecordedSweep::from_sweep(sweep));
+        }
 
         let mut rapid_hit = false;
         let mut rapid_hit_pt = sweep.p1;

@@ -8,6 +8,7 @@ Shared without duplication by:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -156,7 +157,9 @@ class _ProjectSession:
     part_id: Optional[str] = None
     toolpaths: dict[str, SetupToolpath] = field(default_factory=dict)
     simulations: dict[str, SimulationResult] = field(default_factory=dict)
+    simulation_digests: dict[str, str] = field(default_factory=dict)
     fixture_collision_reports: dict[str, Any] = field(default_factory=dict)
+    fixture_report_digests: dict[str, str] = field(default_factory=dict)
     gcodes: dict[str, str] = field(default_factory=dict)
 
 
@@ -240,6 +243,8 @@ class PostprocessSetupResult(BaseModel):
     iso_verification: IsoVerificationReport
     release_gate: ReleaseGateStatus = "NOT_VERIFIED"
     release_gate_reasons: list[str] = Field(default_factory=list)
+    verification_digest: Optional[str] = None
+    gcode_blocked: bool = False
     gcode: str
     frame_gcode_lines: list[Optional[int]] = Field(default_factory=list)
 
@@ -3125,9 +3130,7 @@ class OpenCAMService:
 
         sess.toolpaths = tps
         # Invalidate all derived simulation, fixture collision, and G-code caches on toolpath regeneration
-        sess.simulations.clear()
-        sess.fixture_collision_reports.clear()
-        sess.gcodes.clear()
+        self._invalidate_setup_verification_cache(sess, None)
 
         summaries: list[SetupToolpathSummary] = []
         for sid, stp in tps.items():
@@ -3212,7 +3215,10 @@ class OpenCAMService:
                 initial_ipw=use_prev,
                 holders=user_holders,
             )
+            setup_digest = self._compute_setup_verification_digest(sess, setup, stp)
+            sim.verification_digest = setup_digest
             sess.simulations[setup.id] = sim
+            sess.simulation_digests[setup.id] = setup_digest
             prev_ipw = sim.carried_ipw
             prev_flipped = setup.wcs.flipped
             if not sim.collision_free:
@@ -3310,7 +3316,10 @@ class OpenCAMService:
             initial_ipw=initial_ipw,
             holders=self.libraries.list_holders(),
         )
+        setup_digest = self._compute_setup_verification_digest(sess, setup, sess.toolpaths[setup.id])
+        sim.verification_digest = setup_digest
         sess.simulations[setup.id] = sim
+        sess.simulation_digests[setup.id] = setup_digest
         return {
             "project_id": project_id,
             "setup_id": setup_id,
@@ -3562,10 +3571,15 @@ class OpenCAMService:
             "FAIL": 4,
         }
 
+        if not isinstance(allow_draft, bool):
+            raise ValueError(f"allow_draft must be a boolean, got {type(allow_draft).__name__}")
+
         for setup in sess.project.setups:
             if setup_id and setup.id != setup_id:
                 continue
-            stp = self._shift_toolpath_for_wcs_datum(sess.toolpaths[setup.id], setup, machine)
+            raw_stp = sess.toolpaths[setup.id]
+            current_digest = self._compute_setup_verification_digest(sess, setup, raw_stp)
+            stp = self._shift_toolpath_for_wcs_datum(raw_stp, setup, machine)
             gcode = post.post_process(stp, machine, wcs_code=setup.wcs.code, config=cfg)
             if not isinstance(post, DeclarativePostProcessor):
                 gcode = apply_post_config_transforms(gcode, cfg, dialect=verify_dialect)
@@ -3573,35 +3587,92 @@ class OpenCAMService:
             rep = verify_gcode(gcode, dialect=verify_dialect, machine=machine)
             iso_rep = verify_iso6983(gcode, dialect=verify_dialect, machine=machine)
 
-            # Ensure simulation safety status is evaluated for release gating
+            # Version-pinned simulation verification: invalidate stale simulation if setup/toolpath/fixtures changed
             sim_res = sess.simulations.get(setup.id)
-            if sim_res is None:
+            sim_dig = sess.simulation_digests.get(setup.id)
+            sim_stale = (
+                sim_res is None
+                or sim_dig != current_digest
+                or getattr(sim_res, "verification_digest", None) != current_digest
+            )
+            if sim_stale:
+                sess.simulations.pop(setup.id, None)
+                sess.simulation_digests.pop(setup.id, None)
                 try:
                     self.simulate(project_id, setup_id=setup.id, include_mesh=False)
                     sim_res = sess.simulations.get(setup.id)
+                    sim_dig = sess.simulation_digests.get(setup.id)
                 except Exception:
                     sim_res = None
+                    sim_dig = None
 
             syntax_errs = [f"{i.code}: {i.message}" for i in rep.issues if i.severity == "error"]
             iso_errs = [f"{d.code}: {d.message}" for d in iso_rep.issues if d.severity == "error"]
 
-            sim_run = sim_res is not None
+            sim_digest_ok = (
+                sim_res is not None
+                and sim_dig == current_digest
+                and getattr(sim_res, "verification_digest", None) == current_digest
+            )
+            sim_run = sim_digest_ok
             sim_coll_free = True
             sim_coll_msgs: list[str] = []
             sim_gouge_free = True
             sim_gouge_cnt = 0
             sim_max_gouge = 0.0
-            if sim_res is not None:
+            upstream_gate: Optional[ReleaseGateStatus] = None
+            upstream_reasons: list[str] = []
+            if sim_res is not None and sim_digest_ok:
                 sim_coll_free = bool(sim_res.collision_free) and len(sim_res.collisions) == 0
                 sim_coll_msgs = [f"{c.code}: {c.message}" for c in sim_res.collisions[:10]]
                 sim_gouge_free = bool(sim_res.gouge_free)
                 if not sim_gouge_free and sim_res.deviation_map is not None:
                     sim_gouge_cnt = int(sim_res.deviation_map.gouge_count)
                     sim_max_gouge = float(sim_res.deviation_map.max_gouge_mm)
-                if sim_res.release_gate == "NOT_VERIFIED":
+                raw_up = str(getattr(sim_res, "release_gate", "PASS") or "PASS")
+                if raw_up in {"PASS", "NOT_VERIFIED", "INCOMPLETE", "UNSUPPORTED", "FAIL"}:
+                    upstream_gate = raw_up  # type: ignore[assignment]
+                else:
+                    upstream_gate = "NOT_VERIFIED"
+                upstream_reasons = list(getattr(sim_res, "release_gate_reasons", []) or [])
+                if not bool(getattr(sim_res, "valid", True)) and upstream_gate == "PASS":
+                    upstream_gate = "FAIL"
+                    upstream_reasons.append("SIMULATION_INVALID")
+                if upstream_gate == "NOT_VERIFIED":
                     sim_run = False
+            elif not sim_digest_ok:
+                upstream_gate = "NOT_VERIFIED"
+                upstream_reasons = ["SIMULATION_DIGEST_MISSING_OR_STALE"]
 
+            # Version-pinned fixture collision verification: auto-verify active assemblies & reject stale/custom reports
+            has_active_fixture_asm = bool(
+                setup.fixture_assembly is not None
+                and any(c.enabled for c in setup.fixture_assembly.components)
+            )
             fix_rep = sess.fixture_collision_reports.get(setup.id)
+            fix_dig = sess.fixture_report_digests.get(setup.id)
+            fix_digest_ok = (
+                fix_rep is not None
+                and bool(getattr(fix_rep, "is_official_setup_report", True))
+                and fix_dig == current_digest
+                and getattr(fix_rep, "verification_digest", None) == current_digest
+            )
+            if has_active_fixture_asm and not fix_digest_ok:
+                try:
+                    self.check_fixture_assembly_collisions_in_setup(project_id, setup.id)
+                    fix_rep = sess.fixture_collision_reports.get(setup.id)
+                    fix_dig = sess.fixture_report_digests.get(setup.id)
+                    fix_digest_ok = (
+                        fix_rep is not None
+                        and bool(getattr(fix_rep, "is_official_setup_report", True))
+                        and fix_dig == current_digest
+                        and getattr(fix_rep, "verification_digest", None) == current_digest
+                    )
+                except Exception:
+                    fix_rep = None
+                    fix_digest_ok = False
+
+            fixture_verified = True if not has_active_fixture_asm else fix_digest_ok
             fix_free = True
             fix_msgs: list[str] = []
             if fix_rep is not None and not getattr(fix_rep, "collision_free", True):
@@ -3640,8 +3711,11 @@ class OpenCAMService:
                 max_gouge_mm=sim_max_gouge,
                 fixture_collision_free=fix_free,
                 fixture_collision_messages=fix_msgs,
+                fixture_verified=fixture_verified,
                 incomplete_reasons=incomplete_reasons,
                 extra_fail_reasons=extra_fail,
+                upstream_gate=upstream_gate,
+                upstream_reasons=upstream_reasons,
             )
 
             if setup_gate != "PASS":
@@ -3663,6 +3737,12 @@ class OpenCAMService:
                 p.write_text(gcode, encoding="utf-8")
                 out_file = str(p)
 
+            gcode_hash = hashlib.sha256(gcode.encode("utf-8")).hexdigest()
+            full_digest = hashlib.sha256(
+                f"{current_digest}:{post_key}:{gcode_hash}".encode("utf-8")
+            ).hexdigest()
+            blocked = (setup_gate != "PASS") and not allow_draft
+
             results.append(
                 PostprocessSetupResult(
                     setup_id=setup.id,
@@ -3674,7 +3754,9 @@ class OpenCAMService:
                     iso_verification=iso_rep,
                     release_gate=setup_gate,
                     release_gate_reasons=setup_reasons,
-                    gcode=gcode,
+                    verification_digest=full_digest,
+                    gcode_blocked=blocked,
+                    gcode="" if blocked else gcode,
                     frame_gcode_lines=frame_lines,
                 )
             )
@@ -4945,13 +5027,16 @@ class OpenCAMService:
         op.params["manual_entry_point"] = spec.model_dump()
         tp_resp = self.generate_toolpath(project_id, setup_id=setup_id)
         sim_resp = self.simulate(project_id, setup_id=setup_id, include_mesh=False)
-        post_resp = self.postprocess(project_id, setup_id=setup_id)
+        post_resp = self.postprocess(project_id, setup_id=setup_id, allow_draft=True)
         return {
             "project_id": project_id,
             "setup_id": setup_id,
             "operation_id": op_id,
             "entry_point": [spec.entry_x, spec.entry_y, spec.entry_z],
             "lead_mode": spec.lead_mode,
+            "release_gate": post_resp.release_gate,
+            "release_gate_reasons": post_resp.release_gate_reasons,
+            "draft_preview": post_resp.release_gate != "PASS",
             "toolpath": tp_resp.model_dump(),
             "simulation": sim_resp.model_dump(),
             "gcode": post_resp.setups[0].gcode if post_resp.setups else "",
@@ -4999,13 +5084,16 @@ class OpenCAMService:
         setup.fixture_boxes = existing_fx
 
         tp_resp = self.generate_toolpath(project_id, setup_id=setup_id)
-        post_resp = self.postprocess(project_id, setup_id=setup_id)
+        post_resp = self.postprocess(project_id, setup_id=setup_id, allow_draft=True)
         rep = ((sess.project.metadata.get("shopfloor_overrides_last") or {}).get("keep_out_reports") or {}).get(setup_id, {})
         return {
             "project_id": project_id,
             "setup_id": setup_id,
             "zone": zone.model_dump(),
             "zones": cur_list,
+            "release_gate": post_resp.release_gate,
+            "release_gate_reasons": post_resp.release_gate_reasons,
+            "draft_preview": post_resp.release_gate != "PASS",
             "avoidance_report": rep,
             "toolpath": tp_resp.model_dump(),
             "gcode": post_resp.setups[0].gcode if post_resp.setups else "",
@@ -5307,10 +5395,8 @@ class OpenCAMService:
             saved_trims.append(spec.model_dump())
             op_spec.params["trim_specs"] = saved_trims
 
-        # Invalidate stale derived simulation, fixture-collision & G-code caches for this setup
-        sess.simulations.pop(setup_id, None)
-        sess.fixture_collision_reports.pop(setup_id, None)
-        sess.gcodes.pop(setup_id, None)
+        # Invalidate all stale derived simulation, fixture-collision & G-code caches for this setup
+        self._invalidate_setup_verification_cache(sess, setup_id)
         return {
             "project_id": project_id,
             "setup_id": setup_id,
@@ -5342,6 +5428,98 @@ class OpenCAMService:
                 table_z = round(float(self._parts[sess.part_id].loaded.bbox_min[2]), 3)
             setup.fixture_assembly = FixtureAssemblySpec(setup_id=setup_id, table_z_mm=table_z, components=[])
         return sess, setup, setup.fixture_assembly
+
+    def _invalidate_setup_verification_cache(self, sess: _ProjectSession, setup_id: Optional[str] = None) -> None:
+        """Invalidate derived simulation, fixture-collision and G-code caches for one setup or the whole session."""
+        if setup_id is None:
+            sess.simulations.clear()
+            sess.simulation_digests.clear()
+            sess.fixture_collision_reports.clear()
+            sess.fixture_report_digests.clear()
+            sess.gcodes.clear()
+            return
+        sess.simulations.pop(setup_id, None)
+        sess.simulation_digests.pop(setup_id, None)
+        sess.fixture_collision_reports.pop(setup_id, None)
+        sess.fixture_report_digests.pop(setup_id, None)
+        for cache_key in [k for k in sess.gcodes if k == setup_id or k.startswith(f"{setup_id}:")]:
+            sess.gcodes.pop(cache_key, None)
+
+    def _compute_setup_verification_digest(
+        self,
+        sess: _ProjectSession,
+        setup: Any,
+        stp: Optional[SetupToolpath],
+    ) -> str:
+        """Compute canonical SHA-256 fingerprint binding verification reports to exact setup/toolpath/fixture state."""
+        h = hashlib.sha256()
+        tools_payload = [t.model_dump(mode="json") for t in sess.project.tools]
+        asm_payload: list[dict[str, Any]] = []
+        if setup.fixture_assembly is not None:
+            for c in setup.fixture_assembly.components:
+                if not c.enabled:
+                    continue
+                asm_payload.append(
+                    {
+                        "id": c.id,
+                        "kind": c.kind,
+                        "source": c.source,
+                        "pos_mm": [round(float(v), 4) for v in c.pos_mm],
+                        "rot_deg": [round(float(v), 4) for v in c.rot_deg],
+                        "dimensions_mm": [round(float(v), 4) for v in c.dimensions_mm],
+                        "nv": len(c.mesh_vertices),
+                        "ni": len(c.mesh_indices),
+                    }
+                )
+        tp_payload: list[dict[str, Any]] = []
+        if stp is not None:
+            for op in stp.operations:
+                blks = [
+                    [
+                        b.motion.value,
+                        b.x,
+                        b.y,
+                        b.z,
+                        b.i,
+                        b.j,
+                        b.k,
+                        b.r,
+                        b.a,
+                        b.b,
+                        b.c,
+                        b.feed,
+                        b.spindle_speed,
+                        list(b.tool_axis) if b.tool_axis is not None else None,
+                    ]
+                    for b in op.blocks
+                ]
+                tp_payload.append(
+                    {
+                        "op_id": op.operation_id,
+                        "op_name": op.operation_name,
+                        "op_kind": op.operation_kind,
+                        "tool_id": op.tool_id,
+                        "warnings": list(op.warnings),
+                        "blocks": blks,
+                    }
+                )
+        part_sig: Any = None
+        if sess.part_id and sess.part_id in self._parts:
+            mp = self.get_part_mesh_payload(sess.part_id)
+            part_sig = {"part_id": sess.part_id, "nv": len(mp.get("vertices") or []), "ni": len(mp.get("indices") or [])}
+        canonical = {
+            "setup_id": setup.id,
+            "machine_key": sess.project.machine_key,
+            "wcs": setup.wcs.model_dump(mode="json"),
+            "stock": setup.stock.model_dump(mode="json"),
+            "tools": tools_payload,
+            "fixture_boxes": setup.fixture_boxes,
+            "fixture_assembly": asm_payload,
+            "part": part_sig,
+            "toolpath": tp_payload,
+        }
+        h.update(json.dumps(canonical, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8"))
+        return h.hexdigest()
 
     def _sync_fixture_boxes_from_assembly(self, setup: Any, assembly: Any) -> None:
         from opencam.models.fixture_assembly import component_world_aabb
@@ -5444,6 +5622,7 @@ class OpenCAMService:
                 existing.mesh_indices = []
                 ensure_component_mesh(existing)
             self._sync_fixture_boxes_from_assembly(setup, asm)
+            self._invalidate_setup_verification_cache(self._projects[project_id], setup.id)
             res = self._serialize_fixture_assembly(project_id, setup_id, asm)
             res["active_component_id"] = existing.id
             return res
@@ -5511,6 +5690,7 @@ class OpenCAMService:
         else:
             asm.components.append(comp)
         self._sync_fixture_boxes_from_assembly(setup, asm)
+        self._invalidate_setup_verification_cache(self._projects[project_id], setup.id)
         res = self._serialize_fixture_assembly(project_id, setup_id, asm)
         res["active_component_id"] = comp.id
         return res
@@ -5528,6 +5708,7 @@ class OpenCAMService:
         if len(asm.components) == before:
             raise KeyError(f"Fixture component '{component_id}' not found in setup '{setup_id}'")
         self._sync_fixture_boxes_from_assembly(setup, asm)
+        self._invalidate_setup_verification_cache(self._projects[project_id], setup.id)
         return self._serialize_fixture_assembly(project_id, setup_id, asm)
 
     def snap_fixture_component_in_setup(
@@ -5583,6 +5764,7 @@ class OpenCAMService:
             table_z_mm=float(table_z_mm) if table_z_mm is not None else None,
         )
         self._sync_fixture_boxes_from_assembly(setup, asm)
+        self._invalidate_setup_verification_cache(sess, setup.id)
         res = self._serialize_fixture_assembly(project_id, setup_id, asm)
         res["snapped_component"] = snapped.model_dump()
         return res
@@ -5598,18 +5780,23 @@ class OpenCAMService:
         custom_frames: Optional[list[dict[str, Any]]] = None,
     ) -> dict[str, Any]:
         """Compile setup's 3D fixture assembly into Rust MachineCollisionTree & check toolpath collisions."""
-        from opencam.models.fixture_assembly import check_fixture_assembly_collisions
+        from opencam.models.fixture_assembly import (
+            check_fixture_assembly_collisions,
+            expand_arc_segment_points,
+        )
 
         sess, setup, asm = self._ensure_setup_fixture_assembly(project_id, setup_id)
         self._sync_fixture_boxes_from_assembly(setup, asm)
 
         frames: list[dict[str, Any]] = []
+        stp_for_digest: Optional[SetupToolpath] = None
         if custom_frames is not None:
             frames = list(custom_frames)
         else:
             if setup.id not in sess.toolpaths:
                 self.generate_toolpath(project_id, setup_id=setup.id)
             stp = sess.toolpaths.get(setup.id)
+            stp_for_digest = stp
             if stp is not None:
                 cx, cy, cz = 0.0, 0.0, 50.0
                 f_idx = 0
@@ -5642,6 +5829,8 @@ class OpenCAMService:
                             continue
                         if b.motion not in {MotionType.RAPID, MotionType.LINEAR, MotionType.ARC_CW, MotionType.ARC_CCW}:
                             continue
+                        prev_x, prev_y, prev_z = cx, cy, cz
+                        prev_a, prev_b, prev_c = ca, cb, cc
                         cx = cx if b.x is None else float(b.x)
                         cy = cy if b.y is None else float(b.y)
                         cz = cz if b.z is None else float(b.z)
@@ -5654,6 +5843,42 @@ class OpenCAMService:
                         elif rot_updated or abs(ca) > 1e-4 or abs(cb) > 1e-4 or abs(cc) > 1e-4:
                             cta = forward_tool_axis(ca, cb, cc, kinematics=mach_fx.five_axis_kinematics)
                         ta = cta
+                        if b.motion in {MotionType.ARC_CW, MotionType.ARC_CCW} and (
+                            b.i is not None or b.j is not None or b.r is not None
+                        ):
+                            arc_pts = expand_arc_segment_points(
+                                (prev_x, prev_y, prev_z),
+                                (cx, cy, cz),
+                                is_cw=(b.motion == MotionType.ARC_CW),
+                                i_off=float(b.i) if b.i is not None else None,
+                                j_off=float(b.j) if b.j is not None else None,
+                                radius=float(b.r) if b.r is not None else None,
+                                step_mm=max(0.25, min(2.0, 0.5 * op_tr)),
+                            )
+                            n_ap = len(arc_pts)
+                            for k_ap, (ax_p, ay_p, az_p) in enumerate(arc_pts, start=1):
+                                t_ap = k_ap / n_ap
+                                frames.append(
+                                    {
+                                        "x": ax_p,
+                                        "y": ay_p,
+                                        "z": az_p,
+                                        "a": prev_a + t_ap * (ca - prev_a),
+                                        "b": prev_b + t_ap * (cb - prev_b),
+                                        "c": prev_c + t_ap * (cc - prev_c),
+                                        "ax": float(ta[0]),
+                                        "ay": float(ta[1]),
+                                        "az": float(ta[2]),
+                                        "op_id": op_tp.operation_id,
+                                        "frame_index": f_idx,
+                                        "tool_radius_mm": op_tr,
+                                        "holder_radius_mm": op_hr,
+                                        "flute_length_mm": op_fl,
+                                        "holder_length_mm": op_hl,
+                                    }
+                                )
+                            f_idx += 1
+                            continue
                         frames.append(
                             {
                                 "x": cx,
@@ -5695,7 +5920,15 @@ class OpenCAMService:
             safety_margin_mm=float(safety_margin_mm),
             kinematics=mach_kin,
         )
-        sess.fixture_collision_reports[setup.id] = rep
+        if custom_frames is None:
+            setup_digest = self._compute_setup_verification_digest(sess, setup, stp_for_digest)
+            rep.verification_digest = setup_digest
+            rep.is_official_setup_report = True
+            sess.fixture_collision_reports[setup.id] = rep
+            sess.fixture_report_digests[setup.id] = setup_digest
+        else:
+            rep.verification_digest = None
+            rep.is_official_setup_report = False
         out = rep.model_dump()
         out["project_id"] = project_id
         return out

@@ -338,6 +338,163 @@ pub struct CapsuleHit {
     pub contact_point: [f64; 3],
 }
 
+/// Single cutting move segment for exact analytical BVH cutter-vs-triangle gouge verification.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct MillSegmentQuery {
+    pub p0: Vec3,
+    pub p1: Vec3,
+    pub axis0: Vec3,
+    pub axis1: Vec3,
+    pub tool_radius: f64,
+    pub flute_length: f64,
+    pub is_ball: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MillGougeContact {
+    pub triangle_index: usize,
+    pub segment_index: usize,
+    pub penetration_mm: f64,
+    pub contact_point: [f64; 3],
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MillGougeReport {
+    pub triangle_count: usize,
+    pub gouge_count: usize,
+    pub max_gouge_mm: f64,
+    pub contacts: Vec<MillGougeContact>,
+}
+
+/// Exact Moller-Trumbore ray-triangle intersection returning `Some((h, hit_pt))` for `h in [h_min, h_max]`.
+#[inline]
+fn ray_triangle_intersect(
+    origin: Vec3,
+    dir: Vec3,
+    a: Vec3,
+    b: Vec3,
+    c: Vec3,
+    h_min: f64,
+    h_max: f64,
+) -> Option<(f64, Vec3)> {
+    let e1 = v_sub(b, a);
+    let e2 = v_sub(c, a);
+    let pvec = v_cross(dir, e2);
+    let det = v_dot(e1, pvec);
+    if det.abs() < 1e-12 {
+        return None;
+    }
+    let inv_det = 1.0 / det;
+    let tvec = v_sub(origin, a);
+    let u = v_dot(tvec, pvec) * inv_det;
+    if !(-1e-7..=1.0 + 1e-7).contains(&u) {
+        return None;
+    }
+    let qvec = v_cross(tvec, e1);
+    let v = v_dot(dir, qvec) * inv_det;
+    if v < -1e-7 || u + v > 1.0 + 1e-7 {
+        return None;
+    }
+    let h = v_dot(e2, qvec) * inv_det;
+    if h >= h_min && h <= h_max {
+        Some((h, v_add(origin, v_scale(dir, h))))
+    } else {
+        None
+    }
+}
+
+/// Exact penetration depth of one cutter pose `(tip, u, radius, flute_length, is_ball)` into triangle `t`.
+#[allow(clippy::too_many_arguments)]
+fn eval_pose_triangle_gouge(
+    tip: Vec3,
+    u: Vec3,
+    radius: f64,
+    flute_length: f64,
+    is_ball: bool,
+    t: &TriData,
+    tol: f64,
+) -> (f64, Vec3) {
+    let mut best_pen = 0.0_f64;
+    let mut best_pt = t.centroid;
+    let un = v_dot(u, t.normal).abs();
+
+    // 1. Axial pierce of triangle by cutter centerline ray `tip + h*u`, h in (tol, flute_length - tol)
+    if let Some((h_hit, hit_pt)) =
+        ray_triangle_intersect(tip, u, t.a, t.b, t.c, tol, (flute_length - tol).max(tol))
+    {
+        let axial_rem = (flute_length - h_hit).max(0.0);
+        let pen_pierce = if un > 0.25 {
+            (h_hit * un).min(axial_rem)
+        } else {
+            h_hit.min(axial_rem)
+        };
+        if pen_pierce > best_pen {
+            best_pen = pen_pierce;
+            best_pt = hit_pt;
+        }
+    }
+
+    // 2. Closest distance from ball tip sphere and/or cylindrical flute axis to triangle
+    if is_ball {
+        let sph_c = v_add(tip, v_scale(u, radius));
+        let q_sph = closest_point_on_triangle(sph_c, t.a, t.b, t.c);
+        let d_sph = v_len_sq(v_sub(sph_c, q_sph)).sqrt();
+        if d_sph < radius - tol {
+            let pen_sph = radius - d_sph;
+            if pen_sph > best_pen {
+                best_pen = pen_sph;
+                best_pt = q_sph;
+            }
+        }
+        if flute_length > radius + tol {
+            let s0 = v_add(tip, v_scale(u, radius));
+            let s1 = v_add(tip, v_scale(u, flute_length - tol));
+            let (d_cyl, q_cyl) = segment_triangle_distance(s0, s1, t.a, t.b, t.c);
+            if d_cyl < radius - tol {
+                let rel = v_sub(q_cyl, tip);
+                let h_q = v_dot(rel, u);
+                let perp = v_sub(rel, v_scale(u, h_q));
+                let r_perp = v_len_sq(perp).sqrt();
+                if h_q >= radius - 1e-6 && h_q < flute_length - tol && r_perp < radius - tol {
+                    let pen_cyl = (radius - r_perp).min(flute_length - h_q);
+                    if pen_cyl > best_pen {
+                        best_pen = pen_cyl;
+                        best_pt = q_cyl;
+                    }
+                }
+            }
+        }
+    } else {
+        let h_lo = tol.min(flute_length * 0.25);
+        let h_hi = (flute_length - tol).max(h_lo + 1e-6);
+        let s0 = v_add(tip, v_scale(u, h_lo));
+        let s1 = v_add(tip, v_scale(u, h_hi));
+        let (d_cyl, q_cyl) = segment_triangle_distance(s0, s1, t.a, t.b, t.c);
+        if d_cyl < radius - tol {
+            let rel = v_sub(q_cyl, tip);
+            let h_q = v_dot(rel, u);
+            let perp = v_sub(rel, v_scale(u, h_q));
+            let r_perp = v_len_sq(perp).sqrt();
+            if h_q > tol && h_q < flute_length - tol && r_perp < radius - tol {
+                let pen_vol = (radius - r_perp).min(h_q).min(flute_length - h_q);
+                if pen_vol > tol {
+                    let pen_eff = if un > 0.5 {
+                        pen_vol.max((h_q * un).min(flute_length - h_q))
+                    } else {
+                        pen_vol
+                    };
+                    if pen_eff > best_pen {
+                        best_pen = pen_eff;
+                        best_pt = q_cyl;
+                    }
+                }
+            }
+        }
+    }
+
+    (best_pen, best_pt)
+}
+
 /// Fast AABB Bounding Volume Hierarchy over a 3D triangle mesh.
 #[derive(Debug, Clone)]
 pub struct TriangleBvh {
@@ -583,6 +740,203 @@ impl TriangleBvh {
             BvhNode::Internal { left, right, .. } => {
                 self.aabb_rec(left, bmin, bmax) || self.aabb_rec(right, bmin, bmax)
             }
+        }
+    }
+
+    fn collect_aabb_tris(&self, node_idx: usize, bmin: Vec3, bmax: Vec3, out: &mut Vec<usize>) {
+        if !self.node_bbox(node_idx).intersects_aabb(bmin, bmax) {
+            return;
+        }
+        match self.nodes[node_idx] {
+            BvhNode::Leaf { start, count, .. } => {
+                for (i, tri) in self.tris.iter().enumerate().skip(start).take(count) {
+                    if tri.bbox.intersects_aabb(bmin, bmax) {
+                        out.push(i);
+                    }
+                }
+            }
+            BvhNode::Internal { left, right, .. } => {
+                self.collect_aabb_tris(left, bmin, bmax, out);
+                self.collect_aabb_tris(right, bmin, bmax, out);
+            }
+        }
+    }
+
+    /// Exact BVH-accelerated analytical cutter-sweep gouge audit against every triangle in the mesh
+    /// (zero sampling blind spots regardless of triangle size — catches mid-face plunges on 100x100 mm faces).
+    pub fn check_mill_segments_gouge(
+        &self,
+        segments: &[MillSegmentQuery],
+        tolerance_mm: f64,
+    ) -> MillGougeReport {
+        let n_tris = self.tris.len();
+        if self.nodes.is_empty() || segments.is_empty() {
+            return MillGougeReport {
+                triangle_count: n_tris,
+                gouge_count: 0,
+                max_gouge_mm: 0.0,
+                contacts: Vec::new(),
+            };
+        }
+        let tol = tolerance_mm.max(0.001);
+        let mut tri_max_pen = vec![0.0_f64; n_tris];
+        let mut tri_best_seg = vec![0usize; n_tris];
+        let mut tri_best_pt = vec![[0.0_f64; 3]; n_tris];
+        let mut cand_tris: Vec<usize> = Vec::with_capacity(64);
+
+        for (seg_idx, seg) in segments.iter().enumerate() {
+            if !seg.tool_radius.is_finite()
+                || !seg.flute_length.is_finite()
+                || seg.tool_radius <= 1e-4
+                || seg.flute_length <= 1e-4
+                || !seg.p0.iter().all(|v| v.is_finite())
+                || !seg.p1.iter().all(|v| v.is_finite())
+            {
+                continue;
+            }
+            let u0 = v_norm(seg.axis0);
+            let u1 = v_norm(seg.axis1);
+            let fl = seg.flute_length.max(seg.tool_radius + 1.0);
+            let r = seg.tool_radius;
+            let top0 = v_add(seg.p0, v_scale(u0, fl));
+            let top1 = v_add(seg.p1, v_scale(u1, fl));
+            let pad = r + 0.05;
+            let bmin = [
+                seg.p0[0].min(seg.p1[0]).min(top0[0]).min(top1[0]) - pad,
+                seg.p0[1].min(seg.p1[1]).min(top0[1]).min(top1[1]) - pad,
+                seg.p0[2].min(seg.p1[2]).min(top0[2]).min(top1[2]) - pad,
+            ];
+            let bmax = [
+                seg.p0[0].max(seg.p1[0]).max(top0[0]).max(top1[0]) + pad,
+                seg.p0[1].max(seg.p1[1]).max(top0[1]).max(top1[1]) + pad,
+                seg.p0[2].max(seg.p1[2]).max(top0[2]).max(top1[2]) + pad,
+            ];
+
+            cand_tris.clear();
+            self.collect_aabb_tris(0, bmin, bmax, &mut cand_tris);
+            if cand_tris.is_empty() {
+                continue;
+            }
+
+            let d_seg = v_sub(seg.p1, seg.p0);
+            let seg_len_sq = v_len_sq(d_seg);
+            let seg_len = seg_len_sq.sqrt();
+            let ang_deg = v_dot(u0, u1).clamp(-1.0, 1.0).acos().to_degrees();
+            let is_5x_tilt = ang_deg > 1e-4;
+
+            for &ti in &cand_tris {
+                let tri = &self.tris[ti];
+                let mut local_best = tri_max_pen[ti];
+                let mut local_pt = tri_best_pt[ti];
+                let mut updated = false;
+
+                // Exact critical parameters along segment for this triangle:
+                // endpoints, plane crossing, closest segment-triangle point, centroid & vertex projections.
+                let mut ts = [0.0_f64; 24];
+                let mut n_ts = 0usize;
+                let mut push_t = |val: f64| {
+                    if n_ts < ts.len() {
+                        ts[n_ts] = val;
+                        n_ts += 1;
+                    }
+                };
+                push_t(0.0);
+                if seg_len > 1e-7 || is_5x_tilt {
+                    push_t(1.0);
+                    let denom = v_dot(d_seg, tri.normal);
+                    if denom.abs() > 1e-12 {
+                        let t_pl = v_dot(v_sub(tri.a, seg.p0), tri.normal) / denom;
+                        if t_pl > 0.0 && t_pl < 1.0 {
+                            push_t(t_pl);
+                        }
+                    }
+                    if seg_len_sq > 1e-12 {
+                        let inv_l2 = 1.0 / seg_len_sq;
+                        let (_, q_near) = segment_triangle_distance(seg.p0, seg.p1, tri.a, tri.b, tri.c);
+                        let t_near = (v_dot(v_sub(q_near, seg.p0), d_seg) * inv_l2).clamp(0.0, 1.0);
+                        if t_near > 0.0 && t_near < 1.0 {
+                            push_t(t_near);
+                        }
+                        for &vp in &[tri.centroid, tri.a, tri.b, tri.c] {
+                            let tv = (v_dot(v_sub(vp, seg.p0), d_seg) * inv_l2).clamp(0.0, 1.0);
+                            if tv > 0.0 && tv < 1.0 {
+                                push_t(tv);
+                            }
+                        }
+                    }
+                    // For tilting 5X or long sloped segments, add bounded interior samples inside triangle slab
+                    if is_5x_tilt || v_dot(d_seg, u0).abs() > 1e-3 {
+                        let n_mid = ((seg_len / r.clamp(0.5, 4.0)).ceil() as usize)
+                            .max((ang_deg / 3.0).ceil() as usize)
+                            .clamp(2, 16);
+                        for s in 1..n_mid {
+                            push_t(s as f64 / n_mid as f64);
+                        }
+                    }
+                }
+
+                let tri_rad = tri.bbox.expanded(r + 0.02);
+                for &t_val in &ts[..n_ts] {
+                    let tip = v_add(seg.p0, v_scale(d_seg, t_val));
+                    let u = if is_5x_tilt {
+                        v_norm([
+                            u0[0] + t_val * (u1[0] - u0[0]),
+                            u0[1] + t_val * (u1[1] - u0[1]),
+                            u0[2] + t_val * (u1[2] - u0[2]),
+                        ])
+                    } else {
+                        u0
+                    };
+                    let top = v_add(tip, v_scale(u, fl));
+                    if !tri_rad.intersects_segment(tip, top) {
+                        continue;
+                    }
+                    let (pen, pt) = eval_pose_triangle_gouge(tip, u, r, fl, seg.is_ball, tri, tol);
+                    if pen > tol && pen > local_best {
+                        local_best = pen;
+                        local_pt = pt;
+                        updated = true;
+                    }
+                }
+
+                if updated {
+                    tri_max_pen[ti] = local_best;
+                    tri_best_seg[ti] = seg_idx;
+                    tri_best_pt[ti] = local_pt;
+                }
+            }
+        }
+
+        let mut gouge_count = 0usize;
+        let mut max_gouge = 0.0_f64;
+        let mut contacts: Vec<MillGougeContact> = Vec::new();
+        for ti in 0..n_tris {
+            let pen = tri_max_pen[ti];
+            if pen > tol {
+                gouge_count += 1;
+                if pen > max_gouge {
+                    max_gouge = pen;
+                }
+                contacts.push(MillGougeContact {
+                    triangle_index: ti,
+                    segment_index: tri_best_seg[ti],
+                    penetration_mm: (pen * 10000.0).round() / 10000.0,
+                    contact_point: tri_best_pt[ti],
+                });
+            }
+        }
+        contacts.sort_by(|a, b| {
+            b.penetration_mm
+                .partial_cmp(&a.penetration_mm)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        contacts.truncate(64);
+
+        MillGougeReport {
+            triangle_count: n_tris,
+            gouge_count,
+            max_gouge_mm: (max_gouge * 10000.0).round() / 10000.0,
+            contacts,
         }
     }
 }

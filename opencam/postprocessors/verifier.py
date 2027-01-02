@@ -15,6 +15,15 @@ _WORD_RE = re.compile(r"([A-Z])([+-]?\d+(?:\.\d*)?|\.\d+)")
 ReleaseGateStatus = Literal["PASS", "FAIL", "NOT_VERIFIED", "UNSUPPORTED", "INCOMPLETE"]
 
 
+_GATE_PRIORITY: dict[str, int] = {
+    "PASS": 0,
+    "NOT_VERIFIED": 1,
+    "INCOMPLETE": 2,
+    "UNSUPPORTED": 3,
+    "FAIL": 4,
+}
+
+
 def evaluate_release_gate(
     *,
     syntax_valid: bool = True,
@@ -29,11 +38,18 @@ def evaluate_release_gate(
     max_gouge_mm: float = 0.0,
     fixture_collision_free: bool = True,
     fixture_collision_messages: Optional[list[str]] = None,
+    fixture_verified: bool = True,
     unsupported_reasons: Optional[list[str]] = None,
     incomplete_reasons: Optional[list[str]] = None,
     extra_fail_reasons: Optional[list[str]] = None,
+    upstream_gate: Optional[ReleaseGateStatus] = None,
+    upstream_reasons: Optional[list[str]] = None,
 ) -> tuple[ReleaseGateStatus, list[str]]:
-    """Unified machine-checkable NC program release gate evaluator."""
+    """Unified machine-checkable NC program release gate evaluator.
+
+    Strictly monotonic: an upstream negative status (`FAIL`, `UNSUPPORTED`, `INCOMPLETE`,
+    `NOT_VERIFIED`) can never be upgraded back to `PASS` by a downstream stage.
+    """
     fail_reasons: list[str] = []
     if not syntax_valid:
         fail_reasons.extend(syntax_errors or ["GCODE_SYNTAX_INVALID"])
@@ -50,15 +66,43 @@ def evaluate_release_gate(
     if extra_fail_reasons:
         fail_reasons.extend(extra_fail_reasons)
 
-    if fail_reasons:
-        return "FAIL", fail_reasons
-    if unsupported_reasons:
-        return "UNSUPPORTED", list(unsupported_reasons)
-    if incomplete_reasons:
-        return "INCOMPLETE", list(incomplete_reasons)
+    not_verified_reasons: list[str] = []
     if not simulation_run:
-        return "NOT_VERIFIED", ["SIMULATION_NOT_EXECUTED"]
-    return "PASS", []
+        not_verified_reasons.append("SIMULATION_NOT_EXECUTED")
+    if not fixture_verified:
+        not_verified_reasons.append("FIXTURE_VERIFICATION_MISSING_OR_STALE")
+
+    if fail_reasons:
+        local_gate: ReleaseGateStatus = "FAIL"
+        local_reasons = list(fail_reasons)
+    elif unsupported_reasons:
+        local_gate = "UNSUPPORTED"
+        local_reasons = list(unsupported_reasons)
+    elif incomplete_reasons:
+        local_gate = "INCOMPLETE"
+        local_reasons = list(incomplete_reasons)
+    elif not_verified_reasons:
+        local_gate = "NOT_VERIFIED"
+        local_reasons = list(not_verified_reasons)
+    else:
+        local_gate = "PASS"
+        local_reasons = []
+
+    if upstream_gate is not None and upstream_gate in _GATE_PRIORITY and upstream_gate != "PASS":
+        up_msgs = list(upstream_reasons or [])
+        if not up_msgs:
+            up_msgs = [f"UPSTREAM_STATUS_{upstream_gate}"]
+        if _GATE_PRIORITY[upstream_gate] > _GATE_PRIORITY[local_gate]:
+            merged = list(dict.fromkeys([*up_msgs, *local_reasons]))
+            return upstream_gate, merged
+        if _GATE_PRIORITY[upstream_gate] == _GATE_PRIORITY[local_gate]:
+            merged = list(dict.fromkeys([*local_reasons, *up_msgs]))
+            return local_gate, merged
+        # local_gate is strictly more severe than upstream_gate -> keep local_gate + preserve context
+        merged = list(dict.fromkeys([*local_reasons, *up_msgs]))
+        return local_gate, merged
+
+    return local_gate, local_reasons
 
 
 class GCodeIssue(BaseModel):

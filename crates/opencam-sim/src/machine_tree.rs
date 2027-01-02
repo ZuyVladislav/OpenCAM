@@ -1017,7 +1017,7 @@ impl MachineCollisionTree {
         for (idx, pose) in poses.iter().enumerate() {
             if idx > 0 {
                 let prev = &poses[idx - 1];
-                if prev.active_station == pose.active_station && prev.op_id == pose.op_id {
+                if prev.active_station == pose.active_station {
                     let dx = pose.x - prev.x;
                     let dy = pose.y - prev.y;
                     let dz = pose.z - prev.z;

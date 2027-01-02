@@ -217,6 +217,7 @@ class GCodeSimSpec(BaseModel):
     tri_dexel_resolution: tuple[int, int, int] = (36, 36, 24)
     deviation_tolerance_mm: float = Field(default=0.005, gt=0.0005, le=1.0)
     target_vertices: Optional[list[float]] = None
+    target_indices: Optional[list[int]] = None
     target_normals: Optional[list[float]] = None
     initial_variables: dict[int, float] = Field(default_factory=dict)
 
@@ -1840,8 +1841,9 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
     tri_summary: Optional[dict[str, Any]] = None
     dev_map: Optional[dict[str, Any]] = None
     collisions: list[dict[str, Any]] = []
+    eff_flute_for_bvh = float(spec.tool_flute_length_mm)
 
-    if spec.run_tri_dexel and HAS_RUST_SIM and hasattr(_rust_sim, "TriDexelStock") and len(frames) >= 2:
+    if spec.run_tri_dexel and HAS_RUST_SIM and hasattr(_rust_sim, "TriDexelStock") and len(frames) >= 1:
         if spec.stock_box is not None:
             bx0, bx1, by0, by1, bz0, bz1 = spec.stock_box
         else:
@@ -1873,13 +1875,11 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
         nx, ny, nz = spec.tri_dexel_resolution
         td = _rust_sim.TriDexelStock(bx0, bx1, by0, by1, bz0, bz1, nx, ny, nz)
         tr = spec.tool_diameter_mm * 0.5
-        # In standalone external-NC backplot (where per-tool CAM library flute lengths are absent),
-        # ensure default flute clearing covers the stock Z span so deep passes (e.g. T6 long-flute
-        # 3D finishing at Z=0.05 in a 32 mm stock) never leave a floating ceiling above the cutter.
         if "tool_flute_length_mm" in spec.model_fields_set:
             eff_flute = spec.tool_flute_length_mm
         else:
             eff_flute = max(spec.tool_flute_length_mm, (bz1 - bz0) + 6.0)
+        eff_flute_for_bvh = eff_flute
         shank_l = float(spec.tool_shank_length_mm)
         shank_r = (
             float(spec.tool_shank_diameter_mm) * 0.5
@@ -1892,24 +1892,43 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
             if spec.tool_holder_diameter_mm is not None
             else (max(tr * 2.0, 18.0) if holder_l > 0.0 else 0.0)
         )
-        for i in range(1, len(frames)):
-            f0, f1 = frames[i - 1], frames[i]
+        if len(frames) == 1:
+            f0 = frames[0]
             td.apply_5axis_sweep(
                 [f0.x, f0.y, f0.z],
-                [f1.x, f1.y, f1.z],
+                [f0.x, f0.y, f0.z],
                 list(f0.tool_axis),
-                list(f1.tool_axis),
+                list(f0.tool_axis),
                 tr,
                 eff_flute,
                 spec.is_ball_end,
-                f1.motion == "rapid",
-                f"nc_line_{f1.source_line}",
-                f1.source_line,
+                f0.motion == "rapid",
+                f"nc_line_{f0.source_line}",
+                f0.source_line,
                 shank_l,
                 shank_r,
                 holder_r,
                 holder_l,
             )
+        else:
+            for i in range(1, len(frames)):
+                f0, f1 = frames[i - 1], frames[i]
+                td.apply_5axis_sweep(
+                    [f0.x, f0.y, f0.z],
+                    [f1.x, f1.y, f1.z],
+                    list(f0.tool_axis),
+                    list(f1.tool_axis),
+                    tr,
+                    eff_flute,
+                    spec.is_ball_end,
+                    f1.motion == "rapid",
+                    f"nc_line_{f1.source_line}",
+                    f1.source_line,
+                    shank_l,
+                    shank_r,
+                    holder_r,
+                    holder_l,
+                )
         tri_used = True
         tri_summary = json.loads(td.summary_json())
         collisions = json.loads(td.collisions_json())
@@ -1918,6 +1937,122 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
             dev_map = json.loads(
                 td.evaluate_deviation_json(spec.target_vertices, norms, spec.deviation_tolerance_mm)
             )
+
+    # Exact analytical BVH cutter-vs-triangle gouge check (zero sampling blind spots on coarse flat faces)
+    if spec.target_vertices and len(frames) >= 1 and HAS_RUST_SIM and hasattr(_rust_sim, "TriangleBvh"):
+        n_tv = len(spec.target_vertices) // 3
+        tri_indices: Optional[list[int]] = None
+        if spec.target_indices and len(spec.target_indices) >= 3:
+            tri_indices = list(spec.target_indices)
+        elif n_tv == 3:
+            tri_indices = [0, 1, 2]
+        elif n_tv >= 4:
+            # Infer planar face triangulation only when all supplied target vertices are coplanar
+            pts_t = [
+                (
+                    float(spec.target_vertices[3 * k]),
+                    float(spec.target_vertices[3 * k + 1]),
+                    float(spec.target_vertices[3 * k + 2]),
+                )
+                for k in range(n_tv)
+            ]
+            p0t, p1t = pts_t[0], pts_t[1]
+            e1t = (p1t[0] - p0t[0], p1t[1] - p0t[1], p1t[2] - p0t[2])
+            plane_n: Optional[tuple[float, float, float]] = None
+            for cand_p in pts_t[2:]:
+                e2t = (cand_p[0] - p0t[0], cand_p[1] - p0t[1], cand_p[2] - p0t[2])
+                cr = (
+                    e1t[1] * e2t[2] - e1t[2] * e2t[1],
+                    e1t[2] * e2t[0] - e1t[0] * e2t[2],
+                    e1t[0] * e2t[1] - e1t[1] * e2t[0],
+                )
+                cl = math.sqrt(cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2])
+                if cl > 1e-6:
+                    plane_n = (cr[0] / cl, cr[1] / cl, cr[2] / cl)
+                    break
+            if plane_n is not None:
+                max_off = max(
+                    abs(
+                        (pt[0] - p0t[0]) * plane_n[0]
+                        + (pt[1] - p0t[1]) * plane_n[1]
+                        + (pt[2] - p0t[2]) * plane_n[2]
+                    )
+                    for pt in pts_t
+                )
+                if max_off <= 1e-4:
+                    # Sort vertices cyclically around centroid in the plane to form a clean triangle fan
+                    cx_p = sum(p[0] for p in pts_t) / n_tv
+                    cy_p = sum(p[1] for p in pts_t) / n_tv
+                    cz_p = sum(p[2] for p in pts_t) / n_tv
+                    ref_v = (1.0, 0.0, 0.0) if abs(plane_n[0]) < 0.85 else (0.0, 1.0, 0.0)
+                    u_p = (
+                        plane_n[1] * ref_v[2] - plane_n[2] * ref_v[1],
+                        plane_n[2] * ref_v[0] - plane_n[0] * ref_v[2],
+                        plane_n[0] * ref_v[1] - plane_n[1] * ref_v[0],
+                    )
+                    ul = math.sqrt(u_p[0] ** 2 + u_p[1] ** 2 + u_p[2] ** 2) or 1.0
+                    u_p = (u_p[0] / ul, u_p[1] / ul, u_p[2] / ul)
+                    v_p = (
+                        plane_n[1] * u_p[2] - plane_n[2] * u_p[1],
+                        plane_n[2] * u_p[0] - plane_n[0] * u_p[2],
+                        plane_n[0] * u_p[1] - plane_n[1] * u_p[0],
+                    )
+                    order = sorted(
+                        range(n_tv),
+                        key=lambda idx_v: math.atan2(
+                            (pts_t[idx_v][0] - cx_p) * v_p[0]
+                            + (pts_t[idx_v][1] - cy_p) * v_p[1]
+                            + (pts_t[idx_v][2] - cz_p) * v_p[2],
+                            (pts_t[idx_v][0] - cx_p) * u_p[0]
+                            + (pts_t[idx_v][1] - cy_p) * u_p[1]
+                            + (pts_t[idx_v][2] - cz_p) * u_p[2],
+                        ),
+                    )
+                    tri_indices = []
+                    for k_f in range(1, n_tv - 1):
+                        tri_indices.extend([order[0], order[k_f], order[k_f + 1]])
+
+        if tri_indices:
+            tr_bvh = spec.tool_diameter_mm * 0.5
+            cut_segs = []
+            if len(frames) == 1:
+                if frames[0].motion != "rapid":
+                    f0 = frames[0]
+                    cut_segs.append(
+                        ((f0.x, f0.y, f0.z), (f0.x, f0.y, f0.z), f0.tool_axis, f0.tool_axis, tr_bvh, eff_flute_for_bvh, spec.is_ball_end)
+                    )
+            else:
+                for i in range(1, len(frames)):
+                    f0, f1 = frames[i - 1], frames[i]
+                    if f1.motion == "rapid":
+                        continue
+                    cut_segs.append(
+                        ((f0.x, f0.y, f0.z), (f1.x, f1.y, f1.z), f0.tool_axis, f1.tool_axis, tr_bvh, eff_flute_for_bvh, spec.is_ball_end)
+                    )
+            if cut_segs:
+                bvh_t = _rust_sim.TriangleBvh(spec.target_vertices, tri_indices)
+                if hasattr(bvh_t, "check_mill_segments_gouge_json"):
+                    g_rep = json.loads(
+                        bvh_t.check_mill_segments_gouge_json(cut_segs, spec.deviation_tolerance_mm)
+                    )
+                    b_cnt = int(g_rep.get("gouge_count", 0))
+                    b_max = round(float(g_rep.get("max_gouge_mm", 0.0)), 4)
+                    if b_cnt > 0:
+                        if dev_map is None:
+                            dev_map = {
+                                "tolerance_mm": spec.deviation_tolerance_mm,
+                                "vertex_count": n_tv,
+                                "in_tolerance_count": max(0, n_tv - b_cnt),
+                                "in_tolerance_percent": round(100.0 * max(0, n_tv - b_cnt) / max(1, n_tv), 2),
+                                "gouge_count": b_cnt,
+                                "rest_count": 0,
+                                "max_gouge_mm": b_max,
+                                "max_rest_mm": 0.0,
+                                "vertex_colors": [],
+                            }
+                        else:
+                            dev_map["gouge_count"] = max(int(dev_map.get("gouge_count", 0)), b_cnt)
+                            dev_map["max_gouge_mm"] = max(float(dev_map.get("max_gouge_mm", 0.0)), b_max)
 
     cutting_moves = sum(1 for f in frames if f.motion != "rapid")
     rapid_moves = sum(1 for f in frames if f.motion == "rapid")
@@ -1931,7 +2066,7 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
         gate_reasons.extend(str(c.get("message") or c.get("code") or "COLLISION") for c in collisions)
     if gouge_count > 0:
         msg = (
-            f"GOUGE_DETECTED: {gouge_count} vertex/vertices over-cut "
+            f"GOUGE_DETECTED: {gouge_count} triangle/vertex gouge(s) "
             f"(max_gouge={max_gouge_mm:.4f} mm > tol={spec.deviation_tolerance_mm:.4f} mm)"
         )
         gate_reasons.append(msg)
@@ -1939,14 +2074,14 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
 
     if gate_reasons:
         release_gate: Literal["PASS", "FAIL", "NOT_VERIFIED", "UNSUPPORTED", "INCOMPLETE"] = "FAIL"
-    elif spec.run_tri_dexel and not tri_used and len(frames) >= 2:
+    elif (spec.run_tri_dexel and not tri_used) or (spec.stock_box is not None and not tri_used):
         release_gate = "NOT_VERIFIED"
-        gate_reasons.append("TRI_DEXEL_UNAVAILABLE")
+        gate_reasons.append("MATERIAL_SIMULATION_NOT_EXECUTED")
     else:
         release_gate = "PASS"
 
     return GCodeSimResult(
-        valid=(len(issues) == 0 and len(collisions) == 0 and gouge_count == 0),
+        valid=(len(issues) == 0 and len(collisions) == 0 and gouge_count == 0 and release_gate == "PASS"),
         dialect=dialect,
         macro_b_used=macro_used,
         macro_calls=exp.macro_calls,

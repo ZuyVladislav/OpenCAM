@@ -1925,9 +1925,20 @@ class OpenCAMMCPServer:
         return default if val is None else str(val)
 
     @staticmethod
-    def _opt_bool(args: dict[str, Any], key: str, default: bool) -> bool:
+    def _opt_bool(args: dict[str, Any], key: str, default: bool, *, strict: bool = False) -> bool:
         val = args.get(key)
-        return default if val is None else bool(val)
+        if val is None:
+            return default
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, str):
+            low = val.strip().lower()
+            if low in {"false", "0", "no"}:
+                return False
+            if not strict and low in {"true", "1", "yes"}:
+                return True
+            raise ValueError(f"Parameter '{key}' must be a boolean, got string {val!r}")
+        raise ValueError(f"Parameter '{key}' must be a boolean, got {type(val).__name__}")
 
     @staticmethod
     def _opt_int(args: dict[str, Any], key: str, default: int) -> int:
@@ -2576,7 +2587,7 @@ class OpenCAMMCPServer:
                 out_dir=args.get("out_dir"),
                 post_config=self._extract_post_config_overrides(args),
                 preset=args.get("preset"),
-                allow_draft=self._opt_bool(args, "allow_draft", False),
+                allow_draft=self._opt_bool(args, "allow_draft", False, strict=True),
             ).model_dump()
         if name == "cam_preview_postprocess":
             return s.preview_postprocess(
@@ -2591,7 +2602,7 @@ class OpenCAMMCPServer:
         if name == "cam_download_gcode":
             project_id = self._req_str(args, "project_id")
             setup_id = self._req_str(args, "setup_id")
-            allow_draft = self._opt_bool(args, "allow_draft", False)
+            allow_draft = self._opt_bool(args, "allow_draft", False, strict=True)
             res = s.postprocess(
                 project_id,
                 setup_id=setup_id,

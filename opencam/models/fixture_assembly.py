@@ -125,6 +125,8 @@ class FixtureCollisionReport(BaseModel):
     hits: list[FixtureCollisionHit] = Field(default_factory=list)
     compiled_aabb_min: tuple[float, float, float] = (0.0, 0.0, 0.0)
     compiled_aabb_max: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    verification_digest: Optional[str] = None
+    is_official_setup_report: bool = True
 
 
 # =============================================================================
@@ -667,6 +669,82 @@ def build_fixture_machine_collision_tree(
     return tree, tri_count, int(tree.node_count()), bmin, bmax
 
 
+def expand_arc_segment_points(
+    p0: tuple[float, float, float],
+    p1: tuple[float, float, float],
+    *,
+    is_cw: bool,
+    i_off: Optional[float] = None,
+    j_off: Optional[float] = None,
+    radius: Optional[float] = None,
+    step_mm: float = 1.0,
+) -> list[tuple[float, float, float]]:
+    """Expand a G02/G03 XY-plane arc (I/J or R format, helical Z supported) into chordal waypoints
+    including the endpoint `p1` so swept fixture & machine checks never chord straight across obstacles."""
+    x0, y0, z0 = float(p0[0]), float(p0[1]), float(p0[2])
+    x1, y1, z1 = float(p1[0]), float(p1[1]), float(p1[2])
+
+    cx: Optional[float] = None
+    cy: Optional[float] = None
+    r_arc = 0.0
+
+    if i_off is not None or j_off is not None:
+        cx = x0 + float(i_off or 0.0)
+        cy = y0 + float(j_off or 0.0)
+        r_arc = math.hypot(x0 - cx, y0 - cy)
+    elif radius is not None and math.isfinite(float(radius)) and abs(float(radius)) > 1e-6:
+        r_signed = float(radius)
+        r_arc = abs(r_signed)
+        dx = x1 - x0
+        dy = y1 - y0
+        chord = math.hypot(dx, dy)
+        if chord > 1e-6 and chord <= 2.0 * r_arc + 1e-4:
+            half_c = chord * 0.5
+            h = math.sqrt(max(0.0, r_arc * r_arc - half_c * half_c))
+            mx, my = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
+            ux, uy = -dy / chord, dx / chord  # left normal to chord
+            # Minor arc (r > 0): CW center lies right (-u), CCW center lies left (+u); flipped for r < 0
+            choose_left = (not is_cw) if r_signed > 0.0 else is_cw
+            sign = 1.0 if choose_left else -1.0
+            cx = mx + sign * h * ux
+            cy = my + sign * h * uy
+
+    if cx is None or cy is None or not (math.isfinite(r_arc) and r_arc > 1e-4):
+        return [(x1, y1, z1)]
+
+    a0 = math.atan2(y0 - cy, x0 - cx)
+    a1 = math.atan2(y1 - cy, x1 - cx)
+    same_xy = math.hypot(x1 - x0, y1 - y0) < 1e-5
+    if is_cw:
+        delta = -2.0 * math.pi if same_xy else (a1 - a0)
+        while delta >= 0.0:
+            delta -= 2.0 * math.pi
+        if delta < -2.0 * math.pi - 1e-6:
+            delta += 2.0 * math.pi
+    else:
+        delta = 2.0 * math.pi if same_xy else (a1 - a0)
+        while delta <= 0.0:
+            delta += 2.0 * math.pi
+        if delta > 2.0 * math.pi + 1e-6:
+            delta -= 2.0 * math.pi
+
+    arc_len = abs(delta) * r_arc
+    eff_step = max(0.25, float(step_mm))
+    n_seg = max(
+        4,
+        int(math.ceil(arc_len / eff_step)),
+        int(math.ceil(math.degrees(abs(delta)) / 5.0)),
+    )
+    n_seg = min(n_seg, 1024)
+    pts: list[tuple[float, float, float]] = []
+    for s in range(1, n_seg):
+        t = s / n_seg
+        ang = a0 + t * delta
+        pts.append((cx + r_arc * math.cos(ang), cy + r_arc * math.sin(ang), z0 + t * (z1 - z0)))
+    pts.append((x1, y1, z1))
+    return pts
+
+
 def check_fixture_assembly_collisions(
     assembly: FixtureAssemblySpec,
     frames: list[dict[str, Any]],
@@ -749,27 +827,53 @@ def check_fixture_assembly_collisions(
         f_hr = float(f.get("holder_radius_mm", holder_radius_mm) or holder_radius_mm)
         f_fl = float(f.get("flute_length_mm", flute_length_mm) or flute_length_mm)
         f_hl = float(f.get("holder_length_mm", holder_length_mm) or holder_length_mm)
-        norm_frames.append(
-            {
-                "x": x,
-                "y": y,
-                "z": z,
-                "a": fa,
-                "b": fb,
-                "c": fc,
-                "ux": ux,
-                "uy": uy,
-                "uz": uz,
-                "explicit_axis": has_explicit_axis,
-                "kinematics": eff_kin,
-                "op_id": str(f.get("op_id", "")),
-                "frame_index": int(f.get("frame_index", idx)),
-                "tool_r": max(0.25, f_tr),
-                "holder_r": max(0.5, f_hr),
-                "flute_l": max(1.0, f_fl),
-                "holder_l": max(1.0, f_hl),
-            }
-        )
+        motion_raw = str(f.get("motion", "") or "").strip().lower()
+        base_entry = {
+            "x": x,
+            "y": y,
+            "z": z,
+            "a": fa,
+            "b": fb,
+            "c": fc,
+            "ux": ux,
+            "uy": uy,
+            "uz": uz,
+            "explicit_axis": has_explicit_axis,
+            "kinematics": eff_kin,
+            "op_id": str(f.get("op_id", "")),
+            "frame_index": int(f.get("frame_index", idx)),
+            "tool_r": max(0.25, f_tr),
+            "holder_r": max(0.5, f_hr),
+            "flute_l": max(1.0, f_fl),
+            "holder_l": max(1.0, f_hl),
+        }
+        if norm_frames and motion_raw in {"arc_cw", "arc_ccw", "g02", "g03"}:
+            prev_nf = norm_frames[-1]
+            arc_i = float(f["i"]) if f.get("i") is not None else None
+            arc_j = float(f["j"]) if f.get("j") is not None else None
+            arc_r = float(f["r"]) if f.get("r") is not None else None
+            if arc_i is not None or arc_j is not None or arc_r is not None:
+                arc_pts = expand_arc_segment_points(
+                    (prev_nf["x"], prev_nf["y"], prev_nf["z"]),
+                    (x, y, z),
+                    is_cw=motion_raw in {"arc_cw", "g02"},
+                    i_off=arc_i,
+                    j_off=arc_j,
+                    radius=arc_r,
+                    step_mm=max(0.25, min(2.0, 0.5 * max(0.25, f_tr))),
+                )
+                n_ap = len(arc_pts)
+                for k_ap, (ax_p, ay_p, az_p) in enumerate(arc_pts[:-1], start=1):
+                    t_ap = k_ap / n_ap
+                    mid_e = dict(base_entry)
+                    mid_e["x"] = ax_p
+                    mid_e["y"] = ay_p
+                    mid_e["z"] = az_p
+                    mid_e["a"] = prev_nf["a"] + t_ap * (fa - prev_nf["a"])
+                    mid_e["b"] = prev_nf["b"] + t_ap * (fb - prev_nf["b"])
+                    mid_e["c"] = prev_nf["c"] + t_ap * (fc - prev_nf["c"])
+                    norm_frames.append(mid_e)
+        norm_frames.append(base_entry)
 
     # Group contiguous segments by identical tool assembly for accurate per-operation MachineCollisionTree checks
     tree_hits = 0
@@ -818,69 +922,68 @@ def check_fixture_assembly_collisions(
                 rep_raw = json.loads(tree.check_trajectory_json(json.dumps(poses_payload), safety_margin_mm))
                 tree_hits += int(rep_raw.get("collision_count", len(rep_raw.get("collisions", []))))
 
-    # Build continuously sub-sampled swept poses (<= 0.5*R linear, <= 3 deg rotary) between consecutive frames
+    # Build continuously sub-sampled swept poses (<= 0.5*R linear, <= 3 deg rotary) between ALL consecutive frames,
+    # including cross-operation transitions (different op_id) so inter-op rapid moves across clamps are never skipped.
     swept_samples: list[dict[str, Any]] = []
     for idx, cur in enumerate(norm_frames):
         if idx > 0:
             prev = norm_frames[idx - 1]
-            same_op = (prev["op_id"] == cur["op_id"])
-            if same_op:
-                dx = cur["x"] - prev["x"]
-                dy = cur["y"] - prev["y"]
-                dz = cur["z"] - prev["z"]
-                dist = math.sqrt(dx * dx + dy * dy + dz * dz)
-                dot_u = max(-1.0, min(1.0, prev["ux"] * cur["ux"] + prev["uy"] * cur["uy"] + prev["uz"] * cur["uz"]))
-                ang_deg = math.degrees(math.acos(dot_u))
-                rot_deg = max(abs(cur["a"] - prev["a"]), abs(cur["b"] - prev["b"]), abs(cur["c"] - prev["c"]), ang_deg)
-                step_mm = max(0.25, min(2.0, 0.5 * min(prev["tool_r"], cur["tool_r"])))
-                n_sub = max(1, int(math.ceil(dist / step_mm)), int(math.ceil(rot_deg / 3.0)))
-                n_sub = min(n_sub, 1024)
-                for s in range(1, n_sub):
-                    t = s / n_sub
-                    mx = prev["x"] + t * dx
-                    my = prev["y"] + t * dy
-                    mz = prev["z"] + t * dz
-                    has_rot_step = (
-                        abs(cur["a"] - prev["a"]) > 1e-4
-                        or abs(cur["b"] - prev["b"]) > 1e-4
-                        or abs(cur["c"] - prev["c"]) > 1e-4
-                    )
-                    if has_rot_step and (not prev["explicit_axis"] or not cur["explicit_axis"]):
-                        from opencam.simulation.kinematics import forward_tool_axis
+            dx = cur["x"] - prev["x"]
+            dy = cur["y"] - prev["y"]
+            dz = cur["z"] - prev["z"]
+            dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+            dot_u = max(-1.0, min(1.0, prev["ux"] * cur["ux"] + prev["uy"] * cur["uy"] + prev["uz"] * cur["uz"]))
+            ang_deg = math.degrees(math.acos(dot_u))
+            rot_deg = max(abs(cur["a"] - prev["a"]), abs(cur["b"] - prev["b"]), abs(cur["c"] - prev["c"]), ang_deg)
+            step_mm = max(0.25, min(2.0, 0.5 * min(prev["tool_r"], cur["tool_r"])))
+            n_sub = max(1, int(math.ceil(dist / step_mm)), int(math.ceil(rot_deg / 3.0)))
+            n_sub = min(n_sub, 1024)
+            for s in range(1, n_sub):
+                t = s / n_sub
+                mx = prev["x"] + t * dx
+                my = prev["y"] + t * dy
+                mz = prev["z"] + t * dz
+                has_rot_step = (
+                    abs(cur["a"] - prev["a"]) > 1e-4
+                    or abs(cur["b"] - prev["b"]) > 1e-4
+                    or abs(cur["c"] - prev["c"]) > 1e-4
+                )
+                if has_rot_step and (not prev["explicit_axis"] or not cur["explicit_axis"]):
+                    from opencam.simulation.kinematics import forward_tool_axis
 
-                        fk_m = forward_tool_axis(
-                            prev["a"] + t * (cur["a"] - prev["a"]),
-                            prev["b"] + t * (cur["b"] - prev["b"]),
-                            prev["c"] + t * (cur["c"] - prev["c"]),
-                            kinematics=cur["kinematics"],
-                        )
-                        ml = math.sqrt(fk_m[0] ** 2 + fk_m[1] ** 2 + fk_m[2] ** 2) or 1.0
-                        mux, muy, muz = fk_m[0] / ml, fk_m[1] / ml, fk_m[2] / ml
-                    else:
-                        mux = (1.0 - t) * prev["ux"] + t * cur["ux"]
-                        muy = (1.0 - t) * prev["uy"] + t * cur["uy"]
-                        muz = (1.0 - t) * prev["uz"] + t * cur["uz"]
-                        ml = math.sqrt(mux * mux + muy * muy + muz * muz)
-                        if ml > 1e-9:
-                            mux, muy, muz = mux / ml, muy / ml, muz / ml
-                        else:
-                            mux, muy, muz = 0.0, 0.0, 1.0
-                    swept_samples.append(
-                        {
-                            "x": mx,
-                            "y": my,
-                            "z": mz,
-                            "ux": mux,
-                            "uy": muy,
-                            "uz": muz,
-                            "op_id": cur["op_id"],
-                            "frame_index": cur["frame_index"],
-                            "tool_r": cur["tool_r"],
-                            "holder_r": cur["holder_r"],
-                            "flute_l": cur["flute_l"],
-                            "holder_l": cur["holder_l"],
-                        }
+                    fk_m = forward_tool_axis(
+                        prev["a"] + t * (cur["a"] - prev["a"]),
+                        prev["b"] + t * (cur["b"] - prev["b"]),
+                        prev["c"] + t * (cur["c"] - prev["c"]),
+                        kinematics=cur["kinematics"],
                     )
+                    ml = math.sqrt(fk_m[0] ** 2 + fk_m[1] ** 2 + fk_m[2] ** 2) or 1.0
+                    mux, muy, muz = fk_m[0] / ml, fk_m[1] / ml, fk_m[2] / ml
+                else:
+                    mux = (1.0 - t) * prev["ux"] + t * cur["ux"]
+                    muy = (1.0 - t) * prev["uy"] + t * cur["uy"]
+                    muz = (1.0 - t) * prev["uz"] + t * cur["uz"]
+                    ml = math.sqrt(mux * mux + muy * muy + muz * muz)
+                    if ml > 1e-9:
+                        mux, muy, muz = mux / ml, muy / ml, muz / ml
+                    else:
+                        mux, muy, muz = 0.0, 0.0, 1.0
+                swept_samples.append(
+                    {
+                        "x": mx,
+                        "y": my,
+                        "z": mz,
+                        "ux": mux,
+                        "uy": muy,
+                        "uz": muz,
+                        "op_id": cur["op_id"],
+                        "frame_index": cur["frame_index"],
+                        "tool_r": max(prev["tool_r"], cur["tool_r"]),
+                        "holder_r": max(prev["holder_r"], cur["holder_r"]),
+                        "flute_l": cur["flute_l"],
+                        "holder_l": cur["holder_l"],
+                    }
+                )
         swept_samples.append(cur)
 
     # Per-component exact capsule attribution (flute + holder, 3X & 5X axis-aware, per-operation tool) via Rust TriangleBvh
