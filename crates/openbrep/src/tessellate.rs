@@ -139,6 +139,17 @@ pub fn tessellate_model(model: &BRepModel, options: TessellationOptions) -> Tess
     let mut signed_vol6 = 0.0_f64;
     let mut tessellated_face_count = 0usize;
 
+    // Per-shell volume & orientation tracking: (shell_id) -> (is_closed, is_void, origin_ref, signed_vol6, tri_start_indices)
+    struct ShellAccum {
+        is_closed: bool,
+        is_void: bool,
+        origin_ref: Option<Vec3>,
+        vol6: f64,
+        face_indices: Vec<usize>,
+    }
+    let mut shell_accums: FxHashMap<u32, ShellAccum> = FxHashMap::default();
+    let mut any_closed_shell = false;
+
     for face in &model.faces {
         match face.surface.kind() {
             SurfaceKind::Plane => face_types_summary.plane += 1,
@@ -200,10 +211,25 @@ pub fn tessellate_model(model: &BRepModel, options: TessellationOptions) -> Tess
         let mut centroid_accum = Vec3::ZERO;
         let mut normal_accum = Vec3::ZERO;
 
+        if face.is_closed_shell {
+            any_closed_shell = true;
+        }
+        let sh_acc = shell_accums.entry(face.shell_id).or_insert_with(|| ShellAccum {
+            is_closed: face.is_closed_shell,
+            is_void: face.is_void_shell,
+            origin_ref: None,
+            vol6: 0.0,
+            face_indices: Vec::new(),
+        });
+        sh_acc.face_indices.push(faces_out.len());
+
         if tri_count > 0 {
             tessellated_face_count += 1;
             let base_vert = (vertices.len() / 3) as u32;
             for (&p, &n) in mesh.positions.iter().zip(mesh.normals.iter()) {
+                if sh_acc.origin_ref.is_none() && p.is_finite() {
+                    sh_acc.origin_ref = Some(p);
+                }
                 face_aabb.expand_point(p);
                 global_aabb.expand_point(p);
                 vertices.push(p.x as f32);
@@ -213,6 +239,7 @@ pub fn tessellate_model(model: &BRepModel, options: TessellationOptions) -> Tess
                 normals.push(n.y as f32);
                 normals.push(n.z as f32);
             }
+            let o_ref = sh_acc.origin_ref.unwrap_or(Vec3::ZERO);
             for k in (0..mesh.indices.len()).step_by(3) {
                 let (t0, t1, t2) = (mesh.indices[k], mesh.indices[k + 1], mesh.indices[k + 2]);
                 let (i0, i1, i2) = (t0 as usize, t1 as usize, t2 as usize);
@@ -228,6 +255,10 @@ pub fn tessellate_model(model: &BRepModel, options: TessellationOptions) -> Tess
                     centroid_accum = centroid_accum.add(tri_center.scale(ta));
                     normal_accum = normal_accum.add(cross.scale(0.5));
                     signed_vol6 += p0.dot(p1.cross(p2));
+                    let q0 = p0.sub(o_ref);
+                    let q1 = p1.sub(o_ref);
+                    let q2 = p2.sub(o_ref);
+                    sh_acc.vol6 += q0.dot(q1.cross(q2));
                 }
                 indices.push(base_vert + t0);
                 indices.push(base_vert + t1);
@@ -384,7 +415,34 @@ pub fn tessellate_model(model: &BRepModel, options: TessellationOptions) -> Tess
         }
     }
 
-    let signed_volume_mm3 = signed_vol6 / 6.0;
+    // Per-shell closed-volume aggregation & automatic outward orientation check for inverted CLOSED_SHELLs.
+    // Open shells (OPEN_SHELL) are excluded from solid volume whenever at least one CLOSED_SHELL exists.
+    let (signed_volume_mm3, volume_mm3) = if any_closed_shell {
+        let mut closed_vol_sum = 0.0_f64;
+        for sh in shell_accums.values() {
+            if !sh.is_closed {
+                continue;
+            }
+            let sv = sh.vol6 / 6.0;
+            if sh.is_void {
+                // Internal cavity shell subtracts volume; if oriented outward, flip it inward
+                if sv > 1e-6 {
+                    flip_shell_winding(&sh.face_indices, &mut faces_out, &mut indices, &mut normals);
+                }
+                closed_vol_sum -= sv.abs();
+            } else {
+                // Outer solid shell: if inverted (negative signed volume), flip all triangles & normals outward
+                if sv < -1e-6 {
+                    flip_shell_winding(&sh.face_indices, &mut faces_out, &mut indices, &mut normals);
+                }
+                closed_vol_sum += sv.abs();
+            }
+        }
+        (closed_vol_sum, closed_vol_sum.abs())
+    } else {
+        let sv = signed_vol6 / 6.0;
+        (sv, sv.abs())
+    };
     let bbox_min = if global_aabb.is_valid() {
         global_aabb.min.to_array()
     } else {
@@ -407,10 +465,42 @@ pub fn tessellate_model(model: &BRepModel, options: TessellationOptions) -> Tess
         bbox_max,
         surface_area_mm2: total_area,
         signed_volume_mm3,
-        volume_mm3: signed_volume_mm3.abs(),
+        volume_mm3,
         face_types_summary,
         tessellated_face_count,
         total_face_count: model.faces.len(),
+    }
+}
+
+fn flip_shell_winding(
+    shell_face_indices: &[usize],
+    faces_out: &mut [FaceSummary],
+    indices: &mut [u32],
+    normals: &mut [f32],
+) {
+    let mut flipped_verts = FxHashSet::default();
+    for &fidx in shell_face_indices {
+        if let Some(f) = faces_out.get_mut(fidx) {
+            f.normal = [-f.normal[0], -f.normal[1], -f.normal[2]];
+            let t0 = f.triangle_start as usize;
+            let t1 = t0 + f.triangle_count as usize;
+            for ti in t0..t1 {
+                let base = ti * 3;
+                if base + 2 < indices.len() {
+                    indices.swap(base + 1, base + 2);
+                    for vi in [indices[base], indices[base + 1], indices[base + 2]] {
+                        if flipped_verts.insert(vi) {
+                            let vb = (vi as usize) * 3;
+                            if vb + 2 < normals.len() {
+                                normals[vb] = -normals[vb];
+                                normals[vb + 1] = -normals[vb + 1];
+                                normals[vb + 2] = -normals[vb + 2];
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -666,33 +756,57 @@ fn tessellate_planar_face(face: &BRepFace, tol: f64) -> FaceMesh {
         return FaceMesh::empty();
     }
 
-    // Identify outer contour: prefer largest-area loop (handles STEP files where all bounds are FACE_BOUND)
-    let outer_idx = loops_2d
-        .iter()
-        .enumerate()
-        .max_by(|(_, a), (_, b)| a.2.total_cmp(&b.2))
-        .map_or(0, |(i, _)| i);
-
-    let mut outer = loops_2d[outer_idx].1.clone();
-    if signed_area_2d(&outer) < 0.0 {
-        outer.reverse();
-    }
-
-    let mut holes: Vec<Vec<Vec2>> = Vec::new();
-    for (i, (_, mut poly, _)) in loops_2d.into_iter().enumerate() {
-        if i == outer_idx {
-            continue;
+    // Group loops into (outer, holes) components so planar faces with multiple disjoint islands
+    // or arbitrary nested holes are all triangulated accurately.
+    loops_2d.sort_by(|a, b| b.2.total_cmp(&a.2));
+    let mut components: Vec<(Vec<Vec2>, Vec<Vec<Vec2>>)> = Vec::new();
+    for (_, mut poly, _) in loops_2d {
+        let sample_pt = polygon_interior_probe_2d(&poly);
+        // Find the innermost already-added outer contour containing this loop
+        let mut parent_outer: Option<usize> = None;
+        for (ci, (outer_c, _)) in components.iter().enumerate() {
+            if point_in_polygon_2d(sample_pt, outer_c) || point_in_polygon_2d(poly[0], outer_c) {
+                parent_outer = Some(ci);
+            }
         }
-        // Only treat loops whose sample point lies inside `outer` as holes
-        if point_in_polygon_2d(poly[0], &outer) || point_in_polygon_2d(polygon_centroid_2d(&poly), &outer) {
-            if signed_area_2d(&poly) > 0.0 {
+        if let Some(ci) = parent_outer {
+            // Check whether this loop is nested inside an existing hole of `ci` (island inside a hole)
+            let inside_hole = components[ci]
+                .1
+                .iter()
+                .any(|h| point_in_polygon_2d(sample_pt, h));
+            if inside_hole {
+                if signed_area_2d(&poly) < 0.0 {
+                    poly.reverse();
+                }
+                components.push((poly, Vec::new()));
+            } else {
+                if signed_area_2d(&poly) > 0.0 {
+                    poly.reverse();
+                }
+                components[ci].1.push(poly);
+            }
+        } else {
+            if signed_area_2d(&poly) < 0.0 {
                 poly.reverse();
             }
-            holes.push(poly);
+            components.push((poly, Vec::new()));
         }
     }
 
-    let (verts_2d, mut tris) = triangulate_polygon_with_holes(&outer, &holes);
+    let mut verts_2d: Vec<Vec2> = Vec::new();
+    let mut tris: Vec<u32> = Vec::new();
+    for (outer, holes) in &components {
+        let (cv, ct) = triangulate_polygon_with_holes(outer, holes);
+        if ct.is_empty() {
+            continue;
+        }
+        let base = verts_2d.len() as u32;
+        verts_2d.extend(cv);
+        for idx in ct {
+            tris.push(base + idx);
+        }
+    }
     if tris.is_empty() {
         return FaceMesh::empty();
     }
@@ -731,6 +845,7 @@ struct UnwrappedLoopUv {
     is_outer_hint: bool,
     pts: Vec<Vec2>,
     u_delta: f64,
+    v_delta: f64,
 }
 
 fn tessellate_curved_face(face: &BRepFace, tol: f64, max_grid: usize) -> FaceMesh {
@@ -750,12 +865,11 @@ fn tessellate_curved_face(face: &BRepFace, tol: f64, max_grid: usize) -> FaceMes
         return tessellate_unbounded_surface(face, tol, max_grid);
     }
 
-    // Detect full-revolution periodic loops (e.g., cylinder/cone/sphere/torus bounded by circular
-    // parallels without an explicit SEAM_CURVE) where |u_delta| ~ 2π.
+    // Detect full-revolution periodic loops along U (cylinder/cone/sphere/torus/BSpline without SEAM_CURVE)
     if let Some(up) = u_period {
         let wrapping_u: Vec<&UnwrappedLoopUv> = uv_loops
             .iter()
-            .filter(|lp| (lp.u_delta.abs() - up).abs() < 0.35)
+            .filter(|lp| (lp.u_delta.abs() - up).abs() < (up * 0.08).max(0.15))
             .collect();
         if !wrapping_u.is_empty() {
             return tessellate_periodic_revolution_face(
@@ -763,6 +877,24 @@ fn tessellate_curved_face(face: &BRepFace, tol: f64, max_grid: usize) -> FaceMes
                 &uv_loops,
                 up,
                 v_period,
+                tol,
+                max_grid,
+            );
+        }
+    }
+
+    // Detect full-revolution periodic loops along V (e.g., toroidal pipe elbows bounded by circular tube rings |v_delta| ~ 2π)
+    if let Some(vp) = v_period {
+        let wrapping_v: Vec<&UnwrappedLoopUv> = uv_loops
+            .iter()
+            .filter(|lp| (lp.v_delta.abs() - vp).abs() < (vp * 0.08).max(0.15))
+            .collect();
+        if !wrapping_v.is_empty() {
+            return tessellate_periodic_v_tube_face(
+                face,
+                &uv_loops,
+                u_period,
+                vp,
                 tol,
                 max_grid,
             );
@@ -886,24 +1018,58 @@ fn project_bound_to_uv(
             push_unwrapped_uv(&mut pts_uv, u, v, u_period, v_period, &mut total_du, &mut total_dv);
         }
     } else {
+        // Track duplicate edge_curve_ids within a single loop (SEAM_CURVE appears twice with opposite orientation)
+        let mut edge_use_count: FxHashMap<u32, usize> = FxHashMap::default();
+        for eu in &bound.edges {
+            if eu.edge_curve_id != 0 {
+                *edge_use_count.entry(eu.edge_curve_id).or_insert(0) += 1;
+            }
+        }
+        let mut edge_seen_count: FxHashMap<u32, usize> = FxHashMap::default();
+
         for eu in &bound.edges {
             let seg3 = sample_edge_use_3d(eu, tol);
             if seg3.is_empty() {
                 continue;
             }
-            // Check if a matching PCURVE is available and consistent in 3D (critical for NURBS poles & seams)
-            let pcurve_uv = try_sample_pcurve_uv(face, eu, &seg3);
+            let is_seam_edge = eu.curve.is_seam()
+                || (eu.edge_curve_id != 0 && edge_use_count.get(&eu.edge_curve_id).copied().unwrap_or(0) >= 2);
+            let occ_idx = if eu.edge_curve_id != 0 {
+                let c = edge_seen_count.entry(eu.edge_curve_id).or_insert(0);
+                let prev = *c;
+                *c += 1;
+                prev
+            } else {
+                0
+            };
+            // Check if a matching PCURVE is available and consistent in 3D (critical for NURBS poles, seams, helices)
+            let pcurve_uv = try_sample_pcurve_uv(face, eu, &seg3, is_seam_edge, occ_idx, pts_uv.last().copied());
             if let Some(uvs) = pcurve_uv {
                 for uv in uvs {
-                    push_unwrapped_uv(
-                        &mut pts_uv,
-                        uv.x,
-                        uv.y,
-                        u_period,
-                        v_period,
-                        &mut total_du,
-                        &mut total_dv,
-                    );
+                    if is_seam_edge {
+                        // On seam edges, preserve exact PCURVE coordinates without wrapping across the seam jump
+                        if uv.is_finite() {
+                            if let Some(&prev) = pts_uv.last() {
+                                if (uv.x - prev.x).abs() > 1e-8 || (uv.y - prev.y).abs() > 1e-8 {
+                                    total_du += uv.x - prev.x;
+                                    total_dv += uv.y - prev.y;
+                                    pts_uv.push(uv);
+                                }
+                            } else {
+                                pts_uv.push(uv);
+                            }
+                        }
+                    } else {
+                        push_unwrapped_uv(
+                            &mut pts_uv,
+                            uv.x,
+                            uv.y,
+                            u_period,
+                            v_period,
+                            &mut total_du,
+                            &mut total_dv,
+                        );
+                    }
                 }
             } else {
                 for &p3 in &seg3 {
@@ -931,6 +1097,7 @@ fn project_bound_to_uv(
         is_outer_hint: bound.is_outer,
         pts: pts_uv,
         u_delta: total_du,
+        v_delta: total_dv,
     })
 }
 
@@ -976,14 +1143,26 @@ fn push_unwrapped_uv(
 }
 
 /// Try to use a STEP `PCURVE` when it matches `face.surface_entity_id` and evaluates onto `seg3`.
-fn try_sample_pcurve_uv(face: &BRepFace, eu: &BRepEdgeUse, seg3: &[Vec3]) -> Option<Vec<Vec2>> {
+fn try_sample_pcurve_uv(
+    face: &BRepFace,
+    eu: &BRepEdgeUse,
+    seg3: &[Vec3],
+    is_seam_edge: bool,
+    occ_idx: usize,
+    prev_uv: Option<Vec2>,
+) -> Option<Vec<Vec2>> {
     if face.surface_entity_id == 0 || seg3.len() < 2 {
         return None;
     }
-    // Only beneficial on BSpline / Sphere / Revolution where 3D projection can be ambiguous near poles
+    // Beneficial on BSpline / Sphere / Revolution / Torus / Cylinder / Cone (especially seams & helices)
     if !matches!(
         face.surface,
-        Surface3D::BSpline(_) | Surface3D::Sphere { .. } | Surface3D::Revolution { .. }
+        Surface3D::BSpline(_)
+            | Surface3D::Sphere { .. }
+            | Surface3D::Revolution { .. }
+            | Surface3D::Torus { .. }
+            | Surface3D::Cylinder { .. }
+            | Surface3D::Cone { .. }
     ) {
         return None;
     }
@@ -1003,11 +1182,12 @@ fn try_sample_pcurve_uv(face: &BRepFace, eu: &BRepEdgeUse, seg3: &[Vec3]) -> Opt
         _ => None,
     };
 
+    let mut candidates: Vec<Vec<Vec2>> = Vec::new();
     for pc in pcurves {
         if pc.basis_surface_id != face.surface_entity_id {
             continue;
         }
-        match &pc.curve_2d {
+        let sampled: Option<Vec<Vec2>> = match &pc.curve_2d {
             crate::geometry::Curve2D::BSpline(b) => {
                 let (d0, d1) = b.domain();
                 let uv_start = b.eval(d0);
@@ -1019,15 +1199,18 @@ fn try_sample_pcurve_uv(face: &BRepFace, eu: &BRepEdgeUse, seg3: &[Vec3]) -> Opt
                 let reverse_ok =
                     s_start.dist(p_last) < tol_check && s_end.dist(p_first) < tol_check;
                 if !forward_ok && !reverse_ok {
-                    continue;
-                }
-                let mut uvs = b.sample_uniform(seg3.len().clamp(4, 32));
-                if reverse_ok && !forward_ok {
-                    uvs.reverse();
-                }
-                let uv_mid = uvs[uvs.len() / 2];
-                if face.surface.eval(uv_mid.x, uv_mid.y).dist(p_mid) < tol_check * 2.0 {
-                    return Some(uvs);
+                    None
+                } else {
+                    let mut uvs = b.sample_uniform(seg3.len().clamp(4, 32));
+                    if reverse_ok && !forward_ok {
+                        uvs.reverse();
+                    }
+                    let uv_mid = uvs[uvs.len() / 2];
+                    if face.surface.eval(uv_mid.x, uv_mid.y).dist(p_mid) < tol_check * 2.0 {
+                        Some(uvs)
+                    } else {
+                        None
+                    }
                 }
             }
             crate::geometry::Curve2D::Polyline(pts) if pts.len() >= 2 => {
@@ -1040,54 +1223,86 @@ fn try_sample_pcurve_uv(face: &BRepFace, eu: &BRepEdgeUse, seg3: &[Vec3]) -> Opt
                 let reverse_ok =
                     s_start.dist(p_last) < tol_check && s_end.dist(p_first) < tol_check;
                 if !forward_ok && !reverse_ok {
-                    continue;
-                }
-                let mut uvs = pts.clone();
-                if reverse_ok && !forward_ok {
-                    uvs.reverse();
-                }
-                let uv_mid = uvs[uvs.len() / 2];
-                if face.surface.eval(uv_mid.x, uv_mid.y).dist(p_mid) < tol_check * 2.0 {
-                    return Some(uvs);
+                    None
+                } else {
+                    let mut uvs = pts.clone();
+                    if reverse_ok && !forward_ok {
+                        uvs.reverse();
+                    }
+                    let uv_mid = uvs[uvs.len() / 2];
+                    if face.surface.eval(uv_mid.x, uv_mid.y).dist(p_mid) < tol_check * 2.0 {
+                        Some(uvs)
+                    } else {
+                        None
+                    }
                 }
             }
             crate::geometry::Curve2D::Line { origin, dir } => {
                 let dlen = dir.norm();
                 if dlen < 1e-12 {
-                    continue;
-                }
-                // Find parameter range [t_lo, t_hi] where line intersects the BSpline UV domain
-                let (t_lo, t_hi) = if let Some(((u0, u1), (v0, v1))) = bs_bounds {
-                    line_box_t_range(*origin, *dir, u0, u1, v0, v1)
+                    None
                 } else {
-                    (-10.0 / dlen, 10.0 / dlen)
-                };
-                if !t_lo.is_finite() || !t_hi.is_finite() || t_hi <= t_lo + 1e-9 {
-                    continue;
-                }
-                let t_a = find_best_t_on_line2d(&face.surface, *origin, *dir, t_lo, t_hi, p_first);
-                let t_b = find_best_t_on_line2d(&face.surface, *origin, *dir, t_lo, t_hi, p_last);
-                let uv_a = origin.add(dir.scale(t_a));
-                let uv_b = origin.add(dir.scale(t_b));
-                let uv_m = origin.add(dir.scale(0.5 * (t_a + t_b)));
-                if face.surface.eval(uv_a.x, uv_a.y).dist(p_first) < tol_check
-                    && face.surface.eval(uv_b.x, uv_b.y).dist(p_last) < tol_check
-                    && face.surface.eval(uv_m.x, uv_m.y).dist(p_mid) < tol_check * 2.5
-                {
-                    let n = seg3.len().clamp(2, 24);
-                    let uvs = (0..=n)
-                        .map(|k| {
-                            let f = k as f64 / n as f64;
-                            origin.add(dir.scale(t_a + (t_b - t_a) * f))
-                        })
-                        .collect();
-                    return Some(uvs);
+                    let (t_lo, t_hi) = if let Some(((u0, u1), (v0, v1))) = bs_bounds {
+                        line_box_t_range(*origin, *dir, u0, u1, v0, v1)
+                    } else {
+                        (-1000.0 / dlen, 1000.0 / dlen)
+                    };
+                    if !t_lo.is_finite() || !t_hi.is_finite() || t_hi <= t_lo + 1e-9 {
+                        None
+                    } else {
+                        let t_a = find_best_t_on_line2d(&face.surface, *origin, *dir, t_lo, t_hi, p_first);
+                        let t_b = find_best_t_on_line2d(&face.surface, *origin, *dir, t_lo, t_hi, p_last);
+                        let uv_a = origin.add(dir.scale(t_a));
+                        let uv_b = origin.add(dir.scale(t_b));
+                        let uv_m = origin.add(dir.scale(0.5 * (t_a + t_b)));
+                        if face.surface.eval(uv_a.x, uv_a.y).dist(p_first) < tol_check
+                            && face.surface.eval(uv_b.x, uv_b.y).dist(p_last) < tol_check
+                            && face.surface.eval(uv_m.x, uv_m.y).dist(p_mid) < tol_check * 2.5
+                        {
+                            let n = seg3.len().clamp(2, 24);
+                            let uvs = (0..=n)
+                                .map(|k| {
+                                    let f = k as f64 / n as f64;
+                                    origin.add(dir.scale(t_a + (t_b - t_a) * f))
+                                })
+                                .collect();
+                            Some(uvs)
+                        } else {
+                            None
+                        }
+                    }
                 }
             }
-            _ => continue,
+            _ => None,
+        };
+        if let Some(uvs) = sampled {
+            candidates.push(uvs);
         }
     }
-    None
+
+    if candidates.is_empty() {
+        return None;
+    }
+    if candidates.len() == 1 {
+        return candidates.into_iter().next();
+    }
+    // On SEAM_CURVE with two PCURVEs (u=u0 and u=u1), pick the branch closest to prev_uv if available,
+    // otherwise alternate by occurrence index
+    if is_seam_edge {
+        if let Some(puv) = prev_uv {
+            return candidates
+                .into_iter()
+                .min_by(|a, b| a[0].dist(puv).total_cmp(&b[0].dist(puv)));
+        }
+        let pick = occ_idx % candidates.len();
+        return Some(candidates.swap_remove(pick));
+    }
+    if let Some(puv) = prev_uv {
+        return candidates
+            .into_iter()
+            .min_by(|a, b| a[0].dist(puv).total_cmp(&b[0].dist(puv)));
+    }
+    candidates.into_iter().next()
 }
 
 /// Compute `[t_lo, t_hi]` where 2D line `origin + t * dir` stays inside `[u0, u1] x [v0, v1]` (padded).
@@ -1270,8 +1485,14 @@ fn tessellate_periodic_revolution_face(
         return FaceMesh::empty();
     }
 
-    let u_min = 0.0;
-    let u_max = u_period;
+    let (u_min, u_max) = match &face.surface {
+        Surface3D::BSpline(b) => b.u_domain(),
+        Surface3D::Offset { basis, .. } => match basis.as_ref() {
+            Surface3D::BSpline(b) => b.u_domain(),
+            _ => (0.0, u_period),
+        },
+        _ => (0.0, u_period),
+    };
     let u_span_deg = 360.0;
     let v_span = (v_max - v_min).abs();
     let (nu, nv, scale_u, scale_v) =
@@ -1377,6 +1598,145 @@ fn sample_ring_v_at_u(lp: &UnwrappedLoopUv, u_target: f64, u_period: f64, fallba
         }
     }
     best_v
+}
+
+/// Tessellate a full-360° V-periodic tube face (e.g., toroidal pipe elbows bounded by two circular
+/// cross-section rings where `|v_delta| ~ 2π`, spanning `u in [u_min, u_max]`).
+fn tessellate_periodic_v_tube_face(
+    face: &BRepFace,
+    uv_loops: &[UnwrappedLoopUv],
+    u_period: Option<f64>,
+    v_period: f64,
+    tol: f64,
+    max_grid: usize,
+) -> FaceMesh {
+    let mut ring_loops: Vec<&UnwrappedLoopUv> = Vec::new();
+    let mut hole_loops: Vec<Vec<Vec2>> = Vec::new();
+
+    for lp in uv_loops {
+        if (lp.v_delta.abs() - v_period).abs() < (v_period * 0.08).max(0.15) {
+            ring_loops.push(lp);
+        } else {
+            let clean = dedup_loop_2d(lp.pts.clone(), 1e-6);
+            if clean.len() >= 3 && signed_area_2d(&clean).abs() > 1e-10 {
+                hole_loops.push(clean);
+            }
+        }
+    }
+
+    let mut u_min = f64::INFINITY;
+    let mut u_max = f64::NEG_INFINITY;
+    for lp in &ring_loops {
+        for p in &lp.pts {
+            u_min = u_min.min(p.x);
+            u_max = u_max.max(p.x);
+        }
+    }
+
+    // Resolve periodic u-arc for Torus / periodic Revolution using loop winding (`v_delta`) & `same_sense`
+    if let Some(up) = u_period {
+        if ring_loops.len() >= 2 {
+            let mut pos_u: Option<f64> = None;
+            let mut neg_u: Option<f64> = None;
+            for lp in &ring_loops {
+                let mu = lp.pts.iter().map(|p| p.x).sum::<f64>() / lp.pts.len().max(1) as f64;
+                if lp.v_delta > 0.0 {
+                    pos_u = Some(mu.rem_euclid(up));
+                } else {
+                    neg_u = Some(mu.rem_euclid(up));
+                }
+            }
+            if let (Some(up_pos), Some(up_neg)) = (pos_u, neg_u) {
+                // In UV space, traversing +v keeps the interior to the left (-u), so:
+                // same_sense == true  -> -v boundary is u_start, +v boundary is u_end
+                // same_sense == false -> +v boundary is u_start, -v boundary is u_end
+                let (u_start, u_end_raw) = if face.same_sense {
+                    (up_neg, up_pos)
+                } else {
+                    (up_pos, up_neg)
+                };
+                let mut du = (u_end_raw - u_start).rem_euclid(up);
+                if du < 1e-4 {
+                    du = up;
+                }
+                u_min = u_start;
+                u_max = u_start + du;
+            } else if u_max - u_min > 0.5 * up && u_max - u_min < up {
+                let lo = u_min.rem_euclid(up);
+                let hi = u_max.rem_euclid(up);
+                let d1 = (hi - lo).rem_euclid(up);
+                let d2 = (lo - hi).rem_euclid(up);
+                if d2 < d1 {
+                    u_min = hi;
+                    u_max = hi + d2;
+                } else {
+                    u_min = lo;
+                    u_max = lo + d1;
+                }
+            }
+        } else if u_max - u_min > up {
+            u_max = u_min + up;
+        }
+    }
+
+    if !u_min.is_finite() || !u_max.is_finite() || (u_max - u_min).abs() < 1e-7 {
+        return FaceMesh::empty();
+    }
+
+    let (v_min, v_max) = match &face.surface {
+        Surface3D::BSpline(b) => b.v_domain(),
+        Surface3D::Offset { basis, .. } => match basis.as_ref() {
+            Surface3D::BSpline(b) => b.v_domain(),
+            _ => (0.0, v_period),
+        },
+        _ => (0.0, v_period),
+    };
+    let u_span_deg = if u_period.is_some() {
+        (u_max - u_min).abs().min(std::f64::consts::TAU).to_degrees()
+    } else {
+        0.0
+    };
+    let v_span = (v_max - v_min).abs();
+    let (nu, nv, scale_u, scale_v) =
+        estimate_uv_subdivisions(&face.surface, u_min, u_max, v_min, v_max, tol, max_grid);
+
+    if hole_loops.is_empty() {
+        return build_regular_uv_mesh(face, u_min, u_max, v_min, v_max, nu, nv, u_span_deg, v_span);
+    }
+
+    let outer = vec![
+        Vec2::new(u_min, v_min),
+        Vec2::new(u_max, v_min),
+        Vec2::new(u_max, v_max),
+        Vec2::new(u_min, v_max),
+    ];
+    let mut holes_shifted: Vec<Vec<Vec2>> = Vec::new();
+    for mut h in hole_loops {
+        if signed_area_2d(&h) > 0.0 {
+            h.reverse();
+        }
+        let (_, _, hv0, hv1) = bbox_2d(&h);
+        let shift = -((0.5 * (hv0 + hv1) / v_period).floor() * v_period) + v_min;
+        for p in &mut h {
+            p.y += shift;
+        }
+        holes_shifted.push(h);
+    }
+    build_trimmed_uv_mesh(
+        face,
+        &outer,
+        &holes_shifted,
+        u_min,
+        u_max,
+        v_min,
+        v_max,
+        nu,
+        nv,
+        scale_u,
+        scale_v,
+        u_span_deg,
+        v_span,
+    )
 }
 
 fn tessellate_unbounded_surface(face: &BRepFace, tol: f64, max_grid: usize) -> FaceMesh {
@@ -1567,10 +1927,36 @@ fn build_regular_uv_mesh(
             let b = ((i + 1) * cols + j) as u32;
             let c = ((i + 1) * cols + j + 1) as u32;
             let d = (i * cols + j + 1) as u32;
-            if face.same_sense {
-                indices.extend_from_slice(&[a, b, c, a, c, d]);
+            // Verify triangle winding against the desired surface normal in 3D (handles inverted
+            // UV parameterizations such as lower cone nappes, spindle tori, and reversed revolutions)
+            let pa = positions[a as usize];
+            let pb = positions[b as usize];
+            let pc = positions[c as usize];
+            let pd = positions[d as usize];
+            let n_des1 = normals[a as usize].add(normals[b as usize]).add(normals[c as usize]);
+            let geo1 = pb.sub(pa).cross(pc.sub(pa));
+            let flip1 = if geo1.norm_sq() > 1e-18 {
+                geo1.dot(n_des1) < 0.0
             } else {
-                indices.extend_from_slice(&[a, c, b, a, d, c]);
+                !face.same_sense
+            };
+            if flip1 {
+                indices.extend_from_slice(&[a, c, b]);
+            } else {
+                indices.extend_from_slice(&[a, b, c]);
+            }
+
+            let n_des2 = normals[a as usize].add(normals[c as usize]).add(normals[d as usize]);
+            let geo2 = pc.sub(pa).cross(pd.sub(pa));
+            let flip2 = if geo2.norm_sq() > 1e-18 {
+                geo2.dot(n_des2) < 0.0
+            } else {
+                flip1
+            };
+            if flip2 {
+                indices.extend_from_slice(&[a, d, c]);
+            } else {
+                indices.extend_from_slice(&[a, c, d]);
             }
         }
     }
@@ -1606,12 +1992,17 @@ fn build_trimmed_uv_mesh(
     let sv = scale_v.abs().max(1e-3);
     let phys_w = (u1 - u0).abs() * su;
     let phys_h = (v1 - v0).abs() * sv;
-    let nu_g = nu.clamp(3, 24);
-    let nv_g = nv.clamp(2, 24);
+    let nu_g = nu.clamp(6, 28);
+    let aspect_nv = if phys_w > 1e-6 {
+        ((phys_h / (phys_w / nu_g as f64)).ceil() as usize).clamp(4, 24)
+    } else {
+        4
+    };
+    let nv_g = nv.max(aspect_nv).clamp(4, 24);
     let cell_u = (u1 - u0).abs() / nu_g as f64;
     let cell_v = (v1 - v0).abs() / nv_g as f64;
     let max_edge_phys = ((phys_w / nu_g as f64).min(phys_h / nv_g as f64) * 0.95).max(1e-3);
-    const MAX_DELAUNAY_PTS: usize = 600;
+    const MAX_DELAUNAY_PTS: usize = 650;
 
     // Collect boundary vertices (subdivided to match UV grid spacing) + interior grid points
     let mut uv_pts: Vec<Vec2> = Vec::with_capacity((outer.len() * 2 + nu_g * nv_g).min(MAX_DELAUNAY_PTS));
@@ -1707,8 +2098,9 @@ fn build_trimmed_uv_mesh(
 
     // Run 2D Bowyer-Watson Delaunay in physical coordinates
     let mut tris = delaunay_2d(&phys_pts);
-    // Filter triangles whose centroid lies inside the trimmed UV domain
+    // Filter triangles whose centroid and edge midpoints lie inside the trimmed UV domain
     let mut kept: Vec<u32> = Vec::with_capacity(tris.len());
+    let mut kept_uv_area = 0.0_f64;
     for k in (0..tris.len()).step_by(3) {
         let (t0, t1, t2) = (tris[k], tris[k + 1], tris[k + 2]);
         let (a, b, c) = (uv_pts[t0 as usize], uv_pts[t1 as usize], uv_pts[t2 as usize]);
@@ -1716,10 +2108,16 @@ fn build_trimmed_uv_mesh(
         if !point_in_domain_2d(centroid, outer, holes) {
             continue;
         }
-        // Reject triangles spanning straight across a hole
+        // Reject triangles whose edge midpoints cut outside a concave outer contour or across a hole
         let mab = Vec2::new(0.5 * (a.x + b.x), 0.5 * (a.y + b.y));
         let mbc = Vec2::new(0.5 * (b.x + c.x), 0.5 * (b.y + c.y));
         let mca = Vec2::new(0.5 * (c.x + a.x), 0.5 * (c.y + a.y));
+        if point_strictly_outside_2d(mab, outer)
+            || point_strictly_outside_2d(mbc, outer)
+            || point_strictly_outside_2d(mca, outer)
+        {
+            continue;
+        }
         if holes.iter().any(|h| {
             point_in_polygon_strict_2d(mab, h)
                 || point_in_polygon_strict_2d(mbc, h)
@@ -1731,6 +2129,7 @@ fn build_trimmed_uv_mesh(
         if area2.abs() < 1e-12 {
             continue;
         }
+        kept_uv_area += 0.5 * area2.abs();
         let ccw = area2 > 0.0;
         let flip = ccw != face.same_sense;
         if flip {
@@ -1740,21 +2139,49 @@ fn build_trimmed_uv_mesh(
         }
     }
 
-    // Fallback: ear-clipping directly in UV space if Delaunay filtered everything
-    if kept.is_empty() {
+    // Check UV area consistency against expected domain area (catches skinny helical/concave ribbons)
+    let expected_uv_area = (signed_area_2d(outer).abs()
+        - holes
+            .iter()
+            .filter(|h| h.iter().any(|p| point_in_polygon_2d(*p, outer)))
+            .map(|h| signed_area_2d(h).abs())
+            .sum::<f64>())
+    .max(0.0);
+
+    let delaunay_bad = kept.is_empty()
+        || (expected_uv_area > 1e-6
+            && (kept_uv_area - expected_uv_area).abs() > expected_uv_area * 0.12);
+
+    // Fallback: ear-clipping directly in UV space if Delaunay filtered or over-covered a skinny domain
+    if delaunay_bad {
         let valid_holes: Vec<Vec<Vec2>> = holes
             .iter()
             .filter(|h| h.iter().all(|p| point_in_polygon_2d(*p, outer)))
             .cloned()
             .collect();
-        let (ec_pts, mut ec_tris) = triangulate_polygon_with_holes(outer, &valid_holes);
-        if !face.same_sense {
-            for k in (0..ec_tris.len()).step_by(3) {
-                ec_tris.swap(k + 1, k + 2);
+        // Subdivide long outer edges so curved surfaces stay smooth even in ear-clipping fallback
+        let mut sub_outer = Vec::with_capacity(outer.len() * 2);
+        for i in 0..outer.len() {
+            let a = outer[i];
+            let b = outer[(i + 1) % outer.len()];
+            let pa = Vec2::new(a.x * su, a.y * sv);
+            let pb = Vec2::new(b.x * su, b.y * sv);
+            let n_sub = ((pa.dist(pb) / max_edge_phys).ceil() as usize).clamp(1, 16);
+            for k in 0..n_sub {
+                let t = k as f64 / n_sub as f64;
+                sub_outer.push(Vec2::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t));
             }
         }
-        uv_pts = ec_pts;
-        kept = ec_tris;
+        let (ec_pts, mut ec_tris) = triangulate_polygon_with_holes(&sub_outer, &valid_holes);
+        if !ec_tris.is_empty() {
+            if !face.same_sense {
+                for k in (0..ec_tris.len()).step_by(3) {
+                    ec_tris.swap(k + 1, k + 2);
+                }
+            }
+            uv_pts = ec_pts;
+            kept = ec_tris;
+        }
     } else {
         tris.clear();
     }
@@ -1773,6 +2200,18 @@ fn build_trimmed_uv_mesh(
         }
         positions.push(p);
         normals.push(n);
+    }
+
+    // Enforce consistent 3D winding relative to evaluated outward surface normals
+    for k in (0..kept.len()).step_by(3) {
+        let (i0, i1, i2) = (kept[k] as usize, kept[k + 1] as usize, kept[k + 2] as usize);
+        let geo_n = positions[i1].sub(positions[i0]).cross(positions[i2].sub(positions[i0]));
+        if geo_n.norm_sq() > 1e-18 {
+            let n_des = normals[i0].add(normals[i1]).add(normals[i2]);
+            if geo_n.dot(n_des) < 0.0 {
+                kept.swap(k + 1, k + 2);
+            }
+        }
     }
 
     FaceMesh {
@@ -1864,6 +2303,39 @@ fn point_in_polygon_strict_2d(p: Vec2, poly: &[Vec2]) -> bool {
     true
 }
 
+fn point_strictly_outside_2d(p: Vec2, poly: &[Vec2]) -> bool {
+    if point_in_polygon_2d(p, poly) {
+        return false;
+    }
+    for i in 0..poly.len() {
+        let a = poly[i];
+        let b = poly[(i + 1) % poly.len()];
+        if point_to_segment_dist_sq_2d(p, a, b) < 1e-10 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Return a point strictly inside a simple 2D polygon (works even for concave C/L-shapes).
+fn polygon_interior_probe_2d(poly: &[Vec2]) -> Vec2 {
+    let c = polygon_centroid_2d(poly);
+    if point_in_polygon_2d(c, poly) {
+        return c;
+    }
+    let n = poly.len();
+    for i in 0..n {
+        let a = poly[(i + n - 1) % n];
+        let b = poly[i];
+        let d = poly[(i + 1) % n];
+        let m = Vec2::new((a.x + b.x + d.x) / 3.0, (a.y + b.y + d.y) / 3.0);
+        if point_in_polygon_2d(m, poly) {
+            return m;
+        }
+    }
+    poly.first().copied().unwrap_or_default()
+}
+
 fn point_in_domain_2d(p: Vec2, outer: &[Vec2], holes: &[Vec<Vec2>]) -> bool {
     point_in_polygon_2d(p, outer) && !holes.iter().any(|h| point_in_polygon_2d(p, h))
 }
@@ -1879,11 +2351,16 @@ fn point_to_segment_dist_sq_2d(p: Vec2, a: Vec2, b: Vec2) -> f64 {
     p.sub(proj).norm_sq()
 }
 
-/// Triangulate a CCW outer polygon with 0..N CW holes via hole-bridging + 2D ear clipping.
+/// Triangulate a CCW outer polygon with 0..N CW holes via hole-bridging + 2D ear clipping,
+/// backed by exact area verification and midpoint-constrained 2D Delaunay fallback.
 pub fn triangulate_polygon_with_holes(outer: &[Vec2], holes: &[Vec<Vec2>]) -> (Vec<Vec2>, Vec<u32>) {
     if outer.len() < 3 {
         return (Vec::new(), Vec::new());
     }
+
+    let expected_area = (signed_area_2d(outer).abs()
+        - holes.iter().map(|h| signed_area_2d(h).abs()).sum::<f64>())
+    .max(0.0);
 
     let mut combined: Vec<Vec2> = outer.to_vec();
 
@@ -1926,7 +2403,124 @@ pub fn triangulate_polygon_with_holes(outer: &[Vec2], holes: &[Vec<Vec2>]) -> (V
     }
 
     let tris = ear_clip_2d(&combined);
+
+    // Verify exact area & zero inverted triangles; if hole bridging had any degeneracy, use constrained 2D Delaunay
+    if expected_area > 1e-8 && (!holes.is_empty() || outer.len() > 4) {
+        let mut pos_area = 0.0_f64;
+        let mut neg_area = 0.0_f64;
+        for k in (0..tris.len()).step_by(3) {
+            let a = combined[tris[k] as usize];
+            let b = combined[tris[k + 1] as usize];
+            let c = combined[tris[k + 2] as usize];
+            let ta = 0.5 * b.sub(a).cross(c.sub(a));
+            if ta >= 0.0 {
+                pos_area += ta;
+            } else {
+                neg_area += -ta;
+            }
+        }
+        let area_err = (pos_area - expected_area).abs();
+        if tris.is_empty()
+            || neg_area > expected_area * 1e-4
+            || area_err > expected_area * 0.012
+        {
+            if let Some(res) = triangulate_polygon_with_holes_delaunay(outer, holes, expected_area) {
+                return res;
+            }
+        }
+    }
+
     (combined, tris)
+}
+
+/// Robust midpoint-subdivided 2D Delaunay triangulation fallback for arbitrary concave polygons with holes.
+fn triangulate_polygon_with_holes_delaunay(
+    outer: &[Vec2],
+    holes: &[Vec<Vec2>],
+    expected_area: f64,
+) -> Option<(Vec<Vec2>, Vec<u32>)> {
+    let (x0, x1, y0, y1) = bbox_2d(outer);
+    let diag = (x1 - x0).hypot(y1 - y0).max(1e-3);
+
+    let mut best: Option<(Vec<Vec2>, Vec<u32>, f64)> = None;
+    for pass in 0..2 {
+        let max_seg = if pass == 0 { diag / 10.0 } else { diag / 24.0 }.max(1e-4);
+        let mut pts: Vec<Vec2> = Vec::with_capacity(256);
+        let mut push_unique = |p: Vec2| {
+            if !p.is_finite() || pts.len() >= 1200 {
+                return;
+            }
+            let eps2 = (diag * 1e-6).powi(2).max(1e-14);
+            if !pts.iter().any(|q| q.sub(p).norm_sq() < eps2) {
+                pts.push(p);
+            }
+        };
+
+        let mut add_ring = |ring: &[Vec2]| {
+            let n = ring.len();
+            for i in 0..n {
+                let a = ring[i];
+                let b = ring[(i + 1) % n];
+                let len = a.dist(b);
+                let n_sub = ((len / max_seg).ceil() as usize).clamp(1, 24);
+                for k in 0..n_sub {
+                    let t = k as f64 / n_sub as f64;
+                    push_unique(Vec2::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t));
+                }
+            }
+        };
+        add_ring(outer);
+        for h in holes {
+            add_ring(h);
+        }
+
+        let raw_tris = delaunay_2d(&pts);
+        let mut kept: Vec<u32> = Vec::with_capacity(raw_tris.len());
+        let mut area = 0.0_f64;
+        for k in (0..raw_tris.len()).step_by(3) {
+            let (i0, i1, i2) = (raw_tris[k], raw_tris[k + 1], raw_tris[k + 2]);
+            let (a, b, c) = (pts[i0 as usize], pts[i1 as usize], pts[i2 as usize]);
+            let centroid = Vec2::new((a.x + b.x + c.x) / 3.0, (a.y + b.y + c.y) / 3.0);
+            if !point_in_domain_2d(centroid, outer, holes) {
+                continue;
+            }
+            let mab = Vec2::new(0.5 * (a.x + b.x), 0.5 * (a.y + b.y));
+            let mbc = Vec2::new(0.5 * (b.x + c.x), 0.5 * (b.y + c.y));
+            let mca = Vec2::new(0.5 * (c.x + a.x), 0.5 * (c.y + a.y));
+            if point_strictly_outside_2d(mab, outer)
+                || point_strictly_outside_2d(mbc, outer)
+                || point_strictly_outside_2d(mca, outer)
+            {
+                continue;
+            }
+            if holes.iter().any(|h| {
+                point_in_polygon_strict_2d(mab, h)
+                    || point_in_polygon_strict_2d(mbc, h)
+                    || point_in_polygon_strict_2d(mca, h)
+            }) {
+                continue;
+            }
+            let cross = b.sub(a).cross(c.sub(a));
+            if cross.abs() < 1e-12 {
+                continue;
+            }
+            area += 0.5 * cross.abs();
+            if cross > 0.0 {
+                kept.extend_from_slice(&[i0, i1, i2]);
+            } else {
+                kept.extend_from_slice(&[i0, i2, i1]);
+            }
+        }
+        let err = (area - expected_area).abs();
+        if !kept.is_empty() && best.as_ref().is_none_or(|b| err < b.2) {
+            best = Some((pts, kept, err));
+        }
+        if err <= expected_area * 0.005 {
+            break;
+        }
+    }
+
+    best.map(|(p, t, _)| (p, t))
 }
 
 /// Find a mutually visible vertex on the CCW outer polygon for rightmost hole vertex `m`.
@@ -1936,29 +2530,20 @@ fn find_hole_bridge_vertex(outer: &[Vec2], m: Vec2) -> Option<usize> {
         return None;
     }
 
-    // Cast horizontal ray (+X) from `m` to find closest intersection point `i_pt` on outer edges
+    // Cast horizontal ray (+X) from `m` to find closest outward-crossing edge `a -> b`
+    // (for CCW outer / CW merged holes, interior lies strictly to the LEFT of `a -> b`,
+    // so an outward boundary crossed by +X satisfies `a.y <= m.y && b.y >= m.y` with `b.y > a.y`).
     let mut best_x = f64::INFINITY;
     let mut best_edge_idx = None;
     for i in 0..n {
         let a = outer[i];
         let b = outer[(i + 1) % n];
-        if (a.y <= m.y && b.y >= m.y) || (b.y <= m.y && a.y >= m.y) {
-            if (b.y - a.y).abs() < 1e-12 {
-                // Horizontal edge at m.y
-                let ex = a.x.max(b.x);
-                if ex >= m.x - 1e-9 && ex < best_x {
-                    best_x = ex;
-                    best_edge_idx = Some(i);
-                }
-            } else {
-                let t = (m.y - a.y) / (b.y - a.y);
-                if (-1e-9..=1.0 + 1e-9).contains(&t) {
-                    let ix = a.x + t * (b.x - a.x);
-                    if ix >= m.x - 1e-9 && ix < best_x {
-                        best_x = ix;
-                        best_edge_idx = Some(i);
-                    }
-                }
+        if a.y <= m.y + 1e-12 && b.y >= m.y - 1e-12 && b.y > a.y + 1e-12 {
+            let t = ((m.y - a.y) / (b.y - a.y)).clamp(0.0, 1.0);
+            let ix = a.x + t * (b.x - a.x);
+            if ix >= m.x - 1e-9 && ix < best_x {
+                best_x = ix;
+                best_edge_idx = Some(i);
             }
         }
     }
@@ -1966,7 +2551,7 @@ fn find_hole_bridge_vertex(outer: &[Vec2], m: Vec2) -> Option<usize> {
     let edge_i = match best_edge_idx {
         Some(idx) => idx,
         None => {
-            // Fallback: closest vertex on outer polygon
+            // Fallback: closest vertex on outer polygon to the right (or overall)
             return outer
                 .iter()
                 .enumerate()
@@ -1984,7 +2569,6 @@ fn find_hole_bridge_vertex(outer: &[Vec2], m: Vec2) -> Option<usize> {
     // Check if any reflex vertex lies inside triangle (m, i_pt, p_cand)
     let mut best_angle = f64::INFINITY;
     let mut best_dist = f64::INFINITY;
-    let mut found_reflex = false;
 
     for i in 0..n {
         if i == cand_idx {
@@ -2009,12 +2593,35 @@ fn find_hole_bridge_vertex(outer: &[Vec2], m: Vec2) -> Option<usize> {
                 best_dist = dist;
                 cand_idx = i;
                 p_cand = v;
-                found_reflex = true;
             }
         }
     }
-    let _ = found_reflex;
-    Some(cand_idx)
+
+    // If `p_cand` appears multiple times due to prior hole bridges, pick the copy whose
+    // interior angular cone `(prev -> p_cand -> next)` actually contains the ray `p_cand -> m`.
+    let dir_to_m = m.sub(p_cand);
+    let mut chosen = cand_idx;
+    for (i, &v) in outer.iter().enumerate() {
+        if v.sub(p_cand).norm_sq() < 1e-12 {
+            let prev = outer[(i + n - 1) % n];
+            let next = outer[(i + 1) % n];
+            let e_in = p_cand.sub(prev);
+            let e_out = next.sub(p_cand);
+            let turn = e_in.cross(e_out);
+            let left_of_in = e_in.cross(dir_to_m) >= -1e-12;
+            let left_of_out = e_out.cross(dir_to_m) >= -1e-12;
+            let inside_cone = if turn >= 0.0 {
+                left_of_in && left_of_out
+            } else {
+                left_of_in || left_of_out
+            };
+            if inside_cone {
+                chosen = i;
+                break;
+            }
+        }
+    }
+    Some(chosen)
 }
 
 fn point_in_triangle_2d(p: Vec2, a: Vec2, b: Vec2, c: Vec2) -> bool {

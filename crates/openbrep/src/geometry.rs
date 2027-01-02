@@ -887,7 +887,7 @@ impl Surface3D {
         match self {
             Self::Cylinder { .. } | Self::Cone { .. } | Self::Sphere { .. } => (Some(tau), None),
             Self::Torus { .. } => (Some(tau), Some(tau)),
-            Self::Revolution { .. } => (Some(tau), None),
+            Self::Revolution { curve, .. } => (Some(tau), curve.is_periodic().then_some(tau)),
             Self::BSpline(b) => {
                 let (u0, u1) = b.u_domain();
                 let (v0, v1) = b.v_domain();
@@ -985,15 +985,21 @@ impl Surface3D {
                     .add(frame.z_axis.scale(sv))
                     .normalize_or(frame.z_axis)
             }
-            Self::Torus { frame, .. } => {
-                // Analytical tube normal never vanishes even at pinched spindle poles
+            Self::Torus {
+                frame,
+                major_radius,
+                minor_radius,
+            } => {
+                // Analytical tube normal aligned with dS/du x dS/dv (handles spindle tori where R + r*cos(v) < 0)
                 let (su, cu) = u.sin_cos();
                 let (sv, cv) = v.sin_cos();
+                let r = major_radius + minor_radius * cv;
+                let sign = if r < -1e-12 { -1.0 } else { 1.0 };
                 frame
                     .x_axis
-                    .scale(cv * cu)
-                    .add(frame.y_axis.scale(cv * su))
-                    .add(frame.z_axis.scale(sv))
+                    .scale(cv * cu * sign)
+                    .add(frame.y_axis.scale(cv * su * sign))
+                    .add(frame.z_axis.scale(sv * sign))
                     .normalize_or(frame.z_axis)
             }
             Self::LinearExtrusion { curve, dir } => {
@@ -1069,13 +1075,23 @@ impl Surface3D {
             Self::Torus {
                 frame,
                 major_radius,
-                ..
+                minor_radius,
             } => {
                 let loc = frame.world_to_local(p);
-                let u = loc.y.atan2(loc.x).rem_euclid(tau);
+                let u1 = loc.y.atan2(loc.x).rem_euclid(tau);
                 let r_xy = loc.x.hypot(loc.y);
-                let v = loc.z.atan2(r_xy - major_radius).rem_euclid(tau);
-                (u, v)
+                let v1 = loc.z.atan2(r_xy - major_radius).rem_euclid(tau);
+                // For spindle / self-intersecting tori (major_radius < minor_radius), check the inner branch (r < 0)
+                if *major_radius < *minor_radius + 1e-6 {
+                    let u2 = (u1 + std::f64::consts::PI).rem_euclid(tau);
+                    let v2 = loc.z.atan2(-r_xy - major_radius).rem_euclid(tau);
+                    let d1 = self.eval(u1, v1).dist_sq(p);
+                    let d2 = self.eval(u2, v2).dist_sq(p);
+                    if d2 < d1 {
+                        return (u2, v2);
+                    }
+                }
+                (u1, v1)
             }
             Self::LinearExtrusion { curve, dir } => {
                 let d2 = dir.norm_sq();
@@ -1104,10 +1120,20 @@ impl Surface3D {
                 ref_y,
             } => {
                 let rel = p.sub(*axis_origin);
-                let u = rel.dot(*ref_y).atan2(rel.dot(*ref_x)).rem_euclid(tau);
-                let p_unrot = axis_origin.add(rel.rotate_around(*axis_dir, -u));
-                let v = curve.project_t(p_unrot);
-                (u, v)
+                let u1 = rel.dot(*ref_y).atan2(rel.dot(*ref_x)).rem_euclid(tau);
+                let p_unrot1 = axis_origin.add(rel.rotate_around(*axis_dir, -u1));
+                let v1 = curve.project_t(p_unrot1);
+                let d1 = self.eval(u1, v1).dist_sq(p);
+                // Also test opposite meridian half-plane (when generatrix extends across axis)
+                let u2 = (u1 + std::f64::consts::PI).rem_euclid(tau);
+                let p_unrot2 = axis_origin.add(rel.rotate_around(*axis_dir, -u2));
+                let v2 = curve.project_t(p_unrot2);
+                let d2 = self.eval(u2, v2).dist_sq(p);
+                if d2 < d1 {
+                    (u2, v2)
+                } else {
+                    (u1, v1)
+                }
             }
             Self::BSpline(s) => s.project_uv(p),
             Self::Offset { basis, .. } => basis.project_uv(p),
@@ -1199,7 +1225,8 @@ pub fn chord_angle_step(radius: f64, chord_tol: f64) -> f64 {
     let r = radius.abs().max(1e-3);
     let tol = chord_tol.clamp(1e-4, r * 0.5);
     let cos_half = (1.0 - tol / r).clamp(-1.0, 1.0);
-    (2.0 * cos_half.acos()).clamp(std::f64::consts::TAU / 96.0, std::f64::consts::FRAC_PI_4)
+    // Cap at 15 deg (24 segments per full revolution) so small cylinders preserve >= 98.8% exact volume
+    (2.0 * cos_half.acos()).clamp(std::f64::consts::TAU / 96.0, std::f64::consts::TAU / 24.0)
 }
 
 #[cfg(test)]

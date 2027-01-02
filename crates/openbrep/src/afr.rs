@@ -558,7 +558,7 @@ fn detect_holes(
         }
     }
 
-    // Filter groups that span >= 200° (reject 90° corner fillets!) and depth >= 0.4 mm
+    // Filter groups that span >= 200° (reject 90° corner fillets!) and depth >= 0.25 mm
     let mut holes: Vec<RecognizedHole> = Vec::new();
     for g in groups {
         if g.span_deg < 200.0 {
@@ -567,7 +567,7 @@ fn detect_holes(
         let mut s_min = g.s_min;
         let mut s_max = g.s_max;
         let cyl_depth = s_max - s_min;
-        if cyl_depth < 0.4 {
+        if cyl_depth < 0.25 {
             continue;
         }
 
@@ -708,13 +708,10 @@ fn detect_holes(
         };
 
         let depth = top_pt.dist(bot_pt);
-        let tilt_deg = axis_out
-            .dot(main_axis)
-            .abs()
-            .clamp(0.0, 1.0)
-            .acos()
-            .to_degrees();
-        let is_axial = tilt_deg <= 5.0;
+        let cos_tilt = axis_out.dot(main_axis).abs().clamp(0.0, 1.0);
+        let tilt_deg = cos_tilt.acos().to_degrees();
+        // Match OpenCAM analyzer.py axial hole threshold (|axis · main_axis| > 0.98, ~11.48 deg)
+        let is_axial = cos_tilt > 0.98;
 
         holes.push(RecognizedHole {
             diameter_mm: round3(2.0 * g.radius),

@@ -225,6 +225,8 @@ impl Default for Frame3D {
 
 impl Frame3D {
     /// Build a right-handed orthonormal frame from origin, optional Z axis, and optional X ref direction.
+    /// Follows ISO 10303-42 `first_proj_axis`: when `ref_x_opt` is omitted, projects world `+X`
+    /// onto the plane normal to `z` (falling back to `+Y` if `z` is collinear with `±X`).
     pub fn from_axes(origin: Vec3, z_opt: Option<Vec3>, ref_x_opt: Option<Vec3>) -> Self {
         let z = z_opt.and_then(|v| v.normalize()).unwrap_or(Vec3::Z);
         let x = ref_x_opt
@@ -232,7 +234,11 @@ impl Frame3D {
                 let proj = rx.sub(z.scale(rx.dot(z)));
                 proj.normalize()
             })
-            .unwrap_or_else(|| z.any_orthogonal());
+            .unwrap_or_else(|| {
+                let seed = if z.x.abs() < 0.999 { Vec3::X } else { Vec3::Y };
+                let proj = seed.sub(z.scale(seed.dot(z)));
+                proj.normalize().unwrap_or_else(|| z.any_orthogonal())
+            });
         let y = z.cross(x).normalize_or(Vec3::Y);
         Self {
             origin,

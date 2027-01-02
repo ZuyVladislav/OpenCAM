@@ -44,6 +44,12 @@ pub struct BRepFace {
     pub face_index: u32,
     pub entity_id: u32,
     pub instance_id: u32,
+    /// Monotonic shell index inside the resolved model (0 = loose/unassigned face).
+    pub shell_id: u32,
+    /// True when this face belongs to a `CLOSED_SHELL` / `MANIFOLD_SOLID_BREP` / `FACETED_BREP`.
+    pub is_closed_shell: bool,
+    /// True when this face belongs to an internal void shell of a `BREP_WITH_VOIDS`.
+    pub is_void_shell: bool,
     pub surface_entity_id: u32,
     pub surface: Surface3D,
     pub same_sense: bool,
@@ -146,6 +152,7 @@ struct Resolver<'a> {
     solid_count: usize,
     shell_count: usize,
     instance_count: usize,
+    next_shell_id: u32,
     faces: Vec<BRepFace>,
     wireframe_curves: Vec<Curve3D>,
 }
@@ -167,6 +174,7 @@ impl<'a> Resolver<'a> {
             solid_count: 0,
             shell_count: 0,
             instance_count: 0,
+            next_shell_id: 1,
             faces: Vec::new(),
             wireframe_curves: Vec::new(),
         }
@@ -222,7 +230,7 @@ impl<'a> Resolver<'a> {
                 if !shell_ids.is_empty() {
                     self.instance_count = 1;
                     for id in shell_ids {
-                        self.collect_shell(id, true, &scale_xf, scale, 0, &mut visited, 0);
+                        self.collect_shell(id, true, false, &scale_xf, scale, 0, &mut visited, 0);
                     }
                 } else {
                     let mut face_ids: Vec<u32> = self
@@ -241,7 +249,7 @@ impl<'a> Resolver<'a> {
                     if !face_ids.is_empty() {
                         self.instance_count = 1;
                         for id in face_ids {
-                            self.collect_face(id, true, &scale_xf, scale, 0);
+                            self.collect_face(id, true, 0, false, false, &scale_xf, scale, 0);
                         }
                     }
                 }
@@ -437,6 +445,10 @@ impl<'a> Resolver<'a> {
     // ------------------------------------------------------------------------
 
     fn find_shape_rep_record<'b>(&self, ent: &'b StepEntity) -> Option<&'b StepRecord> {
+        // Ignore AP242 tessellated visual overlays so they never double-instantiate solid B-Rep parts
+        if ent.has_record("TESSELLATED_SHAPE_REPRESENTATION") {
+            return None;
+        }
         for name in [
             "ADVANCED_BREP_SHAPE_REPRESENTATION",
             "MANIFOLD_SURFACE_SHAPE_REPRESENTATION",
@@ -652,11 +664,52 @@ impl<'a> Resolver<'a> {
             }
         }
 
+        // Collect all geometric items already owned by a typed child representation (e.g. ADVANCED_BREP_SHAPE_REPRESENTATION)
+        // so auxiliary unparented plain SHAPE_REPRESENTATION aliases (common in AP242 exports) do not double-instantiate the same solid.
+        let mut child_owned_geom: FxHashSet<u32> = FxHashSet::default();
+        for &cid in &has_parent {
+            if let Some(items) = rep_items.get(&cid) {
+                for &iid in items {
+                    if self.is_geometric_item(iid) {
+                        child_owned_geom.insert(iid);
+                    }
+                }
+            }
+        }
+
         // Root representations: reps without parents that lead to geometry
         let mut roots: Vec<u32> = all_reps
             .iter()
             .copied()
             .filter(|id| !has_parent.contains(id))
+            .filter(|id| {
+                // Skip unparented plain SHAPE_REPRESENTATION that has no children and only re-lists
+                // solids already instantiated by a parented ADVANCED_BREP_SHAPE_REPRESENTATION
+                if children_map.contains_key(id) {
+                    return true;
+                }
+                let is_plain_shape_rep = self
+                    .doc
+                    .get(*id)
+                    .is_some_and(|e| e.has_record("SHAPE_REPRESENTATION") && !e.has_record("ADVANCED_BREP_SHAPE_REPRESENTATION"));
+                if !is_plain_shape_rep {
+                    return true;
+                }
+                let geom_items: Vec<u32> = rep_items
+                    .get(id)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .copied()
+                            .filter(|&iid| self.is_geometric_item(iid))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if geom_items.is_empty() {
+                    return true;
+                }
+                !geom_items.iter().all(|iid| child_owned_geom.contains(iid))
+            })
             .collect();
         if roots.is_empty() {
             roots = all_reps.clone();
@@ -864,19 +917,19 @@ impl<'a> Resolver<'a> {
         if let Some(rec) = ent.find_record("MANIFOLD_SOLID_BREP") {
             self.solid_count += 1;
             if let Some(shell_id) = rec.ref_arg(1) {
-                self.collect_shell(shell_id, true, xf, unit_scale, inst_id, visited, depth + 1);
+                self.collect_shell(shell_id, true, false, xf, unit_scale, inst_id, visited, depth + 1);
             }
             return;
         }
         if let Some(rec) = ent.find_record("BREP_WITH_VOIDS") {
             self.solid_count += 1;
             if let Some(outer_id) = rec.ref_arg(1) {
-                self.collect_shell(outer_id, true, xf, unit_scale, inst_id, visited, depth + 1);
+                self.collect_shell(outer_id, true, false, xf, unit_scale, inst_id, visited, depth + 1);
             }
             if let Some(voids) = rec.list_arg(2) {
                 for v in voids {
                     if let Some(vid) = v.as_ref() {
-                        self.collect_shell(vid, true, xf, unit_scale, inst_id, visited, depth + 1);
+                        self.collect_shell(vid, true, true, xf, unit_scale, inst_id, visited, depth + 1);
                     }
                 }
             }
@@ -885,7 +938,7 @@ impl<'a> Resolver<'a> {
         if let Some(rec) = ent.find_record("FACETED_BREP") {
             self.solid_count += 1;
             if let Some(shell_id) = rec.ref_arg(1) {
-                self.collect_shell(shell_id, true, xf, unit_scale, inst_id, visited, depth + 1);
+                self.collect_shell(shell_id, true, false, xf, unit_scale, inst_id, visited, depth + 1);
             }
             return;
         }
@@ -893,7 +946,7 @@ impl<'a> Resolver<'a> {
             if let Some(shells) = rec.list_arg(1) {
                 for s in shells {
                     if let Some(sid) = s.as_ref() {
-                        self.collect_shell(sid, true, xf, unit_scale, inst_id, visited, depth + 1);
+                        self.collect_shell(sid, true, false, xf, unit_scale, inst_id, visited, depth + 1);
                     }
                 }
             }
@@ -904,7 +957,7 @@ impl<'a> Resolver<'a> {
             || ent.has_record("ORIENTED_CLOSED_SHELL")
             || ent.has_record("ORIENTED_OPEN_SHELL")
         {
-            self.collect_shell(id, true, xf, unit_scale, inst_id, visited, depth + 1);
+            self.collect_shell(id, true, false, xf, unit_scale, inst_id, visited, depth + 1);
             return;
         }
         if let Some(rec) = ent
@@ -918,7 +971,7 @@ impl<'a> Resolver<'a> {
                             if child_ent.has_record("ADVANCED_FACE")
                                 || child_ent.has_record("FACE_SURFACE")
                             {
-                                self.collect_face(eid, true, xf, unit_scale, inst_id);
+                                self.collect_face(eid, true, 0, false, false, xf, unit_scale, inst_id);
                             } else if let Some(c) = self.resolve_curve_3d(eid, 0) {
                                 self.wireframe_curves.push(c.transformed(xf));
                             } else {
@@ -962,7 +1015,7 @@ impl<'a> Resolver<'a> {
             return;
         }
         if ent.has_record("ADVANCED_FACE") || ent.has_record("FACE_SURFACE") {
-            self.collect_face(id, true, xf, unit_scale, inst_id);
+            self.collect_face(id, true, 0, false, false, xf, unit_scale, inst_id);
         }
     }
 
@@ -971,6 +1024,7 @@ impl<'a> Resolver<'a> {
         &mut self,
         id: u32,
         orientation: bool,
+        is_void: bool,
         xf: &Transform3D,
         unit_scale: f64,
         inst_id: u32,
@@ -993,6 +1047,7 @@ impl<'a> Resolver<'a> {
                 self.collect_shell(
                     inner,
                     orientation == ori,
+                    is_void,
                     xf,
                     unit_scale,
                     inst_id,
@@ -1003,28 +1058,44 @@ impl<'a> Resolver<'a> {
             return;
         }
 
-        let Some(rec) = ent
-            .find_record("CLOSED_SHELL")
-            .or_else(|| ent.find_record("OPEN_SHELL"))
-        else {
+        let (is_closed, rec) = if let Some(r) = ent.find_record("CLOSED_SHELL") {
+            (true, r)
+        } else if let Some(r) = ent.find_record("OPEN_SHELL") {
+            (false, r)
+        } else {
             return;
         };
 
         self.shell_count += 1;
+        let shell_uid = self.next_shell_id;
+        self.next_shell_id = self.next_shell_id.saturating_add(1);
         let Some(face_list) = rec.list_arg(1) else {
             return;
         };
         for fval in face_list {
             if let Some(fid) = fval.as_ref() {
-                self.collect_face(fid, orientation, xf, unit_scale, inst_id);
+                self.collect_face(
+                    fid,
+                    orientation,
+                    shell_uid,
+                    is_closed,
+                    is_void,
+                    xf,
+                    unit_scale,
+                    inst_id,
+                );
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn collect_face(
         &mut self,
         face_id: u32,
         shell_orient: bool,
+        shell_uid: u32,
+        is_closed_shell: bool,
+        is_void_shell: bool,
         xf: &Transform3D,
         unit_scale: f64,
         inst_id: u32,
@@ -1038,7 +1109,16 @@ impl<'a> Resolver<'a> {
             let ori = of.bool_arg(3).unwrap_or(true);
             if let Some(inner_fid) = of.ref_arg(2) {
                 if inner_fid != face_id {
-                    self.collect_face(inner_fid, shell_orient == ori, xf, unit_scale, inst_id);
+                    self.collect_face(
+                        inner_fid,
+                        shell_orient == ori,
+                        shell_uid,
+                        is_closed_shell,
+                        is_void_shell,
+                        xf,
+                        unit_scale,
+                        inst_id,
+                    );
                 }
             }
             return;
@@ -1076,6 +1156,9 @@ impl<'a> Resolver<'a> {
                 face_index,
                 entity_id: face_id,
                 instance_id: inst_id,
+                shell_id: shell_uid,
+                is_closed_shell,
+                is_void_shell,
                 surface_entity_id: surf_id,
                 surface,
                 same_sense,
@@ -1103,6 +1186,9 @@ impl<'a> Resolver<'a> {
                     face_index,
                     entity_id: face_id,
                     instance_id: inst_id,
+                    shell_id: shell_uid,
+                    is_closed_shell,
+                    is_void_shell,
                     surface_entity_id: 0,
                     surface: Surface3D::Plane { frame: plane },
                     same_sense: shell_orient ^ xf.reverses_orientation(),

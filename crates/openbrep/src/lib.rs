@@ -36,12 +36,18 @@
 #![forbid(unsafe_code)]
 
 pub mod afr;
+pub mod boolean;
+pub mod cad;
+pub mod doctor;
 pub mod error;
+pub mod fillet;
 pub mod geometry;
+pub mod hole_cap;
 pub mod math;
 pub mod nurbs;
 pub mod step_model;
 pub mod step_parser;
+pub mod step_writer;
 pub mod tessellate;
 
 #[cfg(feature = "python")]
@@ -54,12 +60,28 @@ pub use afr::{
     recognize_features, AfrReport, PartType, RecognizedChamfer, RecognizedFillet, RecognizedHole,
     RecognizedPocket, RecognizedSlot, TurningAxis,
 };
+pub use boolean::{boolean_cut, boolean_intersect, boolean_op, boolean_union, BooleanOp};
+pub use cad::{
+    compound, extrude, make_box, make_cone, make_cylinder, make_frustum, make_sphere, make_torus,
+    revolve, revolve_polyline, BRepSolid, Contour2D, ProfileSegmentRZ, Segment2D, Sketch2D,
+    SolidMesh, SolidRecipe, SolidSummary,
+};
+pub use doctor::{
+    diagnose_step, heal_step, sanitize_step_ascii, StepDiagnosis, StepHealOptions, StepHealReport,
+    StepHealthMetrics,
+};
 pub use error::{OpenBrepError, Result};
+pub use fillet::{chamfer_edges, fillet_edges, EdgeSelector};
 pub use geometry::{Curve2D, Curve3D, CurveKind, Surface3D, SurfaceKind};
+pub use hole_cap::{cap_holes_solid, cap_holes_step, HoleCapOptions, HoleCapReport, HoleCapSpec};
 pub use math::{Aabb3, Frame3D, Transform3D, Vec2, Vec3};
 pub use nurbs::{BSplineCurve2D, BSplineCurve3D, BSplineSurface3D};
 pub use step_model::{BRepModel, StepModelSummary};
 pub use step_parser::{ParseLimits, StepDocument, StepEntity, StepHeader, StepRecord, StepValue};
+pub use step_writer::{
+    export_model_to_step, export_model_to_step_bytes, export_solid_to_step,
+    export_solid_to_step_bytes,
+};
 pub use tessellate::{
     tessellate_model, BRepEdgePolyline, FaceSummary, FaceTypesSummary, TessellationOptions,
     TessellationResult,
