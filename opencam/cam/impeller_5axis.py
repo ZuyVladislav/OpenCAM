@@ -21,7 +21,7 @@ import math
 from typing import Any, Literal, Optional
 
 import numpy as np
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 try:
     import opencam_sim as _rust_sim
@@ -34,6 +34,16 @@ except Exception:  # pragma: no cover
     HAS_RUST_TRIDEXEL = False
 
 FiveAxisDialect = Literal["sinumerik", "fanuc", "heidenhain", "haas", "mazak", "okuma"]
+
+
+def _parse_strict_allow_draft(val: Any) -> bool:
+    if val is None:
+        return False
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str) and val.strip().lower() in {"false", "0", "no", "off", "f", "n", ""}:
+        return False
+    raise ValueError(f"Parameter 'allow_draft' must be a boolean, got {val!r}")
 
 
 # =============================================================================
@@ -296,6 +306,12 @@ class ImpellerSpec(BaseModel):
     feed_mm_min: float = Field(default=1400.0, gt=50.0, le=15000.0)
     channels_to_generate: int = Field(default=1, ge=1, le=24, description="Number of blade passages to post (1 for preview or all)")
     dialect: FiveAxisDialect = "sinumerik"
+    allow_draft: bool = False
+
+    @field_validator("allow_draft", mode="before")
+    @classmethod
+    def _check_impeller_allow_draft(cls, v: Any) -> bool:
+        return _parse_strict_allow_draft(v)
 
     @model_validator(mode="after")
     def _validate_impeller_geometry_and_cutter_envelope(self) -> "ImpellerSpec":
@@ -371,6 +387,7 @@ class ImpellerMachiningResult(BaseModel):
     max_gouge_mm: float = 0.0
     gouge_verified: bool = False
     release_gate: str = "NOT_VERIFIED"
+    gcode_blocked: bool = False
     tilted_repaired_points: int
     total_points: int
     channel_rough_points: int
@@ -1412,16 +1429,21 @@ def generate_impeller_blade_5axis(spec: ImpellerSpec) -> ImpellerMachiningResult
         if not gouge_verified
         else ("PASS" if (bvh_collisions == 0 and gouge_count == 0 and tridexel_holder_hits == 0) else "FAIL")
     )
+    gcode_blocked = (release_gate != "PASS") and not spec.allow_draft
 
-    gcode = _post_5axis_rtcp_gcode(
-        program_title="IMPELLER_5AX",
-        dialect=spec.dialect,
-        tool_number=11,
-        tool_diameter_mm=spec.tool_diameter_mm,
-        spindle_rpm=spec.spindle_rpm,
-        feed_mm_min=spec.feed_mm_min,
-        points=out_pts,
-        safe_z_mm=safe_z,
+    gcode = (
+        ""
+        if gcode_blocked
+        else _post_5axis_rtcp_gcode(
+            program_title="IMPELLER_5AX",
+            dialect=spec.dialect,
+            tool_number=11,
+            tool_diameter_mm=spec.tool_diameter_mm,
+            spindle_rpm=spec.spindle_rpm,
+            feed_mm_min=spec.feed_mm_min,
+            points=out_pts,
+            safe_z_mm=safe_z,
+        )
     )
 
     n_rough_total = n_rough_wide + n_rough_narrow
@@ -1441,6 +1463,7 @@ def generate_impeller_blade_5axis(spec: ImpellerSpec) -> ImpellerMachiningResult
         max_gouge_mm=round(max_gouge_mm, 4),
         gouge_verified=gouge_verified,
         release_gate=release_gate,
+        gcode_blocked=gcode_blocked,
         tilted_repaired_points=repaired_count,
         total_points=len(out_pts),
         channel_rough_points=n_rough_total,
@@ -1504,6 +1527,12 @@ class PortMachiningSpec(BaseModel):
     spindle_rpm: int = Field(default=10000, ge=1000, le=36000)
     feed_mm_min: float = Field(default=1100.0, gt=50.0, le=12000.0)
     dialect: FiveAxisDialect = "sinumerik"
+    allow_draft: bool = False
+
+    @field_validator("allow_draft", mode="before")
+    @classmethod
+    def _check_port_allow_draft(cls, v: Any) -> bool:
+        return _parse_strict_allow_draft(v)
 
     @model_validator(mode="after")
     def _sync_default_port_name(self) -> "PortMachiningSpec":
@@ -1527,6 +1556,7 @@ class PortMachiningResult(BaseModel):
     max_gouge_mm: float = 0.0
     gouge_verified: bool = False
     release_gate: str = "NOT_VERIFIED"
+    gcode_blocked: bool = False
     overlap_mm: float
     overlap_verified: bool
     inlet_points: int
@@ -1865,17 +1895,22 @@ def generate_port_machining_5axis(spec: PortMachiningSpec) -> PortMachiningResul
         if not gouge_verified
         else ("PASS" if (bvh_collisions == 0 and gouge_count == 0 and shank_collisions == 0) else "FAIL")
     )
+    gcode_blocked = (release_gate != "PASS") and not spec.allow_draft
 
     safe_z = round(max(35.0, float(inlet_portal_target[2]) + 25.0), 2)
-    gcode = _post_5axis_rtcp_gcode(
-        program_title="PORT_5AX",
-        dialect=spec.dialect,
-        tool_number=14,
-        tool_diameter_mm=spec.tool_diameter_mm,
-        spindle_rpm=spec.spindle_rpm,
-        feed_mm_min=spec.feed_mm_min,
-        points=out_pts,
-        safe_z_mm=safe_z,
+    gcode = (
+        ""
+        if gcode_blocked
+        else _post_5axis_rtcp_gcode(
+            program_title="PORT_5AX",
+            dialect=spec.dialect,
+            tool_number=14,
+            tool_diameter_mm=spec.tool_diameter_mm,
+            spindle_rpm=spec.spindle_rpm,
+            feed_mm_min=spec.feed_mm_min,
+            points=out_pts,
+            safe_z_mm=safe_z,
+        )
     )
 
     return PortMachiningResult(
@@ -1889,6 +1924,7 @@ def generate_port_machining_5axis(spec: PortMachiningSpec) -> PortMachiningResul
         max_gouge_mm=round(max_gouge_mm, 4),
         gouge_verified=gouge_verified,
         release_gate=release_gate,
+        gcode_blocked=gcode_blocked,
         overlap_mm=round(actual_overlap_mm, 2),
         overlap_verified=overlap_verified,
         inlet_points=inlet_pts,

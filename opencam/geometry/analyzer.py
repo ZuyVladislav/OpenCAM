@@ -315,13 +315,15 @@ def _extract_mesh_turning_profile(
     if not raw_pts:
         return [], round(max_r * 2.0, 3)
 
-    # Preserve exact shoulders/steps by emitting corner pairs where R jumps significantly
+    # Preserve exact shoulders, steps, and smooth curvature domes (spheres/splines where dr/dz ~ 0)
     simplified: list[ProfilePoint] = [ProfilePoint(z=round(z_min, 3), radius=raw_pts[0][1])]
     for i in range(1, len(raw_pts) - 1):
         zc, rc = raw_pts[i]
-        zp, rp = raw_pts[i - 1]
-        zn, rn = raw_pts[i + 1]
-        if abs(rc - rp) > 0.05 or abs(rn - rc) > 0.05:
+        _, rp = raw_pts[i - 1]
+        _, rn = raw_pts[i + 1]
+        last_r = simplified[-1].radius
+        is_extremum = (rc - rp) * (rn - rc) <= 0.0 and abs(rc - last_r) > 0.005
+        if abs(rc - rp) > 0.05 or abs(rn - rc) > 0.05 or abs(rc - last_r) > 0.035 or is_extremum:
             simplified.append(ProfilePoint(z=zc, radius=rc))
     simplified.append(ProfilePoint(z=round(z_max, 3), radius=raw_pts[-1][1]))
     return simplified, round(max_r * 2.0, 3)
@@ -537,6 +539,52 @@ def _extract_brep_turning_profile(
                                 }
                             )
 
+        elif stype == GeomAbs_Sphere:
+            sph = surf.Sphere()
+            loc = sph.Location()
+            if math.hypot(loc.X(), loc.Y()) < 0.25:
+                r_sph = float(sph.Radius())
+                zc = float(loc.Z())
+                if r_sph > 0.05:
+                    # Split v-interval [-pi/2, pi/2] at equator (v = 0, Z = zc) so each arc is monotonic in Z
+                    v_lo, v_hi = min(v0, v1), max(v0, v1)
+                    splits = [v_lo]
+                    if v_lo + 1e-3 < 0.0 < v_hi - 1e-3:
+                        splits.append(0.0)
+                    splits.append(v_hi)
+                    for s_idx in range(len(splits) - 1):
+                        sv0, sv1 = splits[s_idx], splits[s_idx + 1]
+                        if sv1 - sv0 < 1e-3:
+                            continue
+                        svm = 0.5 * (sv0 + sv1)
+                        p_a = surf.Value(u_mid, sv0)
+                        p_b = surf.Value(u_mid, sv1)
+                        p_m = surf.Value(u_mid, svm)
+                        if float(p_a.Z()) <= float(p_b.Z()):
+                            za, zb = float(p_a.Z()), float(p_b.Z())
+                            ra = math.hypot(p_a.X() - loc.X(), p_a.Y() - loc.Y())
+                            rb = math.hypot(p_b.X() - loc.X(), p_b.Y() - loc.Y())
+                        else:
+                            za, zb = float(p_b.Z()), float(p_a.Z())
+                            ra = math.hypot(p_b.X() - loc.X(), p_b.Y() - loc.Y())
+                            rb = math.hypot(p_a.X() - loc.X(), p_a.Y() - loc.Y())
+                        rm = math.hypot(p_m.X() - loc.X(), p_m.Y() - loc.Y())
+                        if zb - za > 1e-3:
+                            segs.append(
+                                {
+                                    "z0": za,
+                                    "z1": zb,
+                                    "r0": ra,
+                                    "r1": rb,
+                                    "kind": "torus",
+                                    "r_mid": rm,
+                                    "arc_r": r_sph,
+                                    "arc_zc": zc,
+                                    "arc_rc": 0.0,
+                                    "r_sample_mid": rm,
+                                }
+                            )
+
         elif stype == GeomAbs_Plane:
             pln = surf.Plane()
             n = pln.Axis().Direction()
@@ -646,6 +694,7 @@ def _extract_brep_turning_profile(
             and abs(prev["arc_r"] - seg["arc_r"]) < 1e-3
             and abs(prev["arc_zc"] - seg["arc_zc"]) < 1e-3
             and abs(prev["arc_rc"] - seg["arc_rc"]) < 1e-3
+            and (prev["r1"] - prev["r0"]) * (seg["r1"] - seg["r0"]) >= -1e-9
         ):
             prev["z1"] = seg["z1"]
             prev["r1"] = seg["r1"]

@@ -3549,6 +3549,166 @@ class OpenCAMService:
             )
         return shifted
 
+    @staticmethod
+    def _coerce_bool(val: Any, default: bool, key: str = "flag", *, strict: bool = False) -> bool:
+        if val is None:
+            return default
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, str):
+            low = val.strip().lower()
+            if low in {"false", "0", "no", "off", "f", "n", ""}:
+                return False
+            if not strict and low in {"true", "1", "yes", "on", "t"}:
+                return True
+            raise ValueError(f"Parameter '{key}' must be a boolean, got {val!r}")
+        raise ValueError(f"Parameter '{key}' must be a boolean, got {type(val).__name__}")
+
+    def _evaluate_setup_release_gate_pinned(
+        self,
+        project_id: str,
+        sess: _ProjectSession,
+        setup: Any,
+        raw_stp: SetupToolpath,
+        stp: SetupToolpath,
+        rep: Any,
+        iso_rep: Any,
+    ) -> tuple[ReleaseGateStatus, list[str], str]:
+        """Run digest-pinned simulation + fixture assembly + toolpath warning release gate for a setup."""
+        current_digest = self._compute_setup_verification_digest(sess, setup, raw_stp)
+
+        # Version-pinned simulation verification: invalidate stale simulation if setup/toolpath/fixtures changed
+        sim_res = sess.simulations.get(setup.id)
+        sim_dig = sess.simulation_digests.get(setup.id)
+        sim_stale = (
+            sim_res is None
+            or sim_dig != current_digest
+            or getattr(sim_res, "verification_digest", None) != current_digest
+        )
+        if sim_stale:
+            sess.simulations.pop(setup.id, None)
+            sess.simulation_digests.pop(setup.id, None)
+            try:
+                self.simulate(project_id, setup_id=setup.id, include_mesh=False)
+                sim_res = sess.simulations.get(setup.id)
+                sim_dig = sess.simulation_digests.get(setup.id)
+            except Exception:
+                sim_res = None
+                sim_dig = None
+
+        syntax_errs = [f"{i.code}: {i.message}" for i in rep.issues if i.severity == "error"]
+        iso_errs = [f"{d.code}: {d.message}" for d in iso_rep.issues if d.severity == "error"]
+
+        sim_digest_ok = (
+            sim_res is not None
+            and sim_dig == current_digest
+            and getattr(sim_res, "verification_digest", None) == current_digest
+        )
+        sim_run = sim_digest_ok
+        sim_coll_free = True
+        sim_coll_msgs: list[str] = []
+        sim_gouge_free = True
+        sim_gouge_cnt = 0
+        sim_max_gouge = 0.0
+        upstream_gate: Optional[ReleaseGateStatus] = None
+        upstream_reasons: list[str] = []
+        if sim_res is not None and sim_digest_ok:
+            sim_coll_free = bool(sim_res.collision_free) and len(sim_res.collisions) == 0
+            sim_coll_msgs = [f"{c.code}: {c.message}" for c in sim_res.collisions[:10]]
+            sim_gouge_free = bool(sim_res.gouge_free)
+            if not sim_gouge_free and sim_res.deviation_map is not None:
+                sim_gouge_cnt = int(sim_res.deviation_map.gouge_count)
+                sim_max_gouge = float(sim_res.deviation_map.max_gouge_mm)
+            raw_up = str(getattr(sim_res, "release_gate", "PASS") or "PASS")
+            if raw_up in {"PASS", "NOT_VERIFIED", "INCOMPLETE", "UNSUPPORTED", "FAIL"}:
+                upstream_gate = raw_up  # type: ignore[assignment]
+            else:
+                upstream_gate = "NOT_VERIFIED"
+            upstream_reasons = list(getattr(sim_res, "release_gate_reasons", []) or [])
+            if not bool(getattr(sim_res, "valid", True)) and upstream_gate == "PASS":
+                upstream_gate = "FAIL"
+                upstream_reasons.append("SIMULATION_INVALID")
+            if upstream_gate == "NOT_VERIFIED":
+                sim_run = False
+        elif not sim_digest_ok:
+            upstream_gate = "NOT_VERIFIED"
+            upstream_reasons = ["SIMULATION_DIGEST_MISSING_OR_STALE"]
+
+        # Version-pinned fixture collision verification: auto-verify active assemblies & reject stale/custom reports
+        has_active_fixture_asm = bool(
+            setup.fixture_assembly is not None
+            and any(c.enabled for c in setup.fixture_assembly.components)
+        )
+        fix_rep = sess.fixture_collision_reports.get(setup.id)
+        fix_dig = sess.fixture_report_digests.get(setup.id)
+        fix_digest_ok = (
+            fix_rep is not None
+            and bool(getattr(fix_rep, "is_official_setup_report", True))
+            and fix_dig == current_digest
+            and getattr(fix_rep, "verification_digest", None) == current_digest
+        )
+        if has_active_fixture_asm and not fix_digest_ok:
+            try:
+                self.check_fixture_assembly_collisions_in_setup(project_id, setup.id)
+                fix_rep = sess.fixture_collision_reports.get(setup.id)
+                fix_dig = sess.fixture_report_digests.get(setup.id)
+                fix_digest_ok = (
+                    fix_rep is not None
+                    and bool(getattr(fix_rep, "is_official_setup_report", True))
+                    and fix_dig == current_digest
+                    and getattr(fix_rep, "verification_digest", None) == current_digest
+                )
+            except Exception:
+                fix_rep = None
+                fix_digest_ok = False
+
+        fixture_verified = True if not has_active_fixture_asm else fix_digest_ok
+        fix_free = True
+        fix_msgs: list[str] = []
+        if fix_rep is not None and not getattr(fix_rep, "collision_free", True):
+            fix_free = False
+            fix_msgs = [h.message for h in getattr(fix_rep, "hits", [])[:5]] or ["FIXTURE_ASSEMBLY_COLLISION"]
+
+        extra_fail: list[str] = []
+        incomplete_reasons: list[str] = []
+        for op_tp in stp.operations:
+            for w in op_tp.warnings:
+                wu = w.upper()
+                if any(
+                    tok in wu
+                    for tok in (
+                        "BORING_BAR_COLLISION",
+                        "UNREACHABLE",
+                        "POST-REWIND CONTINUOUS 5X COLLISION",
+                        "LEFT 1 COLLISION",
+                        "COLLISION BLOCK(S)",
+                    )
+                ):
+                    extra_fail.append(f"{op_tp.operation_id}: {w}")
+                elif "INCOMPLETE" in wu or "RING_LIMIT" in wu:
+                    incomplete_reasons.append(f"{op_tp.operation_id}: {w}")
+
+        setup_gate, setup_reasons = evaluate_release_gate(
+            syntax_valid=rep.valid,
+            syntax_errors=syntax_errs,
+            iso_valid=iso_rep.valid,
+            iso_errors=iso_errs,
+            simulation_run=sim_run,
+            collision_free=sim_coll_free,
+            collision_messages=sim_coll_msgs,
+            gouge_free=sim_gouge_free,
+            gouge_count=sim_gouge_cnt,
+            max_gouge_mm=sim_max_gouge,
+            fixture_collision_free=fix_free,
+            fixture_collision_messages=fix_msgs,
+            fixture_verified=fixture_verified,
+            incomplete_reasons=incomplete_reasons,
+            extra_fail_reasons=extra_fail,
+            upstream_gate=upstream_gate,
+            upstream_reasons=upstream_reasons,
+        )
+        return setup_gate, setup_reasons, current_digest
+
     def postprocess(
         self,
         project_id: str,
@@ -3559,6 +3719,7 @@ class OpenCAMService:
         preset: Optional[str] = None,
         allow_draft: bool = False,
     ) -> PostprocessResponse:
+        allow_draft = self._coerce_bool(allow_draft, False, "allow_draft", strict=True)
         if project_id not in self._projects:
             raise KeyError(f"Unknown project_id '{project_id}'")
         sess = self._projects[project_id]
@@ -3597,14 +3758,10 @@ class OpenCAMService:
             "FAIL": 4,
         }
 
-        if not isinstance(allow_draft, bool):
-            raise ValueError(f"allow_draft must be a boolean, got {type(allow_draft).__name__}")
-
         for setup in sess.project.setups:
             if setup_id and setup.id != setup_id:
                 continue
             raw_stp = sess.toolpaths[setup.id]
-            current_digest = self._compute_setup_verification_digest(sess, setup, raw_stp)
             stp = self._shift_toolpath_for_wcs_datum(raw_stp, setup, machine)
             gcode = post.post_process(stp, machine, wcs_code=setup.wcs.code, config=cfg)
             if not isinstance(post, DeclarativePostProcessor):
@@ -3619,135 +3776,8 @@ class OpenCAMService:
             )
             iso_rep = verify_iso6983(gcode, dialect=verify_dialect, machine=machine)
 
-            # Version-pinned simulation verification: invalidate stale simulation if setup/toolpath/fixtures changed
-            sim_res = sess.simulations.get(setup.id)
-            sim_dig = sess.simulation_digests.get(setup.id)
-            sim_stale = (
-                sim_res is None
-                or sim_dig != current_digest
-                or getattr(sim_res, "verification_digest", None) != current_digest
-            )
-            if sim_stale:
-                sess.simulations.pop(setup.id, None)
-                sess.simulation_digests.pop(setup.id, None)
-                try:
-                    self.simulate(project_id, setup_id=setup.id, include_mesh=False)
-                    sim_res = sess.simulations.get(setup.id)
-                    sim_dig = sess.simulation_digests.get(setup.id)
-                except Exception:
-                    sim_res = None
-                    sim_dig = None
-
-            syntax_errs = [f"{i.code}: {i.message}" for i in rep.issues if i.severity == "error"]
-            iso_errs = [f"{d.code}: {d.message}" for d in iso_rep.issues if d.severity == "error"]
-
-            sim_digest_ok = (
-                sim_res is not None
-                and sim_dig == current_digest
-                and getattr(sim_res, "verification_digest", None) == current_digest
-            )
-            sim_run = sim_digest_ok
-            sim_coll_free = True
-            sim_coll_msgs: list[str] = []
-            sim_gouge_free = True
-            sim_gouge_cnt = 0
-            sim_max_gouge = 0.0
-            upstream_gate: Optional[ReleaseGateStatus] = None
-            upstream_reasons: list[str] = []
-            if sim_res is not None and sim_digest_ok:
-                sim_coll_free = bool(sim_res.collision_free) and len(sim_res.collisions) == 0
-                sim_coll_msgs = [f"{c.code}: {c.message}" for c in sim_res.collisions[:10]]
-                sim_gouge_free = bool(sim_res.gouge_free)
-                if not sim_gouge_free and sim_res.deviation_map is not None:
-                    sim_gouge_cnt = int(sim_res.deviation_map.gouge_count)
-                    sim_max_gouge = float(sim_res.deviation_map.max_gouge_mm)
-                raw_up = str(getattr(sim_res, "release_gate", "PASS") or "PASS")
-                if raw_up in {"PASS", "NOT_VERIFIED", "INCOMPLETE", "UNSUPPORTED", "FAIL"}:
-                    upstream_gate = raw_up  # type: ignore[assignment]
-                else:
-                    upstream_gate = "NOT_VERIFIED"
-                upstream_reasons = list(getattr(sim_res, "release_gate_reasons", []) or [])
-                if not bool(getattr(sim_res, "valid", True)) and upstream_gate == "PASS":
-                    upstream_gate = "FAIL"
-                    upstream_reasons.append("SIMULATION_INVALID")
-                if upstream_gate == "NOT_VERIFIED":
-                    sim_run = False
-            elif not sim_digest_ok:
-                upstream_gate = "NOT_VERIFIED"
-                upstream_reasons = ["SIMULATION_DIGEST_MISSING_OR_STALE"]
-
-            # Version-pinned fixture collision verification: auto-verify active assemblies & reject stale/custom reports
-            has_active_fixture_asm = bool(
-                setup.fixture_assembly is not None
-                and any(c.enabled for c in setup.fixture_assembly.components)
-            )
-            fix_rep = sess.fixture_collision_reports.get(setup.id)
-            fix_dig = sess.fixture_report_digests.get(setup.id)
-            fix_digest_ok = (
-                fix_rep is not None
-                and bool(getattr(fix_rep, "is_official_setup_report", True))
-                and fix_dig == current_digest
-                and getattr(fix_rep, "verification_digest", None) == current_digest
-            )
-            if has_active_fixture_asm and not fix_digest_ok:
-                try:
-                    self.check_fixture_assembly_collisions_in_setup(project_id, setup.id)
-                    fix_rep = sess.fixture_collision_reports.get(setup.id)
-                    fix_dig = sess.fixture_report_digests.get(setup.id)
-                    fix_digest_ok = (
-                        fix_rep is not None
-                        and bool(getattr(fix_rep, "is_official_setup_report", True))
-                        and fix_dig == current_digest
-                        and getattr(fix_rep, "verification_digest", None) == current_digest
-                    )
-                except Exception:
-                    fix_rep = None
-                    fix_digest_ok = False
-
-            fixture_verified = True if not has_active_fixture_asm else fix_digest_ok
-            fix_free = True
-            fix_msgs: list[str] = []
-            if fix_rep is not None and not getattr(fix_rep, "collision_free", True):
-                fix_free = False
-                fix_msgs = [h.message for h in getattr(fix_rep, "hits", [])[:5]] or ["FIXTURE_ASSEMBLY_COLLISION"]
-
-            extra_fail: list[str] = []
-            incomplete_reasons: list[str] = []
-            for op_tp in stp.operations:
-                for w in op_tp.warnings:
-                    wu = w.upper()
-                    if any(
-                        tok in wu
-                        for tok in (
-                            "BORING_BAR_COLLISION",
-                            "UNREACHABLE",
-                            "POST-REWIND CONTINUOUS 5X COLLISION",
-                            "LEFT 1 COLLISION",
-                            "COLLISION BLOCK(S)",
-                        )
-                    ):
-                        extra_fail.append(f"{op_tp.operation_id}: {w}")
-                    elif "INCOMPLETE" in wu or "RING_LIMIT" in wu:
-                        incomplete_reasons.append(f"{op_tp.operation_id}: {w}")
-
-            setup_gate, setup_reasons = evaluate_release_gate(
-                syntax_valid=rep.valid,
-                syntax_errors=syntax_errs,
-                iso_valid=iso_rep.valid,
-                iso_errors=iso_errs,
-                simulation_run=sim_run,
-                collision_free=sim_coll_free,
-                collision_messages=sim_coll_msgs,
-                gouge_free=sim_gouge_free,
-                gouge_count=sim_gouge_cnt,
-                max_gouge_mm=sim_max_gouge,
-                fixture_collision_free=fix_free,
-                fixture_collision_messages=fix_msgs,
-                fixture_verified=fixture_verified,
-                incomplete_reasons=incomplete_reasons,
-                extra_fail_reasons=extra_fail,
-                upstream_gate=upstream_gate,
-                upstream_reasons=upstream_reasons,
+            setup_gate, setup_reasons, current_digest = self._evaluate_setup_release_gate_pinned(
+                project_id, sess, setup, raw_stp, stp, rep, iso_rep
             )
 
             if setup_gate != "PASS":
@@ -3812,8 +3842,10 @@ class OpenCAMService:
         post_config: Optional[dict[str, Any]] = None,
         code_replacements: Optional[dict[str, str]] = None,
         comment_banner: Optional[str] = None,
+        allow_draft: bool = False,
     ) -> dict[str, Any]:
         """Generate live G-code preview for the Studio Postprocessor Builder without persisting files."""
+        allow_draft = self._coerce_bool(allow_draft, False, "allow_draft", strict=True)
         if project_id not in self._projects:
             raise KeyError(f"Unknown project_id '{project_id}'")
         sess = self._projects[project_id]
@@ -3824,7 +3856,8 @@ class OpenCAMService:
         setup = next((s for s in sess.project.setups if not setup_id or s.id == setup_id), None)
         if setup is None:
             raise KeyError(f"Setup '{setup_id}' not found in project '{project_id}'")
-        stp = self._shift_toolpath_for_wcs_datum(sess.toolpaths[setup.id], setup, machine)
+        raw_stp = sess.toolpaths[setup.id]
+        stp = self._shift_toolpath_for_wcs_datum(raw_stp, setup, machine)
 
         post_key = (postprocessor or sess.project.postprocessor or "haas").strip().lower()
         cfg = PostProcessorConfig.model_validate(post_config or {})
@@ -3868,8 +3901,17 @@ class OpenCAMService:
             expected_tap_specs=expected_taps or None,
         )
         iso_rep = verify_iso6983(gcode, dialect=verify_dialect, machine=machine)
+        setup_gate, setup_reasons, current_digest = self._evaluate_setup_release_gate_pinned(
+            project_id, sess, setup, raw_stp, stp, rep, iso_rep
+        )
+        gcode_hash = hashlib.sha256(gcode.encode("utf-8")).hexdigest()
+        full_digest = hashlib.sha256(
+            f"{current_digest}:{base_dialect or post_key}:{gcode_hash}".encode("utf-8")
+        ).hexdigest()
+        blocked = (setup_gate != "PASS") and not allow_draft
+        emitted_gcode = "" if blocked else gcode
         frame_lines: list[Optional[int]] = []
-        if setup.id in sess.simulations:
+        if setup.id in sess.simulations and not blocked:
             frame_lines = bind_frames_to_gcode_lines(
                 sess.simulations[setup.id].frames, gcode, dialect=verify_dialect
             )
@@ -3880,8 +3922,12 @@ class OpenCAMService:
             "dialect": base_dialect or post_key,
             "base_dialect": verify_dialect,
             "file_extension": post.file_extension,
-            "gcode": gcode,
-            "line_count": len(gcode.splitlines()),
+            "release_gate": setup_gate,
+            "release_gate_reasons": setup_reasons,
+            "verification_digest": full_digest,
+            "gcode_blocked": blocked,
+            "gcode": emitted_gcode,
+            "line_count": len(emitted_gcode.splitlines()),
             "effective_config": cfg.model_dump(),
             "verification": rep.model_dump(),
             "iso_verification": iso_rep.model_dump(),
@@ -4103,6 +4149,7 @@ class OpenCAMService:
         )
         if apply_result:
             sess.toolpaths[setup_id] = res.balanced_setup_tp
+            self._invalidate_setup_verification_cache(sess, setup_id)
         return res
 
     def get_manufacturing_economics(
@@ -4311,9 +4358,9 @@ class OpenCAMService:
         from opencam.cam.wire_edm import simulate_wire_edm_3d as _sim_edm_3d
 
         raw = dict(spec or {}) if isinstance(spec, dict) else spec
-        eff_cut_tabs = cut_tabs
+        eff_cut_tabs = self._coerce_bool(cut_tabs, False, "cut_tabs")
         if isinstance(raw, dict) and "cut_tabs" in raw:
-            eff_cut_tabs = bool(raw.pop("cut_tabs"))
+            eff_cut_tabs = self._coerce_bool(raw.pop("cut_tabs"), eff_cut_tabs, "cut_tabs")
         obj = raw if isinstance(raw, WireEdm4AxisSpec) else WireEdm4AxisSpec.model_validate(raw or {})
         return _sim_edm_3d(obj, cut_tabs=eff_cut_tabs).model_dump()
 
@@ -5065,11 +5112,19 @@ class OpenCAMService:
         if op is None:
             raise KeyError(f"Operation '{op_id}' not found in setup '{setup_id}'")
 
-        spec = EntryPointEditSpec.model_validate(payload)
+        data_ep = dict(payload or {})
+        allow_draft = self._coerce_bool(data_ep.pop("allow_draft", None), False, "allow_draft", strict=True)
+        spec = EntryPointEditSpec.model_validate(data_ep)
+        min_safe_z = self._compute_setup_min_safe_z(sess, setup)
+        if spec.safe_z is not None and float(spec.safe_z) < min_safe_z - 1e-6:
+            raise ValueError(
+                f"Unsafe entry safe_z={float(spec.safe_z):.3f} mm is below required clearance {min_safe_z:.3f} mm"
+            )
         op.params["manual_entry_point"] = spec.model_dump()
         tp_resp = self.generate_toolpath(project_id, setup_id=setup_id)
         sim_resp = self.simulate(project_id, setup_id=setup_id, include_mesh=False)
-        post_resp = self.postprocess(project_id, setup_id=setup_id, allow_draft=True)
+        post_resp = self.postprocess(project_id, setup_id=setup_id, allow_draft=allow_draft)
+        st_res = post_resp.setups[0] if post_resp.setups else None
         return {
             "project_id": project_id,
             "setup_id": setup_id,
@@ -5078,10 +5133,11 @@ class OpenCAMService:
             "lead_mode": spec.lead_mode,
             "release_gate": post_resp.release_gate,
             "release_gate_reasons": post_resp.release_gate_reasons,
-            "draft_preview": post_resp.release_gate != "PASS",
+            "gcode_blocked": bool(st_res.gcode_blocked) if st_res is not None else (post_resp.release_gate != "PASS"),
+            "draft_preview": bool(allow_draft and post_resp.release_gate != "PASS"),
             "toolpath": tp_resp.model_dump(),
             "simulation": sim_resp.model_dump(),
-            "gcode": post_resp.setups[0].gcode if post_resp.setups else "",
+            "gcode": st_res.gcode if st_res is not None else "",
         }
 
     def list_keep_out_zones(self, project_id: str, setup_id: str) -> dict[str, Any]:
@@ -5111,7 +5167,9 @@ class OpenCAMService:
         if setup is None:
             raise KeyError(f"Setup '{setup_id}' not found")
 
-        zone = KeepOutZoneSpec.model_validate(payload)
+        data_ko = dict(payload or {})
+        allow_draft = self._coerce_bool(data_ko.pop("allow_draft", None), False, "allow_draft", strict=True)
+        zone = KeepOutZoneSpec.model_validate(data_ko)
         zones_map = dict(sess.project.metadata.get("keep_out_zones") or {})
         cur_list = [z for z in (zones_map.get(setup_id) or []) if str(z.get("id")) != zone.id]
         cur_list.append(zone.model_dump())
@@ -5126,7 +5184,8 @@ class OpenCAMService:
         setup.fixture_boxes = existing_fx
 
         tp_resp = self.generate_toolpath(project_id, setup_id=setup_id)
-        post_resp = self.postprocess(project_id, setup_id=setup_id, allow_draft=True)
+        post_resp = self.postprocess(project_id, setup_id=setup_id, allow_draft=allow_draft)
+        st_res = post_resp.setups[0] if post_resp.setups else None
         rep = ((sess.project.metadata.get("shopfloor_overrides_last") or {}).get("keep_out_reports") or {}).get(setup_id, {})
         return {
             "project_id": project_id,
@@ -5135,10 +5194,11 @@ class OpenCAMService:
             "zones": cur_list,
             "release_gate": post_resp.release_gate,
             "release_gate_reasons": post_resp.release_gate_reasons,
-            "draft_preview": post_resp.release_gate != "PASS",
+            "gcode_blocked": bool(st_res.gcode_blocked) if st_res is not None else (post_resp.release_gate != "PASS"),
+            "draft_preview": bool(allow_draft and post_resp.release_gate != "PASS"),
             "avoidance_report": rep,
             "toolpath": tp_resp.model_dump(),
-            "gcode": post_resp.setups[0].gcode if post_resp.setups else "",
+            "gcode": st_res.gcode if st_res is not None else "",
         }
 
     def delete_keep_out_zone(self, project_id: str, setup_id: str, zone_id: str) -> dict[str, Any]:
@@ -5337,8 +5397,8 @@ class OpenCAMService:
             max_tilt_change_deg=_opt_num("max_tilt_change_deg", 60.0),
             max_step_deg=_opt_num("max_step_deg", 12.0),
             safety_margin_mm=_opt_num("safety_margin_mm", 0.75),
-            enable_rewind_retract=bool(
-                True if data.get("enable_rewind_retract") is None else data.get("enable_rewind_retract")
+            enable_rewind_retract=self._coerce_bool(
+                data.get("enable_rewind_retract"), True, "enable_rewind_retract"
             ),
             rewind_retract_distance_mm=_opt_num("rewind_retract_distance_mm", 15.0),
             rewind_clearance_z_mm=_opt_num("rewind_clearance_z_mm", 10.0),

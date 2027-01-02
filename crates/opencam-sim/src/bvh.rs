@@ -496,23 +496,59 @@ fn eval_pose_triangle_gouge(
         let h_hi = (flute_length - tol).max(h_lo + 1e-6);
         let s0 = v_add(tip, v_scale(u, h_lo));
         let s1 = v_add(tip, v_scale(u, h_hi));
-        let (d_cyl, q_cyl) = segment_triangle_distance(s0, s1, t.a, t.b, t.c);
-        if d_cyl < radius - tol {
-            let rel = v_sub(q_cyl, tip);
+        let eval_cyl_pt = |q: Vec3| -> f64 {
+            let rel = v_sub(q, tip);
             let h_q = v_dot(rel, u);
             let perp = v_sub(rel, v_scale(u, h_q));
             let r_perp = v_len_sq(perp).sqrt();
             if h_q > tol && h_q < flute_length - tol && r_perp < radius - tol {
                 let pen_vol = (radius - r_perp).min(h_q).min(flute_length - h_q);
                 if pen_vol > tol {
-                    let pen_eff = if un > 0.5 {
+                    return if un > 0.5 {
                         pen_vol.max((h_q * un).min(flute_length - h_q))
                     } else {
                         pen_vol
                     };
-                    if pen_eff > best_pen {
-                        best_pen = pen_eff;
-                        best_pt = q_cyl;
+                }
+            }
+            0.0
+        };
+        let (d_cyl, q_cyl) = segment_triangle_distance(s0, s1, t.a, t.b, t.c);
+        if d_cyl < radius - tol {
+            let pen_c = eval_cyl_pt(q_cyl);
+            if pen_c > best_pen {
+                best_pen = pen_c;
+                best_pt = q_cyl;
+            }
+        }
+
+        // Exact flat-endmill bottom-rim check on sloped 3D faces (where centerline tip sits above the face
+        // while the circular bottom cutting edge `tip + R * dir_r` gouges beneath the inclined triangle).
+        let n_par = v_dot(t.normal, u);
+        let n_perp = v_sub(t.normal, v_scale(u, n_par));
+        let n_perp_len = v_len_sq(n_perp).sqrt();
+        if n_perp_len > 1e-6 && radius > tol * 2.0 {
+            let e_steep = v_scale(n_perp, 1.0 / n_perp_len);
+            let r_rim = (radius - tol).max(tol);
+            let h_max_ray = (flute_length - tol).max(tol);
+            for sign in [1.0_f64, -1.0_f64] {
+                let dir_r = v_scale(e_steep, sign);
+                let p_rim = v_add(tip, v_scale(dir_r, radius));
+                let q_rim = closest_point_on_triangle(p_rim, t.a, t.b, t.c);
+                let pen_q = eval_cyl_pt(q_rim);
+                if pen_q > best_pen {
+                    best_pen = pen_q;
+                    best_pt = q_rim;
+                }
+
+                let p_ray = v_add(tip, v_scale(dir_r, r_rim));
+                if let Some((h_rim, hit_rim)) =
+                    ray_triangle_intersect(p_ray, u, t.a, t.b, t.c, tol, h_max_ray)
+                {
+                    let pen_rim = (h_rim * un).min(flute_length - h_rim);
+                    if pen_rim > tol && pen_rim > best_pen {
+                        best_pen = pen_rim;
+                        best_pt = hit_rim;
                     }
                 }
             }
@@ -857,9 +893,12 @@ impl TriangleBvh {
                 let mut local_pt = tri_best_pt[ti];
                 let mut updated = false;
 
+                let tri_rad = tri.bbox.expanded(r + 0.02);
+
                 // Exact critical parameters along segment for this triangle:
-                // endpoints, plane crossing, closest segment-triangle point, centroid & vertex projections.
-                let mut ts = [0.0_f64; 24];
+                // endpoints, plane crossings (tip/mid/top), axis-sweep plane crossings with all 3 triangle edges,
+                // closest segment-triangle points (tip/mid/top), vertex projections, and dense slab interior samples.
+                let mut ts = [0.0_f64; 96];
                 let mut n_ts = 0usize;
                 let mut push_t = |val: f64| {
                     if n_ts < ts.len() {
@@ -870,39 +909,116 @@ impl TriangleBvh {
                 push_t(0.0);
                 if seg_len > 1e-7 || is_5x_tilt {
                     push_t(1.0);
-                    let denom = v_dot(d_seg, tri.normal);
-                    if denom.abs() > 1e-12 {
-                        let t_pl = v_dot(v_sub(tri.a, seg.p0), tri.normal) / denom;
-                        if t_pl > 0.0 && t_pl < 1.0 {
-                            push_t(t_pl);
+                    let mid0 = v_add(seg.p0, v_scale(u0, fl * 0.5));
+                    let mid1 = v_add(seg.p1, v_scale(u1, fl * 0.5));
+                    for &(sa, sb) in &[(seg.p0, seg.p1), (mid0, mid1), (top0, top1)] {
+                        let ds = v_sub(sb, sa);
+                        let denom = v_dot(ds, tri.normal);
+                        if denom.abs() > 1e-12 {
+                            let t_pl = v_dot(v_sub(tri.a, sa), tri.normal) / denom;
+                            if t_pl > 0.0 && t_pl < 1.0 {
+                                push_t(t_pl);
+                            }
                         }
                     }
                     if seg_len_sq > 1e-12 {
                         let inv_l2 = 1.0 / seg_len_sq;
-                        let (_, q_near) = segment_triangle_distance(seg.p0, seg.p1, tri.a, tri.b, tri.c);
-                        let t_near = (v_dot(v_sub(q_near, seg.p0), d_seg) * inv_l2).clamp(0.0, 1.0);
-                        if t_near > 0.0 && t_near < 1.0 {
-                            push_t(t_near);
+                        let u_avg = v_norm(v_add(u0, u1));
+                        let d_par = v_dot(d_seg, u_avg);
+                        let d_perp = v_sub(d_seg, v_scale(u_avg, d_par));
+                        let d_perp_sq = v_len_sq(d_perp);
+
+                        let project_to_t = |pt: Vec3| -> f64 {
+                            let rel = v_sub(pt, seg.p0);
+                            if d_perp_sq > 1e-9 {
+                                (v_dot(rel, d_perp) / d_perp_sq).clamp(0.0, 1.0)
+                            } else {
+                                (v_dot(rel, d_seg) * inv_l2).clamp(0.0, 1.0)
+                            }
+                        };
+
+                        for &(sa, sb) in &[(seg.p0, seg.p1), (mid0, mid1), (top0, top1)] {
+                            let (_, q_near) = segment_triangle_distance(sa, sb, tri.a, tri.b, tri.c);
+                            let t_near = project_to_t(q_near);
+                            if t_near > 0.0 && t_near < 1.0 {
+                                push_t(t_near);
+                            }
                         }
+
+                        // Exact crossing of all 3 triangle edges with the plane swept by the cutter centerline
+                        let n_sweep = v_cross(d_seg, u_avg);
+                        if v_len_sq(n_sweep) > 1e-12 {
+                            for &(ea, eb) in &[(tri.a, tri.b), (tri.b, tri.c), (tri.c, tri.a)] {
+                                let de = v_sub(eb, ea);
+                                let den_e = v_dot(de, n_sweep);
+                                if den_e.abs() > 1e-12 {
+                                    let s_e = v_dot(v_sub(seg.p0, ea), n_sweep) / den_e;
+                                    if (0.0..=1.0).contains(&s_e) {
+                                        let p_edge = v_add(ea, v_scale(de, s_e));
+                                        let t_edge = project_to_t(p_edge);
+                                        if t_edge > 0.0 && t_edge < 1.0 {
+                                            push_t(t_edge);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         for &vp in &[tri.centroid, tri.a, tri.b, tri.c] {
-                            let tv = (v_dot(v_sub(vp, seg.p0), d_seg) * inv_l2).clamp(0.0, 1.0);
+                            let tv = project_to_t(vp);
                             if tv > 0.0 && tv < 1.0 {
                                 push_t(tv);
                             }
                         }
                     }
-                    // For tilting 5X or long sloped segments, add bounded interior samples inside triangle slab
-                    if is_5x_tilt || v_dot(d_seg, u0).abs() > 1e-3 {
-                        let n_mid = ((seg_len / r.clamp(0.5, 4.0)).ceil() as usize)
-                            .max((ang_deg / 3.0).ceil() as usize)
-                            .clamp(2, 16);
-                        for s in 1..n_mid {
-                            push_t(s as f64 / n_mid as f64);
+
+                    // Compute conservative t-slab [t_lo, t_hi] where swept tool volume overlaps tri_rad
+                    let mut t_lo = 0.0_f64;
+                    let mut t_hi = 1.0_f64;
+                    let tool_reach = fl + r + 0.05;
+                    let box_lo = [
+                        tri_rad.min[0] - tool_reach,
+                        tri_rad.min[1] - tool_reach,
+                        tri_rad.min[2] - tool_reach,
+                    ];
+                    let box_hi = [
+                        tri_rad.max[0] + tool_reach,
+                        tri_rad.max[1] + tool_reach,
+                        tri_rad.max[2] + tool_reach,
+                    ];
+                    let mut slab_ok = true;
+                    for ax_i in 0..3 {
+                        if d_seg[ax_i].abs() > 1e-9 {
+                            let inv_d = 1.0 / d_seg[ax_i];
+                            let mut t1 = (box_lo[ax_i] - seg.p0[ax_i]) * inv_d;
+                            let mut t2 = (box_hi[ax_i] - seg.p0[ax_i]) * inv_d;
+                            if t1 > t2 {
+                                std::mem::swap(&mut t1, &mut t2);
+                            }
+                            t_lo = t_lo.max(t1);
+                            t_hi = t_hi.min(t2);
+                            if t_lo > t_hi {
+                                slab_ok = false;
+                                break;
+                            }
+                        } else if seg.p0[ax_i] < box_lo[ax_i] || seg.p0[ax_i] > box_hi[ax_i] {
+                            slab_ok = false;
+                            break;
+                        }
+                    }
+                    if slab_ok && t_hi > t_lo + 1e-6 {
+                        let span_len = seg_len * (t_hi - t_lo);
+                        let n_mid = ((span_len / (r * 0.65).clamp(0.4, 3.5)).ceil() as usize)
+                            .max((ang_deg * (t_hi - t_lo) / 2.5).ceil() as usize)
+                            .clamp(2, 48);
+                        for s in 0..=n_mid {
+                            let tv = t_lo + (t_hi - t_lo) * (s as f64 / n_mid as f64);
+                            if tv > 0.0 && tv < 1.0 {
+                                push_t(tv);
+                            }
                         }
                     }
                 }
-
-                let tri_rad = tri.bbox.expanded(r + 0.02);
                 for &t_val in &ts[..n_ts] {
                     let tip = v_add(seg.p0, v_scale(d_seg, t_val));
                     let u = if is_5x_tilt {
@@ -965,5 +1081,58 @@ impl TriangleBvh {
             max_gouge_mm: (max_gouge * 10000.0).round() / 10000.0,
             contacts,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_giant_sloped_3d_triangle_centerline_and_flat_rim_gouges() {
+        // 1. Giant 200mm sloped 3D triangle pierced at mid-flute while tip path stays far below
+        let verts_slope: Vec<f32> = vec![
+            -100.0, -16.0, 25.0,
+            -100.0, 100.0, 25.0,
+            100.0, 16.0, -35.0,
+        ];
+        let bvh_slope = TriangleBvh::build(&verts_slope, &[0, 1, 2]);
+        let rep1 = bvh_slope.check_mill_segments_gouge(
+            &[MillSegmentQuery {
+                p0: [-50.0, 0.0, -20.0],
+                p1: [45.0, 0.0, -20.0],
+                axis0: [0.0, 0.0, 1.0],
+                axis1: [0.0, 0.0, 1.0],
+                tool_radius: 5.0,
+                flute_length: 20.0,
+                is_ball: false,
+            }],
+            0.005,
+        );
+        assert!(rep1.gouge_count >= 1, "Expected centerline pierce gouge on giant sloped triangle, got {rep1:?}");
+        assert!(rep1.max_gouge_mm >= 4.5, "Expected >= 4.5 mm penetration, got {rep1:?}");
+
+        // 2. 200x200mm sloped 3D plane Z = 0.8 * X gouged by flat-endmill bottom rim while tip sits above Z=0
+        let verts_plane: Vec<f32> = vec![
+            -100.0, -100.0, -80.0,
+            100.0, -100.0, 80.0,
+            100.0, 100.0, 80.0,
+            -100.0, 100.0, -80.0,
+        ];
+        let bvh_plane = TriangleBvh::build(&verts_plane, &[0, 1, 2, 0, 2, 3]);
+        let rep2 = bvh_plane.check_mill_segments_gouge(
+            &[MillSegmentQuery {
+                p0: [0.0, -20.0, 0.2],
+                p1: [0.0, 20.0, 0.2],
+                axis0: [0.0, 0.0, 1.0],
+                axis1: [0.0, 0.0, 1.0],
+                tool_radius: 5.0,
+                flute_length: 25.0,
+                is_ball: false,
+            }],
+            0.005,
+        );
+        assert!(rep2.gouge_count >= 1, "Expected flat-endmill bottom rim gouge on 200x200 sloped face, got {rep2:?}");
+        assert!(rep2.max_gouge_mm > 2.5, "Expected ~2.96 mm normal rim gouge, got {rep2:?}");
     }
 }

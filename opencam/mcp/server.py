@@ -955,6 +955,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "post_config": {"type": "object"},
                     "code_replacements": {"type": "object"},
                     "comment_banner": {"type": "string"},
+                    "allow_draft": {"type": "boolean", "default": False},
                 },
                 required=["project_id"],
             ),
@@ -1933,9 +1934,9 @@ class OpenCAMMCPServer:
             return val
         if isinstance(val, str):
             low = val.strip().lower()
-            if low in {"false", "0", "no"}:
+            if low in {"false", "0", "no", "off", "f", "n", ""}:
                 return False
-            if not strict and low in {"true", "1", "yes"}:
+            if not strict and low in {"true", "1", "yes", "on", "t"}:
                 return True
             raise ValueError(f"Parameter '{key}' must be a boolean, got string {val!r}")
         raise ValueError(f"Parameter '{key}' must be a boolean, got {type(val).__name__}")
@@ -2363,7 +2364,7 @@ class OpenCAMMCPServer:
                 project_id=self._req_str(args, "project_id"),
                 setup_id=self._req_str(args, "setup_id"),
                 op_id=self._req_str(args, "op_id"),
-                enabled=bool(args["enabled"]),
+                enabled=self._opt_bool(args, "enabled", True),
             )
         if name == "cam_delete_operation":
             return s.delete_operation(
@@ -2598,6 +2599,7 @@ class OpenCAMMCPServer:
                 post_config=args.get("post_config"),
                 code_replacements=args.get("code_replacements"),
                 comment_banner=args.get("comment_banner"),
+                allow_draft=self._opt_bool(args, "allow_draft", False, strict=True),
             )
         if name == "cam_download_gcode":
             project_id = self._req_str(args, "project_id")
@@ -2681,7 +2683,8 @@ class OpenCAMMCPServer:
             return s.generate_wire_edm_4axis(spec_arg).model_dump()
         if name == "cam_simulate_wire_edm_3d":
             spec_arg = dict(args.get("spec")) if isinstance(args.get("spec"), dict) else dict(args)
-            cut_tabs = bool(args.get("cut_tabs", spec_arg.pop("cut_tabs", False)))
+            raw_ct = args.get("cut_tabs", spec_arg.pop("cut_tabs", False))
+            cut_tabs = self._opt_bool({"cut_tabs": raw_ct}, "cut_tabs", False)
             return s.simulate_wire_edm_3d(spec_arg, cut_tabs=cut_tabs)
         if name == "cam_generate_surface_comp_3d":
             return s.generate_surface_comp_3d(args)
@@ -2854,17 +2857,20 @@ class OpenCAMMCPServer:
 
         # --- Manual Shop-Floor 3D Editing ---
         if name == "cam_set_entry_point":
+            ep_payload: dict[str, Any] = {
+                "entry_x": self._req_float(args, "entry_x"),
+                "entry_y": self._req_float(args, "entry_y"),
+                "entry_z": args.get("entry_z"),
+                "safe_z": args.get("safe_z"),
+                "lead_mode": self._opt_str(args, "lead_mode", "helical"),
+            }
+            if "allow_draft" in args:
+                ep_payload["allow_draft"] = args["allow_draft"]
             return s.set_operation_entry_point(
                 self._req_str(args, "project_id"),
                 self._req_str(args, "setup_id"),
                 self._req_str(args, "op_id"),
-                {
-                    "entry_x": self._req_float(args, "entry_x"),
-                    "entry_y": self._req_float(args, "entry_y"),
-                    "entry_z": args.get("entry_z"),
-                    "safe_z": args.get("safe_z"),
-                    "lead_mode": self._opt_str(args, "lead_mode", "helical"),
-                },
+                ep_payload,
             )
         if name == "cam_list_keep_out_zones":
             return s.list_keep_out_zones(self._req_str(args, "project_id"), self._req_str(args, "setup_id"))

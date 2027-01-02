@@ -166,6 +166,7 @@ class PostPreviewRequest(BaseModel):
     post_config: dict[str, Any] = Field(default_factory=dict)
     code_replacements: dict[str, str] = Field(default_factory=dict)
     comment_banner: Optional[str] = None
+    allow_draft: Any = False
 
 
 class BackplotRequest(BaseModel):
@@ -194,16 +195,25 @@ class SwissPlanRequest(BaseModel):
     part_spec: dict[str, Any] = Field(default_factory=dict)
 
 
-def _strict_bool(val: Any, default: bool, key: str = "flag", *, strict: bool = False) -> bool:
+def _strict_bool(
+    val: Any,
+    default: bool,
+    key: str = "flag",
+    *,
+    strict: bool = False,
+    allow_query_true: bool = False,
+) -> bool:
     if val is None:
         return default
     if isinstance(val, bool):
         return val
     if isinstance(val, str):
         low = val.strip().lower()
-        if low in {"false", "0", "no"}:
+        if low in {"false", "0", "no", "off", "f", "n", ""}:
             return False
-        if not strict and low in {"true", "1", "yes"}:
+        if allow_query_true and low == "true":
+            return True
+        if not strict and low in {"true", "1", "yes", "on", "t"}:
             return True
         raise ValueError(f"Parameter '{key}' must be a boolean, got {val!r}")
     raise ValueError(f"Parameter '{key}' must be a boolean, got {type(val).__name__}")
@@ -1088,9 +1098,12 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
         tool_change_style: Optional[str] = None,
         coolant_on_code: Optional[str] = None,
         coolant_off_code: Optional[str] = None,
-        allow_draft: bool = False,
+        allow_draft: Optional[str] = Query(default=None),
     ) -> dict[str, Any]:
         try:
+            draft_flag = _strict_bool(
+                allow_draft, False, "allow_draft", strict=True, allow_query_true=True
+            )
             overrides = {
                 "arc_format": arc_format,
                 "retract_mode": retract_mode,
@@ -1109,7 +1122,7 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
                 postprocessor=postprocessor,
                 post_config=p_cfg or None,
                 preset=preset,
-                allow_draft=allow_draft,
+                allow_draft=draft_flag,
             ).model_dump()
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -1119,6 +1132,7 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
     @app.post("/api/projects/{project_id}/gcode/preview")
     def api_preview_gcode(project_id: str, req: PostPreviewRequest) -> dict[str, Any]:
         try:
+            draft_flag = _strict_bool(req.allow_draft, False, "allow_draft", strict=True)
             return svc.preview_postprocess(
                 project_id,
                 setup_id=req.setup_id,
@@ -1127,6 +1141,7 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
                 post_config=req.post_config,
                 code_replacements=req.code_replacements,
                 comment_banner=req.comment_banner,
+                allow_draft=draft_flag,
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -1148,9 +1163,12 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
         tool_change_style: Optional[str] = None,
         coolant_on_code: Optional[str] = None,
         coolant_off_code: Optional[str] = None,
-        allow_draft: bool = False,
+        allow_draft: Optional[str] = Query(default=None),
     ) -> PlainTextResponse:
         try:
+            draft_flag = _strict_bool(
+                allow_draft, False, "allow_draft", strict=True, allow_query_true=True
+            )
             overrides = {
                 "arc_format": arc_format,
                 "retract_mode": retract_mode,
@@ -1169,12 +1187,12 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
                 postprocessor=postprocessor,
                 post_config=p_cfg or None,
                 preset=preset,
-                allow_draft=allow_draft,
+                allow_draft=draft_flag,
             )
             if not res.setups:
                 raise HTTPException(status_code=404, detail=f"Setup '{setup_id}' not found")
             s = res.setups[0]
-            if (s.release_gate != "PASS" or not res.all_valid) and not allow_draft:
+            if (s.release_gate != "PASS" or not res.all_valid) and not draft_flag:
                 raise HTTPException(
                     status_code=422,
                     detail={
@@ -1189,7 +1207,7 @@ def create_app(workspace_dir: str | Path = "out/studio_workspace") -> FastAPI:
                 "Content-Disposition": f'attachment; filename="{fname}"',
                 "X-OpenCAM-Release-Gate": str(s.release_gate),
             }
-            if allow_draft and s.release_gate != "PASS":
+            if draft_flag and s.release_gate != "PASS":
                 headers["X-OpenCAM-Draft-Export"] = "true"
             return PlainTextResponse(content=s.gcode, headers=headers)
         except HTTPException:
