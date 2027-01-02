@@ -122,3 +122,15 @@ Use Conventional Commits:
 - Add or update automated tests in `tests/` (or Rust `#[test]` units in `crates/opencam-sim/`).
 - Confirm `ruff check opencam tests`, `pytest`, and (for Rust changes) `cargo test` + `cargo clippy -- -D warnings` pass.
 - Update [PRODUCTION_MATRIX.md](PRODUCTION_MATRIX.md) or [ROADMAP.md](ROADMAP.md) if a capability changes maturity level.
+
+---
+
+## Contributor License Agreement (CLA)
+
+Before a pull request from an external contributor can be merged, the author must sign our lightweight [Individual Contributor License Agreement (CLA.md)](CLA.md) (based on Apache ICLA v2.2).
+
+You only need to sign once by posting this comment on your pull request:
+
+```text
+I have read the CLA Document and I hereby sign the CLA
+```
