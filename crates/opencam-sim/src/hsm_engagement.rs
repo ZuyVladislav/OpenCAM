@@ -585,6 +585,14 @@ pub fn compute_hsm_engagement_profile(
     cfg: &HsmEngagementConfig,
 ) -> Result<HsmEngagementProfile, String> {
     cfg.validate()?;
+    // NEW-P1-05: Strictly reject any NaN/Inf coordinate instead of silently treating it as air cut
+    for (i, &(x, y)) in points_xy.iter().enumerate() {
+        if !x.is_finite() || !y.is_finite() {
+            return Err(format!(
+                "Non-finite XY coordinate at index {i}: ({x}, {y}) (NaN/Inf rejected)"
+            ));
+        }
+    }
     if points_xy.len() < 2 {
         return Ok(HsmEngagementProfile {
             engagement_angles_deg: Vec::new(),
@@ -734,15 +742,25 @@ mod tests {
             stock_bounds: Some([0.0, 20.0, 0.0, 20.0]),
             ..Default::default()
         };
-        // Empty / 1-point / out-of-bounds / NaN path -> zero panics
+        // Empty / 1-point / finite out-of-bounds path -> zero panics; NaN/Inf -> Err (NEW-P1-05)
         assert!(compute_hsm_engagement_profile(&[], &ok_cfg).unwrap().engagement_angles_deg.is_empty());
         assert!(compute_hsm_engagement_profile(&[(5.0, 5.0)], &ok_cfg).unwrap().engagement_angles_deg.is_empty());
         let oob = compute_hsm_engagement_profile(
-            &[(-500.0, -500.0), (-400.0, -500.0), (f64::NAN, 10.0), (500.0, 500.0)],
+            &[(-500.0, -500.0), (-400.0, -500.0), (500.0, 500.0)],
             &ok_cfg,
         )
         .unwrap();
-        assert_eq!(oob.engagement_angles_deg.len(), 3);
+        assert_eq!(oob.engagement_angles_deg.len(), 2);
         assert!(oob.engagement_angles_deg.iter().all(|&v| v == 0.0));
+        assert!(compute_hsm_engagement_profile(
+            &[(0.0, 0.0), (f64::NAN, 10.0), (20.0, 0.0)],
+            &ok_cfg,
+        )
+        .is_err());
+        assert!(compute_hsm_engagement_profile(
+            &[(0.0, 0.0), (f64::INFINITY, 10.0)],
+            &ok_cfg,
+        )
+        .is_err());
     }
 }

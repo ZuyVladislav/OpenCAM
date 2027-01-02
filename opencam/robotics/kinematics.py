@@ -125,6 +125,7 @@ class RobotTrajectorySolution(BaseModel):
     windup_clamped_steps: int
     min_manipulability: float
     min_abs_j5_deg: float = 0.0
+    singularity_blocked: bool = False
     max_joint_jump_deg: float
     max_j4_j6_step_deg: float = 0.0
     joint_min_deg: list[float]
@@ -558,6 +559,21 @@ def compute_geometric_jacobian(
         J[:3, i] = np.cross(z_axes[i], (p_end - origins[i]) * 0.001)
         J[3:, i] = z_axes[i]
     return J
+
+
+def wrist_singularity_distance_deg(
+    robot: RobotSpec,
+    joints_deg: list[float],
+    *,
+    tool_length_mm: float = 0.0,
+) -> float:
+    """Return exact minimum angular distance (deg) to wrist J5=0 / J4-J6 collinear singularity."""
+    J = compute_geometric_jacobian(robot, joints_deg, tool_length_mm=tool_length_mm)
+    j5_mod = abs(_wrap_deg(joints_deg[4] + robot.dh.theta_offset_deg[4]))
+    j5_dh_dist = min(j5_mod, abs(180.0 - j5_mod))
+    sin_46 = min(1.0, float(np.linalg.norm(np.cross(J[3:, 3], J[3:, 5]))))
+    j46_axis_deg = math.degrees(math.asin(sin_46))
+    return min(j5_dh_dist, j46_axis_deg)
 
 
 def analyze_singularities(
@@ -1480,11 +1496,21 @@ def plan_robot_joint_trajectory(
         e2_vals = [w.e2_deg for w in waypoints]
         grav_vals = [w.tool_gravity_angle_deg for w in waypoints]
         min_manip = min(w.manipulability for w in waypoints)
-        min_j5 = min(abs(_wrap_deg(w.joints_deg[4])) for w in waypoints)
+        min_j5 = min(
+            wrist_singularity_distance_deg(robot, w.joints_deg, tool_length_mm=tool_length_mm)
+            for w in waypoints
+            if len(w.joints_deg) >= 6
+        ) if any(len(w.joints_deg) >= 6 for w in waypoints) else 0.0
+        sing_blocked = any(
+            wrist_singularity_distance_deg(robot, w.joints_deg, tool_length_mm=tool_length_mm) < 1.0
+            for w in waypoints
+            if len(w.joints_deg) >= 6
+        )
     else:
         j_min, j_max = [0.0] * 6, [0.0] * 6
         e1_vals, e1_t_vals, e2_vals, grav_vals = [0.0], [0.0], [0.0], [0.0]
         min_manip, min_j5 = 0.0, 0.0
+        sing_blocked = False
 
     return RobotTrajectorySolution(
         robot_key=robot.key,
@@ -1502,6 +1528,7 @@ def plan_robot_joint_trajectory(
         windup_clamped_steps=windup_clamped,
         min_manipulability=round(min_manip, 5),
         min_abs_j5_deg=round(min_j5, 3),
+        singularity_blocked=sing_blocked,
         max_joint_jump_deg=round(max_jump, 3),
         max_j4_j6_step_deg=round(max_j4_j6_step, 3),
         joint_min_deg=j_min,

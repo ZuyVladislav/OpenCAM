@@ -1,7 +1,7 @@
 //! Ultra-fast streaming CNC G-code parser and syntax validator in pure Rust.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FastGCodeStats {
@@ -49,8 +49,11 @@ pub fn parse_and_verify_gcode(gcode: &str, dialect: &str) -> FastGCodeStats {
     let mut feed_mode: i32 = if is_lathe_dialect { 95 } else { 94 };
     let mut modal_s: f64 = 0.0;
     let mut modal_f: Option<f64> = None;
+    let mut spindle_stopped = false;
     let mut active_tap_cycle: Option<i32> = None;
     let mut tap_initial_pitch: Option<f64> = None;
+    let mut seen_n_labels: HashMap<i32, usize> = HashMap::new();
+    let mut pq_cycle_refs: Vec<(usize, i32, Option<i32>, Option<i32>)> = Vec::new();
     let mut cur_x: f64 = 0.0;
     let mut cur_y: f64 = 0.0;
     let mut cur_z: f64 = 0.0;
@@ -124,10 +127,20 @@ pub fn parse_and_verify_gcode(gcode: &str, dialect: &str) -> FastGCodeStats {
                 idx + 1
             ));
         }
+        // Record leading block label N<num> (first occurrence line) for G70/G71/G72 P..Q validation
+        if let Some(rest_n) = upper.strip_prefix('N') {
+            let digits: String = rest_n.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !digits.is_empty() {
+                if let Ok(n_val) = digits.parse::<i32>() {
+                    seen_n_labels.entry(n_val).or_insert(idx + 1);
+                }
+            }
+        }
         let mut line_x: Option<f64> = None;
         let mut line_y: Option<f64> = None;
         let mut line_z: Option<f64> = None;
         let mut line_r: Option<f64> = None;
+        let mut line_p: Option<f64> = None;
         let mut line_q: Option<f64> = None;
         let mut line_i: Option<f64> = None;
         let mut line_f: Option<f64> = None;
@@ -141,6 +154,13 @@ pub fn parse_and_verify_gcode(gcode: &str, dialect: &str) -> FastGCodeStats {
         let mut line_has_g97 = false;
         let mut line_has_tool_change = false;
         let mut line_has_m30 = false;
+        let mut line_has_m05 = upper.contains("M1=5");
+        let mut line_has_spindle_on = upper.contains("M1=3")
+            || upper.contains("M1=4")
+            || upper.contains("M2=3")
+            || upper.contains("M2=4")
+            || upper.contains("M3=3")
+            || upper.contains("M3=4");
         let mut line_g_vals: Vec<i32> = Vec::new();
         for (letter, val) in extract_words(&upper) {
             match letter {
@@ -211,6 +231,10 @@ pub fn parse_and_verify_gcode(gcode: &str, dialect: &str) -> FastGCodeStats {
                         coolant_on = true;
                     } else if mi == 9 {
                         coolant_on = false;
+                    } else if matches!(mi, 3 | 4 | 13 | 14 | 23 | 24 | 33 | 34 | 133 | 134 | 203 | 204) {
+                        line_has_spindle_on = true;
+                    } else if mi == 5 {
+                        line_has_m05 = true;
                     } else if mi == 6 {
                         line_has_tool_change = true;
                         line_cancels_cycle = true;
@@ -238,6 +262,9 @@ pub fn parse_and_verify_gcode(gcode: &str, dialect: &str) -> FastGCodeStats {
                 }
                 'I' => {
                     line_i = Some(val);
+                }
+                'P' => {
+                    line_p = Some(val);
                 }
                 'Q' => {
                     line_q = Some(val);
@@ -278,6 +305,26 @@ pub fn parse_and_verify_gcode(gcode: &str, dialect: &str) -> FastGCodeStats {
                 modal_s = sv;
             }
         }
+        if line_has_spindle_on {
+            spindle_stopped = false;
+        }
+        if line_has_m05 && !line_has_spindle_on {
+            spindle_stopped = true;
+        }
+
+        // Collect G70/G71/G72 P..Q contour label references (exclude Sinumerik G70/G71 unit codes)
+        if !is_sinumerik {
+            for &cyc_g in &[70, 71, 72] {
+                if line_g_vals.contains(&cyc_g) && (line_p.is_some() || line_q.is_some()) {
+                    pq_cycle_refs.push((
+                        idx + 1,
+                        cyc_g,
+                        line_p.map(|v| v.round() as i32),
+                        line_q.map(|v| v.round() as i32),
+                    ));
+                }
+            }
+        }
 
         // G74 on lathes without R+Z (or with Q) is a peck-grooving cycle, not tapping
         if line_starts_tap == Some(74)
@@ -300,11 +347,19 @@ pub fn parse_and_verify_gcode(gcode: &str, dialect: &str) -> FastGCodeStats {
             ));
         }
 
-        if has_cycle84 && feed_mode == 93 {
-            errors.push(format!(
-                "Line {}: Sinumerik CYCLE84 executed while G93 inverse-time feed mode is active",
-                idx + 1
-            ));
+        if has_cycle84 {
+            if feed_mode == 93 {
+                errors.push(format!(
+                    "Line {}: Sinumerik CYCLE84 executed while G93 inverse-time feed mode is active",
+                    idx + 1
+                ));
+            }
+            if spindle_stopped {
+                errors.push(format!(
+                    "Line {}: Sinumerik CYCLE84 executed while spindle is stopped (M05)",
+                    idx + 1
+                ));
+            }
         }
 
         // Cancel active modal tapping cycle on G80 / G00..G03 / other canned cycle / M06 / M30
@@ -320,6 +375,12 @@ pub fn parse_and_verify_gcode(gcode: &str, dialect: &str) -> FastGCodeStats {
             if feed_mode == 93 {
                 errors.push(format!(
                     "Line {}: Brother G77/G78 tapping executed while G93 inverse-time feed mode is active",
+                    idx + 1
+                ));
+            }
+            if spindle_stopped {
+                errors.push(format!(
+                    "Line {}: Brother G{bro_g} tapping executed while spindle is stopped (M05)",
                     idx + 1
                 ));
             }
@@ -360,6 +421,12 @@ pub fn parse_and_verify_gcode(gcode: &str, dialect: &str) -> FastGCodeStats {
                     idx + 1
                 ));
             }
+            if spindle_stopped {
+                errors.push(format!(
+                    "Line {}: Rigid tapping G{tap_g} executed while spindle is stopped (M05)",
+                    idx + 1
+                ));
+            }
             match eff_f {
                 None => errors.push(format!(
                     "Line {}: Rigid tapping G{tap_g} missing positive feedrate F",
@@ -394,6 +461,12 @@ pub fn parse_and_verify_gcode(gcode: &str, dialect: &str) -> FastGCodeStats {
                 if eff_s <= 0.0 {
                     errors.push(format!(
                         "Line {}: Modal tapping G{tap_g} position has no active positive spindle speed (S={eff_s})",
+                        idx + 1
+                    ));
+                }
+                if spindle_stopped {
+                    errors.push(format!(
+                        "Line {}: Modal tapping G{tap_g} position executed while spindle is stopped (M05)",
                         idx + 1
                     ));
                 }
@@ -447,6 +520,16 @@ pub fn parse_and_verify_gcode(gcode: &str, dialect: &str) -> FastGCodeStats {
         let has_move_coord = line_x.is_some() || line_y.is_some() || line_z.is_some() || line_has_rotary;
         let has_cutting_g = line_g_vals.iter().any(|&g| g == 1 || g == 2 || g == 3)
             || (line_g_vals.is_empty() && matches!(modal_motion, 1..=3));
+        // Cutting move / canned cycle while spindle is explicitly stopped (M05)
+        if spindle_stopped
+            && !is_machine_home
+            && ((has_cutting_g && has_move_coord) || line_has_canned)
+        {
+            errors.push(format!(
+                "Line {}: SPINDLE_STOPPED_DURING_CUT: cutting move executed while spindle is stopped (M05)",
+                idx + 1
+            ));
+        }
         if feed_mode == 93
             && has_cutting_g
             && has_move_coord
@@ -498,6 +581,33 @@ pub fn parse_and_verify_gcode(gcode: &str, dialect: &str) -> FastGCodeStats {
             cur_x = nx;
             cur_y = ny;
             cur_z = nz;
+        }
+    }
+
+    for (ref_line, cyc_g, p_opt, q_opt) in &pq_cycle_refs {
+        match (p_opt, q_opt) {
+            (Some(p_lbl), Some(q_lbl)) => {
+                let p_line = seen_n_labels.get(p_lbl).copied();
+                let q_line = seen_n_labels.get(q_lbl).copied();
+                match (p_line, q_line) {
+                    (Some(pl), Some(ql)) if ql >= pl => {}
+                    (Some(pl), Some(ql)) => {
+                        errors.push(format!(
+                            "Line {ref_line}: Turning cycle G{cyc_g} contour labels reversed (N{q_lbl} at line {ql} precedes N{p_lbl} at line {pl})"
+                        ));
+                    }
+                    _ => {
+                        errors.push(format!(
+                            "Line {ref_line}: Turning cycle G{cyc_g} references undefined block labels N{p_lbl}..N{q_lbl}"
+                        ));
+                    }
+                }
+            }
+            _ => {
+                errors.push(format!(
+                    "Line {ref_line}: Turning cycle G{cyc_g} missing paired P/Q contour block labels"
+                ));
+            }
         }
     }
 

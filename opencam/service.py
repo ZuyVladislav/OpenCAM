@@ -3615,6 +3615,8 @@ class OpenCAMService:
         }
         safe_modal_init_g = {17, 18, 19, 21, 40, 49, 54, 64, 80, 90, 94}
         geom_letters = set("XYZABCUVWRIJK")
+        state_letters = set("THD")
+        tracked_m = {3, 4, 5, 6, 13, 14, 23, 24, 33, 34, 133, 134, 203, 204}
         dial = (dialect or "haas").strip().lower()
         sig: list[tuple[tuple[str, float], ...]] = []
         for raw in gcode.splitlines():
@@ -3671,7 +3673,12 @@ class OpenCAMService:
                         gi = int(round(raw_v))
                         if gi in tracked_g:
                             toks_iso.append(("G", float(gi)))
-                elif let in geom_letters:
+                elif let == "M":
+                    if abs(raw_v - round(raw_v)) < 1e-3:
+                        mi = int(round(raw_v))
+                        if mi in tracked_m:
+                            toks_iso.append(("M", float(mi)))
+                elif let in geom_letters or let in state_letters:
                     toks_iso.append((let, val))
             if toks_iso:
                 # Ignore pure safe modal initialization lines (e.g. G17 G21 G40 G49 G80 G90 G94 from custom headers)
@@ -3690,13 +3697,18 @@ class OpenCAMService:
         emitted_gcode: str,
         verify_dialect: str,
         cfg: Optional[PostProcessorConfig],
-    ) -> list[str]:
-        """NEW-P0-01: Fundamentally verify the FINAL emitted G-code text against baseline geometry + TriangleBvh/stock/fixtures."""
-        if not emitted_gcode or not emitted_gcode.strip():
-            return []
-        fail_reasons: list[str] = []
+    ) -> tuple[list[str], list[str], list[str]]:
+        """NEW-P0-01 / NEW-P0-02: Fundamentally verify FINAL emitted G-code text against baseline geometry + machine state + TriangleBvh/stock/fixtures.
 
-        # 1) Compare canonical geometry/motion stream of final NC text against clean built-in postprocessor output
+        Returns `(fail_reasons, not_verified_reasons, incomplete_reasons)`. Never swallows Rust/audit exceptions.
+        """
+        if not emitted_gcode or not emitted_gcode.strip():
+            return [], [], []
+        fail_reasons: list[str] = []
+        not_verified_reasons: list[str] = []
+        incomplete_reasons: list[str] = []
+
+        # 1) Compare canonical geometry/motion/tool/spindle/offset stream against clean built-in postprocessor output
         try:
             base_post = get_postprocessor(verify_dialect)
             safe_cfg: Optional[PostProcessorConfig] = None
@@ -3710,11 +3722,13 @@ class OpenCAMService:
                     }
                 )
             baseline_nc = base_post.post_process(stp, machine, wcs_code=setup.wcs.code, config=safe_cfg)
+            if safe_cfg is not None:
+                baseline_nc = apply_post_config_transforms(baseline_nc, safe_cfg, dialect=verify_dialect)
             sig_emitted = self._extract_gcode_geometry_signature(emitted_gcode, dialect=verify_dialect)
             sig_base = self._extract_gcode_geometry_signature(baseline_nc, dialect=verify_dialect)
             if sig_emitted != sig_base:
                 fail_reasons.append(
-                    f"FINAL_GCODE_GEOMETRY_MISMATCH: emitted NC motion/coordinate stream ({len(sig_emitted)} blocks) "
+                    f"FINAL_GCODE_GEOMETRY_MISMATCH: emitted NC motion/coordinate/machine-state stream ({len(sig_emitted)} blocks) "
                     f"diverges from verified toolpath baseline ({len(sig_base)} blocks)"
                 )
         except Exception as exc:
@@ -3781,59 +3795,101 @@ class OpenCAMService:
                 if part_verts_wcs or stock_box_wcs:
                     from opencam.simulation.gcode_simulator import (
                         GCodeSimSpec,
+                        _resolve_rust_sim,
                         simulate_gcode_kinematic,
                     )
 
                     # When only 1 tool is used, pass target_vertices directly; for multi-tool setups,
                     # run per-frame tool-radius TriangleBvh gouge check below so T01/T02 diameters never mismatch.
                     is_single_tool = len(set(unique_tools)) == 1
+                    run_tri_nc = bool(stock_box_wcs is not None and (is_single_tool or bool(fail_reasons)))
                     sim_spec = GCodeSimSpec(
                         gcode=emitted_gcode,
                         dialect=verify_dialect if verify_dialect in {"fanuc", "haas", "sinumerik", "mazak", "okuma", "brother", "syntec", "baltsystem"} else "fanuc",
                         tool_diameter_mm=min(max(0.4, float(sess.project.get_tool(tid).diameter)) for tid in set(unique_tools)),
                         tool_flute_length_mm=t_flute,
                         is_ball_end=t_is_ball,
-                        stock_box=stock_box_wcs,
-                        run_tri_dexel=bool(stock_box_wcs is not None and (is_single_tool or bool(fail_reasons))),
+                        stock_box=stock_box_wcs if run_tri_nc else None,
+                        run_tri_dexel=run_tri_nc,
                         grid_resolution=(24, 24, 16),
                         target_vertices=part_verts_wcs if is_single_tool else None,
                         target_indices=part_idxs_wcs if is_single_tool else None,
                         deviation_tolerance_mm=0.08,
                     )
                     nc_sim = simulate_gcode_kinematic(sim_spec)
+                    if nc_sim.release_gate == "NOT_VERIFIED":
+                        not_verified_reasons.extend(
+                            nc_sim.release_gate_reasons or ["FINAL_GCODE_NATIVE_RUST_REQUIRED"]
+                        )
+                    elif nc_sim.release_gate == "INCOMPLETE":
+                        incomplete_reasons.extend(
+                            nc_sim.release_gate_reasons or ["FINAL_GCODE_SIM_INCOMPLETE"]
+                        )
+                    if nc_sim.issues:
+                        for iss in nc_sim.issues[:8]:
+                            if iss not in fail_reasons and iss not in incomplete_reasons:
+                                fail_reasons.append(f"FINAL_GCODE_STATE_ERROR: {iss}")
                     if nc_sim.gouge_count > 0:
                         fail_reasons.append(
                             f"FINAL_GCODE_GOUGE: emitted NC gouges target part ({nc_sim.gouge_count} hits, max={nc_sim.max_gouge_mm:.4f} mm)"
                         )
                     elif (not is_single_tool) and part_verts_wcs and part_idxs_wcs and nc_sim.frames:
-                        try:
-                            import opencam_sim as _rsim_audit
-
-                            cut_segs_mt = []
-                            for fi_m, fr_m in enumerate(nc_sim.frames):
-                                t_m = tools_by_num.get(int(fr_m.tool_number), primary_tool)
-                                tr_m = max(0.2, float(t_m.diameter) * 0.5)
-                                fl_m = max(15.0, float(t_m.flute_length or 25.0))
-                                ib_m = t_m.category.value == "ballmill"
-                                if fi_m == 0 and fr_m.motion != "rapid":
-                                    cut_segs_mt.append(
-                                        ((fr_m.x, fr_m.y, fr_m.z), (fr_m.x, fr_m.y, fr_m.z), fr_m.tool_axis, fr_m.tool_axis, tr_m, fl_m, ib_m)
-                                    )
-                                elif fi_m > 0 and fr_m.motion != "rapid":
-                                    fp_m = nc_sim.frames[fi_m - 1]
-                                    cut_segs_mt.append(
-                                        ((fp_m.x, fp_m.y, fp_m.z), (fr_m.x, fr_m.y, fr_m.z), fp_m.tool_axis, fr_m.tool_axis, tr_m, fl_m, ib_m)
-                                    )
-                            if cut_segs_mt:
-                                bvh_mt = _rsim_audit.TriangleBvh(part_verts_wcs, part_idxs_wcs)
-                                grep_mt = json.loads(bvh_mt.check_mill_segments_gouge_json(cut_segs_mt, 0.08))
-                                if int(grep_mt.get("gouge_count", 0)) > 0:
-                                    fail_reasons.append(
-                                        f"FINAL_GCODE_GOUGE: multi-tool emitted NC gouges target part "
-                                        f"({grep_mt['gouge_count']} hits, max={float(grep_mt.get('max_gouge_mm', 0.0)):.4f} mm)"
-                                    )
-                        except Exception:
-                            pass
+                        # NEW-P0-02: Zero silent `except: pass`! If native Rust TriangleBvh is missing or fails,
+                        # force NOT_VERIFIED immediately (overriding any stale cached PASS).
+                        rsim_audit = _resolve_rust_sim()
+                        if rsim_audit is None or not hasattr(rsim_audit, "TriangleBvh"):
+                            not_verified_reasons.append(
+                                "FINAL_GCODE_MULTI_TOOL_NATIVE_RUST_REQUIRED: TriangleBvh unavailable during final NC audit"
+                            )
+                        else:
+                            try:
+                                cut_segs_mt = []
+                                drill_segs_mt = []
+                                for fi_m, fr_m in enumerate(nc_sim.frames):
+                                    t_m = tools_by_num.get(int(fr_m.tool_number), primary_tool)
+                                    tr_m = max(0.2, float(t_m.diameter) * 0.5)
+                                    fl_m = max(15.0, float(t_m.flute_length or 25.0))
+                                    ib_m = t_m.category.value == "ballmill"
+                                    is_dr_m = fr_m.motion == "cycle_drill" or t_m.category.value in {"drill", "center_drill", "tap"}
+                                    tip_ang_m = float(getattr(t_m, "tip_angle_deg", None) or 118.0)
+                                    if fi_m == 0 and fr_m.motion != "rapid":
+                                        p0_m = (fr_m.x, fr_m.y, fr_m.z)
+                                        p1_m = p0_m
+                                        a0_m = fr_m.tool_axis
+                                        a1_m = a0_m
+                                    elif fi_m > 0 and fr_m.motion != "rapid":
+                                        fp_m = nc_sim.frames[fi_m - 1]
+                                        p0_m = (fp_m.x, fp_m.y, fp_m.z)
+                                        p1_m = (fr_m.x, fr_m.y, fr_m.z)
+                                        a0_m = fp_m.tool_axis
+                                        a1_m = fr_m.tool_axis
+                                    else:
+                                        continue
+                                    if is_dr_m and hasattr(rsim_audit.TriangleBvh, "check_drill_segments_gouge_json"):
+                                        drill_segs_mt.append((p0_m, p1_m, a0_m, a1_m, tr_m, fl_m, tip_ang_m))
+                                    else:
+                                        cut_segs_mt.append((p0_m, p1_m, a0_m, a1_m, tr_m, fl_m, ib_m))
+                                if cut_segs_mt or drill_segs_mt:
+                                    bvh_mt = rsim_audit.TriangleBvh(part_verts_wcs, part_idxs_wcs)
+                                    g_cnt_mt = 0
+                                    g_max_mt = 0.0
+                                    if cut_segs_mt:
+                                        grep_mt = json.loads(bvh_mt.check_mill_segments_gouge_json(cut_segs_mt, 0.08))
+                                        g_cnt_mt += int(grep_mt.get("gouge_count", 0))
+                                        g_max_mt = max(g_max_mt, float(grep_mt.get("max_gouge_mm", 0.0)))
+                                    if drill_segs_mt:
+                                        drep_mt = json.loads(bvh_mt.check_drill_segments_gouge_json(drill_segs_mt, 0.08))
+                                        g_cnt_mt += int(drep_mt.get("gouge_count", 0))
+                                        g_max_mt = max(g_max_mt, float(drep_mt.get("max_gouge_mm", 0.0)))
+                                    if g_cnt_mt > 0:
+                                        fail_reasons.append(
+                                            f"FINAL_GCODE_GOUGE: multi-tool emitted NC gouges target part "
+                                            f"({g_cnt_mt} hits, max={g_max_mt:.4f} mm)"
+                                        )
+                            except Exception as mt_exc:
+                                not_verified_reasons.append(
+                                    f"FINAL_GCODE_MULTI_TOOL_AUDIT_ERROR: {mt_exc}"
+                                )
                     if nc_sim.collisions:
                         c0 = nc_sim.collisions[0]
                         fail_reasons.append(
@@ -3892,9 +3948,9 @@ class OpenCAMService:
                             msg = fx_nc.hits[0].message if fx_nc.hits else "fixture collision"
                             fail_reasons.append(f"FINAL_GCODE_FIXTURE_COLLISION: {msg}")
             except Exception as exc:
-                fail_reasons.append(f"FINAL_GCODE_SIM_AUDIT_ERROR: {exc}")
+                not_verified_reasons.append(f"FINAL_GCODE_SIM_AUDIT_UNVERIFIED: {exc}")
 
-        return fail_reasons
+        return fail_reasons, not_verified_reasons, incomplete_reasons
 
     def _evaluate_setup_release_gate_pinned(
         self,
@@ -3987,22 +4043,24 @@ class OpenCAMService:
         )
         fix_rep = sess.fixture_collision_reports.get(setup.id)
         fix_dig = sess.fixture_report_digests.get(setup.id)
+        fix_rep_dig = getattr(fix_rep, "verification_digest", None)
         fix_digest_ok = (
             fix_rep is not None
             and bool(getattr(fix_rep, "is_official_setup_report", True))
-            and fix_dig == current_digest
-            and getattr(fix_rep, "verification_digest", None) == current_digest
+            and bool(fix_rep_dig)
+            and fix_dig == f"{current_digest}:{fix_rep_dig}"
         )
         if has_active_fixture_asm and not fix_digest_ok:
             try:
                 self.check_fixture_assembly_collisions_in_setup(project_id, setup.id)
                 fix_rep = sess.fixture_collision_reports.get(setup.id)
                 fix_dig = sess.fixture_report_digests.get(setup.id)
+                fix_rep_dig = getattr(fix_rep, "verification_digest", None)
                 fix_digest_ok = (
                     fix_rep is not None
                     and bool(getattr(fix_rep, "is_official_setup_report", True))
-                    and fix_dig == current_digest
-                    and getattr(fix_rep, "verification_digest", None) == current_digest
+                    and bool(fix_rep_dig)
+                    and fix_dig == f"{current_digest}:{fix_rep_dig}"
                 )
             except Exception:
                 fix_rep = None
@@ -4037,12 +4095,18 @@ class OpenCAMService:
                 elif "INCOMPLETE" in wu or "RING_LIMIT" in wu:
                     incomplete_reasons.append(f"{op_tp.operation_id}: {w}")
 
-        # NEW-P0-01: Audit final emitted NC program text (geometry match + TriangleBvh + stock + fixtures)
+        # NEW-P0-01 / NEW-P0-02: Audit final emitted NC program text (geometry/state match + TriangleBvh + stock + fixtures)
         if emitted_gcode and machine is not None:
-            final_nc_fails = self._audit_final_emitted_gcode_geometry(
+            final_nc_fails, final_nc_not_ver, final_nc_incomp = self._audit_final_emitted_gcode_geometry(
                 sess, setup, stp, machine, emitted_gcode, verify_dialect, post_cfg
             )
             extra_fail.extend(final_nc_fails)
+            incomplete_reasons.extend(final_nc_incomp)
+            if final_nc_not_ver:
+                sim_run = False
+                if upstream_gate != "FAIL":
+                    upstream_gate = "NOT_VERIFIED"
+                upstream_reasons.extend(final_nc_not_ver)
 
         setup_gate, setup_reasons = evaluate_release_gate(
             syntax_valid=rep.valid,
@@ -4132,6 +4196,7 @@ class OpenCAMService:
             )
             iso_rep = verify_iso6983(gcode, dialect=verify_dialect, machine=machine)
 
+            audit_cfg = post.definition.resolved_config(cfg) if isinstance(post, DeclarativePostProcessor) else cfg
             setup_gate, setup_reasons, current_digest = self._evaluate_setup_release_gate_pinned(
                 project_id,
                 sess,
@@ -4143,7 +4208,7 @@ class OpenCAMService:
                 emitted_gcode=gcode,
                 verify_dialect=verify_dialect,
                 machine=machine,
-                post_cfg=cfg,
+                post_cfg=audit_cfg,
             )
 
             if setup_gate != "PASS":
@@ -4267,6 +4332,7 @@ class OpenCAMService:
             expected_tap_specs=expected_taps or None,
         )
         iso_rep = verify_iso6983(gcode, dialect=verify_dialect, machine=machine)
+        audit_cfg_prev = post.definition.resolved_config(cfg) if isinstance(post, DeclarativePostProcessor) else cfg
         setup_gate, setup_reasons, current_digest = self._evaluate_setup_release_gate_pinned(
             project_id,
             sess,
@@ -4278,7 +4344,7 @@ class OpenCAMService:
             emitted_gcode=gcode,
             verify_dialect=verify_dialect,
             machine=machine,
-            post_cfg=cfg,
+            post_cfg=audit_cfg_prev,
         )
         gcode_hash = hashlib.sha256(gcode.encode("utf-8")).hexdigest()
         full_digest = hashlib.sha256(
@@ -6001,24 +6067,11 @@ class OpenCAMService:
         tp_payload: list[dict[str, Any]] = []
         if stp is not None:
             for op in stp.operations:
-                # Include EVERY block field (including full drill_cycle, tap_cycle, rough_cycle, thread_cycle)
+                # Include EVERY OperationToolpath field (incl. tool_offset!) + every block field
+                op_meta = op.model_dump(mode="json", exclude={"blocks"})
                 blks = [b.model_dump(mode="json") for b in op.blocks]
-                tp_payload.append(
-                    {
-                        "op_id": op.operation_id,
-                        "op_name": op.operation_name,
-                        "op_kind": op.operation_kind,
-                        "tool_id": op.tool_id,
-                        "tool_number": op.tool_number,
-                        "live_tool": op.live_tool,
-                        "is_polar": op.is_polar,
-                        "is_5axis": op.is_5axis,
-                        "collision_free": bool(getattr(op, "collision_free", True)),
-                        "rewind_blocked": bool(getattr(op, "rewind_blocked", False)),
-                        "warnings": list(op.warnings),
-                        "blocks": blks,
-                    }
-                )
+                op_meta["blocks"] = blks
+                tp_payload.append(op_meta)
         part_sig: Any = None
         if sess.part_id and sess.part_id in self._parts:
             ps_loaded = self._parts[sess.part_id].loaded
@@ -6547,14 +6600,30 @@ class OpenCAMService:
             kinematics=mach_kin,
         )
         is_official = (custom_frames is None) and (not params_weakened)
+        setup_digest = self._compute_setup_verification_digest(sess, setup, stp_for_digest)
+        # Include exact collision-audit parameters (tool/holder radii, safety margin, custom flag) in report digest
+        fix_params_digest = hashlib.sha256(
+            json.dumps(
+                {
+                    "setup_digest": setup_digest,
+                    "safety_margin_mm": round(float(safety_margin_mm), 6),
+                    "tool_radius_mm": None if tool_radius_mm is None else round(float(tool_radius_mm), 6),
+                    "holder_radius_mm": None if holder_radius_mm is None else round(float(holder_radius_mm), 6),
+                    "eff_tool_radius_mm": round(float(eff_tool_r), 6),
+                    "eff_holder_radius_mm": round(float(eff_holder_r), 6),
+                    "custom_frames": custom_frames is not None,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()
         if is_official:
-            setup_digest = self._compute_setup_verification_digest(sess, setup, stp_for_digest)
-            rep.verification_digest = setup_digest
+            rep.verification_digest = fix_params_digest
             rep.is_official_setup_report = True
             sess.fixture_collision_reports[setup.id] = rep
-            sess.fixture_report_digests[setup.id] = setup_digest
+            sess.fixture_report_digests[setup.id] = f"{setup_digest}:{fix_params_digest}"
         else:
-            rep.verification_digest = None
+            rep.verification_digest = fix_params_digest
             rep.is_official_setup_report = False
         out = rep.model_dump()
         out["project_id"] = project_id

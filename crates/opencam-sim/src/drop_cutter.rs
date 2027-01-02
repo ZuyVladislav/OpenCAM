@@ -161,6 +161,27 @@ impl RustBatchDropCutter {
     }
 
     /// Evaluate a batch of `(x, y)` points using `rayon` on native targets and sequential fallback on `wasm32`.
+    /// Rejects any non-finite (`NaN`/`Inf`) XY query coordinate instead of silently returning `z_min`.
+    pub fn try_drop_cutter_batch(
+        &self,
+        points_xy: &[(f64, f64)],
+        tool: DropCutterTool,
+        z_min: f64,
+    ) -> Result<Vec<f64>, String> {
+        if !z_min.is_finite() {
+            return Err(format!("Invalid z_min: {z_min} (must be finite)"));
+        }
+        for (i, &(x, y)) in points_xy.iter().enumerate() {
+            if !x.is_finite() || !y.is_finite() {
+                return Err(format!(
+                    "Non-finite XY coordinate at index {i}: ({x}, {y}) (NaN/Inf rejected)"
+                ));
+            }
+        }
+        Ok(self.drop_cutter_batch(points_xy, tool, z_min))
+    }
+
+    /// Evaluate a batch of `(x, y)` points using `rayon` on native targets and sequential fallback on `wasm32`.
     pub fn drop_cutter_batch(
         &self,
         points_xy: &[(f64, f64)],
@@ -208,7 +229,7 @@ pub fn drop_cutter_batch(
     }
     let tool = DropCutterTool::from_params(tool_type, radius, corner_radius)?;
     let bdc = RustBatchDropCutter::from_mesh(vertices, indices);
-    Ok(bdc.drop_cutter_batch(points_xy, tool, z_min))
+    bdc.try_drop_cutter_batch(points_xy, tool, z_min)
 }
 
 /// 2D point-in-triangle check returning exact interpolated plane height `z(px, py)` if inside.
@@ -816,18 +837,21 @@ mod tests {
     fn test_nan_inf_and_invalid_radius_guards() {
         let (verts, indices) = plane_z_eq_x_mesh(20.0);
         let bdc = RustBatchDropCutter::from_mesh(&verts, &indices);
-        let pts = vec![
-            (0.0, 0.0),
-            (f64::NAN, 0.0),
-            (0.0, f64::INFINITY),
-            (f64::NEG_INFINITY, f64::NAN),
-        ];
-        let res = bdc.drop_cutter_batch(&pts, DropCutterTool::Ball { radius: 3.0 }, -50.0);
-        assert_eq!(res.len(), 4);
-        assert!((res[0] - 3.0 * (2.0_f64.sqrt() - 1.0)).abs() < 1e-9);
-        assert_eq!(res[1], -50.0);
-        assert_eq!(res[2], -50.0);
-        assert_eq!(res[3], -50.0);
+        // NEW-P1-05: Non-finite XY query coordinates MUST be rejected with Err
+        for bad_pts in [
+            vec![(0.0, 0.0), (f64::NAN, 0.0)],
+            vec![(0.0, f64::INFINITY)],
+            vec![(f64::NEG_INFINITY, 0.0)],
+        ] {
+            assert!(bdc
+                .try_drop_cutter_batch(&bad_pts, DropCutterTool::Ball { radius: 3.0 }, -50.0)
+                .is_err());
+            assert!(drop_cutter_batch(&verts, &indices, &bad_pts, "ball", 3.0, 0.0, -50.0).is_err());
+        }
+        let ok = bdc
+            .try_drop_cutter_batch(&[(0.0, 0.0)], DropCutterTool::Ball { radius: 3.0 }, -50.0)
+            .unwrap();
+        assert!((ok[0] - 3.0 * (2.0_f64.sqrt() - 1.0)).abs() < 1e-9);
 
         // Zero / negative / NaN radius -> Err via validated API, safe floor via direct call
         assert!(DropCutterTool::from_params("ball", 0.0, 0.0).is_err());

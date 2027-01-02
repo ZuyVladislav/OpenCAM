@@ -228,6 +228,17 @@ def _verify_analytic_mill_gouges(
                 bool,
             ]
         ] = []
+        drill_segs: list[
+            tuple[
+                tuple[float, float, float],
+                tuple[float, float, float],
+                tuple[float, float, float],
+                tuple[float, float, float],
+                float,
+                float,
+                float,
+            ]
+        ] = []
         # NEW-P0-11: Also check a standalone cutting/drilling frame at index 0 (e.g. single-block G01)
         f_first = frames[0]
         if f_first.motion != "rapid":
@@ -235,22 +246,21 @@ def _verify_analytic_mill_gouges(
             if r_first > 1e-4:
                 p_first = (float(f_first.x), float(f_first.y), float(f_first.z))
                 a_first = (float(f_first.ax), float(f_first.ay), float(f_first.az))
-                r_eff0 = (
-                    max(0.15, r_first - min(0.03, tol * 0.35))
-                    if f_first.motion == "drill"
-                    else r_first
-                )
-                segs.append(
-                    (
-                        p_first,
-                        p_first,
-                        a_first,
-                        a_first,
-                        r_eff0,
-                        flute_l,
-                        bool(f_first.is_ball) and f_first.motion != "drill",
+                if f_first.motion == "drill":
+                    tip_ang0 = float(getattr(f_first, "tip_angle_deg", 118.0) or 118.0)
+                    drill_segs.append((p_first, p_first, a_first, a_first, r_first, flute_l, tip_ang0))
+                else:
+                    segs.append(
+                        (
+                            p_first,
+                            p_first,
+                            a_first,
+                            a_first,
+                            r_first,
+                            flute_l,
+                            bool(f_first.is_ball),
+                        )
                     )
-                )
 
         for i in range(1, len(frames)):
             f1 = frames[i]
@@ -265,48 +275,36 @@ def _verify_analytic_mill_gouges(
             a0 = (float(f0.ax), float(f0.ay), float(f0.az))
             a1 = (float(f1.ax), float(f1.ay), float(f1.az))
             if f1.motion == "drill":
-                # NEW-P0-05: True twist-drill / tap geometry from tip p1 along tool axis:
-                # 1) Full-depth tip core from h=0 catches 1-2 mm plunges into solid faces/bottoms;
-                # 2) Mid-cone tier (when conical tip_angle < 175 deg) guards tapered drill point;
-                # 3) Full-diameter cylinder from h=cone_h upward catches full bore-wall/clamp interference
-                #    without false square-corner hits on authentic 118 deg conical blind-hole bottoms.
+                # NEW-P0-05: Exact analytical cone+cylinder drill check r(dz) = min(R, dz * tan(tip_angle/2))
+                # directly in Rust TriangleBvh (eliminates 3-tier cylindrical blind spots near part edges).
                 un_len = math.sqrt(a1[0] * a1[0] + a1[1] * a1[1] + a1[2] * a1[2])
                 u_d = (a1[0] / un_len, a1[1] / un_len, a1[2] / un_len) if un_len > 1e-9 else (0.0, 0.0, 1.0)
                 depth_ax = max(0.0, (p0[0] - p1[0]) * u_d[0] + (p0[1] - p1[1]) * u_d[1] + (p0[2] - p1[2]) * u_d[2])
-                r_drill = max(0.15, r - min(0.03, tol * 0.35))
                 drill_len = max(flute_l, depth_ax + 1.0)
                 tip_ang = float(getattr(f1, "tip_angle_deg", 118.0) or 118.0)
-                if 30.0 <= tip_ang < 175.0:
-                    cone_h = r_drill / max(0.1, math.tan(math.radians(tip_ang * 0.5)))
-                else:
-                    cone_h = 0.0
-                if cone_h > tol:
-                    r_tip_core = max(0.15, min(r_drill, 0.28 * r_drill))
-                    segs.append((p1, p1, u_d, u_d, r_tip_core, drill_len, False))
-                    p_mid = (
-                        p1[0] + u_d[0] * (0.5 * cone_h),
-                        p1[1] + u_d[1] * (0.5 * cone_h),
-                        p1[2] + u_d[2] * (0.5 * cone_h),
-                    )
-                    segs.append((p_mid, p_mid, u_d, u_d, max(0.15, 0.5 * r_drill), max(1.0, drill_len - 0.5 * cone_h), False))
-                    p_cyl = (
-                        p1[0] + u_d[0] * cone_h,
-                        p1[1] + u_d[1] * cone_h,
-                        p1[2] + u_d[2] * cone_h,
-                    )
-                    segs.append((p_cyl, p_cyl, u_d, u_d, r_drill, max(1.0, drill_len - cone_h), False))
-                else:
-                    segs.append((p1, p1, u_d, u_d, r_drill, drill_len, False))
+                drill_segs.append((p1, p1, u_d, u_d, r, drill_len, tip_ang))
                 continue
             segs.append((p0, p1, a0, a1, r, flute_l, bool(f1.is_ball)))
-        if not segs:
+        if not segs and not drill_segs:
             return 0, 0.0
         bvh = _rust_sim.TriangleBvh(verts_flat, idxs_flat)
         if hasattr(bvh, "check_mill_segments_gouge_json"):
-            rep = json.loads(bvh.check_mill_segments_gouge_json(segs, tol))
-            g_cnt = int(rep.get("gouge_count", 0))
-            g_max = round(float(rep.get("max_gouge_mm", 0.0)), 4)
-            return g_cnt, g_max
+            g_cnt = 0
+            g_max = 0.0
+            if segs:
+                rep = json.loads(bvh.check_mill_segments_gouge_json(segs, tol))
+                g_cnt += int(rep.get("gouge_count", 0))
+                g_max = max(g_max, float(rep.get("max_gouge_mm", 0.0)))
+            if drill_segs:
+                if hasattr(bvh, "check_drill_segments_gouge_json"):
+                    drep = json.loads(bvh.check_drill_segments_gouge_json(drill_segs, tol))
+                else:
+                    # Fallback if an older binary without check_drill_segments_gouge_json is loaded
+                    fb_segs = [(p0, p1, a0, a1, r_d, fl_d, False) for (p0, p1, a0, a1, r_d, fl_d, _) in drill_segs]
+                    drep = json.loads(bvh.check_mill_segments_gouge_json(fb_segs, tol))
+                g_cnt += int(drep.get("gouge_count", 0))
+                g_max = max(g_max, float(drep.get("max_gouge_mm", 0.0)))
+            return g_cnt, round(g_max, 4)
 
     base_v = np.asarray(verts_flat, dtype=np.float64).reshape(-1, 3)
     extra_flat = _interior_triangle_sample_points(part_mesh)
@@ -593,7 +591,9 @@ def _verify_analytic_turning_gouges(
         if f1.motion in {"rapid", "drill"}:
             continue
         okind = op_kind_by_id.get(f1.op_id, "")
-        if okind in {"lathe_drill", "lathe_tap", "lathe_parting"}:
+        # NEW-P0-03: Never blindly exempt lathe_parting; parting & facing are only allowed to reach R=0
+        # on end-face / cutoff Z-planes outside the finished part body (z <= z_part_min + tol or z >= z_part_max - tol).
+        if okind in {"lathe_drill", "lathe_tap"}:
             continue
         is_thread_op = okind == "lathe_od_thread" or f1.motion == "thread"
         eff_tol = thread_allow_by_op.get(f1.op_id, min(2.0, max(tol, 1.35))) if is_thread_op else tol
@@ -605,21 +605,20 @@ def _verify_analytic_turning_gouges(
         if seg_len <= 1e-6:
             continue
 
-        # Dense sampling along every cutting segment (including pure radial plunges, 0.05-0.1mm micro-segments,
-        # and exact mesh vertex Z-planes so thin collars/flanges down to 0.06 mm never slip between samples!)
+        # Dense sampling along every cutting segment (including pure radial plunges down to R=0.0,
+        # 0.05-0.1mm micro-segments, and exact mesh vertex Z-planes so thin collars/flanges never slip!)
         if abs(dz) <= 1e-4:
-            # Pure radial move (e.g. facing, shoulder climb, grooving plunge, or radial crash G01 X24)
+            # Pure radial move (e.g. facing, cutoff, shoulder climb, grooving plunge, or radial crash G01 X0.)
             if z0 <= z_part_min + tol or z0 >= z_part_max - tol:
                 continue
             if not f1.is_internal:
-                r_deepest = min(r0, r1)
-                if r_deepest > 0.05:
-                    tgt_r = _safe_od_target_r(z0)
-                    if tgt_r is not None and tgt_r > 0.05:
-                        pen = tgt_r - r_deepest
-                        if pen > eff_tol:
-                            turn_g_cnt += 1
-                            turn_g_max = max(turn_g_max, pen)
+                r_deepest = max(0.0, min(r0, r1))
+                tgt_r = _safe_od_target_r(z0)
+                if tgt_r is not None and tgt_r > 0.05:
+                    pen = tgt_r - r_deepest
+                    if pen > eff_tol:
+                        turn_g_cnt += 1
+                        turn_g_max = max(turn_g_max, pen)
             else:
                 r_widest = max(r0, r1)
                 tgt_ir = _safe_id_target_r(z0)
@@ -654,11 +653,10 @@ def _verify_analytic_turning_gouges(
                     if pen > seg_max_pen:
                         seg_max_pen = pen
             else:
-                if rq <= 0.05:
-                    continue
+                rq_eff = max(0.0, rq)
                 tgt_r = _safe_od_target_r(zq)
                 if tgt_r is not None and tgt_r > 0.05:
-                    pen = tgt_r - rq
+                    pen = tgt_r - rq_eff
                     if pen > eff_tol and pen > seg_max_pen:
                         seg_max_pen = pen
         if seg_max_pen > eff_tol:

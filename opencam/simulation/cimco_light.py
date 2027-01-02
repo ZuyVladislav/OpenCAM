@@ -29,12 +29,35 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from opencam.cam.cutting_physics import CuttingPhysicsSpec, compute_kienzle_forces
 from opencam.postprocessors.iso_verifier import verify_iso6983
+from opencam.postprocessors.verifier import verify_gcode
 from opencam.simulation.gcode_simulator import (
     MAX_SIM_GCODE_CHARS,
     MAX_SIM_GCODE_LINES,
     GCodeDialect,
     GCodeSimSpec,
     simulate_gcode_kinematic,
+)
+
+_CIMCO_CRITICAL_VERIFIER_CODES: frozenset[str] = frozenset(
+    {
+        "TAP_FEED_RPM_MISMATCH",
+        "TAP_RPM_MISMATCH",
+        "TAP_INVERSE_TIME_MODE",
+        "TAP_ZERO_SPINDLE_RPM",
+        "TAP_MISSING_FEED",
+        "BROTHER_TAP_INVALID_PITCH",
+        "BROTHER_TAP_ZERO_RPM",
+        "BROTHER_TAP_MISSING_PITCH",
+        "CYCLE84_ZERO_RPM",
+        "CYCLE84_INVALID_PITCH",
+        "SPINDLE_STOPPED_DURING_CUT",
+        "G93_MISSING_INLINE_F",
+        "G93_UNBALANCED_NO_G94",
+        "G71_MISSING_PQ_LABEL",
+        "G71_REVERSED_PQ_LABEL",
+        "MISSING_TOOL_CHANGE_M06",
+        "TOOL_OFFSET_MISMATCH",
+    }
 )
 
 MAX_LIVE_EDIT_GCODE_CHARS = 512_000
@@ -103,6 +126,10 @@ class CimcoInspectSpec(BaseModel):
     run_tri_dexel: bool = True
     tri_dexel_resolution: tuple[int, int, int] = (32, 32, 20)
     stock_box: Optional[tuple[float, float, float, float, float, float]] = None
+    target_vertices: Optional[list[float]] = None
+    target_indices: Optional[list[int]] = None
+    target_normals: Optional[list[float]] = None
+    deviation_tolerance_mm: float = Field(default=0.05, gt=0.0, le=5.0)
     initial_variables: dict[int, float] = Field(default_factory=dict)
 
     @model_validator(mode="after")
@@ -154,6 +181,10 @@ class CimcoInspectResult(BaseModel):
     bounds: dict[str, float] = Field(default_factory=dict)
     tri_dexel_used: bool = False
     tri_dexel_summary: Optional[dict[str, Any]] = None
+    gouge_count: int = 0
+    max_gouge_mm: float = 0.0
+    release_gate: Literal["PASS", "FAIL", "NOT_VERIFIED", "UNSUPPORTED", "INCOMPLETE"] = "PASS"
+    release_gate_reasons: list[str] = Field(default_factory=list)
     collisions: list[dict[str, Any]] = Field(default_factory=list)
     iso_valid: bool = True
     iso_errors: list[str] = Field(default_factory=list)
@@ -315,6 +346,10 @@ def inspect_external_nc(spec: CimcoInspectSpec) -> CimcoInspectResult:
         "tool_diameter_mm": spec.tool_diameter_mm,
         "run_tri_dexel": spec.run_tri_dexel,
         "tri_dexel_resolution": spec.tri_dexel_resolution,
+        "target_vertices": spec.target_vertices,
+        "target_indices": spec.target_indices,
+        "target_normals": spec.target_normals,
+        "deviation_tolerance_mm": spec.deviation_tolerance_mm,
         "initial_variables": spec.initial_variables,
     }
     if spec.tool_flute_length_mm is not None:
@@ -329,9 +364,16 @@ def inspect_external_nc(spec: CimcoInspectSpec) -> CimcoInspectResult:
         exp_iso = expand_macro_b(masked, initial_variables=spec.initial_variables)
         iso_source = "\n".join(exp_iso.expanded_lines)
         iso_rep = verify_iso6983(iso_source, dialect=sim.dialect)
+        ver_rep = verify_gcode(iso_source, dialect=sim.dialect)
     else:
         iso_rep = verify_iso6983(spec.gcode, dialect=sim.dialect)
+        ver_rep = verify_gcode(spec.gcode, dialect=sim.dialect)
     iso_errors = [f"L{i.line}: {i.message}" for i in iso_rep.issues if i.severity.lower() == "error"]
+    tech_errors = [
+        f"L{i.line} [{i.code}]: {i.message}"
+        for i in ver_rep.issues
+        if i.severity.lower() == "error" and i.code in _CIMCO_CRITICAL_VERIFIER_CODES
+    ]
 
     raw_lines = spec.gcode.splitlines()
     # Lightweight per-line literal variable tracker overlaid with final Macro B variables
@@ -445,11 +487,26 @@ def inspect_external_nc(spec: CimcoInspectSpec) -> CimcoInspectResult:
     rapid_segs = sum(1 for s in segments if s.motion == "rapid")
     avg_kw = (sum(cut_powers) / len(cut_powers)) if cut_powers else 0.0
 
-    # Never suppress ISO errors when Macro B is used: iso_rep was already run on expanded NC lines
-    effective_iso_valid = iso_rep.valid
+    # Never suppress ISO or technological machine-state errors (G84/M05/G71/G93/M06/H)
+    effective_iso_valid = iso_rep.valid and len(tech_errors) == 0
+    combined_issues = list(sim.issues)
+    for te in tech_errors:
+        if te not in combined_issues:
+            combined_issues.append(te)
+    combined_reasons = list(sim.release_gate_reasons)
+    for ie in iso_errors:
+        if ie not in combined_reasons:
+            combined_reasons.append(ie)
+    for te in tech_errors:
+        if te not in combined_reasons:
+            combined_reasons.append(te)
+    if sim.release_gate == "FAIL" or not effective_iso_valid or len(sim.collisions) > 0 or sim.gouge_count > 0:
+        eff_gate: Literal["PASS", "FAIL", "NOT_VERIFIED", "UNSUPPORTED", "INCOMPLETE"] = "FAIL"
+    else:
+        eff_gate = sim.release_gate
 
     return CimcoInspectResult(
-        valid=sim.valid and effective_iso_valid and len(sim.collisions) == 0,
+        valid=sim.valid and effective_iso_valid and len(sim.collisions) == 0 and sim.gouge_count == 0 and eff_gate == "PASS",
         filename=spec.filename,
         dialect=sim.dialect,
         source_line_count=len(raw_lines),
@@ -478,10 +535,14 @@ def inspect_external_nc(spec: CimcoInspectSpec) -> CimcoInspectResult:
         bounds=sim.bounds,
         tri_dexel_used=sim.tri_dexel_used,
         tri_dexel_summary=sim.tri_dexel_summary,
+        gouge_count=sim.gouge_count,
+        max_gouge_mm=sim.max_gouge_mm,
+        release_gate=eff_gate,
+        release_gate_reasons=combined_reasons,
         collisions=sim.collisions,
         iso_valid=effective_iso_valid,
-        iso_errors=iso_errors[:20],
-        issues=sim.issues,
+        iso_errors=(iso_errors + tech_errors)[:20],
+        issues=combined_issues,
         line_to_segments=line_to_segments,
         segments=segments,
     )
@@ -643,6 +704,10 @@ class CimcoLiveEditSpec(BaseModel):
     run_tri_dexel: bool = True
     tri_dexel_resolution: tuple[int, int, int] = (24, 24, 16)
     stock_box: Optional[tuple[float, float, float, float, float, float]] = None
+    target_vertices: Optional[list[float]] = None
+    target_indices: Optional[list[int]] = None
+    target_normals: Optional[list[float]] = None
+    deviation_tolerance_mm: float = Field(default=0.05, gt=0.0, le=5.0)
     initial_variables: dict[int, float] = Field(default_factory=dict)
 
     @model_validator(mode="after")
@@ -715,6 +780,10 @@ def live_edit_nc(spec: CimcoLiveEditSpec) -> CimcoLiveEditResult:
             run_tri_dexel=spec.run_tri_dexel,
             tri_dexel_resolution=spec.tri_dexel_resolution,
             stock_box=spec.stock_box,
+            target_vertices=spec.target_vertices,
+            target_indices=spec.target_indices,
+            target_normals=spec.target_normals,
+            deviation_tolerance_mm=spec.deviation_tolerance_mm,
             initial_variables=spec.initial_variables,
         )
     )

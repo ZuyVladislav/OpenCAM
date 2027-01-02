@@ -31,6 +31,7 @@ from .kinematics import (
     matrix_to_quaternion,
     matrix_to_rotvec,
     pose_to_matrix,
+    wrist_singularity_distance_deg,
 )
 
 
@@ -434,6 +435,7 @@ def verify_robot_program(
     dialect: RobotControllerDialect,
     *,
     secondary_files: Optional[dict[str, str]] = None,
+    robot: Optional[RobotSpec] = None,
 ) -> RobotProgramVerificationReport:
     """Independent syntax, quaternion, numeric and I/O balance validator for 5 robot dialects."""
     errors: list[str] = []
@@ -503,6 +505,35 @@ def verify_robot_program(
         lin_cnt = len(re.findall(r"\bmovel\(", code))
         io_on = len(re.findall(r"set_standard_digital_out\(\d+,\s*True\)", code))
         io_off = len(re.findall(r"set_standard_digital_out\(\d+,\s*False\)", code))
+        if robot is not None:
+            for m_j in re.finditer(r"\bmovej\(\s*\[([^\]]+)\]", code):
+                parts = [p.strip() for p in m_j.group(1).split(",")]
+                if len(parts) >= 6:
+                    for j_i in range(6):
+                        q_deg = math.degrees(float(parts[j_i]))
+                        lo_l, hi_l = robot.joint_limits_deg[j_i]
+                        if q_deg < float(lo_l) - 0.05 or q_deg > float(hi_l) + 0.05:
+                            errors.append(
+                                f"URScript movej J{j_i + 1}={q_deg:.3f} deg exceeds catalog limit "
+                                f"[{float(lo_l):.1f}, {float(hi_l):.1f}] deg"
+                            )
+                            break
+
+    if robot is not None and dialect == "krl":
+        for m_k in re.finditer(
+            r"\{\s*A1\s+([+-]?\d+(?:\.\d+)?)\s*,\s*A2\s+([+-]?\d+(?:\.\d+)?)\s*,\s*A3\s+([+-]?\d+(?:\.\d+)?)"
+            r"\s*,\s*A4\s+([+-]?\d+(?:\.\d+)?)\s*,\s*A5\s+([+-]?\d+(?:\.\d+)?)\s*,\s*A6\s+([+-]?\d+(?:\.\d+)?)",
+            text_all,
+        ):
+            for j_i in range(6):
+                q_deg = float(m_k.group(j_i + 1))
+                lo_l, hi_l = robot.joint_limits_deg[j_i]
+                if q_deg < float(lo_l) - 0.05 or q_deg > float(hi_l) + 0.05:
+                    errors.append(
+                        f"KRL A{j_i + 1}={q_deg:.3f} deg exceeds catalog limit "
+                        f"[{float(lo_l):.1f}, {float(hi_l):.1f}] deg"
+                    )
+                    break
 
     if ptp_cnt + lin_cnt == 0:
         errors.append("Robot program contains zero motion commands")
@@ -581,6 +612,24 @@ def postprocess_robot_trajectory(
             raise ValueError(
                 f"Robot trajectory waypoint {idx_chk} missing 6 joint angles for FK verification."
             )
+        # NEW-P0-07: Strictly verify every joint angle J1..J6 against catalog [j_min, j_max]
+        # WITHOUT modulo-360 reduction before generating any of the 5 robot dialects!
+        q_chk = [float(q) for q in wp_chk.joints_deg[:6]]
+        for j_i, q_val in enumerate(q_chk):
+            lo_lim, hi_lim = robot.joint_limits_deg[j_i]
+            if (not math.isfinite(q_val)) or q_val < float(lo_lim) - 1e-3 or q_val > float(hi_lim) + 1e-3:
+                raise ValueError(
+                    f"Robot joint limit violation at waypoint {idx_chk} for '{robot.key}' ({dial}): "
+                    f"J{j_i + 1}={q_val:.3f} deg outside catalog limits [{float(lo_lim):.1f}, {float(hi_lim):.1f}] deg."
+                )
+        # NEW-P0-07: Block unresolved exact wrist singularity (|J5| < 1.0 deg / J4-J6 collinearity)
+        # unless singularity avoidance successfully moved the waypoint outside the singular deadband.
+        j5_dist_deg = wrist_singularity_distance_deg(robot, q_chk, tool_length_mm=fk_tool_len)
+        if j5_dist_deg < 1.0:
+            raise ValueError(
+                f"Unresolved wrist singularity at waypoint {idx_chk} for '{robot.key}' ({dial}): "
+                f"|J5|/J4-J6 axis distance={j5_dist_deg:.3f} deg (< 1.0 deg threshold); cannot postprocess unsafe motion."
+            )
         p_adj = pose_chk.model_copy(
             update={"rz_deg": float(pose_chk.rz_deg) + float(wp_chk.rz_adjustment_deg)}
         )
@@ -591,7 +640,7 @@ def postprocess_robot_trajectory(
 
         t_fk, _ = forward_kinematics(
             robot,
-            [float(q) for q in wp_chk.joints_deg[:6]],
+            q_chk,
             external_axes=ext_cfg,
             e1_mm=float(wp_chk.e1_mm),
             tool_length_mm=fk_tool_len,
@@ -643,7 +692,7 @@ def postprocess_robot_trajectory(
 
     primary_code = files[primary_fn]
     sec = {k: v for k, v in files.items() if k != primary_fn}
-    ver = verify_robot_program(primary_code, dial, secondary_files=sec)
+    ver = verify_robot_program(primary_code, dial, secondary_files=sec, robot=robot)
     return RobotPostOutput(
         dialect=dial,
         program_name=pname,

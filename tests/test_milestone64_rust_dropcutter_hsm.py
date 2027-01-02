@@ -422,19 +422,19 @@ def test_drop_cutter_negative_and_nan_guards() -> None:
         with pytest.raises(ValueError):
             drop_cutter_batch_mesh(mesh, [(0.0, 0.0)], **kwargs)
 
-    # Non-finite XY query points must safely fall back to z_min without crashing
-    zs = drop_cutter_batch_mesh(
-        mesh,
-        [(0.0, 0.0), (float("nan"), 0.0), (0.0, float("inf")), (float("-inf"), float("nan"))],
-        tool_type="ball",
-        radius=4.0,
-        z_min=-77.0,
-    )
-    assert len(zs) == 4
+    # NEW-P1-05: Non-finite XY query coordinates MUST be rejected with ValueError (never silently return z_min)
+    for bad_xy in [
+        [(0.0, 0.0), (float("nan"), 0.0)],
+        [(0.0, float("inf"))],
+        [(float("-inf"), 0.0)],
+    ]:
+        with pytest.raises(ValueError):
+            drop_cutter_batch_mesh(mesh, bad_xy, tool_type="ball", radius=4.0, z_min=-77.0)
+        with pytest.raises(ValueError):
+            drop_cutter_batch_mesh(mesh, bad_xy, tool_type="ball", radius=4.0, z_min=-77.0, prefer_rust=False)
+    zs = drop_cutter_batch_mesh(mesh, [(0.0, 0.0)], tool_type="ball", radius=4.0, z_min=-77.0)
+    assert len(zs) == 1
     assert abs(zs[0] - 4.0 * (math.sqrt(2.0) - 1.0)) < 1e-6
-    assert zs[1] == -77.0
-    assert zs[2] == -77.0
-    assert zs[3] == -77.0
 
     # Empty points & empty mesh -> safe empty / floor outputs
     assert drop_cutter_batch_mesh(mesh, [], tool_type="ball", radius=4.0, z_min=-10.0) == []
@@ -463,17 +463,25 @@ def test_hsm_engagement_negative_and_boundary_guards() -> None:
         with pytest.raises(ValueError):
             compute_hsm_engagement_profile(pts, **kwargs)
 
-    # Empty / single-point / out-of-bounds / NaN trajectory points -> 0 panics
+    # Empty / single-point / finite out-of-bounds trajectory points -> 0 panics; NaN/Inf -> ValueError (NEW-P1-05)
     assert compute_hsm_engagement_profile([], tool_radius=4.0)["engagement_angles_deg"] == []
     assert compute_hsm_engagement_profile([(5.0, 5.0)], tool_radius=4.0)["engagement_angles_deg"] == []
     oob = compute_hsm_engagement_profile(
-        [(-2000.0, -2000.0), (-1500.0, -2000.0), (float("nan"), 0.0), (2000.0, 2000.0)],
+        [(-2000.0, -2000.0), (-1500.0, -2000.0), (2000.0, 2000.0)],
         tool_radius=4.0,
         stock_bounds=(0.0, 20.0, 0.0, 20.0),
     )
-    assert len(oob["engagement_angles_deg"]) == 3
+    assert len(oob["engagement_angles_deg"]) == 2
     assert all(v == 0.0 for v in oob["engagement_angles_deg"])
-    assert oob["air_cut_segments"] == 3
+    assert oob["air_cut_segments"] == 2
+    for bad_pts in [
+        [(0.0, 0.0), (float("nan"), 0.0)],
+        [(0.0, 0.0), (float("inf"), 5.0)],
+    ]:
+        with pytest.raises(ValueError):
+            compute_hsm_engagement_profile(bad_pts, tool_radius=4.0, stock_bounds=(0.0, 20.0, 0.0, 20.0))
+        with pytest.raises(ValueError):
+            compute_hsm_engagement_profile(bad_pts, tool_radius=4.0, stock_bounds=(0.0, 20.0, 0.0, 20.0), prefer_rust=False)
 
 
 def test_re_p0_08_ball_env_z_narrow_bosses_exact_python_and_rust_bdc() -> None:
