@@ -1,0 +1,236 @@
+name: CLA Check
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize]
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: write
+  pull-requests: write
+  statuses: write
+
+concurrency:
+  group: cla-check-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  cla-check:
+    name: CLA Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: >-
+      github.event_name == 'pull_request_target' ||
+      (
+        github.event_name == 'issue_comment' &&
+        github.event.issue.pull_request &&
+        (
+          contains(github.event.comment.body, 'I have read the CLA Document and I hereby sign the CLA') ||
+          github.event.comment.body == 'recheck'
+        )
+      )
+    steps:
+      - name: Verify or record CLA signature
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const SIGN_PHRASE = 'I have read the CLA Document and I hereby sign the CLA';
+            const SIG_PATH = '.github/cla/signatures.json';
+            const CLA_URL = `https://github.com/${context.repo.owner}/${context.repo.repo}/blob/main/CLA.md`;
+            const BOT_MARKER = '<!-- cla-check-bot -->';
+            const ALLOWLIST = new Set([
+              'zuyvladislav',
+              'dependabot[bot]',
+              'github-actions[bot]',
+              'renovate[bot]',
+            ]);
+
+            const isAllowed = (login) => Boolean(login) && ALLOWLIST.has(login.toLowerCase());
+
+            async function loadSignatures() {
+              try {
+                const res = await github.rest.repos.getContent({
+                  ...context.repo,
+                  path: SIG_PATH,
+                  ref: 'main',
+                });
+                const raw = Buffer.from(res.data.content, 'base64').toString('utf8');
+                const parsed = JSON.parse(raw);
+                return {
+                  sha: res.data.sha,
+                  data: {
+                    signedContributors: Array.isArray(parsed.signedContributors)
+                      ? parsed.signedContributors
+                      : [],
+                  },
+                };
+              } catch (err) {
+                if (err.status === 404) {
+                  return { sha: undefined, data: { signedContributors: [] } };
+                }
+                throw err;
+              }
+            }
+
+            async function saveSignature(user, pullNumber) {
+              const current = await loadSignatures();
+              const already = current.data.signedContributors.some(
+                (entry) =>
+                  (entry.id && entry.id === user.id) ||
+                  (entry.name && entry.name.toLowerCase() === user.login.toLowerCase())
+              );
+              if (already) return current.data;
+
+              current.data.signedContributors.push({
+                name: user.login,
+                id: user.id,
+                pullRequestNo: pullNumber,
+                created_at: new Date().toISOString(),
+              });
+
+              const content = Buffer.from(
+                JSON.stringify(current.data, null, 2) + '\n',
+                'utf8'
+              ).toString('base64');
+
+              await github.rest.repos.createOrUpdateFileContents({
+                ...context.repo,
+                path: SIG_PATH,
+                branch: 'main',
+                message: `chore(cla): record CLA signature for @${user.login}`,
+                content,
+                ...(current.sha ? { sha: current.sha } : {}),
+              });
+              return current.data;
+            }
+
+            let pr;
+            if (context.eventName === 'pull_request_target') {
+              pr = context.payload.pull_request;
+            } else {
+              const prRes = await github.rest.pulls.get({
+                ...context.repo,
+                pull_number: context.payload.issue.number,
+              });
+              pr = prRes.data;
+            }
+
+            const pullNumber = pr.number;
+            const headSha = pr.head.sha;
+
+            const commits = await github.paginate(github.rest.pulls.listCommits, {
+              ...context.repo,
+              pull_number: pullNumber,
+              per_page: 100,
+            });
+
+            const participants = new Map();
+            if (pr.user && pr.user.login) {
+              participants.set(pr.user.login.toLowerCase(), {
+                login: pr.user.login,
+                id: pr.user.id,
+              });
+            }
+            for (const c of commits) {
+              if (c.author && c.author.login) {
+                participants.set(c.author.login.toLowerCase(), {
+                  login: c.author.login,
+                  id: c.author.id,
+                });
+              }
+            }
+
+            if (context.eventName === 'issue_comment') {
+              const commentBody = (context.payload.comment.body || '').trim();
+              const commenter = context.payload.comment.user;
+              if (
+                commenter &&
+                commenter.type !== 'Bot' &&
+                !isAllowed(commenter.login) &&
+                participants.has(commenter.login.toLowerCase()) &&
+                commentBody === SIGN_PHRASE
+              ) {
+                await saveSignature(commenter, pullNumber);
+              }
+            }
+
+            const { data: sigData } = await loadSignatures();
+            const signedIds = new Set(sigData.signedContributors.map((e) => e.id).filter(Boolean));
+            const signedNames = new Set(
+              sigData.signedContributors.map((e) => String(e.name || '').toLowerCase()).filter(Boolean)
+            );
+
+            const unsigned = [];
+            for (const [lower, info] of participants.entries()) {
+              if (isAllowed(info.login)) continue;
+              if (signedIds.has(info.id) || signedNames.has(lower)) continue;
+              unsigned.push(info.login);
+            }
+
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              ...context.repo,
+              issue_number: pullNumber,
+              per_page: 100,
+            });
+            const existingBotComment = comments.find((c) => (c.body || '').includes(BOT_MARKER));
+
+            if (unsigned.length === 0) {
+              await github.rest.repos.createCommitStatus({
+                ...context.repo,
+                sha: headSha,
+                state: 'success',
+                context: 'CLA Check',
+                description: 'All contributors have signed the CLA.',
+                target_url: CLA_URL,
+              });
+
+              if (existingBotComment) {
+                await github.rest.issues.updateComment({
+                  ...context.repo,
+                  comment_id: existingBotComment.id,
+                  body: `${BOT_MARKER}\nThank you! All contributors on this pull request have signed the [CLA](${CLA_URL}).`,
+                });
+              }
+              core.info('CLA check passed.');
+              return;
+            }
+
+            const mentions = unsigned.map((u) => `@${u}`).join(', ');
+            const body = [
+              BOT_MARKER,
+              `Thank you for your contribution, ${mentions}!`,
+              '',
+              `Before this pull request can be merged, please review the [Contributor License Agreement (CLA.md)](${CLA_URL}) and post the following comment on this PR:`,
+              '',
+              '```text',
+              SIGN_PHRASE,
+              '```',
+              '',
+              'You only need to sign once across future pull requests.',
+            ].join('\n');
+
+            if (existingBotComment) {
+              await github.rest.issues.updateComment({
+                ...context.repo,
+                comment_id: existingBotComment.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                ...context.repo,
+                issue_number: pullNumber,
+                body,
+              });
+            }
+
+            await github.rest.repos.createCommitStatus({
+              ...context.repo,
+              sha: headSha,
+              state: 'failure',
+              context: 'CLA Check',
+              description: `Waiting for CLA signature from: ${unsigned.join(', ')}`,
+              target_url: CLA_URL,
+            });
+
+            core.setFailed(`CLA not signed by: ${unsigned.join(', ')}`);

@@ -20,3 +20,4 @@
 - [ ] If frontend/report files changed: 0 external CDN/network URLs added (strict offline compliance).
 - [ ] **License & clean-room check:** 0 GPL/AGPL code or dependencies; postprocessors implemented from public controller manuals only.
 - [ ] **Privacy check:** No local absolute paths, credentials, or confidential CAD/client files committed.
+- [ ] **CLA:** I have read [CLA.md](CLA.md) and agree to sign it (comment `I have read the CLA Document and I hereby sign the CLA` on this PR if this is my first contribution).
