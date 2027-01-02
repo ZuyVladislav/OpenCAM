@@ -130,7 +130,7 @@ def _calculate_operation_raw(
     if k == OperationKind.MILL_2D_POCKET:
         return generate_2d_pocket_toolpath(op, setup, tool, mesh=mesh, same_tool_as_prev=same_tool_as_prev)
     if k == OperationKind.MILL_CHAMFER:
-        return _generate_chamfer_operation(op, setup, tool, same_tool_as_prev=same_tool_as_prev)
+        return _generate_chamfer_operation(op, setup, tool, mesh=mesh, same_tool_as_prev=same_tool_as_prev)
     if k == OperationKind.MILL_HSM_ADAPTIVE:
         return generate_hsm_adaptive_pocket_toolpath(
             op, setup, tool, mesh=mesh, same_tool_as_prev=same_tool_as_prev
@@ -176,9 +176,12 @@ def _generate_chamfer_operation(
     op: OperationSpec,
     setup: SetupSpec,
     tool,
+    mesh: Optional[trimesh.Trimesh] = None,
     same_tool_as_prev: bool = False,
 ) -> OperationToolpath:
     """Adapter dispatching OperationKind.MILL_CHAMFER to 3D edge deburr/chamfer engine."""
+    import math
+
     from opencam.models.cldata import MotionType, ToolpathBlock
     from opencam.models.tools import compute_cutting_conditions
 
@@ -200,10 +203,40 @@ def _generate_chamfer_operation(
         pts_xyz = [(-10.0, 0.0, z_top), (10.0, 0.0, z_top)]
 
     cond = op.cutting or compute_cutting_conditions(tool, setup.stock.material, tool.diameter)
-    side_sign = -1 if int(params.get("side_offset_sign", 1)) < 0 else 1
+    if "side_offset_sign" in params:
+        side_sign = -1 if int(params["side_offset_sign"]) < 0 else 1
+    else:
+        side_sign = 1
+        if mesh is not None and len(pts_xyz) >= 2:
+            mid_i = len(pts_xyz) // 2
+            p_prev = pts_xyz[max(0, mid_i - 1)]
+            p_next = pts_xyz[min(len(pts_xyz) - 1, mid_i + 1 if mid_i == 0 else mid_i)]
+            dx, dy = p_next[0] - p_prev[0], p_next[1] - p_prev[1]
+            ll = math.hypot(dx, dy)
+            if ll > 1e-6:
+                nx, ny = -dy / ll, dx / ll
+                mx, my, mz = 0.5 * (p_prev[0] + p_next[0]), 0.5 * (p_prev[1] + p_next[1]), 0.5 * (p_prev[2] + p_next[2])
+                probe_d = max(1.0, float(tool.diameter))
+                probe_z = mz - max(0.3, min(1.0, chamfer_size))
+                p_plus = [mx + nx * probe_d, my + ny * probe_d, probe_z]
+                p_minus = [mx - nx * probe_d, my - ny * probe_d, probe_z]
+                try:
+                    in_flags = mesh.contains([p_plus, p_minus])
+                    if bool(in_flags[0]) and not bool(in_flags[1]):
+                        side_sign = -1
+                    elif bool(in_flags[1]) and not bool(in_flags[0]):
+                        side_sign = 1
+                except Exception:
+                    c_xy = mesh.centroid[:2]
+                    d_plus = math.hypot(p_plus[0] - float(c_xy[0]), p_plus[1] - float(c_xy[1]))
+                    d_minus = math.hypot(p_minus[0] - float(c_xy[0]), p_minus[1] - float(c_xy[1]))
+                    side_sign = 1 if d_plus >= d_minus else -1
+
+    # Ensure xy_off = 0.25 * cfg.tool_diameter_mm keeps cutter radius cleanly on the air side of the edge
+    eff_chamfer_d = max(0.8, float(tool.diameter) * 2.2)
     cfg = Deburr3DConfig(
         chamfer_size_mm=chamfer_size,
-        tool_diameter_mm=max(0.6, float(tool.diameter)),
+        tool_diameter_mm=eff_chamfer_d,
         tool_tip_angle_deg=max(30.0, min(140.0, float(params.get("tool_tip_angle_deg", tool.tip_angle_deg or 90.0)))),
         z_safe=z_safe,
         feed_mm_min=max(20.0, float(cond.feed_per_min)),
