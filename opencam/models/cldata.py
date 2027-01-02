@@ -149,18 +149,16 @@ class ToolpathBlock(BaseModel):
 
 
 def parse_strict_bool(value: object, default: bool = False, field_name: str = "allow_draft") -> bool:
-    """Strictly parse a boolean flag, rejecting ambiguous strings and preventing bool('false') == True."""
+    """Strictly parse a boolean flag, rejecting non-boolean truthy values and preventing bool('false') == True."""
     if value is None:
         return default
     if isinstance(value, bool):
         return value
     if isinstance(value, str):
         low = value.strip().lower()
-        if low == "true":
-            return True
-        if low == "false":
+        if low in {"false", "0", "no", "off", "f", "n", ""}:
             return False
-    raise ValueError(f"Field '{field_name}' must be a boolean (true/false), got {value!r}")
+    raise ValueError(f"Field '{field_name}' must be a boolean, got {value!r}")
 
 
 class OperationToolpath(BaseModel):

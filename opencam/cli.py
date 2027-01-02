@@ -78,6 +78,13 @@ def _cmd_demo(args: argparse.Namespace) -> int:
                 for tok in ("BORING_BAR_COLLISION", "UNREACHABLE", "REWIND_COLLISION_BLOCKED", "COLLISION BLOCK(S)")
             )
         ]
+        verify_dial = getattr(post, "base_dialect", post_key)
+        try:
+            baseline_nc = get_postprocessor(verify_dial).post_process(stp, machine, wcs_code=setup.wcs.code)
+            if OpenCAMService._extract_gcode_geometry_signature(nc, dialect=verify_dial) != OpenCAMService._extract_gcode_geometry_signature(baseline_nc, dialect=verify_dial):
+                extra_fail.append("FINAL_GCODE_GEOMETRY_MISMATCH: emitted NC diverges from verified toolpath baseline")
+        except Exception as exc:
+            extra_fail.append(f"FINAL_GCODE_BASELINE_AUDIT_ERROR: {exc}")
         gate_status, gate_reasons = evaluate_release_gate(
             syntax_valid=rep.valid,
             syntax_errors=syntax_errs,
@@ -172,6 +179,13 @@ def _cmd_process(args: argparse.Namespace) -> int:
                 for tok in ("BORING_BAR_COLLISION", "UNREACHABLE", "REWIND_COLLISION_BLOCKED", "COLLISION BLOCK(S)")
             )
         ]
+        verify_dial = getattr(post, "base_dialect", post_key)
+        try:
+            baseline_nc = get_postprocessor(verify_dial).post_process(stp, machine, wcs_code=setup.wcs.code)
+            if OpenCAMService._extract_gcode_geometry_signature(nc, dialect=verify_dial) != OpenCAMService._extract_gcode_geometry_signature(baseline_nc, dialect=verify_dial):
+                extra_fail.append("FINAL_GCODE_GEOMETRY_MISMATCH: emitted NC diverges from verified toolpath baseline")
+        except Exception as exc:
+            extra_fail.append(f"FINAL_GCODE_BASELINE_AUDIT_ERROR: {exc}")
         gate_status, gate_reasons = evaluate_release_gate(
             syntax_valid=rep.valid,
             syntax_errors=syntax_errs,

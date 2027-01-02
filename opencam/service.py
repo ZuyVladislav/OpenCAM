@@ -1655,9 +1655,9 @@ class OpenCAMService:
         sess = self._parts[part_id]
         loaded = sess.loaded
         if loaded.render_vertices and loaded.render_indices and loaded.triangle_face_ids:
-            verts = loaded.render_vertices
-            idxs = loaded.render_indices
-            tri_fids = loaded.triangle_face_ids
+            verts = list(loaded.render_vertices)
+            idxs = list(loaded.render_indices)
+            tri_fids = list(loaded.triangle_face_ids)
             faces = [f.model_dump() for f in loaded.face_catalog]
         else:
             verts = loaded.mesh.vertices.astype(float).ravel().tolist()
@@ -3252,6 +3252,8 @@ class OpenCAMService:
                     prev_ipw = sess.simulations[setup.id].carried_ipw
                     prev_flipped = setup.wcs.flipped
                 continue
+            if getattr(setup, "fixture_assembly", None) is not None:
+                self._sync_fixture_boxes_from_assembly(setup, setup.fixture_assembly)
             stp = sess.toolpaths[setup.id]
             use_prev = (
                 prev_ipw
@@ -3598,17 +3600,30 @@ class OpenCAMService:
 
     @staticmethod
     def _extract_gcode_geometry_signature(gcode: str, dialect: str = "haas") -> list[tuple[tuple[str, float], ...]]:
-        """Extract canonical motion/coordinate token stream from emitted NC text (ignoring comments & machine home)."""
-        geom_word_re = re.compile(r"(?<![A-Za-z0-9_])([GXYZABCUVWRIJK])([+-]?\d+(?:\.\d*)?|\.\d+)", re.IGNORECASE)
-        safe_home_re = re.compile(r"\b(?:G28|G30|G53|SUPA)\b", re.IGNORECASE)
+        """Extract canonical motion/coordinate/offset token stream from emitted NC text (immune to spaceless/spaced ISO)."""
+        # Spaceless & spaced ISO word tokenizer (e.g. G90G0Z2., G 0 Z 2., Z.5, G52Z-0.5)
+        iso_word_re = re.compile(r"([A-Za-z])\s*=?\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+))")
+        macro_or_frame_re = re.compile(
+            r"(?:#\s*(?:\d+|\[)|\$P_|\b(?:TRANS|ATRANS|ROT|AROT|SCALE|ASCALE|MIRROR|AMIRROR)\b)",
+            re.IGNORECASE,
+        )
+        tracked_g = {
+            0, 1, 2, 3, 10, 17, 18, 19, 20, 21, 28, 30, 32, 33,
+            41, 42, 43, 52, 54, 55, 56, 57, 58, 59, 65, 68, 69,
+            70, 71, 72, 73, 74, 76, 77, 78, 80, 81, 82, 83, 84, 85,
+            90, 91, 92, 93, 94, 95,
+        }
+        safe_modal_init_g = {17, 18, 19, 21, 40, 49, 54, 64, 80, 90, 94}
+        geom_letters = set("XYZABCUVWRIJK")
         dial = (dialect or "haas").strip().lower()
         sig: list[tuple[tuple[str, float], ...]] = []
         for raw in gcode.splitlines():
             s = raw.strip()
             if not s or s.startswith("%") or s.startswith(";"):
                 continue
-            code = re.sub(r"\([^)]*\)", " ", s).split(";", 1)[0].strip()
-            if not code or safe_home_re.search(code):
+            code = re.sub(r"\([^)]*\)", " ", s)
+            code = re.sub(r'"[^"]*"', '""', code).split(";", 1)[0].strip()
+            if not code:
                 continue
             # Strip leading block number N... or Heidenhain numeric prefix
             code_n = re.sub(r"^(?:N\d+|\d+)\s+", "", code).strip()
@@ -3616,26 +3631,52 @@ class OpenCAMService:
                 continue
             if dial == "heidenhain":
                 toks: list[tuple[str, float]] = []
-                for m in re.finditer(r"(?<![A-Za-z0-9_])([XYZABC]|CC|CR|DR)([+-]?\d+(?:\.\d*)?)", code_n, re.IGNORECASE):
+                if re.search(r"\bCYCL\s+DEF\b", code_n, re.IGNORECASE):
+                    m_cd = re.search(r"\bCYCL\s+DEF\s+(\d+(?:\.\d+)?)", code_n, re.IGNORECASE)
+                    if m_cd:
+                        toks.append(("CYCL_DEF", round(float(m_cd.group(1)), 3)))
+                for m in re.finditer(r"([XYZABCQ]|CC|CR|DR)\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+))", code_n, re.IGNORECASE):
                     toks.append((m.group(1).upper(), round(float(m.group(2)), 3)))
                 if toks:
                     sig.append(tuple(toks))
                 continue
+
+            raw_words = [(m.group(1).upper(), float(m.group(2))) for m in iso_word_re.finditer(code_n)]
+            g_ints_line = [int(round(v)) for let, v in raw_words if let == "G" and abs(v - round(v)) < 1e-3]
+            has_supa = bool(re.search(r"\bSUPA\b", code_n, re.IGNORECASE))
+            if 53 in g_ints_line or has_supa:
+                # Skip only pure safe machine-zero retracts (zero axes, no other motions/offsets)
+                if all(g in {0, 53, 90} for g in g_ints_line) and all(
+                    (let not in geom_letters) or (let in {"X", "Y", "Z"} and abs(v) <= 1e-6)
+                    for let, v in raw_words
+                ) and not macro_or_frame_re.search(code_n):
+                    continue
+            if 28 in g_ints_line or 30 in g_ints_line:
+                # Skip only incremental G91 G28/G30 with zero intermediate coordinates; G90 G28 Z2. MUST stay in signature!
+                if (91 in g_ints_line and 90 not in g_ints_line) and all(g in {0, 28, 30, 91} for g in g_ints_line) and all(
+                    (let not in geom_letters) or (let in {"X", "Y", "Z"} and abs(v) <= 1e-6)
+                    for let, v in raw_words
+                ) and not macro_or_frame_re.search(code_n):
+                    continue
+
             toks_iso: list[tuple[str, float]] = []
-            for m in geom_word_re.finditer(code_n):
-                let = m.group(1).upper()
-                val = round(float(m.group(2)), 3)
+            if macro_or_frame_re.search(code_n):
+                toks_iso.append(("MACRO_OR_FRAME", 1.0))
+            for let, raw_v in raw_words:
+                val = round(raw_v, 3)
                 if let == "G":
-                    gi = int(round(val))
-                    # Only track motion / canned-cycle / plane / mode-altering G-codes
-                    if gi in {0, 1, 2, 3, 17, 18, 19, 70, 71, 72, 73, 74, 76, 77, 78, 80, 81, 82, 83, 84, 85, 90, 91, 93, 94, 95}:
-                        toks_iso.append(("G", float(gi)))
-                else:
+                    if abs(raw_v - round(raw_v)) >= 1e-3:
+                        toks_iso.append(("G", val))
+                    else:
+                        gi = int(round(raw_v))
+                        if gi in tracked_g:
+                            toks_iso.append(("G", float(gi)))
+                elif let in geom_letters:
                     toks_iso.append((let, val))
             if toks_iso:
-                # Ignore pure safe modal initialization lines (e.g. G17 G40 G49 G80 G90 from custom headers)
-                # that contain no coordinates, motion commands, cycles, G91, or G93.
-                if all(let == "G" and int(round(val)) in {17, 18, 19, 80, 90} for let, val in toks_iso):
+                # Ignore pure safe modal initialization lines (e.g. G17 G21 G40 G49 G80 G90 G94 from custom headers)
+                # that contain no coordinates, motion commands, cycles, G20, G91, G52, G92, G55..G59, or Macro B.
+                if all(let == "G" and int(round(val)) in safe_modal_init_g for let, val in toks_iso):
                     continue
                 sig.append(tuple(toks_iso))
         return sig
@@ -3679,24 +3720,28 @@ class OpenCAMService:
         except Exception as exc:
             fail_reasons.append(f"FINAL_GCODE_BASELINE_AUDIT_ERROR: {exc}")
 
-        # 2) Direct physical 3D simulation of the FINAL emitted NC text (3X/2.5D ISO milling) against part_mesh + stock + fixtures
+        # 2) Direct physical 3D simulation of the FINAL emitted NC text (1-tool AND multi-tool 3X/2.5D ISO milling)
+        #    against part_mesh + stock + fixtures
         is_lathe = bool(getattr(machine, "diameter_programming", False))
         upper_nc = emitted_gcode.upper()
         has_tilted_or_5x = any(
             tok in upper_nc for tok in ("G68.2", "CYCLE800", "TRAORI", "G43.4", "G43.5", "G234", "G169", "G112", "G12.1", "TRANSMIT")
         )
-        unique_tools = {op.tool_id for op in stp.operations}
+        unique_tools = [op.tool_id for op in stp.operations if op.tool_id]
         if (
             (not is_lathe)
             and (verify_dialect not in {"heidenhain"})
             and (not has_tilted_or_5x)
-            and len(unique_tools) == 1
+            and len(unique_tools) >= 1
         ):
             try:
-                tool_obj = sess.project.get_tool(next(iter(unique_tools)))
-                t_diam = max(0.4, float(tool_obj.diameter))
-                t_flute = max(15.0, float(tool_obj.flute_length or 25.0))
-                t_is_ball = tool_obj.category.value == "ballmill"
+                tools_by_num: dict[int, Any] = {}
+                for t_cand in sess.project.tools:
+                    tools_by_num[int(t_cand.number)] = t_cand
+                primary_tool = sess.project.get_tool(unique_tools[0])
+                t_diam = max(0.4, float(primary_tool.diameter))
+                t_flute = max(15.0, float(primary_tool.flute_length or 25.0))
+                t_is_ball = primary_tool.category.value == "ballmill"
 
                 ox = float(getattr(setup.wcs, "datum_x", 0.0) or 0.0)
                 oy = float(getattr(setup.wcs, "datum_y", 0.0) or 0.0)
@@ -3705,16 +3750,25 @@ class OpenCAMService:
                 part_verts_wcs: Optional[list[float]] = None
                 part_idxs_wcs: Optional[list[int]] = None
                 if sess.part_id and sess.part_id in self._parts:
-                    mp = self.get_part_mesh_payload(sess.part_id)
-                    raw_v = mp.get("vertices") or []
-                    raw_i = mp.get("indices") or []
-                    if raw_v and raw_i:
-                        arr_v = np.asarray(raw_v, dtype=np.float64).reshape(-1, 3)
+                    ps_loaded = self._parts[sess.part_id].loaded
+                    if ps_loaded.mesh is not None and len(ps_loaded.mesh.vertices) > 0 and len(ps_loaded.mesh.faces) > 0:
+                        arr_v = np.asarray(ps_loaded.mesh.vertices, dtype=np.float64).reshape(-1, 3).copy()
                         arr_v[:, 0] -= ox
                         arr_v[:, 1] -= oy
                         arr_v[:, 2] -= oz
                         part_verts_wcs = arr_v.astype(np.float32).ravel().tolist()
-                        part_idxs_wcs = [int(k) for k in raw_i]
+                        part_idxs_wcs = np.asarray(ps_loaded.mesh.faces, dtype=np.uint32).ravel().tolist()
+                    else:
+                        mp = self.get_part_mesh_payload(sess.part_id)
+                        raw_v = mp.get("vertices") or []
+                        raw_i = mp.get("indices") or []
+                        if raw_v and raw_i:
+                            arr_v = np.asarray(raw_v, dtype=np.float64).reshape(-1, 3)
+                            arr_v[:, 0] -= ox
+                            arr_v[:, 1] -= oy
+                            arr_v[:, 2] -= oz
+                            part_verts_wcs = arr_v.astype(np.float32).ravel().tolist()
+                            part_idxs_wcs = [int(k) for k in raw_i]
 
                 sw = float(setup.stock.width) * 0.5
                 sd = float(setup.stock.depth) * 0.5
@@ -3730,17 +3784,20 @@ class OpenCAMService:
                         simulate_gcode_kinematic,
                     )
 
+                    # When only 1 tool is used, pass target_vertices directly; for multi-tool setups,
+                    # run per-frame tool-radius TriangleBvh gouge check below so T01/T02 diameters never mismatch.
+                    is_single_tool = len(set(unique_tools)) == 1
                     sim_spec = GCodeSimSpec(
                         gcode=emitted_gcode,
                         dialect=verify_dialect if verify_dialect in {"fanuc", "haas", "sinumerik", "mazak", "okuma", "brother", "syntec", "baltsystem"} else "fanuc",
-                        tool_diameter_mm=t_diam,
+                        tool_diameter_mm=min(max(0.4, float(sess.project.get_tool(tid).diameter)) for tid in set(unique_tools)),
                         tool_flute_length_mm=t_flute,
                         is_ball_end=t_is_ball,
                         stock_box=stock_box_wcs,
-                        run_tri_dexel=bool(stock_box_wcs is not None and not fail_reasons),
+                        run_tri_dexel=bool(stock_box_wcs is not None and (is_single_tool or bool(fail_reasons))),
                         grid_resolution=(24, 24, 16),
-                        target_vertices=part_verts_wcs,
-                        target_indices=part_idxs_wcs,
+                        target_vertices=part_verts_wcs if is_single_tool else None,
+                        target_indices=part_idxs_wcs if is_single_tool else None,
                         deviation_tolerance_mm=0.08,
                     )
                     nc_sim = simulate_gcode_kinematic(sim_spec)
@@ -3748,6 +3805,35 @@ class OpenCAMService:
                         fail_reasons.append(
                             f"FINAL_GCODE_GOUGE: emitted NC gouges target part ({nc_sim.gouge_count} hits, max={nc_sim.max_gouge_mm:.4f} mm)"
                         )
+                    elif (not is_single_tool) and part_verts_wcs and part_idxs_wcs and nc_sim.frames:
+                        try:
+                            import opencam_sim as _rsim_audit
+
+                            cut_segs_mt = []
+                            for fi_m, fr_m in enumerate(nc_sim.frames):
+                                t_m = tools_by_num.get(int(fr_m.tool_number), primary_tool)
+                                tr_m = max(0.2, float(t_m.diameter) * 0.5)
+                                fl_m = max(15.0, float(t_m.flute_length or 25.0))
+                                ib_m = t_m.category.value == "ballmill"
+                                if fi_m == 0 and fr_m.motion != "rapid":
+                                    cut_segs_mt.append(
+                                        ((fr_m.x, fr_m.y, fr_m.z), (fr_m.x, fr_m.y, fr_m.z), fr_m.tool_axis, fr_m.tool_axis, tr_m, fl_m, ib_m)
+                                    )
+                                elif fi_m > 0 and fr_m.motion != "rapid":
+                                    fp_m = nc_sim.frames[fi_m - 1]
+                                    cut_segs_mt.append(
+                                        ((fp_m.x, fp_m.y, fp_m.z), (fr_m.x, fr_m.y, fr_m.z), fp_m.tool_axis, fr_m.tool_axis, tr_m, fl_m, ib_m)
+                                    )
+                            if cut_segs_mt:
+                                bvh_mt = _rsim_audit.TriangleBvh(part_verts_wcs, part_idxs_wcs)
+                                grep_mt = json.loads(bvh_mt.check_mill_segments_gouge_json(cut_segs_mt, 0.08))
+                                if int(grep_mt.get("gouge_count", 0)) > 0:
+                                    fail_reasons.append(
+                                        f"FINAL_GCODE_GOUGE: multi-tool emitted NC gouges target part "
+                                        f"({grep_mt['gouge_count']} hits, max={float(grep_mt.get('max_gouge_mm', 0.0)):.4f} mm)"
+                                    )
+                        except Exception:
+                            pass
                     if nc_sim.collisions:
                         c0 = nc_sim.collisions[0]
                         fail_reasons.append(
@@ -3762,34 +3848,43 @@ class OpenCAMService:
                             check_fixture_assembly_collisions,
                         )
 
-                        ox = float(getattr(setup.wcs, "datum_x", 0.0) or 0.0)
-                        oy = float(getattr(setup.wcs, "datum_y", 0.0) or 0.0)
-                        oz = float(getattr(setup.wcs, "datum_z", 0.0) or 0.0)
-                        nc_frames = [
-                            {
-                                "x": float(fr.x) + ox,
-                                "y": float(fr.y) + oy,
-                                "z": float(fr.z) + oz,
-                                "a": float(fr.a),
-                                "b": float(fr.b),
-                                "c": float(fr.c),
-                                "ax": float(fr.tool_axis[0]),
-                                "ay": float(fr.tool_axis[1]),
-                                "az": float(fr.tool_axis[2]),
-                                "op_id": "final_nc",
-                                "frame_index": fi,
-                                "tool_radius_mm": t_diam * 0.5,
-                                "holder_radius_mm": max(t_diam * 0.5 + 4.0, float(tool_obj.holder_diameter) * 0.5),
-                                "flute_length_mm": t_flute,
-                                "holder_length_mm": max(10.0, float(tool_obj.holder_length or 55.0)),
-                            }
-                            for fi, fr in enumerate(nc_sim.frames)
-                        ]
+                        nc_frames = []
+                        for fi, fr in enumerate(nc_sim.frames):
+                            ft_obj = tools_by_num.get(int(fr.tool_number), primary_tool)
+                            ft_rad = max(0.2, float(ft_obj.diameter) * 0.5)
+                            ft_hd = float(getattr(ft_obj, "holder_diameter", None) or getattr(ft_obj, "holder_size", 25.0) or 25.0)
+                            ft_hrad = max(20.0, ft_rad + 4.0, ft_hd * 0.5)
+                            ft_fl = max(4.0, float(ft_obj.flute_length or 25.0))
+                            ft_hl = max(10.0, float(getattr(ft_obj, "holder_length", None) or 55.0))
+                            nc_frames.append(
+                                {
+                                    "x": float(fr.x) + ox,
+                                    "y": float(fr.y) + oy,
+                                    "z": float(fr.z) + oz,
+                                    "a": float(fr.a_deg),
+                                    "b": float(fr.b_deg),
+                                    "c": float(fr.c_deg),
+                                    "ax": float(fr.tool_axis[0]),
+                                    "ay": float(fr.tool_axis[1]),
+                                    "az": float(fr.tool_axis[2]),
+                                    "op_id": f"final_nc_t{fr.tool_number}",
+                                    "frame_index": fi,
+                                    "tool_radius_mm": ft_rad,
+                                    "holder_radius_mm": ft_hrad,
+                                    "flute_length_mm": ft_fl,
+                                    "holder_length_mm": ft_hl,
+                                }
+                            )
+                        prim_hd = float(
+                            getattr(primary_tool, "holder_diameter", None)
+                            or getattr(primary_tool, "holder_size", 25.0)
+                            or 25.0
+                        )
                         fx_nc = check_fixture_assembly_collisions(
                             setup.fixture_assembly,
                             nc_frames,
                             tool_radius_mm=t_diam * 0.5,
-                            holder_radius_mm=max(t_diam * 0.5 + 4.0, float(tool_obj.holder_diameter) * 0.5),
+                            holder_radius_mm=max(20.0, t_diam * 0.5 + 4.0, prim_hd * 0.5),
                             safety_margin_mm=0.5,
                             kinematics=machine.five_axis_kinematics,
                         )
@@ -3817,6 +3912,8 @@ class OpenCAMService:
         post_cfg: Optional[PostProcessorConfig] = None,
     ) -> tuple[ReleaseGateStatus, list[str], str]:
         """Run digest-pinned simulation + fixture assembly + toolpath warning release gate for a setup."""
+        if getattr(setup, "fixture_assembly", None) is not None:
+            self._sync_fixture_boxes_from_assembly(setup, setup.fixture_assembly)
         current_digest = self._compute_setup_verification_digest(sess, setup, raw_stp)
 
         # Version-pinned simulation verification: invalidate stale simulation if setup/toolpath/fixtures changed
@@ -5924,6 +6021,7 @@ class OpenCAMService:
                 )
         part_sig: Any = None
         if sess.part_id and sess.part_id in self._parts:
+            ps_loaded = self._parts[sess.part_id].loaded
             mp = self.get_part_mesh_payload(sess.part_id)
             raw_v = mp.get("vertices") or []
             raw_i = mp.get("indices") or []
@@ -5932,6 +6030,11 @@ class OpenCAMService:
                 ph.update(np.ascontiguousarray(raw_v, dtype=np.float32).tobytes())
             if raw_i:
                 ph.update(np.ascontiguousarray(raw_i, dtype=np.uint32).tobytes())
+            # Also hash loaded.mesh vertex/face buffers directly so mutating loaded.mesh.vertices on a STEP part
+            # (where render_vertices is cached separately!) ALWAYS invalidates the verification digest!
+            if ps_loaded.mesh is not None and len(ps_loaded.mesh.vertices) > 0:
+                ph.update(np.ascontiguousarray(ps_loaded.mesh.vertices, dtype=np.float32).tobytes())
+                ph.update(np.ascontiguousarray(ps_loaded.mesh.faces, dtype=np.uint32).tobytes())
             part_sig = {
                 "part_id": sess.part_id,
                 "nv": len(raw_v),
@@ -6240,11 +6343,17 @@ class OpenCAMService:
                     try:
                         op_tool = sess.project.get_tool(op_tp.tool_id)
                         real_op_tr = max(0.5, float(op_tool.diameter) * 0.5)
-                        real_op_hr = max(real_op_tr + 4.0, float(op_tool.holder_diameter) * 0.5)
+                        raw_hd = float(
+                            getattr(op_tool, "holder_diameter", None)
+                            or getattr(op_tool, "holder_size", 25.0)
+                            or 25.0
+                        )
+                        real_op_hr = max(20.0, real_op_tr + 4.0, raw_hd * 0.5)
                         if float(op_tool.flute_length or 0.0) > 0.0:
                             op_fl = max(4.0, float(op_tool.flute_length))
-                        if float(op_tool.holder_length or 0.0) > 0.0:
-                            op_hl = max(10.0, float(op_tool.holder_length))
+                        raw_hl = float(getattr(op_tool, "holder_length", None) or 0.0)
+                        if raw_hl > 0.0:
+                            op_hl = max(10.0, raw_hl)
                     except Exception:
                         pass
                     if tool_radius_mm is not None and float(tool_radius_mm) < real_op_tr - 1e-6:

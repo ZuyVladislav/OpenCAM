@@ -1503,6 +1503,10 @@ def _parse_channel_program(
             meta["sub_clamp_z_mm"] = clamp_z_pos
             ops.append({"kind": "motion", "dur": 0.5, "x0": cur_x, "x1": cur_x, "z0": cur_z, "z1": cur_z, "tool": cur_tool, "is_cut": False, "in_pickoff": True, "is_back": False, "is_sub_clamp": True, "clamp_z_mm": clamp_z_pos, "line": line_no})
             continue
+        if ch == 2 and re.search(r"\bM(11|16|111)\b", no_comment):
+            unclamp_z_pos = cur_w if ch == 2 else cur_z
+            ops.append({"kind": "motion", "dur": 0.3, "x0": cur_x, "x1": cur_x, "z0": cur_z, "z1": cur_z, "tool": cur_tool, "is_cut": False, "in_pickoff": in_pickoff_sync, "is_back": is_back_work, "is_sub_unclamp": True, "clamp_z_mm": unclamp_z_pos, "line": line_no})
+            continue
         if "RECHUCK" in upper or (ch == 1 and re.search(r"\bW-\d", no_comment)):
             if cur_zone_z_max > cur_zone_z_start:
                 meta["zone_z_ranges"].append((cur_zone_z_start, cur_zone_z_max))
@@ -1724,6 +1728,7 @@ def simulate_swiss_multichannel(
     part_off_start_t: Optional[float] = None
     part_off_end_t: Optional[float] = None
     sub_clamp_t: Optional[float] = None
+    ch2_collet_events: list[tuple[float, bool, float]] = []
     sync_off_t_by_ch: dict[int, float] = {}
     sub_retract_t: Optional[float] = None
 
@@ -1742,8 +1747,12 @@ def simulate_swiss_multichannel(
                     sync_off_t_by_ch[c] = t0
                 pc[c] += 1
                 continue
-            if op.get("is_sub_clamp") and c == 2 and sub_clamp_t is None:
-                sub_clamp_t = t1
+            if c == 2 and op.get("is_sub_clamp"):
+                if sub_clamp_t is None:
+                    sub_clamp_t = t1
+                ch2_collet_events.append((t1, True, float(op.get("clamp_z_mm", 0.0))))
+            elif c == 2 and op.get("is_sub_unclamp"):
+                ch2_collet_events.append((t0, False, float(op.get("clamp_z_mm", 0.0))))
             if op.get("is_part_off_cut"):
                 part_off_start_t = min(part_off_start_t, t0) if part_off_start_t is not None else t0
                 part_off_end_t = max(part_off_end_t, t1) if part_off_end_t is not None else t1
@@ -1992,8 +2001,18 @@ def simulate_swiss_multichannel(
         and (sub_retract_t is None or sub_retract_t >= float(part_off_end_t) - 1e-3)
     )
     # RE-P0-10: Verify sub-spindle collet clamp coordinate B/W/Z physically reaches the workpiece
-    # (rejects air-clamping when CH2 approach is shifted far past part_length_mm, e.g. B150 Z150 on L=60 mm).
+    # AND remains continuously clamped across the entire [part_off_start_t, part_off_end_t] cut-off span.
     ch2_clamp_z = parsed_meta.get(2, {}).get("sub_clamp_z_mm")
+    sub_held_during_part_off = False
+    if part_off_confirmed and part_off_start_t is not None and part_off_end_t is not None and ch2_collet_events:
+        prior_ev = [ev for ev in ch2_collet_events if ev[0] <= float(part_off_start_t) + 1e-3]
+        unclamp_mid = any(
+            (not ev[1]) and (float(part_off_start_t) - 1e-3 <= ev[0] < float(part_off_end_t) - 1e-3)
+            for ev in ch2_collet_events
+        )
+        if prior_ev and prior_ev[-1][1] and not unclamp_mid:
+            sub_held_during_part_off = True
+            ch2_clamp_z = prior_ev[-1][2]
     sub_clamp_in_reach = bool(
         ch2_clamp_z is not None
         and (-5.0 <= float(ch2_clamp_z) <= part_length_mm + 25.0)
@@ -2015,6 +2034,10 @@ def simulate_swiss_multichannel(
                 f"Sub-spindle collet clamp occurs AFTER CH1 part-off starts "
                 f"(sub_clamp={sub_clamp_t}, part_off_start={part_off_start_t})"
             )
+        elif not sub_held_during_part_off:
+            gb_warnings.append(
+                "Sub-spindle pickoff unsafe: CH2 collet was unclamped (M11/M16/M111) before CH1 part-off completed"
+            )
         elif not sync_off_after_part_off:
             gb_warnings.append(
                 f"Sub-spindle sync-off occurs BEFORE CH1 part-off finishes "
@@ -2031,6 +2054,7 @@ def simulate_swiss_multichannel(
         and sub_clamp_in_reach
         and part_off_confirmed
         and sub_clamp_before_part_off
+        and sub_held_during_part_off
         and sync_off_after_part_off
         and retract_after_part_off
     )

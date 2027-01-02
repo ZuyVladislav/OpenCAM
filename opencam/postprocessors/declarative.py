@@ -18,6 +18,7 @@ from .base import (
     PostProcessor,
     PostProcessorConfig,
     apply_post_config_transforms,
+    find_unsafe_nc_injection,
     get_post_config_preset,
     get_postprocessor,
     sanitize_comment,
@@ -96,22 +97,23 @@ class DeclarativePostDefinition(BaseModel):
     @field_validator("code_replacements")
     @classmethod
     def _validate_replacements(cls, v: dict[str, str]) -> dict[str, str]:
-        _geom_motion_re = re.compile(
-            r"(?<![A-Za-z0-9_])(?:G0*[0-3](?!\d)|G8[1-9](?!\d)|G7[0-9](?!\d)|[XYZABCUVWRIJKFS][+-]?\d)",
-            re.IGNORECASE,
-        )
+        num_only_re = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$")
         cleaned: dict[str, str] = {}
         for src, dst in v.items():
             s_src = str(src).strip()
             s_dst = str(dst).strip()
             if not s_src:
                 raise ValueError("code_replacements cannot contain an empty source token")
-            if "\n" in s_src or "\r" in s_src or "\n" in s_dst or "\r" in s_dst:
-                raise ValueError("code_replacements keys/values must be single-line tokens")
-            if _geom_motion_re.search(s_src) or _geom_motion_re.search(s_dst):
+            if "\n" in s_src or "\r" in s_src or "\n" in s_dst or "\r" in s_dst or ";" in s_dst:
+                raise ValueError("code_replacements keys/values must be single-line tokens without ';'")
+            if num_only_re.match(s_src) or num_only_re.match(s_dst):
+                raise ValueError(f"code_replacements cannot rewrite bare numeric literals: '{s_src}' -> '{s_dst}'")
+            bad_src = find_unsafe_nc_injection(s_src, allow_header_modals=False)
+            bad_dst = find_unsafe_nc_injection(s_dst, allow_header_modals=False)
+            if bad_src is not None or bad_dst is not None:
                 raise ValueError(
-                    f"code_replacements cannot modify or inject motion/coordinate/cycle/feed/spindle tokens: "
-                    f"'{s_src}' -> '{s_dst}'"
+                    f"code_replacements cannot modify or inject motion/coordinate/offset/unit/macro tokens: "
+                    f"'{s_src}' -> '{s_dst}' ({bad_src or bad_dst})"
                 )
             cleaned[s_src] = s_dst
         return cleaned

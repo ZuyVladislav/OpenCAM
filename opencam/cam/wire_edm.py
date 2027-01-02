@@ -538,18 +538,26 @@ def _emit_wire_edm_gcode(
                 tx, ty = ex / elen, ey / elen
                 # CCW polygon exterior is to the RIGHT (ty, -tx); CW exterior is to the LEFT (-ty, tx)
                 best_n = (ccw_sign * ty, -ccw_sign * tx)
+        def _segment_strictly_outside(tx_e: float, ty_e: float) -> bool:
+            return not any(
+                _point_strictly_inside_poly(pt.x + frac * (tx_e - pt.x), pt.y + frac * (ty_e - pt.y))
+                for frac in (0.25, 0.5, 0.75, 1.0)
+            )
+
         nx_o, ny_o = best_n
         cx_out, cy_out = pt.x + nx_o * lead_mm, pt.y + ny_o * lead_mm
-        if not _point_strictly_inside_poly(cx_out, cy_out):
+        if _segment_strictly_outside(cx_out, cy_out):
             return (cx_out, cy_out)
-        # Fallback for concave corners: probe 16 angles and pick the closest exterior point
+        # Fallback for concave corners / narrow slots: probe shorter steps and 16 exterior angles
         base_ang = math.atan2(ny_o, nx_o)
-        for k in range(1, 17):
-            for sgn in (1.0, -1.0):
-                ang = base_ang + sgn * k * (math.pi / 16.0)
-                tx_o, ty_o = pt.x + math.cos(ang) * lead_mm, pt.y + math.sin(ang) * lead_mm
-                if not _point_strictly_inside_poly(tx_o, ty_o):
-                    return (tx_o, ty_o)
+        for step_scale in (1.0, 0.5, 0.25):
+            eff_lead = lead_mm * step_scale
+            for k in range(0, 17):
+                for sgn in ((1.0,) if k == 0 else (1.0, -1.0)):
+                    ang = base_ang + sgn * k * (math.pi / 16.0)
+                    tx_o, ty_o = pt.x + math.cos(ang) * eff_lead, pt.y + math.sin(ang) * eff_lead
+                    if _segment_strictly_outside(tx_o, ty_o):
+                        return (tx_o, ty_o)
         return (pt.x, pt.y)
 
     # Emit rough + skim passes with exact arc-length glue-tab intervals (P1-16 / RE-P1-04)

@@ -541,10 +541,13 @@ def _verify_analytic_turning_gouges(
         inner_r = float(np.min(inner_cand)) if len(inner_cand) > 0 else None
         return outer_r, inner_r
 
+    shoulder_eps = min(tol, 0.025)
+    uniq_mesh_zs = np.unique(np.round(v_z_all, 5))
+
     def _safe_od_target_r(z_q: float) -> Optional[float]:
-        """Minimum outer envelope radius across [z_q - tol, z_q + tol] so shoulders never false-flag."""
+        """Minimum outer envelope radius across [z_q - shoulder_eps, z_q + shoulder_eps] so shoulders never false-flag."""
         vals: list[float] = []
-        for dz_s in (-tol, 0.0, tol):
+        for dz_s in (-shoulder_eps, 0.0, shoulder_eps):
             zs = z_q + dz_s
             if zs <= z_part_min + 1e-5 or zs >= z_part_max - 1e-5:
                 return 0.0
@@ -554,9 +557,9 @@ def _verify_analytic_turning_gouges(
         return min(vals) if vals else None
 
     def _safe_id_target_r(z_q: float) -> Optional[float]:
-        """Maximum inner bore radius across [z_q - tol, z_q + tol] for ID boring verification."""
+        """Maximum inner bore radius across [z_q - shoulder_eps, z_q + shoulder_eps] for ID boring verification."""
         vals: list[float] = []
-        for dz_s in (-tol, 0.0, tol):
+        for dz_s in (-shoulder_eps, 0.0, shoulder_eps):
             zs = z_q + dz_s
             if zs <= z_part_min + 1e-5 or zs >= z_part_max - 1e-5:
                 return None
@@ -602,7 +605,8 @@ def _verify_analytic_turning_gouges(
         if seg_len <= 1e-6:
             continue
 
-        # Dense sampling along every cutting segment (including pure radial plunges and 0.1mm micro-segments)
+        # Dense sampling along every cutting segment (including pure radial plunges, 0.05-0.1mm micro-segments,
+        # and exact mesh vertex Z-planes so thin collars/flanges down to 0.06 mm never slip between samples!)
         if abs(dz) <= 1e-4:
             # Pure radial move (e.g. facing, shoulder climb, grooving plunge, or radial crash G01 X24)
             if z0 <= z_part_min + tol or z0 >= z_part_max - tol:
@@ -621,15 +625,24 @@ def _verify_analytic_turning_gouges(
                 tgt_ir = _safe_id_target_r(z0)
                 if tgt_ir is not None and r_widest > tgt_ir + eff_tol:
                     pen = r_widest - tgt_ir
-                    if pen < 4.0:
-                        turn_g_cnt += 1
-                        turn_g_max = max(turn_g_max, pen)
+                    turn_g_cnt += 1
+                    turn_g_max = max(turn_g_max, pen)
             continue
 
-        n_samples = max(2, min(120, int(math.ceil(abs(dz) / 0.5))))
+        n_samples = max(2, min(160, int(math.ceil(abs(dz) / 0.25))))
+        fracs = [s_k / n_samples for s_k in range(n_samples + 1)]
+        z_lo_seg = min(z0, z1)
+        z_hi_seg = max(z0, z1)
+        in_seg_zs = uniq_mesh_zs[(uniq_mesh_zs > z_lo_seg + 1e-5) & (uniq_mesh_zs < z_hi_seg - 1e-5)]
+        if len(in_seg_zs) > 0:
+            for zv in in_seg_zs:
+                fracs.append((float(zv) - z0) / dz)
+            if len(in_seg_zs) >= 2:
+                mids = 0.5 * (in_seg_zs[:-1] + in_seg_zs[1:])
+                for zm in mids:
+                    fracs.append((float(zm) - z0) / dz)
         seg_max_pen = 0.0
-        for s_k in range(n_samples + 1):
-            frac = s_k / n_samples
+        for frac in fracs:
             zq = z0 + frac * dz
             if zq <= z_part_min + tol or zq >= z_part_max - tol:
                 continue
@@ -638,7 +651,7 @@ def _verify_analytic_turning_gouges(
                 tgt_ir = _safe_id_target_r(zq)
                 if tgt_ir is not None and rq > tgt_ir + eff_tol:
                     pen = rq - tgt_ir
-                    if pen < 4.0 and pen > seg_max_pen:
+                    if pen > seg_max_pen:
                         seg_max_pen = pen
             else:
                 if rq <= 0.05:
