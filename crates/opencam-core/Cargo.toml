@@ -18,15 +18,17 @@ required-features = ["server"]
 
 [features]
 default = []
-wasm = ["dep:wasm-bindgen"]
+wasm = ["dep:wasm-bindgen", "dep:serde-wasm-bindgen"]
 server = ["dep:axum", "dep:tokio"]
 
 [dependencies]
+openbrep = { path = "../openbrep", default-features = false }
 opencam-sim = { path = "../opencam-sim" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 i_overlay = "9.5"
 wasm-bindgen = { version = "0.2", optional = true }
+serde-wasm-bindgen = { version = "0.6", optional = true }
 axum = { version = "0.8", optional = true, default-features = false, features = ["http1", "json", "tokio"] }
 tokio = { version = "1.45", optional = true, default-features = false, features = ["rt-multi-thread", "macros", "net", "signal"] }
 

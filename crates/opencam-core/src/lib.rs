@@ -20,6 +20,7 @@ pub mod model;
 pub mod offset2d;
 pub mod posts;
 pub mod setup_sheet;
+pub mod step_pipeline;
 pub mod strategies;
 
 #[cfg(feature = "wasm")]
@@ -27,6 +28,11 @@ pub mod wasm;
 
 #[cfg(feature = "server")]
 pub mod server;
+
+pub use step_pipeline::{
+    cad_to_gcode, step_to_gcode, step_to_gcode_multi, CadToGcodeRequest, StepToGcodeOptions,
+    StepToGcodeResult,
+};
 
 use crate::gate::verify_final_gcode;
 use crate::model::{

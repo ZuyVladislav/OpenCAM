@@ -1,8 +1,11 @@
-//! CAM toolpath strategy dispatcher (`milling`, `turning`, `five_axis`).
+//! CAM toolpath strategy dispatcher (`milling`, `turning`, `five_axis`, `swiss`, `wire_edm`, `waam`).
 
 pub mod five_axis;
 pub mod milling;
+pub mod swiss;
 pub mod turning;
+pub mod waam;
+pub mod wire_edm;
 
 use crate::model::{ClOperation, MachineConfig, StockSpec, StrategyRequest, ToolSpec, TriMesh};
 

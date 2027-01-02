@@ -512,6 +512,13 @@ fn plan_profile(
                     Some(feed),
                 ));
             }
+            // Controlled feed exit above stock top before G00 Z-retract
+            blocks.push(ClBlock::linear(
+                None,
+                None,
+                Some(z_top + 2.5),
+                Some((feed * 1.5).max(300.0)),
+            ));
         }
     }
 
@@ -932,14 +939,60 @@ fn plan_raster_3d(
     // Multi-threaded analytical 3D BatchDropCutter evaluation directly in Rust!
     let mut zs = bdc.drop_cutter_batch(&query_xy, dc_tool, z_min);
 
-    // Adaptive steep-wall chord subdivision (up to 3 refinement rounds):
-    // guarantees convex 3D curvature chords stay strictly gouge-free even on vertical bosses.
-    for _round in 0..3 {
+    // Phase 1: Convex-crest & narrow-rib midpoint refinement (up to 3 rounds).
+    // Evaluates midpoints of segments wider than 0.4 mm and inserts any crest/rib that rises
+    // above the linear chord by > 0.012 mm (even when both endpoints have equal Z!).
+    for _crest_round in 0..3 {
+        let mut cand_idx: Vec<usize> = Vec::new();
+        let mut cand_xy: Vec<(f64, f64)> = Vec::new();
+        for i in 0..query_xy.len().saturating_sub(1) {
+            let dxy = (query_xy[i + 1].0 - query_xy[i].0).hypot(query_xy[i + 1].1 - query_xy[i].1);
+            if dxy > 0.4 {
+                cand_idx.push(i);
+                cand_xy.push((
+                    0.5 * (query_xy[i].0 + query_xy[i + 1].0),
+                    0.5 * (query_xy[i].1 + query_xy[i + 1].1),
+                ));
+            }
+        }
+        if cand_xy.is_empty() {
+            break;
+        }
+        let cand_z = bdc.drop_cutter_batch(&cand_xy, dc_tool, z_min);
+        let mut inserts: Vec<(usize, (f64, f64), f64)> = Vec::new();
+        for ((&idx, &xy), &mz) in cand_idx.iter().zip(cand_xy.iter()).zip(cand_z.iter()) {
+            let chord_mid = 0.5 * (zs[idx] + zs[idx + 1]);
+            if mz > chord_mid + 0.012 {
+                inserts.push((idx, xy, mz));
+            }
+        }
+        if inserts.is_empty() {
+            break;
+        }
+        let mut next_xy = Vec::with_capacity(query_xy.len() + inserts.len());
+        let mut next_z = Vec::with_capacity(zs.len() + inserts.len());
+        let mut m_cursor = 0usize;
+        for i in 0..query_xy.len() {
+            next_xy.push(query_xy[i]);
+            next_z.push(zs[i]);
+            if m_cursor < inserts.len() && inserts[m_cursor].0 == i {
+                next_xy.push(inserts[m_cursor].1);
+                next_z.push(inserts[m_cursor].2);
+                m_cursor += 1;
+            }
+        }
+        query_xy = next_xy;
+        zs = next_z;
+    }
+
+    // Phase 2: Adaptive steep-wall chord subdivision (up to 6 refinement rounds):
+    // guarantees convex 3D curvature & vertical-wall transitions stay strictly gouge-free.
+    for _round in 0..6 {
         let mut need_mid: Vec<(usize, (f64, f64))> = Vec::new();
         for i in 0..query_xy.len().saturating_sub(1) {
             let dz = (zs[i + 1] - zs[i]).abs();
             let dxy = (query_xy[i + 1].0 - query_xy[i].0).hypot(query_xy[i + 1].1 - query_xy[i].1);
-            if dz > 0.25 && dxy > 0.08 {
+            if dz > 0.15 && dxy > 0.02 {
                 let mx = 0.5 * (query_xy[i].0 + query_xy[i + 1].0);
                 let my = 0.5 * (query_xy[i].1 + query_xy[i + 1].1);
                 need_mid.push((i, (mx, my)));
@@ -975,27 +1028,45 @@ fn plan_raster_3d(
     push_mill_preamble(&mut blocks, tool, rpm, "3D_RASTER_DROPCUTTER");
     blocks.push(ClBlock::empty(ClMotion::HsmOn));
 
+    let mut prev_pt = (0.0_f64, 0.0_f64, 0.0_f64);
     if let (Some(&(x0, y0)), Some(&z0)) = (query_xy.first(), zs.first()) {
+        let z0a = z0 + allowance;
         blocks.push(ClBlock::rapid(None, None, Some(clear_z)));
         blocks.push(ClBlock::rapid(Some(x0), Some(y0), None));
         blocks.push(ClBlock::rapid(None, None, Some(safe_rapid_z)));
-        blocks.push(ClBlock::linear(
-            Some(x0),
-            Some(y0),
-            Some(z0 + allowance),
-            Some(feed * 0.5),
-        ));
+        blocks.push(ClBlock::linear(Some(x0), Some(y0), Some(z0a), Some(feed * 0.5)));
+        prev_pt = (x0, y0, z0a);
     }
 
     for (&(x, y), &z) in query_xy.iter().zip(zs.iter()).skip(1) {
-        blocks.push(ClBlock::linear(
-            Some(x),
-            Some(y),
-            Some(z + allowance),
-            Some(feed),
-        ));
+        let za = z + allowance;
+        let dz_step = za - prev_pt.2;
+        if dz_step.abs() > 0.2 {
+            // Step orthogonally via max(z_prev, z_next) on steep cliffs/edges to prevent diagonal chord gouges!
+            if dz_step > 0.0 {
+                // Rising wall: climb vertically at (prev_x, prev_y) to za first, then move in XY
+                blocks.push(ClBlock::linear(
+                    Some(prev_pt.0),
+                    Some(prev_pt.1),
+                    Some(za),
+                    Some(feed),
+                ));
+            } else {
+                // Dropping wall: move horizontally at prev_z to (x, y) first, then descend vertically
+                blocks.push(ClBlock::linear(Some(x), Some(y), Some(prev_pt.2), Some(feed)));
+            }
+        }
+        blocks.push(ClBlock::linear(Some(x), Some(y), Some(za), Some(feed)));
+        prev_pt = (x, y, za);
     }
 
+    // Controlled feed retract cleanly above stock top BEFORE switching to G00 rapid retract!
+    blocks.push(ClBlock::linear(
+        None,
+        None,
+        Some(safe_rapid_z),
+        Some((feed * 1.5).max(300.0)),
+    ));
     blocks.push(ClBlock::empty(ClMotion::HsmOff));
     push_mill_epilogue(&mut blocks, clear_z);
 

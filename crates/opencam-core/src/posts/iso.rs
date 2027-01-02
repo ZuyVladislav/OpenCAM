@@ -732,33 +732,63 @@ fn emit_rough_turn_cycle(st: &mut IsoState, rc: &crate::model::RoughTurnCycleDat
             st.lines.push("G80".to_string());
         }
         ControllerKind::Baltsystem => {
-            // Balt-System NC-210: G71 is metric units -> emit explicit safe OD roughing passes
+            // Balt-System NC-210: G71 is metric units -> emit explicit profile-safe OD roughing passes
             st.lines.push("; Explicit OD rough turning passes (NC-210)".to_string());
             let max_r = pts.iter().map(|p| p[0]).fold(0.0_f64, f64::max);
             let min_r = pts.iter().map(|p| p[0]).fold(max_r, f64::min);
             let z_start = pts[0][1];
             let z_end = pts.last().map(|p| p[1]).unwrap_or(z_start);
             let z_safe = z_start + 1.5;
+            let allow_r = rc.allowance_x * 0.5;
             st.lines.push(format!("G00 Z{}", fmt_num(z_safe, 3)));
-            let mut r = max_r;
-            while r > min_r + rc.allowance_x * 0.5 + 0.05 {
-                let next_r = (r - rc.depth_of_cut).max(min_r + rc.allowance_x * 0.5);
-                // 1. Rapid in X while clear in front of workpiece at Z_safe
-                st.lines.push(format!("G00 X{}", fmt_num(next_r * dm, 3)));
-                // 2. Axial cutting pass in Z
-                st.lines.push(format!(
-                    "G01 Z{} F{}",
-                    fmt_num(z_end + rc.allowance_z, 3),
-                    fmt_num(rc.feed, 3)
-                ));
-                // 3. Controlled radial retract off the cut wall
-                st.lines.push(format!(
-                    "G01 X{} F{}",
-                    fmt_num((next_r + rc.retract) * dm, 3),
-                    fmt_num(rc.feed, 3)
-                ));
-                // 4. Rapid axial return in free air above the just-cleared diameter
-                st.lines.push(format!("G00 Z{}", fmt_num(z_safe, 3)));
+            let mut r = max_r + rc.depth_of_cut.min(1.0);
+            while r > min_r + allow_r + 0.05 {
+                let next_r = (r - rc.depth_of_cut).max(min_r + allow_r);
+                // Compute step-aware Z stop along profile (from front +Z to back -Z) so a
+                // smaller-radius pass never gouges a larger-radius shoulder behind it!
+                let mut z_stop = z_end + rc.allowance_z;
+                let mut blocked_at_front = false;
+                for w in pts.windows(2) {
+                    let (r0, z0) = (w[0][0] + allow_r, w[0][1]);
+                    let (r1, z1) = (w[1][0] + allow_r, w[1][1]);
+                    if r0 >= next_r - 1e-4 {
+                        blocked_at_front = (z0 - z_start).abs() < 1e-3;
+                        z_stop = (z0 + rc.allowance_z).min(z_start);
+                        break;
+                    }
+                    if r1 >= next_r - 1e-4 {
+                        let dr = r1 - r0;
+                        let t = if dr.abs() > 1e-6 {
+                            ((next_r - r0) / dr).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let z_hit = z0 + t * (z1 - z0);
+                        z_stop = (z_hit + rc.allowance_z).min(z_start);
+                        break;
+                    }
+                }
+                if !blocked_at_front && z_stop < z_start - 0.05 {
+                    // 1. Rapid in X while clear in front of workpiece at Z_safe
+                    st.lines.push(format!("G00 X{}", fmt_num(next_r * dm, 3)));
+                    // 2. Axial cutting pass in Z stopping safely ahead of profile shoulder
+                    st.lines.push(format!(
+                        "G01 Z{} F{}",
+                        fmt_num(z_stop, 3),
+                        fmt_num(rc.feed, 3)
+                    ));
+                    // 3. Controlled radial retract off the cut wall
+                    st.lines.push(format!(
+                        "G01 X{} F{}",
+                        fmt_num((next_r + rc.retract) * dm, 3),
+                        fmt_num(rc.feed, 3)
+                    ));
+                    // 4. Rapid axial return in free air above the just-cleared diameter
+                    st.lines.push(format!("G00 Z{}", fmt_num(z_safe, 3)));
+                }
+                if (next_r - (min_r + allow_r)).abs() < 1e-6 {
+                    break;
+                }
                 r = next_r;
             }
         }

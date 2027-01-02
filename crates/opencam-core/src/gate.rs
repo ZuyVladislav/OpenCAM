@@ -10,7 +10,7 @@ use opencam_sim::{
 
 use crate::model::{
     ControllerKind, MachineConfig, ReleaseGateReport, ReleaseGateStatus, StockSpec, ToolSpec,
-    TriMesh,
+    ToolType, TriMesh,
 };
 use crate::strategies::five_axis::{forward_tool_axis, RotaryAngles};
 
@@ -18,6 +18,7 @@ use crate::strategies::five_axis::{forward_tool_axis, RotaryAngles};
 #[derive(Debug, Clone)]
 pub struct ParsedNcSegment {
     pub line_no: usize,
+    pub tool_number: u32,
     pub p0: [f64; 3],
     pub p1: [f64; 3],
     pub axis0: [f64; 3],
@@ -37,9 +38,7 @@ pub struct ParsedBackplot {
     pub bbox_max: [f64; 3],
 }
 
-/// Verify final G-code text through syntax, backplot (including 1st & single-block check),
-/// 3D BVH gouge check with 5X SLERP, swept G00 TriDexel / LatheDexel stock simulation,
-/// and optional `MachineCollisionTree`.
+/// Verify final G-code text using a single tool specification.
 #[allow(clippy::too_many_arguments)]
 pub fn verify_final_gcode(
     gcode: &str,
@@ -54,6 +53,48 @@ pub fn verify_final_gcode(
     upstream_fail_reasons: &[String],
     upstream_warnings: &[String],
 ) -> (ReleaseGateReport, ParsedBackplot) {
+    verify_final_gcode_with_tools(
+        gcode,
+        controller,
+        machine,
+        std::slice::from_ref(tool),
+        stock,
+        part_mesh,
+        fixture_mesh,
+        turning_target_profile_rz,
+        gouge_tolerance_mm,
+        upstream_fail_reasons,
+        upstream_warnings,
+    )
+}
+
+fn resolve_segment_tool<'a>(tools: &'a [ToolSpec], fallback: &'a ToolSpec, tool_num: u32) -> &'a ToolSpec {
+    tools
+        .iter()
+        .find(|t| t.number == tool_num)
+        .or_else(|| tools.first())
+        .unwrap_or(fallback)
+}
+
+/// Verify final G-code text through syntax, multi-tool backplot (including 1st & single-block check
+/// and expanded G81..G84 / CYCLE81..84 / CYCL DEF 200..207 cycles), 3D BVH gouge check with 5X SLERP,
+/// swept G00 TriDexel / LatheDexel stock simulation, and optional `MachineCollisionTree`.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_final_gcode_with_tools(
+    gcode: &str,
+    controller: ControllerKind,
+    machine: &MachineConfig,
+    tools: &[ToolSpec],
+    stock: &StockSpec,
+    part_mesh: Option<&TriMesh>,
+    fixture_mesh: Option<&TriMesh>,
+    turning_target_profile_rz: Option<&[[f64; 2]]>,
+    gouge_tolerance_mm: f64,
+    upstream_fail_reasons: &[String],
+    upstream_warnings: &[String],
+) -> (ReleaseGateReport, ParsedBackplot) {
+    let default_tool = ToolSpec::default();
+    let primary_tool = tools.first().unwrap_or(&default_tool);
     let mut fail_reasons: Vec<String> = upstream_fail_reasons.to_vec();
     let mut warnings: Vec<String> = upstream_warnings.to_vec();
 
@@ -71,25 +112,25 @@ pub fn verify_final_gcode(
     // 3. TriangleBvh 3D part gouge & fixture collision check (with 5X SLERP in opencam_sim::TriangleBvh)
     let mut bvh_gouge_count = 0usize;
     let mut bvh_max_gouge_mm = 0.0_f64;
-    let tool_r = (tool.diameter * 0.5).max(0.1);
-    let flute_len = tool.flute_length.max(5.0);
-    let is_ball = tool.tool_type.is_ball();
     let tol = gouge_tolerance_mm.clamp(0.002, 0.5);
 
     if let Some(mesh) = part_mesh {
-        if !mesh.is_empty() && !backplot.segments.is_empty() {
+        if !machine.kind.is_turning() && !mesh.is_empty() && !backplot.segments.is_empty() {
             let bvh = TriangleBvh::build(&mesh.vertices, &mesh.indices);
             let queries: Vec<MillSegmentQuery> = backplot
                 .segments
                 .iter()
-                .map(|s| MillSegmentQuery {
-                    p0: s.p0,
-                    p1: s.p1,
-                    axis0: s.axis0,
-                    axis1: s.axis1,
-                    tool_radius: tool_r,
-                    flute_length: flute_len,
-                    is_ball,
+                .map(|s| {
+                    let t = resolve_segment_tool(tools, primary_tool, s.tool_number);
+                    MillSegmentQuery {
+                        p0: s.p0,
+                        p1: s.p1,
+                        axis0: s.axis0,
+                        axis1: s.axis1,
+                        tool_radius: (t.diameter * 0.5).max(0.1),
+                        flute_length: t.flute_length.max(5.0),
+                        is_ball: t.tool_type.is_ball(),
+                    }
                 })
                 .collect();
             let rep = bvh.check_mill_segments_gouge(&queries, tol);
@@ -105,19 +146,24 @@ pub fn verify_final_gcode(
     }
 
     if let Some(fmesh) = fixture_mesh {
-        if !fmesh.is_empty() && !backplot.segments.is_empty() {
+        if !machine.kind.is_turning() && !fmesh.is_empty() && !backplot.segments.is_empty() {
             let fbvh = TriangleBvh::build(&fmesh.vertices, &fmesh.indices);
             let queries: Vec<MillSegmentQuery> = backplot
                 .segments
                 .iter()
-                .map(|s| MillSegmentQuery {
-                    p0: s.p0,
-                    p1: s.p1,
-                    axis0: s.axis0,
-                    axis1: s.axis1,
-                    tool_radius: tool_r.max(tool.holder_radius),
-                    flute_length: flute_len + tool.holder_length,
-                    is_ball,
+                .map(|s| {
+                    let t = resolve_segment_tool(tools, primary_tool, s.tool_number);
+                    let tr = (t.diameter * 0.5).max(0.1);
+                    let fl = t.flute_length.max(5.0);
+                    MillSegmentQuery {
+                        p0: s.p0,
+                        p1: s.p1,
+                        axis0: s.axis0,
+                        axis1: s.axis1,
+                        tool_radius: tr.max(t.holder_radius),
+                        flute_length: fl + t.holder_length,
+                        is_ball: t.tool_type.is_ball(),
+                    }
                 })
                 .collect();
             let frep = fbvh.check_mill_segments_gouge(&queries, 0.01);
@@ -168,10 +214,18 @@ pub fn verify_final_gcode(
             let mut lathe = LatheDexelStock::new_with_phase(
                 z_min, z_max, outer_r, inner_r, is_hex, 160, 48, hex_phase,
             );
-            let nose_r = tool.corner_radius.max(0.4);
             for (idx, seg) in backplot.segments.iter().enumerate() {
-                let r0 = seg.p0[0].abs();
-                let r1 = seg.p1[0].abs();
+                let t = resolve_segment_tool(tools, primary_tool, seg.tool_number);
+                let nose_r = t.corner_radius.max(0.4);
+                let is_drill = matches!(t.tool_type, ToolType::Drill);
+                let is_internal =
+                    seg.is_internal || matches!(t.tool_type, ToolType::BoringBar | ToolType::Drill);
+                let (r0, r1) = if is_drill && !seg.is_rapid {
+                    let dr = (t.diameter * 0.5).max(0.5);
+                    (seg.p0[0].abs().max(dr), seg.p1[0].abs().max(dr))
+                } else {
+                    (seg.p0[0].abs(), seg.p1[0].abs())
+                };
                 lathe.apply_turning_segment(
                     r0,
                     seg.p0[2],
@@ -179,14 +233,15 @@ pub fn verify_final_gcode(
                     seg.p1[2],
                     nose_r,
                     seg.is_rapid,
-                    seg.is_internal,
+                    is_internal,
                     machine.chuck_z_face,
                     "final_nc",
                     idx,
                 );
             }
             if let Some(target_prof) = turning_target_profile_rz {
-                let pairs: Vec<(f64, f64)> = target_prof.iter().map(|p| (p[0], p[1])).collect();
+                // LatheDexelStock::check_part_gouge expects (z, target_r) tuples!
+                let pairs: Vec<(f64, f64)> = target_prof.iter().map(|p| (p[1], p[0])).collect();
                 let gouge = lathe.check_part_gouge(&pairs, tol.max(0.05));
                 if gouge > tol.max(0.05) {
                     stock_collisions.push(format!(
@@ -235,22 +290,23 @@ pub fn verify_final_gcode(
             };
             let mut tri_stock =
                 TriDexelStock::new_box(x_min, x_max, y_min, y_max, z_min, z_max, 36, 36, 24);
-            let extra = ToolAssemblyExtra {
-                shank_length: 0.0,
-                shank_radius: tool.shank_diameter.map(|d| d * 0.5).unwrap_or(0.0),
-                holder_length: tool.holder_length,
-                holder_radius: tool.holder_radius,
-            };
             for (idx, seg) in backplot.segments.iter().enumerate() {
+                let t = resolve_segment_tool(tools, primary_tool, seg.tool_number);
+                let extra = ToolAssemblyExtra {
+                    shank_length: 0.0,
+                    shank_radius: t.shank_diameter.map(|d| d * 0.5).unwrap_or(0.0),
+                    holder_length: t.holder_length,
+                    holder_radius: t.holder_radius,
+                };
                 tri_stock.apply_5axis_sweep_with_assembly(
                     ToolSweep5Axis {
                         p0: seg.p0,
                         p1: seg.p1,
                         axis0: seg.axis0,
                         axis1: seg.axis1,
-                        tool_radius: tool_r,
-                        flute_length: flute_len,
-                        is_ball,
+                        tool_radius: (t.diameter * 0.5).max(0.1),
+                        flute_length: t.flute_length.max(5.0),
+                        is_ball: t.tool_type.is_ball(),
                         is_rapid: seg.is_rapid,
                     },
                     extra,
@@ -288,7 +344,7 @@ pub fn verify_final_gcode(
                             a_deg: s.a_deg,
                             b_deg: s.b_deg,
                             c_deg: s.c_deg,
-                            active_station: tool.number as usize,
+                            active_station: s.tool_number.max(1) as usize,
                             op_id: "final_nc".to_string(),
                             frame_index: i,
                         })
@@ -570,6 +626,7 @@ pub fn parse_final_gcode_segments(
     let mut cur_p = [0.0_f64, 0.0, 0.0];
     let mut cur_rot = RotaryAngles::default();
     let mut cur_axis = [0.0_f64, 0.0, 1.0];
+    let mut cur_tool_number: u32 = 1;
     let mut has_pos = false;
     let mut first_block_checked = false;
     let mut modal_motion: i32 = 0; // 0=rapid, 1=linear, 2=cw, 3=ccw
@@ -581,6 +638,9 @@ pub fn parse_final_gcode_segments(
     let mut in_lap_contour = false;
     let mut cycle_contour_pts: Vec<[f64; 2]> = Vec::new();
     let mut cycle_doc = 1.5_f64;
+    let mut hh_cycl_r_plane: Option<f64> = None;
+    let mut hh_cycl_depth: Option<f64> = None;
+    let mut hh_cycl_surf_z: f64 = 0.0;
 
     let mut bbox_min = [f64::INFINITY; 3];
     let mut bbox_max = [f64::NEG_INFINITY; 3];
@@ -608,7 +668,44 @@ pub fn parse_final_gcode_segments(
         if upper.is_empty() {
             continue;
         }
-        if upper.starts_with("BLK FORM") || upper.starts_with("BEGIN PGM") || upper.starts_with("END PGM") || upper.starts_with("TOOL CALL") {
+        // Track active tool number across all 9 CNC dialects (Heidenhain / Sinumerik / ISO)
+        if upper.starts_with("TOOL CALL ") {
+            if let Some(tok) = upper.strip_prefix("TOOL CALL ").and_then(|s| s.split_whitespace().next()) {
+                if let Ok(tn) = tok.parse::<u32>() {
+                    if tn > 0 {
+                        cur_tool_number = tn;
+                    }
+                }
+            }
+            continue;
+        }
+        if let Some(pos) = upper.find("T=\"") {
+            let tail = &upper[pos + 3..];
+            if let Some(end_q) = tail.find('"') {
+                let digits: String = tail[..end_q].chars().filter(|c| c.is_ascii_digit()).collect();
+                if let Ok(tn) = digits.parse::<u32>() {
+                    if tn > 0 {
+                        cur_tool_number = tn;
+                    }
+                }
+            }
+        } else if !is_hh {
+            for (ch, v) in extract_words(&upper) {
+                if ch == 'T' && v > 0.0 {
+                    let ti = v.floor() as u32;
+                    cur_tool_number = if is_turning && ti >= 10000 {
+                        // Okuma 6-digit lathe tool call T010101 -> station 1
+                        ti / 10000
+                    } else if is_turning && ti >= 100 {
+                        // ISO 4-digit lathe tool call T0101 -> station 1
+                        ti / 100
+                    } else {
+                        ti.max(1)
+                    };
+                }
+            }
+        }
+        if upper.starts_with("BLK FORM") || upper.starts_with("BEGIN PGM") || upper.starts_with("END PGM") {
             continue;
         }
         if upper.contains("DIAMON") {
@@ -617,12 +714,86 @@ pub fn parse_final_gcode_segments(
         if upper.contains("DIAMOF") {
             diamon = false;
         }
-        // Skip machine home moves (G53/G28/SUPA/M91/M92)
+        // Machine home moves (G53/G28/SUPA/M91/M92): skip and reset WCS tracking so inter-op
+        // tool changes do not synthesize phantom diagonals from prior tool's cut pose.
         if upper.contains("G53")
             || upper.contains("G28")
             || upper.contains("SUPA")
             || upper.split_whitespace().any(|t| t == "M91" || t == "M92")
         {
+            has_pos = false;
+            continue;
+        }
+        // Heidenhain CYCL DEF 200 / 207 drill/tap parameters & CYCL CALL expansion
+        if is_hh {
+            if upper.contains("CYCL DEF 200") || upper.contains("CYCL DEF 207") {
+                hh_cycl_r_plane = None;
+                hh_cycl_depth = None;
+                hh_cycl_surf_z = 0.0;
+                continue;
+            }
+            if let Some(val) = parse_hh_q(&upper, "Q200=") {
+                hh_cycl_r_plane = Some(val.abs());
+                continue;
+            }
+            if let Some(val) = parse_hh_q(&upper, "Q201=") {
+                hh_cycl_depth = Some(val);
+                continue;
+            }
+            if let Some(val) = parse_hh_q(&upper, "Q203=") {
+                hh_cycl_surf_z = val;
+                continue;
+            }
+            if upper.contains("CYCL CALL") {
+                if let Some(depth) = hh_cycl_depth {
+                    let r_z = hh_cycl_surf_z + hh_cycl_r_plane.unwrap_or(2.0);
+                    let bot_z = hh_cycl_surf_z - depth.abs();
+                    let top_p = [cur_p[0], cur_p[1], r_z];
+                    let bot_p = [cur_p[0], cur_p[1], bot_z];
+                    push_bbox(top_p);
+                    push_bbox(bot_p);
+                    segments.push(ParsedNcSegment {
+                        line_no,
+                        tool_number: cur_tool_number,
+                        p0: top_p,
+                        p1: bot_p,
+                        axis0: cur_axis,
+                        axis1: cur_axis,
+                        a_deg: cur_rot.a_deg,
+                        b_deg: cur_rot.b_deg,
+                        c_deg: cur_rot.c_deg,
+                        is_rapid: false,
+                        is_internal: false,
+                    });
+                    first_block_checked = true;
+                    cur_p = top_p;
+                    has_pos = true;
+                }
+                continue;
+            }
+        }
+        // Sinumerik CYCLE81 / CYCLE83 / CYCLE84 full-diameter drill/tap expansion
+        if let Some((r_z, bot_z)) = parse_sinumerik_drill_cycle(&upper) {
+            let top_p = [cur_p[0], cur_p[1], r_z];
+            let bot_p = [cur_p[0], cur_p[1], bot_z];
+            push_bbox(top_p);
+            push_bbox(bot_p);
+            segments.push(ParsedNcSegment {
+                line_no,
+                tool_number: cur_tool_number,
+                p0: top_p,
+                p1: bot_p,
+                axis0: cur_axis,
+                axis1: cur_axis,
+                a_deg: cur_rot.a_deg,
+                b_deg: cur_rot.b_deg,
+                c_deg: cur_rot.c_deg,
+                is_rapid: false,
+                is_internal: is_turning,
+            });
+            first_block_checked = true;
+            cur_p = top_p;
+            has_pos = true;
             continue;
         }
         if upper.starts_with("GOTOF ") {
@@ -639,6 +810,7 @@ pub fn parse_final_gcode_segments(
                         cur_p[0],
                         cycle_doc,
                         line_no,
+                        cur_tool_number,
                         &mut segments,
                         &mut push_bbox,
                     );
@@ -732,6 +904,7 @@ pub fn parse_final_gcode_segments(
                         cur_p[0],
                         cycle_doc,
                         line_no,
+                        cur_tool_number,
                         &mut segments,
                         &mut push_bbox,
                     );
@@ -758,6 +931,7 @@ pub fn parse_final_gcode_segments(
                         cur_p[0],
                         cycle_doc,
                         line_no,
+                        cur_tool_number,
                         &mut segments,
                         &mut push_bbox,
                     );
@@ -886,6 +1060,7 @@ pub fn parse_final_gcode_segments(
             push_bbox(bot_p);
             segments.push(ParsedNcSegment {
                 line_no,
+                tool_number: cur_tool_number,
                 p0: top_p,
                 p1: bot_p,
                 axis0: next_axis,
@@ -894,7 +1069,7 @@ pub fn parse_final_gcode_segments(
                 b_deg: next_rot.b_deg,
                 c_deg: next_rot.c_deg,
                 is_rapid: false,
-                is_internal: false,
+                is_internal: is_turning,
             });
             first_block_checked = true;
             cur_p = top_p;
@@ -913,6 +1088,7 @@ pub fn parse_final_gcode_segments(
                 push_bbox(next_p);
                 segments.push(ParsedNcSegment {
                     line_no,
+                    tool_number: cur_tool_number,
                     p0: next_p,
                     p1: next_p,
                     axis0: next_axis,
@@ -934,6 +1110,7 @@ pub fn parse_final_gcode_segments(
             push_bbox(next_p);
             segments.push(ParsedNcSegment {
                 line_no,
+                tool_number: cur_tool_number,
                 p0: cur_p,
                 p1: next_p,
                 axis0: cur_axis,
@@ -1028,11 +1205,35 @@ fn extract_words(upper: &str) -> Vec<(char, f64)> {
     out
 }
 
+fn parse_hh_q(upper: &str, key: &str) -> Option<f64> {
+    let pos = upper.find(key)?;
+    let tail = &upper[pos + key.len()..];
+    let tok = tail.split_whitespace().next()?;
+    tok.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+fn parse_sinumerik_drill_cycle(upper: &str) -> Option<(f64, f64)> {
+    let start = upper
+        .find("CYCLE81(")
+        .or_else(|| upper.find("CYCLE83("))
+        .or_else(|| upper.find("CYCLE84("))?;
+    let tail = &upper[start + 8..];
+    let end = tail.find(')')?;
+    let args: Vec<&str> = tail[..end].split(',').map(|s| s.trim()).collect();
+    if args.len() < 4 {
+        return None;
+    }
+    let r_z = args[0].parse::<f64>().ok().filter(|v| v.is_finite())?;
+    let bot_z = args[3].parse::<f64>().ok().filter(|v| v.is_finite())?;
+    Some((r_z, bot_z))
+}
+
 fn expand_turning_contour_segments<F: FnMut([f64; 3])>(
     contour_rz: &[[f64; 2]],
     start_r: f64,
     doc: f64,
     line_no: usize,
+    tool_number: u32,
     segments: &mut Vec<ParsedNcSegment>,
     push_bbox: &mut F,
 ) {
@@ -1057,6 +1258,7 @@ fn expand_turning_contour_segments<F: FnMut([f64; 3])>(
         push_bbox(cur);
         segments.push(ParsedNcSegment {
             line_no,
+            tool_number,
             p0: prev,
             p1: cur,
             axis0: [0.0, 0.0, 1.0],

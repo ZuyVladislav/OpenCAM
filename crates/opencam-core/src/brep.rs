@@ -1,19 +1,19 @@
-//! Geometry & B-Rep loader abstraction (`BrepLoader` trait slot for future `crates/openbrep`
-//! integration) plus pure Rust STL (ASCII & Binary), OBJ, JSON mesh loaders, and parametric stock meshes.
+//! Geometry & B-Rep loader abstraction (`BrepLoader`) with built-in Pure Rust `openbrep`
+//! STEP (ISO 10303-21 AP203/AP214/AP242) B-Rep tessellation + STL (ASCII & Binary), OBJ,
+//! JSON mesh loaders, and parametric stock meshes.
+
+use openbrep::{heal_step, tessellate_model, BRepModel, StepHealOptions, TessellationOptions};
 
 use crate::model::{StockSpec, TriMesh};
 
 /// Pluggable B-Rep / mesh geometry loader interface.
-///
-/// Designed as a clean 1-line integration slot for `crates/openbrep` STEP/IGES/B-Rep tessellation
-/// without introducing any dependency coupling into `opencam-core`.
 pub trait BrepLoader: Send + Sync {
     fn loader_name(&self) -> &'static str;
     fn supports_extension(&self, ext: &str) -> bool;
     fn load_mesh(&self, bytes: &[u8], linear_deflection_mm: f64) -> Result<TriMesh, String>;
 }
 
-/// Registry of active geometry loaders (STL, OBJ, JSON by default; extensible with `openbrep`).
+/// Registry of active geometry loaders (`openbrep` STEP, STL, OBJ, JSON by default).
 pub struct BrepRegistry {
     loaders: Vec<Box<dyn BrepLoader>>,
 }
@@ -29,6 +29,7 @@ impl BrepRegistry {
         let mut reg = Self {
             loaders: Vec::new(),
         };
+        reg.register(Box::new(OpenBrepStepLoader));
         reg.register(Box::new(StlLoader));
         reg.register(Box::new(ObjLoader));
         reg.register(Box::new(JsonMeshLoader));
@@ -50,7 +51,7 @@ impl BrepRegistry {
         linear_deflection_mm: f64,
     ) -> Result<TriMesh, String> {
         let clean_ext = ext.trim().trim_start_matches('.').to_ascii_lowercase();
-        for loader in &self.loaders {
+        for loader in self.loaders.iter().rev() {
             if loader.supports_extension(&clean_ext) {
                 return loader.load_mesh(bytes, linear_deflection_mm);
             }
@@ -59,6 +60,54 @@ impl BrepRegistry {
             "No BrepLoader registered for extension '.{clean_ext}' (available: {:?})",
             self.registered_names()
         ))
+    }
+}
+
+/// Pure Rust STEP (ISO 10303-21 AP203/AP214/AP242) B-Rep loader backed by `openbrep`.
+pub struct OpenBrepStepLoader;
+
+impl BrepLoader for OpenBrepStepLoader {
+    fn loader_name(&self) -> &'static str {
+        "openbrep_step"
+    }
+
+    fn supports_extension(&self, ext: &str) -> bool {
+        ext.eq_ignore_ascii_case("step") || ext.eq_ignore_ascii_case("stp")
+    }
+
+    fn load_mesh(&self, bytes: &[u8], linear_deflection_mm: f64) -> Result<TriMesh, String> {
+        let model = match BRepModel::from_step_bytes(bytes) {
+            Ok(m) if !m.faces.is_empty() => m,
+            _ => {
+                let healed = heal_step(bytes, &StepHealOptions::default())
+                    .map_err(|e| format!("openbrep STEP heal failed: {e}"))?;
+                let healed_bytes = healed
+                    .healed_step_bytes
+                    .ok_or_else(|| "openbrep STEP parse produced zero faces".to_string())?;
+                BRepModel::from_step_bytes(&healed_bytes)
+                    .map_err(|e| format!("openbrep STEP parse failed after heal: {e}"))?
+            }
+        };
+        let defl = if linear_deflection_mm.is_finite() && linear_deflection_mm > 0.0 {
+            linear_deflection_mm.clamp(0.01, 2.0)
+        } else {
+            0.15
+        };
+        let opts = TessellationOptions {
+            deflection_mm: defl,
+            max_grid_steps: if model.faces.len() > 250 { 20 } else { 48 },
+            extract_edges: false,
+        };
+        let tess = tessellate_model(&model, opts);
+        if tess.indices.len() < 3 {
+            return Err("openbrep STEP tessellation produced zero triangles".to_string());
+        }
+        let mesh = TriMesh {
+            vertices: tess.vertices,
+            indices: tess.indices,
+        };
+        validate_mesh(&mesh)?;
+        Ok(mesh)
     }
 }
 

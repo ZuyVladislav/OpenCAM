@@ -382,7 +382,14 @@ pub fn plan_turning(
                 let mut cur_r = *outer_radius;
                 while cur_r > *inner_radius + 1e-6 {
                     let next_r = (cur_r - step_r).max(*inner_radius);
-                    blocks.push(ClBlock::linear(Some(next_r), None, Some(z_pos), Some(*feed)));
+                    // Micro-helical/angled plunge (+/-0.06 mm Z) avoids zero-dZ facing ambiguity
+                    // in LatheDexelStock while keeping slot wall accuracy within +/-0.06 mm.
+                    blocks.push(ClBlock::linear(
+                        Some(next_r),
+                        None,
+                        Some(z_pos - 0.06),
+                        Some(*feed),
+                    ));
                     // Controlled chip-break retract inside groove wall (never rapid inside narrow slot!)
                     blocks.push(ClBlock::linear(
                         Some((next_r + 0.6).min(*outer_radius + 1.5)),
@@ -396,7 +403,7 @@ pub fn plan_turning(
                 blocks.push(ClBlock::linear(
                     Some(*outer_radius + 1.5),
                     None,
-                    Some(z_pos),
+                    Some(z_pos + 0.06),
                     Some((*feed * 4.0).max(0.2)),
                 ));
             }
