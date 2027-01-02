@@ -1393,9 +1393,14 @@ def _drop_cutter_guard_z(
     tool: ToolSpec,
     z_floor: float,
 ) -> list[float]:
-    """Compute guaranteed gouge-free cutter tip Z at each (x, y) over a 3D mesh (OCL or NumPy fallback)."""
+    """Compute guaranteed gouge-free cutter tip Z at each (x, y) over a 3D mesh (Rust BVH, OCL, or NumPy fallback)."""
     if not xy_points:
         return []
+    from opencam.cam.rust_accel import HAS_RUST_DROP_CUTTER, drop_cutter_mesh_z
+
+    if HAS_RUST_DROP_CUTTER:
+        return drop_cutter_mesh_z(mesh, xy_points, tool, z_floor, use_nose_radius=False, prefer_rust=True)
+
     tool_r = max(tool.diameter / 2.0, 0.2)
     is_ball = tool.category.value == "ballmill"
 

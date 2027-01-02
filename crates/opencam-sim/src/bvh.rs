@@ -939,4 +939,104 @@ impl TriangleBvh {
             contacts,
         }
     }
+
+    /// Traverse triangles whose XY AABB intersects disk `(x, y, radius)` and whose `max_z > *z_best`.
+    /// Visits higher-Z subtrees first for aggressive pruning in 3D drop-cutter queries.
+    pub(crate) fn traverse_xy_radius_high_z<F>(
+        &self,
+        x: f64,
+        y: f64,
+        radius: f64,
+        z_best: &mut f64,
+        mut visit: F,
+    ) where
+        F: FnMut(Vec3, Vec3, Vec3, Vec3, &mut f64),
+    {
+        if self.nodes.is_empty() {
+            return;
+        }
+        let r2 = radius * radius;
+        let mut stack = [0usize; 96];
+        let mut sp = 0usize;
+        let root_bb = self.node_bbox(0);
+        if root_bb.max[2] > *z_best && bbox_xy_intersects_disk(root_bb, x, y, r2) {
+            stack[sp] = 0;
+            sp += 1;
+        }
+        while sp > 0 {
+            sp -= 1;
+            let node_idx = stack[sp];
+            match self.nodes[node_idx] {
+                BvhNode::Leaf { bbox, start, count } => {
+                    if bbox.max[2] <= *z_best {
+                        continue;
+                    }
+                    for t in &self.tris[start..start + count] {
+                        if t.bbox.max[2] <= *z_best {
+                            continue;
+                        }
+                        if !bbox_xy_intersects_disk(&t.bbox, x, y, r2) {
+                            continue;
+                        }
+                        visit(t.a, t.b, t.c, t.normal, z_best);
+                    }
+                }
+                BvhNode::Internal { bbox, left, right } => {
+                    if bbox.max[2] <= *z_best {
+                        continue;
+                    }
+                    let bl = self.node_bbox(left);
+                    let br = self.node_bbox(right);
+                    let hit_l = bl.max[2] > *z_best && bbox_xy_intersects_disk(bl, x, y, r2);
+                    let hit_r = br.max[2] > *z_best && bbox_xy_intersects_disk(br, x, y, r2);
+                    match (hit_l, hit_r) {
+                        (true, true) => {
+                            if sp + 2 <= stack.len() {
+                                if bl.max[2] >= br.max[2] {
+                                    stack[sp] = right;
+                                    stack[sp + 1] = left;
+                                } else {
+                                    stack[sp] = left;
+                                    stack[sp + 1] = right;
+                                }
+                                sp += 2;
+                            }
+                        }
+                        (true, false) => {
+                            if sp < stack.len() {
+                                stack[sp] = left;
+                                sp += 1;
+                            }
+                        }
+                        (false, true) => {
+                            if sp < stack.len() {
+                                stack[sp] = right;
+                                sp += 1;
+                            }
+                        }
+                        (false, false) => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn bbox_xy_intersects_disk(bbox: &Aabb, x: f64, y: f64, r2: f64) -> bool {
+    let dx = if x < bbox.min[0] {
+        bbox.min[0] - x
+    } else if x > bbox.max[0] {
+        x - bbox.max[0]
+    } else {
+        0.0
+    };
+    let dy = if y < bbox.min[1] {
+        bbox.min[1] - y
+    } else if y > bbox.max[1] {
+        y - bbox.max[1]
+    } else {
+        0.0
+    };
+    dx * dx + dy * dy <= r2 + 1e-12
 }
