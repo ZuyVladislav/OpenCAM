@@ -13,9 +13,11 @@
 
 use serde::Serialize;
 
+use crate::bvh::slerp_unit;
 use crate::dexel::{CollisionEvent, MeshData};
 use crate::voxel_ipw::{
-    exact_tool_aabb_witness, DeviationMapReport, RecordedSweep, ToolAssemblyExtra, ToolSweep5Axis,
+    exact_swept_aabb_witness, exact_tool_aabb_witness, slab_clip_segment_to_aabb,
+    DeviationMapReport, RecordedSweep, ToolAssemblyExtra, ToolSweep5Axis,
 };
 
 #[inline]
@@ -528,7 +530,7 @@ impl TriDexelStock {
         }
 
         // Exact analytical edge & corner intersection guard against remaining stock (resolution-independent):
-        // closes shallow edge (e.g. Y=24.9, Z=-0.1) and corner (X=23.4, Y=23.4, Z=-6) blind spots
+        // closes shallow edge (e.g. Y=24.98, 0.020mm penetration) and corner (0.080mm diagonal) blind spots
         // that fall outside cell-center rays at 18/36/80 grid resolutions.
         if min_overlap < 0.04 {
             if let Some(q_witness) = exact_tool_aabb_witness(
@@ -539,12 +541,12 @@ impl TriDexelStock {
                 is_ball,
                 [self.x_min, self.y_min, self.z_min],
                 [self.x_max, self.y_max, self.z_max],
-                0.015,
+                0.001,
             ) {
                 let cut_away = self
                     .recorded_sweeps
                     .iter()
-                    .any(|sw| sw.contains_point(q_witness) && sw.signed_distance(q_witness) < -0.005);
+                    .any(|sw| sw.contains_point(q_witness) && sw.signed_distance(q_witness) < -0.002);
                 if !cut_away && self.is_point_inside_all3(q_witness) {
                     return true;
                 }
@@ -648,14 +650,8 @@ impl TriDexelStock {
         let u1 = norm3(sweep.axis1);
         let dp = sub3(sweep.p1, sweep.p0);
         let dist = (dp[0] * dp[0] + dp[1] * dp[1] + dp[2] * dp[2]).sqrt();
-        let step_size = (sweep.tool_radius * 0.45)
-            .min(self.dx.min(self.dy).min(self.dz) * 0.85)
-            .max(0.25);
-        let n_lin = (dist / step_size).ceil() as usize;
         let ang_cos = dot3(u0, u1).clamp(-1.0, 1.0);
         let ang_deg = ang_cos.acos().to_degrees();
-        let n_ang = (ang_deg / 3.0).ceil() as usize;
-        let n_steps = n_lin.max(n_ang).clamp(1, 4096);
 
         // Pure retract along +tool_axis does not false-flag RAPID_IN_STOCK at the starting contact point
         let is_pure_retract = sweep.is_rapid && dist > 1e-4 && (dot3(dp, u0) / dist) > 0.96 && ang_deg < 1.0;
@@ -668,80 +664,156 @@ impl TriDexelStock {
         let mut rapid_hit_pt = sweep.p1;
         let mut rapid_hit_part = "cutter";
 
-        for s in 0..=n_steps {
-            let t = s as f64 / n_steps as f64;
-            if is_pure_retract && s == 0 {
-                continue;
-            }
-            let tip = [
-                sweep.p0[0] + t * dp[0],
-                sweep.p0[1] + t * dp[1],
-                sweep.p0[2] + t * dp[2],
+        // Exact continuous analytical sweep check for non-retract G00 against stock AABB minus recorded cuts
+        if sweep.is_rapid && !is_pure_retract {
+            let bmin = [self.x_min, self.y_min, self.z_min];
+            let bmax = [self.x_max, self.y_max, self.z_max];
+            let parts: [(&str, f64, f64, f64, bool); 3] = [
+                ("cutter", 0.0, sweep.tool_radius, sweep.flute_length, sweep.is_ball),
+                ("tool shank", sweep.flute_length, extra.shank_radius, extra.shank_length, false),
+                (
+                    "toolholder",
+                    sweep.flute_length + extra.shank_length,
+                    extra.holder_radius,
+                    extra.holder_length,
+                    false,
+                ),
             ];
-            let u = norm3([
-                u0[0] + t * (u1[0] - u0[0]),
-                u0[1] + t * (u1[1] - u0[1]),
-                u0[2] + t * (u1[2] - u0[2]),
-            ]);
-
-            if sweep.is_rapid {
-                let cutter_shrink = if is_pure_retract { 0.08 } else { 0.015 };
-                let cutter_overlap = if is_pure_retract { 0.05 } else { 0.02 };
-                let cutter_hit = self.tool_segment_intersects_stock(
-                    tip,
-                    u,
-                    sweep.tool_radius,
-                    sweep.flute_length,
-                    sweep.is_ball,
-                    cutter_shrink,
-                    cutter_overlap,
-                );
-                let shank_base = [
-                    tip[0] + sweep.flute_length * u[0],
-                    tip[1] + sweep.flute_length * u[1],
-                    tip[2] + sweep.flute_length * u[2],
-                ];
-                let shank_hit = extra.shank_length > 1e-4
-                    && extra.shank_radius > 1e-4
-                    && self.tool_segment_intersects_stock(
-                        shank_base,
-                        u,
-                        extra.shank_radius,
-                        extra.shank_length,
-                        false,
-                        0.015,
-                        0.02,
-                    );
-                let holder_base = [
-                    shank_base[0] + extra.shank_length * u[0],
-                    shank_base[1] + extra.shank_length * u[1],
-                    shank_base[2] + extra.shank_length * u[2],
-                ];
-                let holder_hit = extra.holder_length > 1e-4
-                    && extra.holder_radius > 1e-4
-                    && self.tool_segment_intersects_stock(
-                        holder_base,
-                        u,
-                        extra.holder_radius,
-                        extra.holder_length,
-                        false,
-                        0.015,
-                        0.02,
-                    );
-                if cutter_hit || shank_hit || holder_hit {
-                    rapid_hit = true;
-                    rapid_hit_pt = tip;
-                    rapid_hit_part = if holder_hit && !cutter_hit {
-                        "toolholder"
-                    } else if shank_hit && !cutter_hit {
-                        "tool shank"
-                    } else {
-                        "cutter"
-                    };
-                    break;
+            for &(part_label, base_off, rad, len, is_b) in &parts {
+                if rad <= 1e-4 || len <= 1e-4 {
+                    continue;
                 }
+                let eff_r = (rad - 0.001).max(0.05);
+                if let Some((t_hit, q_witness)) = exact_swept_aabb_witness(
+                    sweep.p0, sweep.p1, u0, u1, base_off, eff_r, len, is_b, bmin, bmax, 0.001, 0.0,
+                ) {
+                    let cut_away = self
+                        .recorded_sweeps
+                        .iter()
+                        .any(|sw| sw.contains_point(q_witness) && sw.signed_distance(q_witness) < -0.002);
+                    if !cut_away && self.is_point_inside_all3(q_witness) {
+                        rapid_hit = true;
+                        rapid_hit_pt = [
+                            sweep.p0[0] + t_hit * dp[0],
+                            sweep.p0[1] + t_hit * dp[1],
+                            sweep.p0[2] + t_hit * dp[2],
+                        ];
+                        rapid_hit_part = part_label;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if !rapid_hit {
+            let cell_min = self.dx.min(self.dy).min(self.dz).max(0.25);
+            let total_reach = sweep.flute_length
+                + extra.shank_length
+                + extra.holder_length
+                + sweep.tool_radius.max(extra.shank_radius).max(extra.holder_radius)
+                + 0.05;
+            let slab_range = if sweep.is_rapid {
+                slab_clip_segment_to_aabb(
+                    sweep.p0,
+                    sweep.p1,
+                    [self.x_min, self.y_min, self.z_min],
+                    [self.x_max, self.y_max, self.z_max],
+                    total_reach,
+                    0.0,
+                )
             } else {
-                self.subtract_tool_pose(tip, u, sweep.tool_radius, sweep.flute_length, sweep.is_ball);
+                Some((0.0, 1.0))
+            };
+
+            if let Some((t_lo, t_hi)) = slab_range {
+                let span_dist = dist * (t_hi - t_lo);
+                let step_size = if sweep.is_rapid {
+                    (sweep.tool_radius * 0.05).min(cell_min * 0.25).clamp(0.05, 0.25)
+                } else {
+                    (sweep.tool_radius * 0.45)
+                        .min(self.dx.min(self.dy).min(self.dz) * 0.85)
+                        .max(0.25)
+                };
+                let n_lin = (span_dist / step_size).ceil() as usize;
+                let n_ang = (ang_deg * (t_hi - t_lo) / if sweep.is_rapid { 1.5 } else { 3.0 }).ceil() as usize;
+                let n_steps = n_lin.max(n_ang).clamp(1, 4096);
+
+                for s in 0..=n_steps {
+                    let t = t_lo + (t_hi - t_lo) * (s as f64 / n_steps as f64);
+                    if is_pure_retract && s == 0 && t_lo <= 1e-9 {
+                        continue;
+                    }
+                    let tip = [
+                        sweep.p0[0] + t * dp[0],
+                        sweep.p0[1] + t * dp[1],
+                        sweep.p0[2] + t * dp[2],
+                    ];
+                    let u = if ang_deg > 1e-4 {
+                        slerp_unit(u0, u1, t)
+                    } else {
+                        u0
+                    };
+
+                    if sweep.is_rapid {
+                        let cutter_shrink = if is_pure_retract { 0.08 } else { 0.001 };
+                        let cutter_overlap = if is_pure_retract { 0.05 } else { 0.002 };
+                        let cutter_hit = self.tool_segment_intersects_stock(
+                            tip,
+                            u,
+                            sweep.tool_radius,
+                            sweep.flute_length,
+                            sweep.is_ball,
+                            cutter_shrink,
+                            cutter_overlap,
+                        );
+                        let shank_base = [
+                            tip[0] + sweep.flute_length * u[0],
+                            tip[1] + sweep.flute_length * u[1],
+                            tip[2] + sweep.flute_length * u[2],
+                        ];
+                        let shank_hit = extra.shank_length > 1e-4
+                            && extra.shank_radius > 1e-4
+                            && self.tool_segment_intersects_stock(
+                                shank_base,
+                                u,
+                                extra.shank_radius,
+                                extra.shank_length,
+                                false,
+                                cutter_shrink,
+                                cutter_overlap,
+                            );
+                        let holder_base = [
+                            shank_base[0] + extra.shank_length * u[0],
+                            shank_base[1] + extra.shank_length * u[1],
+                            shank_base[2] + extra.shank_length * u[2],
+                        ];
+                        let holder_hit = extra.holder_length > 1e-4
+                            && extra.holder_radius > 1e-4
+                            && self.tool_segment_intersects_stock(
+                                holder_base,
+                                u,
+                                extra.holder_radius,
+                                extra.holder_length,
+                                false,
+                                0.001,
+                                0.002,
+                            );
+                        if cutter_hit || shank_hit || holder_hit {
+                            rapid_hit = true;
+                            rapid_hit_pt = tip;
+                            rapid_hit_part = if holder_hit && !cutter_hit {
+                                "toolholder"
+                            } else if shank_hit && !cutter_hit {
+                                "tool shank"
+                            } else {
+                                "cutter"
+                            };
+                            break;
+                        }
+                    } else {
+                        self.subtract_tool_pose(tip, u, sweep.tool_radius, sweep.flute_length, sweep.is_ball);
+                    }
+                }
             }
         }
 
@@ -1086,6 +1158,74 @@ mod tests {
             stock.apply_5axis_sweep(sweep, "lat_g00", 1);
             let has_hit = stock.collisions.iter().any(|c| c.code == "RAPID_IN_STOCK");
             assert_eq!(has_hit, expect_hit, "TriDexel lateral G00 at Y={y_pos} mismatch");
+        }
+    }
+
+    #[test]
+    fn test_re_p0_07_tridexel_diagonal_corner_and_002mm_grazing_all_grids() {
+        for &(nx, ny, nz) in &[(18, 18, 12), (36, 36, 18), (80, 80, 40)] {
+            // 1. Diagonal corner clip (0.080 mm penetration across corner (20, 20))
+            let mut st_diag = TriDexelStock::new_box(-20.0, 20.0, -20.0, 20.0, -20.0, 0.0, nx, ny, nz);
+            st_diag.apply_5axis_sweep(
+                ToolSweep5Axis {
+                    p0: [16.05434, 30.90359, -0.1],
+                    axis0: [0.0, 0.0, 1.0],
+                    p1: [30.90359, 16.05434, -0.1],
+                    axis1: [0.0, 0.0, 1.0],
+                    tool_radius: 5.0,
+                    flute_length: 25.0,
+                    is_ball: false,
+                    is_rapid: true,
+                },
+                "diag_corner",
+                1,
+            );
+            assert!(
+                st_diag.collisions.iter().any(|c| c.code == "RAPID_IN_STOCK"),
+                "TriDexel {nx}x{ny}x{nz} missed 0.08mm diagonal corner G00"
+            );
+
+            // 2. Grazing 0.020 mm edge clip at Y=24.98, Z=-0.1
+            let mut st_edge = TriDexelStock::new_box(-20.0, 20.0, -20.0, 20.0, -20.0, 0.0, nx, ny, nz);
+            st_edge.apply_5axis_sweep(
+                ToolSweep5Axis {
+                    p0: [-35.0, 24.98, -0.1],
+                    axis0: [0.0, 0.0, 1.0],
+                    p1: [35.0, 24.98, -0.1],
+                    axis1: [0.0, 0.0, 1.0],
+                    tool_radius: 5.0,
+                    flute_length: 25.0,
+                    is_ball: false,
+                    is_rapid: true,
+                },
+                "edge_002",
+                2,
+            );
+            assert!(
+                st_edge.collisions.iter().any(|c| c.code == "RAPID_IN_STOCK"),
+                "TriDexel {nx}x{ny}x{nz} missed 0.020mm grazing edge G00"
+            );
+
+            // 3. Safe clear pass at Y=25.05, Z=-0.1 must PASS
+            let mut st_safe = TriDexelStock::new_box(-20.0, 20.0, -20.0, 20.0, -20.0, 0.0, nx, ny, nz);
+            st_safe.apply_5axis_sweep(
+                ToolSweep5Axis {
+                    p0: [-35.0, 25.05, -0.1],
+                    axis0: [0.0, 0.0, 1.0],
+                    p1: [35.0, 25.05, -0.1],
+                    axis1: [0.0, 0.0, 1.0],
+                    tool_radius: 5.0,
+                    flute_length: 25.0,
+                    is_ball: false,
+                    is_rapid: true,
+                },
+                "safe_edge",
+                3,
+            );
+            assert!(
+                st_safe.collisions.is_empty(),
+                "TriDexel {nx}x{ny}x{nz} false-flagged safe Y=25.05 G00"
+            );
         }
     }
 }

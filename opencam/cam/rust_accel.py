@@ -7,6 +7,7 @@ fallback to OpenCAMLib / NumPy when an older binary without these symbols is loa
 
 from __future__ import annotations
 
+import hashlib
 import math
 import weakref
 from typing import Any, Optional, Sequence
@@ -40,7 +41,7 @@ HAS_RUST_HSM_ENGAGEMENT = bool(
 )
 
 _MAX_BVH_CACHE = 6
-_MESH_BDC_CACHE: dict[int, tuple[weakref.ReferenceType[trimesh.Trimesh], int, int, Any]] = {}
+_MESH_BDC_CACHE: dict[int, tuple[weakref.ReferenceType[trimesh.Trimesh], bytes, Any]] = {}
 
 
 def _normalize_tool_type(tool_type: str, radius: float, corner_radius: float) -> tuple[str, float, float]:
@@ -66,21 +67,28 @@ def _mesh_to_flat_buffers(mesh: trimesh.Trimesh) -> tuple[list[float], list[int]
     return verts.tolist(), faces.tolist()
 
 
+def _mesh_geometry_digest(verts: np.ndarray, faces: np.ndarray) -> bytes:
+    h = hashlib.blake2b(digest_size=16)
+    h.update(verts.tobytes())
+    h.update(faces.tobytes())
+    return h.digest()
+
+
 def _get_or_build_rust_bdc(mesh: trimesh.Trimesh) -> Any:
     key = id(mesh)
-    nv = len(mesh.vertices)
-    nf = len(mesh.faces)
+    verts = np.ascontiguousarray(mesh.vertices, dtype=np.float32).ravel()
+    faces = np.ascontiguousarray(mesh.faces, dtype=np.uint32).ravel()
+    digest = _mesh_geometry_digest(verts, faces)
     entry = _MESH_BDC_CACHE.get(key)
     if entry is not None:
-        ref, cached_nv, cached_nf, bdc = entry
-        if ref() is mesh and cached_nv == nv and cached_nf == nf:
+        ref, cached_digest, bdc = entry
+        if ref() is mesh and cached_digest == digest:
             return bdc
-    verts_list, faces_list = _mesh_to_flat_buffers(mesh)
-    bdc = _rust_sim.BatchDropCutter(verts_list, faces_list)
+    bdc = _rust_sim.BatchDropCutter(verts.tolist(), faces.tolist())
     if len(_MESH_BDC_CACHE) >= _MAX_BVH_CACHE:
         _MESH_BDC_CACHE.clear()
     try:
-        _MESH_BDC_CACHE[key] = (weakref.ref(mesh), nv, nf, bdc)
+        _MESH_BDC_CACHE[key] = (weakref.ref(mesh), digest, bdc)
     except TypeError:
         pass
     return bdc

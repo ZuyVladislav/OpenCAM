@@ -417,7 +417,7 @@ def _guard_25d_linear_blocks_against_mesh(
         nz = cz if b.z is None else float(b.z)
         if b.motion == MotionType.LINEAR and have_xy:
             d_xy = math.hypot(nx - cx, ny - cy)
-            lin_step = max(0.35, min(0.8, guard_tool.diameter * 0.08))
+            lin_step = max(0.25, min(0.6, guard_tool.diameter * 0.06))
             if d_xy > lin_step:
                 n_s = min(512, int(math.ceil(d_xy / lin_step)))
                 for k_s in range(1, n_s):
@@ -481,13 +481,13 @@ def _guard_25d_linear_blocks_against_mesh(
                     da = -((a0 - a1) % math.tau)
                     if abs(da) < 1e-5:
                         da = -math.tau
-                arc_step = max(0.35, min(0.8, guard_tool.diameter * 0.08))
+                arc_step = max(0.20, min(0.5, guard_tool.diameter * 0.05))
                 n_arc = max(
-                    24,
+                    36,
                     int(math.ceil(abs(da) * arad / arc_step)),
-                    int(math.ceil(math.degrees(abs(da)) / 2.0)),
+                    int(math.ceil(math.degrees(abs(da)) / 1.5)),
                 )
-                n_arc = min(n_arc, 720)
+                n_arc = min(n_arc, 1080)
                 arc_ring = [
                     (
                         acx + arad * math.cos(a0 + da * (k_a / n_arc)),
@@ -1429,7 +1429,7 @@ def _drop_cutter_guard_z(
     from opencam.cam.rust_accel import HAS_RUST_DROP_CUTTER, drop_cutter_mesh_z
 
     if HAS_RUST_DROP_CUTTER:
-        return drop_cutter_mesh_z(mesh, xy_points, tool, z_floor, use_nose_radius=False, prefer_rust=True)
+        return drop_cutter_mesh_z(mesh, xy_points, tool, z_floor, use_nose_radius=True, prefer_rust=True)
 
     tool_r = max(tool.diameter / 2.0, 0.2)
     is_ball = tool.category.value == "ballmill"

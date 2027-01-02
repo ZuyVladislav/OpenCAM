@@ -35,12 +35,22 @@ pub fn parse_and_verify_gcode(gcode: &str, dialect: &str) -> FastGCodeStats {
     let mut diamon_active = false;
     let mut in_transmit = false;
     let is_sinumerik = dialect.eq_ignore_ascii_case("sinumerik");
+    let is_brother = dialect.eq_ignore_ascii_case("brother");
+    let is_lathe_dialect = matches!(
+        dialect.to_ascii_lowercase().as_str(),
+        "fanuc_lathe" | "haas_lathe" | "mazak_lathe" | "okuma_lathe" | "sinumerik_lathe" | "lathe"
+    );
     let mut errors: Vec<String> = Vec::new();
     let mut first_nonempty = String::new();
     let mut last_nonempty = String::new();
     let mut modal_motion: i32 = 0;
     let mut plane_g: i32 = 17;
     let mut incremental = false;
+    let mut feed_mode: i32 = if is_lathe_dialect { 95 } else { 94 };
+    let mut modal_s: f64 = 0.0;
+    let mut modal_f: Option<f64> = None;
+    let mut active_tap_cycle: Option<i32> = None;
+    let mut tap_initial_pitch: Option<f64> = None;
     let mut cur_x: f64 = 0.0;
     let mut cur_y: f64 = 0.0;
     let mut cur_z: f64 = 0.0;
@@ -93,8 +103,18 @@ pub fn parse_and_verify_gcode(gcode: &str, dialect: &str) -> FastGCodeStats {
         if upper.contains("CYCLE97") {
             cycles.insert("CYCLE97".into());
         }
+        let has_cycle84 = upper.contains("CYCLE84");
+        if has_cycle84 {
+            cycles.insert("CYCLE84".into());
+        }
         if upper.contains("T=\"") {
             tool_changes += 1;
+            if feed_mode == 93 {
+                errors.push(format!(
+                    "Line {}: G93 inverse-time feed mode active across tool change without G94 cancel",
+                    idx + 1
+                ));
+            }
         }
 
         let is_machine_home = upper.contains("SUPA") || upper.contains("G28") || upper.contains("G53");
@@ -108,10 +128,28 @@ pub fn parse_and_verify_gcode(gcode: &str, dialect: &str) -> FastGCodeStats {
         let mut line_y: Option<f64> = None;
         let mut line_z: Option<f64> = None;
         let mut line_r: Option<f64> = None;
+        let mut line_q: Option<f64> = None;
+        let mut line_i: Option<f64> = None;
+        let mut line_f: Option<f64> = None;
+        let mut line_s: Option<f64> = None;
+        let mut line_has_rotary = false;
         let mut line_has_canned = false;
+        let mut line_cancels_cycle = false;
+        let mut line_starts_tap: Option<i32> = None;
+        let mut line_starts_brother_tap = false;
+        let mut line_has_g96_or_clamp = upper.contains("LIMS");
+        let mut line_has_g97 = false;
+        let mut line_has_tool_change = false;
+        let mut line_has_m30 = false;
+        let mut line_g_vals: Vec<i32> = Vec::new();
         for (letter, val) in extract_words(&upper) {
             match letter {
                 'G' => {
+                    let gi = val.round() as i32;
+                    let is_int = (val - gi as f64).abs() < 1e-3;
+                    if is_int {
+                        line_g_vals.push(gi);
+                    }
                     if (val - 112.0).abs() < 1e-3 || (val - 12.1).abs() < 1e-3 {
                         polar_depth += 1;
                         cycles.insert(format!("G{val}"));
@@ -119,24 +157,51 @@ pub fn parse_and_verify_gcode(gcode: &str, dialect: &str) -> FastGCodeStats {
                         polar_depth -= 1;
                     } else if [0.0, 1.0, 2.0, 3.0].iter().any(|v| (val - v).abs() < 1e-3) {
                         motion_blocks += 1;
-                        modal_motion = val.round() as i32;
-                    } else if (val - 17.0).abs() < 1e-3 || (val - 18.0).abs() < 1e-3 || (val - 19.0).abs() < 1e-3 {
-                        plane_g = val.round() as i32;
+                        modal_motion = gi;
+                        line_cancels_cycle = true;
+                    } else if [17.0, 18.0, 19.0].iter().any(|v| (val - v).abs() < 1e-3) {
+                        plane_g = gi;
                     } else if (val - 90.0).abs() < 1e-3 {
                         incremental = false;
                     } else if (val - 91.0).abs() < 1e-3 {
                         incremental = true;
+                    } else if (val - 93.0).abs() < 1e-3 {
+                        feed_mode = 93;
+                    } else if (val - 94.0).abs() < 1e-3 {
+                        feed_mode = 94;
+                    } else if (val - 95.0).abs() < 1e-3 || (is_lathe_dialect && (val - 99.0).abs() < 1e-3) {
+                        feed_mode = 95;
+                    } else if is_lathe_dialect && (val - 98.0).abs() < 1e-3 {
+                        feed_mode = 94;
+                    } else if [50.0, 92.0, 96.0].iter().any(|v| (val - v).abs() < 1e-3) {
+                        line_has_g96_or_clamp = true;
+                    } else if (val - 97.0).abs() < 1e-3 {
+                        line_has_g97 = true;
+                    } else if (val - 80.0).abs() < 1e-3 {
+                        line_cancels_cycle = true;
                     } else if (val - 71.0).abs() < 1e-3 {
                         if !is_sinumerik {
                             cycles.insert("G71".into());
                         }
-                    } else if [32.0, 33.0, 70.0, 76.0, 81.0, 83.0, 84.0]
+                    } else if is_brother && ((val - 77.0).abs() < 1e-3 || (val - 78.0).abs() < 1e-3) {
+                        cycles.insert(format!("G{gi}"));
+                        line_has_canned = true;
+                        line_starts_brother_tap = true;
+                    } else if [32.0, 33.0, 70.0, 74.0, 76.0, 81.0, 82.0, 83.0, 84.0, 85.0, 86.0, 87.0, 88.0, 89.0]
                         .iter()
                         .any(|v| (val - v).abs() < 1e-3)
                     {
-                        cycles.insert(format!("G{}", val.round() as i32));
+                        cycles.insert(format!("G{gi}"));
                         if (81.0..=89.0).contains(&val) {
                             line_has_canned = true;
+                            if gi == 84 {
+                                line_starts_tap = Some(84);
+                            } else {
+                                line_cancels_cycle = true;
+                            }
+                        } else if gi == 74 {
+                            line_has_canned = true;
+                            line_starts_tap = Some(74);
                         }
                     }
                 }
@@ -146,8 +211,13 @@ pub fn parse_and_verify_gcode(gcode: &str, dialect: &str) -> FastGCodeStats {
                         coolant_on = true;
                     } else if mi == 9 {
                         coolant_on = false;
+                    } else if mi == 6 {
+                        line_has_tool_change = true;
+                        line_cancels_cycle = true;
                     } else if mi == 30 || mi == 2 {
                         has_m30 = true;
+                        line_has_m30 = true;
+                        line_cancels_cycle = true;
                     }
                 }
                 'T' => {
@@ -155,10 +225,25 @@ pub fn parse_and_verify_gcode(gcode: &str, dialect: &str) -> FastGCodeStats {
                         tool_changes += 1;
                     }
                 }
+                'S' => {
+                    line_s = Some(val);
+                }
                 'F' => {
+                    line_f = Some(val);
                     if val <= 0.0 {
                         errors.push(format!("Line {}: non-positive feedrate F{val}", idx + 1));
+                    } else {
+                        modal_f = Some(val);
                     }
+                }
+                'I' => {
+                    line_i = Some(val);
+                }
+                'Q' => {
+                    line_q = Some(val);
+                }
+                'A' | 'B' | 'C' => {
+                    line_has_rotary = true;
                 }
                 'X' if !is_machine_home => {
                     line_x = Some(val);
@@ -186,6 +271,166 @@ pub fn parse_and_verify_gcode(gcode: &str, dialect: &str) -> FastGCodeStats {
                 }
                 _ => {}
             }
+        }
+
+        if let Some(sv) = line_s {
+            if !line_has_g96_or_clamp || line_has_g97 {
+                modal_s = sv;
+            }
+        }
+
+        // G74 on lathes without R+Z (or with Q) is a peck-grooving cycle, not tapping
+        if line_starts_tap == Some(74)
+            && is_lathe_dialect
+            && !(line_r.is_some() && line_z.is_some() && line_q.is_none())
+        {
+            line_starts_tap = None;
+        }
+
+        if line_has_tool_change && feed_mode == 93 {
+            errors.push(format!(
+                "Line {}: G93 inverse-time feed mode active at tool change without G94 cancel",
+                idx + 1
+            ));
+        }
+        if line_has_m30 && feed_mode == 93 {
+            errors.push(format!(
+                "Line {}: G93 inverse-time feed mode left active at program end without G94 cancel",
+                idx + 1
+            ));
+        }
+
+        if has_cycle84 && feed_mode == 93 {
+            errors.push(format!(
+                "Line {}: Sinumerik CYCLE84 executed while G93 inverse-time feed mode is active",
+                idx + 1
+            ));
+        }
+
+        // Cancel active modal tapping cycle on G80 / G00..G03 / other canned cycle / M06 / M30
+        if line_cancels_cycle && line_starts_tap.is_none() && !line_starts_brother_tap {
+            active_tap_cycle = None;
+            tap_initial_pitch = None;
+        }
+
+        if line_starts_brother_tap {
+            active_tap_cycle = Some(77);
+            tap_initial_pitch = None;
+            if feed_mode == 93 {
+                errors.push(format!(
+                    "Line {}: Brother G77/G78 tapping executed while G93 inverse-time feed mode is active",
+                    idx + 1
+                ));
+            }
+            let eff_s = line_s.unwrap_or(modal_s);
+            if eff_s <= 0.0 {
+                errors.push(format!(
+                    "Line {}: Brother G77/G78 tapping requires positive spindle speed S > 0 (got S={eff_s})",
+                    idx + 1
+                ));
+            }
+            if let Some(iv) = line_i {
+                if iv <= 0.0 {
+                    errors.push(format!(
+                        "Line {}: Brother G77/G78 tapping requires positive pitch I > 0 (got I={iv})",
+                        idx + 1
+                    ));
+                }
+            }
+        } else if let Some(tap_g) = line_starts_tap {
+            active_tap_cycle = Some(tap_g);
+            tap_initial_pitch = None;
+            let eff_s = line_s.unwrap_or(modal_s);
+            let eff_f = line_f.or(modal_f);
+            if feed_mode == 93 {
+                errors.push(format!(
+                    "Line {}: Rigid tapping G{tap_g} executed while G93 inverse-time feed mode is active",
+                    idx + 1
+                ));
+            }
+            if eff_s <= 0.0 {
+                errors.push(format!(
+                    "Line {}: Rigid tapping G{tap_g} has no active positive spindle speed (S={eff_s})",
+                    idx + 1
+                ));
+            }
+            match eff_f {
+                None => errors.push(format!(
+                    "Line {}: Rigid tapping G{tap_g} missing positive feedrate F",
+                    idx + 1
+                )),
+                Some(fv) if fv <= 0.0 => {}
+                Some(fv) if eff_s > 0.0 => {
+                    let pitch = if feed_mode == 94 { fv / eff_s } else { fv };
+                    if feed_mode == 94 && (!(0.15 - 1e-6..=15.0 + 1e-6).contains(&pitch)) {
+                        errors.push(format!(
+                            "Line {}: Rigid tapping G{tap_g} F={fv:.3} with S={eff_s:.1} yields implausible pitch {pitch:.4} mm/rev",
+                            idx + 1
+                        ));
+                    } else {
+                        tap_initial_pitch = Some(pitch);
+                    }
+                }
+                _ => {}
+            }
+        } else if let Some(tap_g) = active_tap_cycle {
+            // Modal execution of an active G84/G74/G77 tapping cycle at subsequent hole coordinates
+            let has_pos = line_x.is_some() || line_y.is_some() || line_z.is_some();
+            if has_pos && !is_machine_home {
+                let eff_s = line_s.unwrap_or(modal_s);
+                let eff_f = line_f.or(modal_f);
+                if feed_mode == 93 {
+                    errors.push(format!(
+                        "Line {}: Modal tapping G{tap_g} position executed while G93 inverse-time feed mode is active",
+                        idx + 1
+                    ));
+                }
+                if eff_s <= 0.0 {
+                    errors.push(format!(
+                        "Line {}: Modal tapping G{tap_g} position has no active positive spindle speed (S={eff_s})",
+                        idx + 1
+                    ));
+                }
+                if tap_g != 77 {
+                    if let Some(fv) = eff_f {
+                        if fv > 0.0 && eff_s > 0.0 {
+                            let pitch = if feed_mode == 94 { fv / eff_s } else { fv };
+                            if feed_mode == 94 && !(0.15 - 1e-6..=15.0 + 1e-6).contains(&pitch) {
+                                errors.push(format!(
+                                    "Line {}: Modal tapping G{tap_g} F={fv:.3} with S={eff_s:.1} yields implausible pitch {pitch:.4} mm/rev",
+                                    idx + 1
+                                ));
+                            } else if let Some(prev_p) = tap_initial_pitch {
+                                if (pitch - prev_p).abs() > (0.015_f64).max(0.01 * prev_p) {
+                                    errors.push(format!(
+                                        "Line {}: Modal tapping G{tap_g} feed/RPM change alters pitch from {prev_p:.4} to {pitch:.4} mm/rev",
+                                        idx + 1
+                                    ));
+                                }
+                            } else {
+                                tap_initial_pitch = Some(pitch);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // In G93 inverse-time mode every G01/G02/G03 cutting move must specify explicit F
+        let has_move_coord = line_x.is_some() || line_y.is_some() || line_z.is_some() || line_has_rotary;
+        let has_cutting_g = line_g_vals.iter().any(|&g| g == 1 || g == 2 || g == 3)
+            || (line_g_vals.is_empty() && matches!(modal_motion, 1..=3));
+        if feed_mode == 93
+            && has_cutting_g
+            && has_move_coord
+            && !line_has_canned
+            && !is_machine_home
+            && line_f.is_none()
+        {
+            errors.push(format!(
+                "Line {}: G93 inverse-time cutting move missing required inline F word",
+                idx + 1
+            ));
         }
 
         if !is_machine_home {
@@ -321,5 +566,31 @@ mod tests {
         let rep = parse_and_verify_gcode(nc, "fanuc");
         assert!(!rep.valid, "impossible arc R3 on 20mm chord must fail");
         assert!(rep.errors.iter().any(|e| e.contains("impossible arc")));
+    }
+
+    #[test]
+    fn test_new_p1_02_fast_gcode_rejects_g93_g84_and_modal_tap_feed_change() {
+        // 1. G84 executed while G93 inverse-time mode is active
+        let bad_g93_tap = "%\nO1001\nG17 G21 G90\nS1500 M03\nG93 G01 X25. F80.\nG84 X30. Y15. Z-10. R3. F500.\nG80\nM30\n%\n";
+        let rep1 = parse_and_verify_gcode(bad_g93_tap, "haas");
+        assert!(!rep1.valid, "G84 during active G93 must fail fast Rust verifier: {rep1:?}");
+        assert!(rep1.errors.iter().any(|e| e.contains("G93")), "Expected G93 error, got {rep1:?}");
+
+        // 2. Modal G84 feed change on second hole (1.25 -> 0.625 mm/rev)
+        let bad_modal = "%\nO1002\nG17 G21 G40 G80 G90 G94\nT03 M06\nS400 M03\nG84 X30. Y15. Z-10. R3. F500.\nX31. F250.\nG80\nM30\n%\n";
+        let rep2 = parse_and_verify_gcode(bad_modal, "haas");
+        assert!(!rep2.valid, "Modal G84 pitch drift must fail fast Rust verifier: {rep2:?}");
+        assert!(rep2.errors.iter().any(|e| e.contains("pitch")), "Expected pitch drift error, got {rep2:?}");
+
+        // 3. Brother G77 and Sinumerik CYCLE84 during active G93 must fail
+        let bad_brother = "G17 G21 G90\nS400 M03\nG93 G01 X10. F50.\nG77 X30. Y15. Z-10. R3. I1.25\nG80\nM30\n";
+        assert!(!parse_and_verify_gcode(bad_brother, "brother").valid);
+        let bad_sin = "G17 G21 G90\nS400 M03\nG93 G01 X10. F50.\nCYCLE84(3,0,2,-10,0,0,3,,1.25,0,400,400)\nM30\n";
+        assert!(!parse_and_verify_gcode(bad_sin, "sinumerik").valid);
+
+        // 4. Clean G93 -> G94 -> G84 with consistent pitch must PASS
+        let clean = "%\nO1003\nG17 G21 G40 G80 G90 G94\nS1500 M03\nG93 G01 X25. F80.\nG94\nS400 M03\nG84 X30. Y15. Z-10. R3. F500.\nX40. Y15.\nG80\nM30\n%\n";
+        let rep_ok = parse_and_verify_gcode(clean, "haas");
+        assert!(rep_ok.valid, "Valid G93->G94->G84 must pass: {rep_ok:?}");
     }
 }

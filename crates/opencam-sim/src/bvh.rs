@@ -48,6 +48,78 @@ pub fn v_norm(a: Vec3) -> Vec3 {
     }
 }
 
+/// Exact spherical linear interpolation (SLERP) between unit axis vectors `u0` and `u1`.
+#[inline]
+pub(crate) fn slerp_unit(u0: Vec3, u1: Vec3, t: f64) -> Vec3 {
+    let t = t.clamp(0.0, 1.0);
+    let dot = v_dot(u0, u1).clamp(-1.0, 1.0);
+    if dot > 0.999_999 {
+        return v_norm(v_add(v_scale(u0, 1.0 - t), v_scale(u1, t)));
+    }
+    let omega = dot.acos();
+    let sin_omega = omega.sin();
+    if sin_omega.abs() < 1e-9 {
+        let ref_v = if u0[0].abs() < 0.9 {
+            [1.0, 0.0, 0.0]
+        } else {
+            [0.0, 1.0, 0.0]
+        };
+        let ortho = v_norm(v_cross(u0, ref_v));
+        let ang = t * std::f64::consts::PI;
+        return v_norm(v_add(v_scale(u0, ang.cos()), v_scale(ortho, ang.sin())));
+    }
+    let w0 = ((1.0 - t) * omega).sin() / sin_omega;
+    let w1 = (t * omega).sin() / sin_omega;
+    v_norm(v_add(v_scale(u0, w0), v_scale(u1, w1)))
+}
+
+/// Exact analytical component-wise `[min, max]` bounds of the unit vector arc `slerp(u0, u1, t)`, `t in [0, 1]`.
+/// Guarantees that any rotating 5-axis tool sweep AABB encloses the entire SLERP arc without blind spots.
+#[inline]
+pub(crate) fn swept_axis_arc_bounds(u0: Vec3, u1: Vec3) -> (Vec3, Vec3) {
+    let dot = v_dot(u0, u1).clamp(-1.0, 1.0);
+    if dot >= 0.999_999 {
+        return (
+            [u0[0].min(u1[0]), u0[1].min(u1[1]), u0[2].min(u1[2])],
+            [u0[0].max(u1[0]), u0[1].max(u1[1]), u0[2].max(u1[2])],
+        );
+    }
+    if dot <= -0.999 {
+        return ([-1.0, -1.0, -1.0], [1.0, 1.0, 1.0]);
+    }
+    let omega = dot.acos();
+    let e0 = u0;
+    let perp = v_sub(u1, v_scale(u0, dot));
+    let perp_len = v_len_sq(perp).sqrt();
+    if perp_len < 1e-12 {
+        return ([-1.0, -1.0, -1.0], [1.0, 1.0, 1.0]);
+    }
+    let e1 = v_scale(perp, 1.0 / perp_len);
+    let mut u_min = [u0[0].min(u1[0]), u0[1].min(u1[1]), u0[2].min(u1[2])];
+    let mut u_max = [u0[0].max(u1[0]), u0[1].max(u1[1]), u0[2].max(u1[2])];
+    let tau = std::f64::consts::TAU;
+    for k in 0..3 {
+        let a = e0[k];
+        let b = e1[k];
+        if a * a + b * b > 1e-18 {
+            let base = b.atan2(a);
+            for shift in [0.0_f64, std::f64::consts::PI] {
+                let th = (base + shift).rem_euclid(tau);
+                if th > 0.0 && th < omega {
+                    let val = (a * th.cos() + b * th.sin()).clamp(-1.0, 1.0);
+                    if val < u_min[k] {
+                        u_min[k] = val;
+                    }
+                    if val > u_max[k] {
+                        u_max[k] = val;
+                    }
+                }
+            }
+        }
+    }
+    (u_min, u_max)
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Aabb {
     pub min: Vec3,
@@ -863,16 +935,27 @@ impl TriangleBvh {
             let r = seg.tool_radius;
             let top0 = v_add(seg.p0, v_scale(u0, fl));
             let top1 = v_add(seg.p1, v_scale(u1, fl));
+            let (u_min, u_max) = swept_axis_arc_bounds(u0, u1);
+            let p_min = [
+                seg.p0[0].min(seg.p1[0]),
+                seg.p0[1].min(seg.p1[1]),
+                seg.p0[2].min(seg.p1[2]),
+            ];
+            let p_max = [
+                seg.p0[0].max(seg.p1[0]),
+                seg.p0[1].max(seg.p1[1]),
+                seg.p0[2].max(seg.p1[2]),
+            ];
             let pad = r + 0.05;
             let bmin = [
-                seg.p0[0].min(seg.p1[0]).min(top0[0]).min(top1[0]) - pad,
-                seg.p0[1].min(seg.p1[1]).min(top0[1]).min(top1[1]) - pad,
-                seg.p0[2].min(seg.p1[2]).min(top0[2]).min(top1[2]) - pad,
+                p_min[0].min(p_min[0] + fl * u_min[0]) - pad,
+                p_min[1].min(p_min[1] + fl * u_min[1]) - pad,
+                p_min[2].min(p_min[2] + fl * u_min[2]) - pad,
             ];
             let bmax = [
-                seg.p0[0].max(seg.p1[0]).max(top0[0]).max(top1[0]) + pad,
-                seg.p0[1].max(seg.p1[1]).max(top0[1]).max(top1[1]) + pad,
-                seg.p0[2].max(seg.p1[2]).max(top0[2]).max(top1[2]) + pad,
+                p_max[0].max(p_max[0] + fl * u_max[0]) + pad,
+                p_max[1].max(p_max[1] + fl * u_max[1]) + pad,
+                p_max[2].max(p_max[2] + fl * u_max[2]) + pad,
             ];
 
             cand_tris.clear();
@@ -898,7 +981,7 @@ impl TriangleBvh {
                 // Exact critical parameters along segment for this triangle:
                 // endpoints, plane crossings (tip/mid/top), axis-sweep plane crossings with all 3 triangle edges,
                 // closest segment-triangle points (tip/mid/top), vertex projections, and dense slab interior samples.
-                let mut ts = [0.0_f64; 96];
+                let mut ts = [0.0_f64; 192];
                 let mut n_ts = 0usize;
                 let mut push_t = |val: f64| {
                     if n_ts < ts.len() {
@@ -909,6 +992,9 @@ impl TriangleBvh {
                 push_t(0.0);
                 if seg_len > 1e-7 || is_5x_tilt {
                     push_t(1.0);
+                    if is_5x_tilt {
+                        push_t(0.5);
+                    }
                     let mid0 = v_add(seg.p0, v_scale(u0, fl * 0.5));
                     let mid1 = v_add(seg.p1, v_scale(u1, fl * 0.5));
                     for &(sa, sb) in &[(seg.p0, seg.p1), (mid0, mid1), (top0, top1)] {
@@ -1009,8 +1095,8 @@ impl TriangleBvh {
                     if slab_ok && t_hi > t_lo + 1e-6 {
                         let span_len = seg_len * (t_hi - t_lo);
                         let n_mid = ((span_len / (r * 0.65).clamp(0.4, 3.5)).ceil() as usize)
-                            .max((ang_deg * (t_hi - t_lo) / 2.5).ceil() as usize)
-                            .clamp(2, 48);
+                            .max((ang_deg * (t_hi - t_lo) / 1.5).ceil() as usize)
+                            .clamp(2, 128);
                         for s in 0..=n_mid {
                             let tv = t_lo + (t_hi - t_lo) * (s as f64 / n_mid as f64);
                             if tv > 0.0 && tv < 1.0 {
@@ -1019,14 +1105,11 @@ impl TriangleBvh {
                         }
                     }
                 }
+                let mut best_t_hit = -1.0_f64;
                 for &t_val in &ts[..n_ts] {
                     let tip = v_add(seg.p0, v_scale(d_seg, t_val));
                     let u = if is_5x_tilt {
-                        v_norm([
-                            u0[0] + t_val * (u1[0] - u0[0]),
-                            u0[1] + t_val * (u1[1] - u0[1]),
-                            u0[2] + t_val * (u1[2] - u0[2]),
-                        ])
+                        slerp_unit(u0, u1, t_val)
                     } else {
                         u0
                     };
@@ -1038,7 +1121,40 @@ impl TriangleBvh {
                     if pen > tol && pen > local_best {
                         local_best = pen;
                         local_pt = pt;
+                        best_t_hit = t_val;
                         updated = true;
+                    }
+                }
+                // Refine maximum gouge peak along SLERP arc for rotating 5X segments
+                if is_5x_tilt && best_t_hit >= 0.0 {
+                    let dt_init = (1.5 / ang_deg.max(1.5)).min(0.05);
+                    let mut lo = (best_t_hit - dt_init).max(0.0);
+                    let mut hi = (best_t_hit + dt_init).min(1.0);
+                    for _ in 0..10 {
+                        let m1 = lo + (hi - lo) / 3.0;
+                        let m2 = hi - (hi - lo) / 3.0;
+                        let eval_t = |tv: f64| -> (f64, Vec3) {
+                            let tip = v_add(seg.p0, v_scale(d_seg, tv));
+                            let u = slerp_unit(u0, u1, tv);
+                            eval_pose_triangle_gouge(tip, u, r, fl, seg.is_ball, tri, tol)
+                        };
+                        let (p1, q1) = eval_t(m1);
+                        let (p2, q2) = eval_t(m2);
+                        if p1 > local_best {
+                            local_best = p1;
+                            local_pt = q1;
+                            updated = true;
+                        }
+                        if p2 > local_best {
+                            local_best = p2;
+                            local_pt = q2;
+                            updated = true;
+                        }
+                        if p1 >= p2 {
+                            hi = m2;
+                        } else {
+                            lo = m1;
+                        }
                     }
                 }
 
@@ -1234,5 +1350,62 @@ mod tests {
         );
         assert!(rep2.gouge_count >= 1, "Expected flat-endmill bottom rim gouge on 200x200 sloped face, got {rep2:?}");
         assert!(rep2.max_gouge_mm > 2.5, "Expected ~2.96 mm normal rim gouge, got {rep2:?}");
+    }
+
+    #[test]
+    fn test_new_p0_06_rotational_5x_in_place_slerp_aabb_and_gouge() {
+        let seg = MillSegmentQuery {
+            p0: [0.0, 0.0, 0.0],
+            p1: [0.0, 0.0, 0.0],
+            axis0: [-0.866_025_403_784_438_6, 0.0, 0.5],
+            axis1: [0.866_025_403_784_438_6, 0.0, 0.5],
+            tool_radius: 3.0,
+            flute_length: 25.0,
+            is_ball: false,
+        };
+        for &half in &[50.0_f32, 100.0_f32] {
+            // Horizontal face at Z=20
+            let verts_h: Vec<f32> = vec![
+                -half, -half, 20.0,
+                half, -half, 20.0,
+                half, half, 20.0,
+                -half, half, 20.0,
+            ];
+            let bvh_h = TriangleBvh::build(&verts_h, &[0, 1, 2, 0, 2, 3]);
+            let rep_h = bvh_h.check_mill_segments_gouge(&[seg], 0.005);
+            assert!(
+                rep_h.gouge_count >= 1 && rep_h.max_gouge_mm >= 5.0,
+                "Horizontal {}x{} rotational sweep must detect >=5.0mm gouge, got {rep_h:?}",
+                half * 2.0,
+                half * 2.0
+            );
+
+            // Sloped face Z = 20 + 0.8 * X
+            let verts_s: Vec<f32> = vec![
+                -half, -half, 20.0 - 0.8 * half,
+                half, -half, 20.0 + 0.8 * half,
+                half, half, 20.0 + 0.8 * half,
+                -half, half, 20.0 - 0.8 * half,
+            ];
+            let bvh_s = TriangleBvh::build(&verts_s, &[0, 1, 2, 0, 2, 3]);
+            let rep_s = bvh_s.check_mill_segments_gouge(&[seg], 0.005);
+            assert!(
+                rep_s.gouge_count >= 1 && rep_s.max_gouge_mm >= 5.0,
+                "Sloped {}x{} rotational sweep must detect >=5.0mm gouge, got {rep_s:?}",
+                half * 2.0,
+                half * 2.0
+            );
+
+            // Safe clearance face at Z=30 must report 0 gouges
+            let verts_safe: Vec<f32> = vec![
+                -half, -half, 30.0,
+                half, -half, 30.0,
+                half, half, 30.0,
+                -half, half, 30.0,
+            ];
+            let bvh_safe = TriangleBvh::build(&verts_safe, &[0, 1, 2, 0, 2, 3]);
+            let rep_safe = bvh_safe.check_mill_segments_gouge(&[seg], 0.005);
+            assert_eq!(rep_safe.gouge_count, 0, "Safe Z=30 face must not false-flag: {rep_safe:?}");
+        }
     }
 }

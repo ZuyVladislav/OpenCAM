@@ -474,3 +474,163 @@ def test_hsm_engagement_negative_and_boundary_guards() -> None:
     assert len(oob["engagement_angles_deg"]) == 3
     assert all(v == 0.0 for v in oob["engagement_angles_deg"])
     assert oob["air_cut_segments"] == 3
+
+
+def test_re_p0_08_ball_env_z_narrow_bosses_exact_python_and_rust_bdc() -> None:
+    """RE-P0-08: _ball_env_z must match exact analytical lift (< 0.001 mm) on R=0.20 and R=0.40 bosses."""
+    from opencam.cam.mold_3d import _ball_env_z, surface_fn_from_mesh
+
+    cases = [
+        (3.5, 0.45, 0.40, 4.0, 2.900070),
+        (3.5, 0.50, 0.20, 4.0, 2.724811),
+        (2.5, 0.50, 0.20, 4.0, 3.413593),
+    ]
+    for cx, cy, rb, h, expected in cases:
+        def _surf(x: float, y: float, _cx: float = cx, _cy: float = cy, _rb: float = rb, _h: float = h) -> float:
+            return _h if math.hypot(x - _cx, y - _cy) <= _rb else 0.0
+
+        got = _ball_env_z(_surf, 0.0, 0.0, 5.0)
+        assert abs(got - expected) < 0.001, (
+            f"SurfaceFn ({cx},{cy}) R={rb}: got={got:.6f} != expected={expected:.6f}"
+        )
+
+        base = trimesh.creation.box(extents=[20.0, 20.0, 2.0])
+        base.apply_translation([0.0, 0.0, -1.0])
+        boss = trimesh.creation.cylinder(radius=rb, height=h, sections=128)
+        boss.apply_translation([cx, cy, h * 0.5])
+        mesh = trimesh.util.concatenate([base, boss])
+        got_rust = _ball_env_z(surface_fn_from_mesh(mesh, z_floor=0.0), 0.0, 0.0, 5.0)
+        assert abs(got_rust - expected) < 0.001, (
+            f"RustBDC ({cx},{cy}) R={rb}: got={got_rust:.6f} != expected={expected:.6f}"
+        )
+
+    # Verify Rust BatchDropCutter cache invalidates on in-place vertex coordinate mutation
+    box = trimesh.creation.box(extents=[20.0, 20.0, 4.0])
+    box.apply_translation([0.0, 0.0, 2.0])
+    z1 = drop_cutter_batch_mesh(box, [(0.0, 0.0)], tool_type="flat", radius=2.0, z_min=-5.0)[0]
+    assert abs(z1 - 4.0) < 1e-4
+    box.vertices[:, 2] += 10.0
+    z2 = drop_cutter_batch_mesh(box, [(0.0, 0.0)], tool_type="flat", radius=2.0, z_min=-5.0)[0]
+    assert abs(z2 - 14.0) < 1e-4, f"Stale BVH cache after in-place vertex mutation: z2={z2}"
+
+
+def test_new_p0_06_rust_bvh_5x_in_place_rotation_slerp_aabb() -> None:
+    """NEW-P0-06: Rotating 5X sweep in place under 100x100 and 200x200 faces must detect >= 5.0 mm gouge."""
+    import json
+
+    import opencam_sim
+
+    seg = [
+        (
+            (0.0, 0.0, 0.0),
+            (0.0, 0.0, 0.0),
+            (-0.8660254037844386, 0.0, 0.5),
+            (0.8660254037844386, 0.0, 0.5),
+            3.0,
+            25.0,
+            False,
+        )
+    ]
+    for half in (50.0, 100.0):
+        # Horizontal Z=20
+        verts_h = [-half, -half, 20.0, half, -half, 20.0, half, half, 20.0, -half, half, 20.0]
+        bvh_h = opencam_sim.TriangleBvh(verts_h, [0, 1, 2, 0, 2, 3])
+        rep_h = json.loads(bvh_h.check_mill_segments_gouge_json(seg, 0.005))
+        assert rep_h["gouge_count"] >= 1 and rep_h["max_gouge_mm"] >= 5.0, f"Horizontal {half*2}: {rep_h}"
+
+        # Sloped Z = 20 + 0.8*X
+        verts_s = [
+            -half, -half, 20.0 - 0.8 * half,
+            half, -half, 20.0 + 0.8 * half,
+            half, half, 20.0 + 0.8 * half,
+            -half, half, 20.0 - 0.8 * half,
+        ]
+        bvh_s = opencam_sim.TriangleBvh(verts_s, [0, 1, 2, 0, 2, 3])
+        rep_s = json.loads(bvh_s.check_mill_segments_gouge_json(seg, 0.005))
+        assert rep_s["gouge_count"] >= 1 and rep_s["max_gouge_mm"] >= 5.0, f"Sloped {half*2}: {rep_s}"
+
+
+def test_re_p0_07_tridexel_and_voxel_diagonal_and_002mm_grazing_all_grids() -> None:
+    """RE-P0-07: Diagonal 0.08mm corner clip and 0.020mm grazing edge G00 must FAIL across 18/36/80 grids."""
+    import json
+
+    import opencam_sim
+
+    for nx, ny, nz in [(18, 18, 12), (36, 36, 18), (80, 80, 40)]:
+        # 1. Diagonal corner clip (0.080 mm)
+        td1 = opencam_sim.TriDexelStock(-20.0, 20.0, -20.0, 20.0, -20.0, 0.0, nx, ny, nz)
+        td1.apply_5axis_sweep(
+            [16.05434, 30.90359, -0.1],
+            [30.90359, 16.05434, -0.1],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+            5.0,
+            25.0,
+            False,
+            True,
+            "op",
+            1,
+        )
+        assert len(json.loads(td1.collisions_json())) >= 1, f"TriDexel {nx}x{ny}x{nz} missed 0.08mm diagonal"
+
+        vx1 = opencam_sim.VoxelIpwStock.new_box(-20.0, 20.0, -20.0, 20.0, -20.0, 0.0, nx, ny, nz)
+        vx1.apply_5axis_sweep(
+            (16.05434, 30.90359, -0.1),
+            (0.0, 0.0, 1.0),
+            (30.90359, 16.05434, -0.1),
+            (0.0, 0.0, 1.0),
+            5.0,
+            25.0,
+            False,
+            True,
+            "op",
+            1,
+        )
+        assert len(json.loads(vx1.collisions_json())) >= 1, f"VoxelIpw {nx}x{ny}x{nz} missed 0.08mm diagonal"
+
+        # 2. Grazing edge clip (0.020 mm)
+        td2 = opencam_sim.TriDexelStock(-20.0, 20.0, -20.0, 20.0, -20.0, 0.0, nx, ny, nz)
+        td2.apply_5axis_sweep(
+            [-35.0, 24.98, -0.1],
+            [35.0, 24.98, -0.1],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+            5.0,
+            25.0,
+            False,
+            True,
+            "op",
+            2,
+        )
+        assert len(json.loads(td2.collisions_json())) >= 1, f"TriDexel {nx}x{ny}x{nz} missed 0.020mm grazing edge"
+
+        vx2 = opencam_sim.VoxelIpwStock.new_box(-20.0, 20.0, -20.0, 20.0, -20.0, 0.0, nx, ny, nz)
+        vx2.apply_5axis_sweep(
+            (-35.0, 24.98, -0.1),
+            (0.0, 0.0, 1.0),
+            (35.0, 24.98, -0.1),
+            (0.0, 0.0, 1.0),
+            5.0,
+            25.0,
+            False,
+            True,
+            "op",
+            2,
+        )
+        assert len(json.loads(vx2.collisions_json())) >= 1, f"VoxelIpw {nx}x{ny}x{nz} missed 0.020mm grazing edge"
+
+
+def test_new_p1_02_rust_verify_gcode_fast_g93_g84_and_modal_tap() -> None:
+    """NEW-P1-02: Rust verify_gcode_fast must track modal G93/G94, S, F, G84 and reject G93+G84/pitch drift."""
+    import json
+
+    import opencam_sim
+
+    bad_g93 = "%\nO1001\nG17 G21 G90\nS1500 M03\nG93 G01 X25. F80.\nG84 X30. Y15. Z-10. R3. F500.\nG80\nM30\n%\n"
+    rep1 = json.loads(opencam_sim.verify_gcode_fast(bad_g93, "haas"))
+    assert rep1["valid"] is False and any("G93" in e for e in rep1["errors"])
+
+    bad_modal = "%\nO1002\nG17 G21 G40 G80 G90 G94\nT03 M06\nS400 M03\nG84 X30. Y15. Z-10. R3. F500.\nX31. F250.\nG80\nM30\n%\n"
+    rep2 = json.loads(opencam_sim.verify_gcode_fast(bad_modal, "haas"))
+    assert rep2["valid"] is False and any("pitch" in e.lower() for e in rep2["errors"])
+
