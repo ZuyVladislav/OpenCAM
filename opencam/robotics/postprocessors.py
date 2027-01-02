@@ -24,10 +24,12 @@ from .catalog import RobotControllerDialect, RobotSpec, get_robot_spec
 from .kinematics import (
     RobotPose,
     RobotTrajectorySolution,
+    _workpiece_to_world_transform,
     compute_robot_poses_digest,
     euler_zyx_to_matrix,
     matrix_to_quaternion,
     matrix_to_rotvec,
+    pose_to_matrix,
 )
 
 
@@ -553,22 +555,51 @@ def postprocess_robot_trajectory(
             )
     else:
         ext_cfg = traj.external_axes
-        has_ext = bool(
-            ext_cfg.positioner_enabled
-            or ext_cfg.e1_linear_rail_enabled
-            or ext_cfg.e2_rotary_table_enabled
-        )
-        if not has_ext:
-            for idx_chk, (wp_chk, pose_chk) in enumerate(zip(traj.waypoints, poses, strict=True)):
-                if len(wp_chk.pose_world) >= 3:
-                    dx_p = float(wp_chk.pose_world[0]) - float(pose_chk.x)
-                    dy_p = float(wp_chk.pose_world[1]) - float(pose_chk.y)
-                    dz_p = float(wp_chk.pose_world[2]) - float(pose_chk.z)
-                    if math.sqrt(dx_p * dx_p + dy_p * dy_p + dz_p * dz_p) > 2.0:
+        for idx_chk, (wp_chk, pose_chk) in enumerate(zip(traj.waypoints, poses, strict=True)):
+            if len(wp_chk.pose_world) >= 3:
+                p_adj = pose_chk.model_copy(
+                    update={"rz_deg": float(pose_chk.rz_deg) + float(wp_chk.rz_adjustment_deg)}
+                )
+                if ext_cfg.positioner_enabled or wp_chk.avoidance_applied:
+                    t_exp = _workpiece_to_world_transform(
+                        ext_cfg, float(wp_chk.e2_deg), wp_chk.e1_tilt_deg
+                    ) @ pose_to_matrix(p_adj)
+                    exp_x, exp_y, exp_z = float(t_exp[0, 3]), float(t_exp[1, 3]), float(t_exp[2, 3])
+                else:
+                    t_exp = pose_to_matrix(p_adj)
+                    exp_x, exp_y, exp_z = float(pose_chk.x), float(pose_chk.y), float(pose_chk.z)
+                dx_p = float(wp_chk.pose_world[0]) - exp_x
+                dy_p = float(wp_chk.pose_world[1]) - exp_y
+                dz_p = float(wp_chk.pose_world[2]) - exp_z
+                if math.sqrt(dx_p * dx_p + dy_p * dy_p + dz_p * dz_p) > 2.5:
+                    raise ValueError(
+                        f"Robot trajectory pose mismatch at waypoint {idx_chk}: "
+                        f"IK solution pose ({wp_chk.pose_world[0]:.2f}, {wp_chk.pose_world[1]:.2f}, {wp_chk.pose_world[2]:.2f}) "
+                        f"does not match target pose ({exp_x:.2f}, {exp_y:.2f}, {exp_z:.2f})."
+                    )
+                if len(wp_chk.pose_world) >= 6:
+                    r_wp = euler_zyx_to_matrix(
+                        float(wp_chk.pose_world[3]),
+                        float(wp_chk.pose_world[4]),
+                        float(wp_chk.pose_world[5]),
+                    )
+                    r_exp = t_exp[:3, :3]
+                    # Trace of R_wp^T * R_exp = 1 + 2*cos(theta)
+                    tr_val = float(
+                        r_wp[0, 0] * r_exp[0, 0]
+                        + r_wp[1, 0] * r_exp[1, 0]
+                        + r_wp[2, 0] * r_exp[2, 0]
+                        + r_wp[0, 1] * r_exp[0, 1]
+                        + r_wp[1, 1] * r_exp[1, 1]
+                        + r_wp[2, 1] * r_exp[2, 1]
+                        + r_wp[0, 2] * r_exp[0, 2]
+                        + r_wp[1, 2] * r_exp[1, 2]
+                        + r_wp[2, 2] * r_exp[2, 2]
+                    )
+                    ori_diff_deg = math.degrees(math.acos(max(-1.0, min(1.0, (tr_val - 1.0) * 0.5))))
+                    if ori_diff_deg > 10.0 and not wp_chk.damped_singularity_step:
                         raise ValueError(
-                            f"Robot trajectory pose mismatch at waypoint {idx_chk}: "
-                            f"IK solution pose ({wp_chk.pose_world[0]:.2f}, {wp_chk.pose_world[1]:.2f}, {wp_chk.pose_world[2]:.2f}) "
-                            f"does not match target pose ({pose_chk.x:.2f}, {pose_chk.y:.2f}, {pose_chk.z:.2f})."
+                            f"Robot trajectory orientation mismatch at waypoint {idx_chk} ({ori_diff_deg:.2f} deg)."
                         )
 
     unreachable_indices = [

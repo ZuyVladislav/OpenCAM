@@ -62,12 +62,60 @@ fn find_bundled_sidecar() -> Option<PathBuf> {
     names.into_iter().find(|p| p.exists())
 }
 
-fn spawn_backend(port: u16) -> Result<(Child, String), String> {
+fn find_dev_venv_python() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    let rel = PathBuf::from(".venv").join("Scripts").join("python.exe");
+    #[cfg(not(target_os = "windows"))]
+    let rel = PathBuf::from(".venv").join("bin").join("python");
+
+    if rel.is_file() {
+        return Some(rel);
+    }
+    if let Ok(exe) = env::current_exe() {
+        let mut cur = exe.parent();
+        for _ in 0..6 {
+            if let Some(dir) = cur {
+                let cand = dir.join(&rel);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+                cur = dir.parent();
+            } else {
+                break;
+            }
+        }
+    }
+    None
+}
+
+fn kill_process_tree(child: &mut Child) {
+    #[cfg(target_os = "windows")]
+    {
+        let pid_str = child.id().to_string();
+        let mut tk = Command::new("taskkill");
+        tk.args(["/F", "/T", "/PID", &pid_str])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
+        let _ = tk.status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn spawn_backend_ext(port: u16, quiet_stdio: bool) -> Result<(Child, String), String> {
+    let make_stdio = || {
+        if quiet_stdio {
+            Stdio::null()
+        } else {
+            Stdio::inherit()
+        }
+    };
     if let Some(sidecar) = find_bundled_sidecar() {
         let mut cmd = Command::new(&sidecar);
         cmd.args(["--host", "127.0.0.1", "--port", &port.to_string()])
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit());
+            .stdout(make_stdio())
+            .stderr(make_stdio());
         #[cfg(target_os = "windows")]
         cmd.creation_flags(CREATE_NO_WINDOW);
         let child = cmd
@@ -76,18 +124,24 @@ fn spawn_backend(port: u16) -> Result<(Child, String), String> {
         return Ok((child, format!("bundled-sidecar ({})", sidecar.display())));
     }
 
-    let py = env::var("OPENCAM_PYTHON").unwrap_or_else(|_| {
-        #[cfg(target_os = "windows")]
-        let venv_py = PathBuf::from(".venv").join("Scripts").join("python.exe");
-        #[cfg(not(target_os = "windows"))]
-        let venv_py = PathBuf::from(".venv").join("bin").join("python");
-        if venv_py.is_file() {
-            venv_py.to_string_lossy().into_owned()
-        } else {
-            "python".to_string()
+    let py_resolved = env::var("OPENCAM_PYTHON")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(find_dev_venv_python);
+    let (py_cmd, repo_root) = match py_resolved {
+        Some(p) => {
+            // Derive repo root above `.venv/{Scripts,bin}/python` so relative data/frontend assets resolve from any cwd
+            let root = p
+                .parent()
+                .and_then(|d| d.parent())
+                .and_then(|d| d.parent())
+                .map(PathBuf::from);
+            (p.to_string_lossy().into_owned(), root)
         }
-    });
-    let mut cmd = Command::new(&py);
+        None => ("python".to_string(), None),
+    };
+    let mut cmd = Command::new(&py_cmd);
     cmd.args([
         "-m",
         "opencam.cli",
@@ -97,14 +151,23 @@ fn spawn_backend(port: u16) -> Result<(Child, String), String> {
         "--port",
         &port.to_string(),
     ])
-    .stdout(Stdio::inherit())
-    .stderr(Stdio::inherit());
+    .stdout(make_stdio())
+    .stderr(make_stdio());
+    if let Some(ref root) = repo_root {
+        if root.is_dir() {
+            cmd.current_dir(root);
+        }
+    }
     #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
     let child = cmd
         .spawn()
-        .map_err(|e| format!("Could not spawn OpenCAM backend via '{py}': {e}"))?;
-    Ok((child, format!("python-dev ({py})")))
+        .map_err(|e| format!("Could not spawn OpenCAM backend via '{py_cmd}': {e}"))?;
+    Ok((child, format!("python-dev ({py_cmd})")))
+}
+
+fn spawn_backend(port: u16) -> Result<(Child, String), String> {
+    spawn_backend_ext(port, false)
 }
 
 fn http_request(port: u16, method: &str, path: &str, body: Option<&str>) -> Result<String, String> {
@@ -133,7 +196,7 @@ fn http_request(port: u16, method: &str, path: &str, body: Option<&str>) -> Resu
 fn run_smoke_test() -> i32 {
     let port = find_free_port(18760);
     println!("[SMOKE] Starting OpenCAM backend on 127.0.0.1:{port} ...");
-    let (mut child, mode) = match spawn_backend(port) {
+    let (mut child, mode) = match spawn_backend_ext(port, true) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("[SMOKE FAIL] {e}");
@@ -211,8 +274,7 @@ fn run_smoke_test() -> i32 {
         }
     }
 
-    let _ = child.kill();
-    let _ = child.wait();
+    kill_process_tree(&mut child);
     if exit_code == 0 {
         println!("[SMOKE PASS] Standalone OpenCAM Studio verified end-to-end.");
     }

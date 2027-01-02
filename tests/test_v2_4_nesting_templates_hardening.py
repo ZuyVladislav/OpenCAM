@@ -300,7 +300,12 @@ def test_templates_persistence_and_builtin_kienzle_recalculation(tmp_path: Path)
     p_bax = svc.plan_operations(fit_part.part_id, machine_key="mazak_integrex_i200", postprocessor="mazak")
     res_bax = svc.apply_template(p_bax.project_id, "millturn_baxis_port", material_override="steel_40x")
     assert res_bax.operations_applied == 4
-    assert svc.postprocess(p_bax.project_id).all_valid
+    # Template adds an extra 45-deg B-axis drilled port not present in nominal fitting CAD (honest FAIL gate unless draft)
+    pp_bax_prod = svc.postprocess(p_bax.project_id)
+    assert pp_bax_prod.setups[0].verification.valid
+    assert pp_bax_prod.setups[0].iso_verification.valid
+    pp_bax_draft = svc.postprocess(p_bax.project_id, allow_draft=True)
+    assert len(pp_bax_draft.setups[0].gcode) > 100
 
 
 def test_templates_rest_api_save_apply_delete_and_append(tmp_path: Path) -> None:

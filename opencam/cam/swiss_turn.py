@@ -1409,6 +1409,7 @@ def _parse_channel_program(
     cur_tool_is_parting = False
     tool_roles: dict[str, str] = {}
     modal_feed = 0.0
+    spindle_running = True
     part_off_z_min = part_l - 0.5
     part_off_z_max = part_l + 12.0
     part_off_intervals: list[tuple[float, float]] = []
@@ -1482,9 +1483,13 @@ def _parse_channel_program(
             in_pickoff_sync = False
             ops.append({"kind": "sync_off", "dur": 0.05, "line": line_no})
             continue
+        if re.search(r"\bM0?[34]\b", no_comment) or "M1=3" in no_comment or "M1=4" in no_comment:
+            spindle_running = True
+        elif re.search(r"\bM0?5\b", no_comment) or "M1=5" in no_comment:
+            spindle_running = False
         if re.search(r"\bM(10|15|110)\b", no_comment):
             meta["has_sub_clamp"] = True
-            ops.append({"kind": "motion", "dur": 0.5, "x0": cur_x, "x1": cur_x, "z0": cur_z, "z1": cur_z, "tool": cur_tool, "is_cut": False, "in_pickoff": True, "is_back": False, "line": line_no})
+            ops.append({"kind": "motion", "dur": 0.5, "x0": cur_x, "x1": cur_x, "z0": cur_z, "z1": cur_z, "tool": cur_tool, "is_cut": False, "in_pickoff": True, "is_back": False, "is_sub_clamp": True, "line": line_no})
             continue
         if "RECHUCK" in upper or (ch == 1 and re.search(r"\bW-\d", no_comment)):
             if cur_zone_z_max > cur_zone_z_start:
@@ -1575,6 +1580,10 @@ def _parse_channel_program(
                     meta["part_off_invalid_reasons"].append(
                         f"Line {line_no}: part-off attempted with non-parting tool {cur_tool}"
                     )
+                elif not spindle_running:
+                    meta["part_off_invalid_reasons"].append(
+                        f"Line {line_no}: part-off attempted with stopped main spindle (M05)"
+                    )
                 elif modal_feed <= 1e-9:
                     meta["part_off_invalid_reasons"].append(
                         f"Line {line_no}: part-off move has non-positive feedrate F={modal_feed:g}"
@@ -1604,7 +1613,7 @@ def _parse_channel_program(
                         meta["part_off_invalid_reasons"].append(
                             f"Line {line_no}: incomplete radial part-off sweep (need continuous X>={req_outer_x:.2f} to X<=0)"
                         )
-            elif ch == 1 and is_cut and in_part_off_z and cur_tool_is_parting and modal_feed > 1e-9 and cur_x > nx + 1e-4 and not rapid_part_off_crash:
+            elif ch == 1 and is_cut and in_part_off_z and cur_tool_is_parting and spindle_running and modal_feed > 1e-9 and cur_x > nx + 1e-4 and not rapid_part_off_crash:
                 # Multi-peck part-off partial radial cut towards centerline
                 part_off_intervals.append((nx, cur_x))
 
@@ -1700,12 +1709,14 @@ def simulate_swiss_multichannel(
     timeline_segs: list[dict[str, Any]] = []
     resolved_syncs: list[int] = []
     deadlocks: list[SwissDeadlockEvent] = []
+    part_off_start_t: Optional[float] = None
     part_off_end_t: Optional[float] = None
+    sub_clamp_t: Optional[float] = None
     sync_off_t_by_ch: dict[int, float] = {}
     sub_retract_t: Optional[float] = None
 
     def advance_channel_to_sync(c: int) -> Optional[dict[str, Any]]:
-        nonlocal part_off_end_t, sub_retract_t
+        nonlocal part_off_start_t, part_off_end_t, sub_clamp_t, sub_retract_t
         ops_c = parsed_ops[c]
         while pc[c] < len(ops_c):
             op = ops_c[pc[c]]
@@ -1719,7 +1730,10 @@ def simulate_swiss_multichannel(
                     sync_off_t_by_ch[c] = t0
                 pc[c] += 1
                 continue
+            if op.get("is_sub_clamp") and c == 2 and sub_clamp_t is None:
+                sub_clamp_t = t1
             if op.get("is_part_off_cut"):
+                part_off_start_t = min(part_off_start_t, t0) if part_off_start_t is not None else t0
                 part_off_end_t = max(part_off_end_t, t1) if part_off_end_t is not None else t1
             if op.get("is_sub_retract") and sub_retract_t is None:
                 sub_retract_t = t0
@@ -1948,6 +1962,12 @@ def simulate_swiss_multichannel(
 
     spindle_sync_ver = bool(parsed_meta.get(1, {}).get("has_spindle_sync") and parsed_meta.get(2, {}).get("has_spindle_sync"))
     part_off_confirmed = bool(parsed_meta.get(1, {}).get("has_part_off") and part_off_end_t is not None)
+    sub_clamp_before_part_off = bool(
+        part_off_confirmed
+        and sub_clamp_t is not None
+        and part_off_start_t is not None
+        and sub_clamp_t <= float(part_off_start_t) + 1e-3
+    )
     ch1_sync_off_t = sync_off_t_by_ch.get(1)
     ch2_sync_off_t = sync_off_t_by_ch.get(2)
     sync_off_after_part_off = (
@@ -1966,6 +1986,11 @@ def simulate_swiss_multichannel(
             gb_warnings.append(
                 "Sub-spindle pickoff unsafe: CH1 has no confirmed part-off cutting move before sync release" + suffix
             )
+        elif not sub_clamp_before_part_off:
+            gb_warnings.append(
+                f"Sub-spindle collet clamp occurs AFTER CH1 part-off starts "
+                f"(sub_clamp={sub_clamp_t}, part_off_start={part_off_start_t})"
+            )
         elif not sync_off_after_part_off:
             gb_warnings.append(
                 f"Sub-spindle sync-off occurs BEFORE CH1 part-off finishes "
@@ -1980,6 +2005,7 @@ def simulate_swiss_multichannel(
         spindle_sync_ver
         and parsed_meta.get(2, {}).get("has_sub_clamp")
         and part_off_confirmed
+        and sub_clamp_before_part_off
         and sync_off_after_part_off
         and retract_after_part_off
     )

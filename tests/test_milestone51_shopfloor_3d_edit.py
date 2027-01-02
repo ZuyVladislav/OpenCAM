@@ -107,14 +107,15 @@ def test_shopfloor_entry_point_keep_out_and_g54_g55_ipw_rest_and_mcp(tmp_path: P
     sid = proj["setups"][0]["id"]
     op_id = proj["setups"][0]["operations"][0]["id"]
 
-    # 1) Set manual 3D entry point (helical)
+    # 1) Set manual 3D entry point (helical, safely above Z=22 top face)
     r_ep = client.post(
         f"/api/projects/{pid}/setups/{sid}/operations/{op_id}/entry-point",
-        json={"entry_x": 14.5, "entry_y": -8.25, "entry_z": 1.0, "lead_mode": "helical"},
+        json={"entry_x": 54.0, "entry_y": -46.0, "entry_z": 22.5, "lead_mode": "helical"},
     )
     assert r_ep.status_code == 200
     ep_data = r_ep.json()
-    assert ep_data["entry_point"] == [14.5, -8.25, 1.0]
+    assert ep_data["entry_point"] == [54.0, -46.0, 22.5]
+    assert ep_data["release_gate"] == "PASS"
     assert "Manual 3D entry" in ep_data["gcode"] or len(ep_data["gcode"].splitlines()) >= 10
 
     # 2) Upsert keep-out clamp zone -> verify 0 remaining violations -> list -> delete

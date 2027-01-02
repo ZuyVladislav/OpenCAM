@@ -242,6 +242,8 @@ def _xy_detour_waypoints(
 def apply_entry_point_to_operation(
     op_tp: OperationToolpath,
     spec: EntryPointEditSpec,
+    *,
+    min_safe_z: Optional[float] = None,
 ) -> dict[str, Any]:
     """Rewrite operation entry approach so tool plunges/leads in at user-dragged 3D (entry_x, entry_y, entry_z)."""
     blocks = list(op_tp.blocks)
@@ -251,6 +253,12 @@ def apply_entry_point_to_operation(
     first_cut_idx: Optional[int] = None
     cur_x, cur_y, cur_z = 0.0, 0.0, 30.0
     max_z = 25.0
+    cut_zs = [
+        float(b.z)
+        for b in blocks
+        if b.motion in {MotionType.LINEAR, MotionType.ARC_CW, MotionType.ARC_CCW} and b.z is not None
+    ]
+    max_cut_z = max(cut_zs, default=0.0)
     for idx, b in enumerate(blocks):
         if b.z is not None:
             max_z = max(max_z, float(b.z))
@@ -272,11 +280,26 @@ def apply_entry_point_to_operation(
 
     first_cut = blocks[first_cut_idx]
     target_z = float(spec.entry_z) if spec.entry_z is not None else cur_z
-    safe_z = float(spec.safe_z) if spec.safe_z is not None else max(max_z, target_z + 15.0, 25.0)
+    req_min_safe_z = max(
+        (max_cut_z + 1.0) if cut_zs else 1.0,
+        target_z + 1.0,
+        float(min_safe_z) if min_safe_z is not None else 1.0,
+    )
+    if spec.safe_z is not None:
+        req_sz = float(spec.safe_z)
+        if req_sz < req_min_safe_z - 1e-6:
+            raise ValueError(
+                f"Unsafe entry safe_z={req_sz:.3f} mm is below required clearance "
+                f"{req_min_safe_z:.3f} mm (max_cut_z={max_cut_z:.3f} mm)"
+            )
+        safe_z = req_sz
+    else:
+        safe_z = max(max_z, target_z + 15.0, req_min_safe_z + 5.0, 25.0)
     cut_feed = float(first_cut.feed or 320.0)
     plunge_feed = max(60.0, round(cut_feed * 0.45, 1))
     ex, ey = round(float(spec.entry_x), 3), round(float(spec.entry_y), 3)
     ez = round(target_z, 3)
+    z_approach = min(round(safe_z, 3), round(max(ez + 3.0, req_min_safe_z), 3))
 
     lead_blocks: list[ToolpathBlock] = [
         ToolpathBlock(
@@ -285,7 +308,7 @@ def apply_entry_point_to_operation(
             comment=f"Manual 3D entry ({spec.lead_mode}) -> X{ex} Y{ey} Z{ez}",
         ),
         ToolpathBlock(motion=MotionType.RAPID, x=ex, y=ey, z=round(safe_z, 3)),
-        ToolpathBlock(motion=MotionType.RAPID, x=ex, y=ey, z=round(ez + 3.0, 3)),
+        ToolpathBlock(motion=MotionType.RAPID, x=ex, y=ey, z=z_approach),
     ]
 
     if spec.lead_mode == "helical":
@@ -601,12 +624,13 @@ def apply_shopfloor_overrides_to_project(
             continue
 
         # 1) Manual 3D entry point overrides stored on OperationSpec.params
+        setup_min_safe_z = round(max(0.0, float(getattr(setup.stock, "face_allowance", 0.0) or 0.0)) + 1.0, 3)
         op_by_id = {op.id: op for op in setup.operations}
         for op_tp in stp.operations:
             op_spec = op_by_id.get(op_tp.operation_id)
             if op_spec and isinstance(op_spec.params.get("manual_entry_point"), dict):
                 ep = EntryPointEditSpec.model_validate(op_spec.params["manual_entry_point"])
-                res = apply_entry_point_to_operation(op_tp, ep)
+                res = apply_entry_point_to_operation(op_tp, ep, min_safe_z=setup_min_safe_z)
                 if res.get("applied"):
                     summary["entry_points_applied"] += 1
 

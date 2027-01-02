@@ -111,7 +111,14 @@ def apply_singularity_avoidance(
     has_nonzero_a = any(b.a is not None and abs(float(b.a)) > 1e-4 for b in out)
     has_nonzero_b = any(b.b is not None and abs(float(b.b)) > 1e-4 for b in out)
 
+    modal_a: float | None = None
+    modal_b: float | None = None
+
     for bl in out:
+        if bl.a is not None:
+            modal_a = float(bl.a)
+        if bl.b is not None:
+            modal_b = float(bl.b)
         if bl.c is None:
             continue
         stats.blocks_checked += 1
@@ -133,10 +140,10 @@ def apply_singularity_avoidance(
             delta += 360.0
             stats.c_unwraps += 1
 
-        # True polar singularity exists ONLY when total tilt away from +Z (combining A and B) is inside the cone!
-        has_tilt_word = (bl.a is not None) or (bl.b is not None)
-        a_val = float(bl.a) if bl.a is not None else 0.0
-        b_val = float(bl.b) if bl.b is not None else 0.0
+        # True polar singularity exists ONLY when active modal tilt away from +Z (combining modal A and B) is inside the cone!
+        has_tilt_word = (modal_a is not None) or (modal_b is not None)
+        a_val = modal_a if modal_a is not None else 0.0
+        b_val = modal_b if modal_b is not None else 0.0
         tilt_from_pole_deg = math.hypot(a_val, b_val)
         near_pole = has_tilt_word and (tilt_from_pole_deg < singularity_cone_deg)
         c_damped = False
@@ -151,13 +158,13 @@ def apply_singularity_avoidance(
         # Keep stored tool_axis strictly consistent with active machine kinematics whenever C is damped
         if c_damped:
             use_bc = (has_nonzero_b and not has_nonzero_a) or (
-                not has_nonzero_a and bl.b is not None and bl.a is None
+                not has_nonzero_a and modal_b is not None and modal_a is None
             )
-            if use_bc and bl.b is not None:
+            if use_bc and modal_b is not None:
                 fk_axis = _bc_deg_to_axis(b_val, bl.c)
-            elif bl.a is not None:
+            elif modal_a is not None:
                 fk_axis = _ac_deg_to_axis(a_val, bl.c)
-            elif bl.b is not None:
+            elif modal_b is not None:
                 fk_axis = _bc_deg_to_axis(b_val, bl.c)
             else:
                 fk_axis = None

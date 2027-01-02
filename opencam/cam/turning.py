@@ -134,15 +134,18 @@ def check_boring_bar_clearance(
     raw_shank = shank_diameter_mm
     if raw_shank is None:
         raw_shank = getattr(tool, "shank_diameter", None)
+    d_tool = max(2.0, float(tool.diameter or 8.0))
+    is_boring_cat = getattr(getattr(tool, "category", None), "value", "") == "boring"
     if raw_shank is None or float(raw_shank) <= 0.0:
-        d_tool = max(2.0, float(tool.diameter or 8.0))
-        if getattr(getattr(tool, "category", None), "value", "") == "boring":
+        if is_boring_cat:
             # Never fabricate a smaller shank to fit the bore: a D12 boring bar has a 12 mm shank!
             d_shank = d_tool
         else:
             d_shank = d_tool * 0.65
     else:
-        d_shank = float(raw_shank)
+        # Prevent physically impossible thin-needle shank spoofing (< 0.75 * cutting head D) on boring bars
+        # while preserving standard ISO boring holders (e.g. S12 shank with D_min=14 mm cutting head).
+        d_shank = max(d_tool * 0.75, float(raw_shank)) if is_boring_cat else float(raw_shank)
 
     if overhang_mm is None or float(overhang_mm) <= 0.0:
         raw_flute = float(getattr(tool, "flute_length", 0.0) or 0.0)
@@ -981,16 +984,36 @@ def generate_id_bore_toolpath(
     # Always run physical boring-bar clearance audit; caller flags can NEVER silently emit
     # a physically colliding or zero-clearance boring bar without marking BORING_BAR_COLLISION
     # (which forces the unified release gate to FAIL / draft-only).
+    def _bore_bool(raw_v: Any, default: bool) -> bool:
+        if raw_v is None:
+            return default
+        if isinstance(raw_v, bool):
+            return raw_v
+        if isinstance(raw_v, str):
+            low = raw_v.strip().lower()
+            if low in {"false", "0", "no", "off", "f", "n", ""}:
+                return False
+            if low in {"true", "1", "yes", "on", "t", "y"}:
+                return True
+        raise ValueError(f"Expected boolean flag in ID boring operation params, got {raw_v!r}")
+
     bore_warnings: list[str] = []
     min_bore_d = min(pilot_r * 2.0, target_r * 2.0, cone_bottom_r * 2.0)
     bore_depth = abs(max(z_start - z_end, z_start - cone_z_end))
+    raw_user_shank = params.get("boring_bar_shank_diameter_mm")
+    eff_shank_param = (
+        max(float(tool.diameter or 0.0), float(raw_user_shank))
+        if raw_user_shank is not None
+        else max(2.0, float(tool.diameter or 8.0))
+    )
+    eff_min_rad_clr = max(0.5, float(params.get("min_radial_clearance_mm", 0.75)))
     bb_rep = check_boring_bar_clearance(
         tool,
         min_bore_diameter_mm=min_bore_d,
         bore_depth_mm=bore_depth,
-        shank_diameter_mm=params.get("boring_bar_shank_diameter_mm"),
+        shank_diameter_mm=eff_shank_param,
         overhang_mm=params.get("boring_bar_overhang_mm"),
-        min_radial_clearance_mm=float(params.get("min_radial_clearance_mm", 0.75)),
+        min_radial_clearance_mm=eff_min_rad_clr,
         max_ld_ratio=float(params.get("max_ld_ratio", 5.0)),
         retract_radial_mm=0.5,
     )
@@ -999,7 +1022,9 @@ def generate_id_bore_toolpath(
         or bb_rep["insufficient_clearance"]
         or float(bb_rep.get("retract_clearance_mm", 0.0)) < 0.0
     )
-    if params.get("check_boring_bar_clearance", True):
+    chk_enabled = _bore_bool(params.get("check_boring_bar_clearance"), True)
+    strict_enabled = _bore_bool(params.get("strict_boring_clearance"), True)
+    if chk_enabled:
         bore_warnings.extend(bb_rep["warnings"])
     elif has_critical_bore_violation:
         # Even when check_boring_bar_clearance=False, preserve mandatory release-gate blocking marker
@@ -1015,7 +1040,7 @@ def generate_id_bore_toolpath(
             f"in bore D{min_bore_d:.2f} mm (min_radial={bb_rep['radial_clearance_mm']:.2f} mm, "
             f"retract={bb_rep['retract_clearance_mm']:.2f} mm)."
         )
-    if params.get("strict_boring_clearance", True) and has_critical_bore_violation:
+    if strict_enabled and has_critical_bore_violation:
         raise ValueError(
             "; ".join(bore_warnings)
             or f"BORING_BAR_COLLISION: shank D{bb_rep['shank_diameter_mm']:.2f} mm cannot safely enter bore D{min_bore_d:.2f} mm."

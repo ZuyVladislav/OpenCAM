@@ -229,7 +229,7 @@ def _verify_analytic_mill_gouges(
         ] = []
         for i in range(1, len(frames)):
             f1 = frames[i]
-            if f1.motion in {"rapid", "drill"}:
+            if f1.motion == "rapid":
                 continue
             r = float(f1.tool_radius)
             if r <= 1e-4:
@@ -239,6 +239,21 @@ def _verify_analytic_mill_gouges(
             p1 = (float(f1.x), float(f1.y), float(f1.z))
             a0 = (float(f0.ax), float(f0.ay), float(f0.az))
             a1 = (float(f1.ax), float(f1.ay), float(f1.az))
+            if f1.motion == "drill":
+                un_len = math.sqrt(a1[0] * a1[0] + a1[1] * a1[1] + a1[2] * a1[2])
+                u_d = (a1[0] / un_len, a1[1] / un_len, a1[2] / un_len) if un_len > 1e-9 else (0.0, 0.0, 1.0)
+                depth_ax = (p0[0] - p1[0]) * u_d[0] + (p0[1] - p1[1]) * u_d[1] + (p0[2] - p1[2]) * u_d[2]
+                tip_allow = min(depth_ax * 0.45, max(0.8 * r + 0.6, 1.5))
+                core_len = depth_ax - tip_allow
+                if core_len > 0.8:
+                    p_core = (
+                        p1[0] + u_d[0] * tip_allow,
+                        p1[1] + u_d[1] * tip_allow,
+                        p1[2] + u_d[2] * tip_allow,
+                    )
+                    r_core = max(0.12, min(r * 0.32, max(0.12, r - 0.4)))
+                    segs.append((p_core, p_core, u_d, u_d, r_core, core_len, False))
+                continue
             segs.append((p0, p1, a0, a1, r, flute_l, bool(f1.is_ball)))
         if not segs:
             return 0, 0.0
@@ -386,50 +401,88 @@ def _verify_analytic_turning_gouges(
 
     # 1. Check live-tool / polar / tilted milling frames via exact BVH cutter-vs-triangle audit
     mill_frames: list[SimulationFrame] = []
+    engrave_frames: list[SimulationFrame] = []
     for f in frames:
         okind = op_kind_by_id.get(f.op_id, "")
-        if f.live_tool and not f.is_polar and okind not in _NOMINAL_TURNING_UNDERCUT_KINDS:
-            mill_frames.append(f)
+        if f.live_tool and not f.is_polar:
+            if okind in {"millturn_engrave_c_axis", "mill_curved_engrave"}:
+                engrave_frames.append(f)
+            elif okind not in _NOMINAL_TURNING_UNDERCUT_KINDS:
+                mill_frames.append(f)
     mill_g_cnt, mill_g_max = (
         _verify_analytic_mill_gouges(mill_frames, part_mesh, tolerance_mm=tol)
         if len(mill_frames) >= 2
         else (0, 0.0)
     )
+    if len(engrave_frames) >= 2:
+        eng_cnt, eng_max = _verify_analytic_mill_gouges(
+            engrave_frames, part_mesh, tolerance_mm=max(tol, 1.5)
+        )
+        mill_g_cnt += eng_cnt
+        mill_g_max = max(mill_g_max, eng_max)
 
-    # 2. Analytical 2D (R, Z) gouge check for OD/ID turning passes (excluding nominal thread/drill/groove enum kinds)
+    # 2. Analytical 2D (R, Z) gouge check for OD/ID turning passes.
+    # Sibling groove/thread operations NEVER suppress gouges in rough/finish turning operations;
+    # groove/thread passes themselves are checked against local CAD envelope with relief allowance.
     verts = np.asarray(part_mesh[0], dtype=np.float64).reshape(-1, 3)
     if len(verts) == 0:
         return mill_g_cnt, mill_g_max
-    v_r = np.hypot(verts[:, 0], verts[:, 1])
-    v_z = verts[:, 2]
-    max_pen = np.zeros(len(verts), dtype=np.float64)
-
-    # Collect Z-intervals of explicit nominal thread/groove/parting ops to avoid flagging their exact STEP zones
-    exempt_z_zones: list[tuple[float, float]] = []
-    for op in setup_tp.operations:
-        okind = str(op.operation_kind or "").lower()
-        if okind in {"lathe_od_thread", "lathe_od_groove", "lathe_parting"}:
-            zs_op = [float(b.z) for b in op.blocks if b.z is not None and b.motion != MotionType.RAPID]
-            for b in op.blocks:
-                if b.thread_cycle is not None:
-                    zs_op.extend([float(b.thread_cycle.z_start), float(b.thread_cycle.z_end)])
-            if zs_op:
-                exempt_z_zones.append((min(zs_op) - 0.5, max(zs_op) + 0.5))
+    pts_all = verts
+    if part_mesh[1]:
+        raw_idx = np.asarray(part_mesh[1], dtype=np.int64)
+        n_tri = len(raw_idx) // 3
+        if n_tri > 0:
+            tris = raw_idx[: n_tri * 3].reshape(-1, 3)
+            tris = tris[np.all((tris >= 0) & (tris < len(verts)), axis=1)]
+            if len(tris) > 0:
+                edges = np.vstack([tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]])
+                edges.sort(axis=1)
+                edges = np.unique(edges, axis=0)
+                pa = verts[edges[:, 0]]
+                pb = verts[edges[:, 1]]
+                dz_abs = np.abs(pb[:, 2] - pa[:, 2])
+                long_mask = dz_abs > 1.5
+                if np.any(long_mask):
+                    pa_l = pa[long_mask]
+                    pb_l = pb[long_mask]
+                    max_span = float(np.max(dz_abs[long_mask]))
+                    n_sub = max(4, min(64, int(math.ceil(max_span / 1.0))))
+                    ts = np.linspace(1.0 / (n_sub + 1), n_sub / (n_sub + 1), n_sub, dtype=np.float64)
+                    edge_pts = (
+                        pa_l[:, None, :] + ts[None, :, None] * (pb_l - pa_l)[:, None, :]
+                    ).reshape(-1, 3)
+                    pts_all = np.vstack([verts, edge_pts])
+    v_r = np.hypot(pts_all[:, 0], pts_all[:, 1])
+    v_z = pts_all[:, 2]
+    max_pen = np.zeros(len(pts_all), dtype=np.float64)
 
     for i in range(1, len(frames)):
         f1 = frames[i]
         f0 = frames[i - 1]
         if f1.op_id != f0.op_id or f1.live_tool or f1.is_polar:
             continue
-        if f1.motion in {"rapid", "drill", "thread"}:
+        if f1.motion in {"rapid", "drill"}:
             continue
         okind = op_kind_by_id.get(f1.op_id, "")
-        if okind in _NOMINAL_TURNING_UNDERCUT_KINDS:
+        if okind in {"lathe_drill", "lathe_tap", "lathe_parting"}:
             continue
+        is_relief_kind = okind in {"lathe_od_thread", "lathe_od_groove"} or f1.motion == "thread"
+        eff_tol = max(tol, 2.5) if is_relief_kind else tol
         r0, z0 = float(f0.x), float(f0.z)
         r1, z1 = float(f1.x), float(f1.z)
         dz = z1 - z0
         if abs(dz) <= 1e-4:
+            # Radial plunge check for grooving into un-grooved solid shaft
+            if is_relief_kind and (not f1.is_internal) and r1 < r0 - 1e-4 and r1 > 0.1:
+                z_win = max(1.25, tol * 4.0)
+                mask_p = np.abs(v_z - z0) <= z_win
+                if np.any(mask_p):
+                    idx_p = np.flatnonzero(mask_p)
+                    min_target_r = float(np.min(v_r[idx_p]))
+                    pen_rad = min_target_r - r1
+                    if pen_rad > eff_tol:
+                        argmin_local = int(idx_p[int(np.argmin(v_r[idx_p]))])
+                        max_pen[argmin_local] = max(max_pen[argmin_local], pen_rad)
             continue
         z_lo = min(z0, z1) + tol
         z_hi = max(z0, z1) - tol
@@ -445,15 +498,11 @@ def _verify_analytic_turning_gouges(
             # ID boring gouges only if cutting radius exceeds an inner bore surface (r_v > 0.5)
             # and stays strictly inside the outer envelope at that Z
             pen = r_seg - v_r[idx]
-            hit = (v_r[idx] > 0.5) & (pen > tol) & (pen < 4.0)
+            hit = (v_r[idx] > 0.5) & (pen > eff_tol) & (pen < 4.0)
         else:
             # OD turning: cutting radially deeper than target part OD at the same Z
             pen = v_r[idx] - r_seg
-            # Exclude vertices lying inside an explicit thread/groove relief zone
-            in_ex = np.zeros(len(idx), dtype=bool)
-            for ez0, ez1 in exempt_z_zones:
-                in_ex |= (v_z[idx] >= ez0) & (v_z[idx] <= ez1)
-            hit = (~in_ex) & (r_seg > 0.1) & (pen > tol)
+            hit = (r_seg > 0.1) & (pen > eff_tol)
         if np.any(hit):
             hit_idx = idx[hit]
             max_pen[hit_idx] = np.maximum(max_pen[hit_idx], pen[hit])
@@ -735,11 +784,17 @@ def _transform_part_verts_for_setup(
     if is_mill or not part_verts:
         return part_verts
     arr = np.asarray(part_verts, dtype=np.float32).reshape(-1, 3).copy()
+    z_min = float(np.min(arr[:, 2]))
+    z_max = float(np.max(arr[:, 2]))
+    orig_z = float(setup.wcs.origin_z)
     if setup.wcs.flipped:
-        arr[:, 2] -= float(setup.wcs.part_z_length)
+        ref_z = orig_z if (abs(orig_z) > 1e-6 or z_max <= 1e-3) else float(setup.wcs.part_z_length)
+        arr[:, 2] -= ref_z
+    elif z_max <= 1e-3 and z_min < -1e-3 and abs(orig_z) <= 1e-6:
+        arr[:, 2] -= z_max
     else:
         arr[:, 0] = -arr[:, 0]
-        arr[:, 2] = -arr[:, 2]
+        arr[:, 2] = orig_z - arr[:, 2]
     return arr.ravel().tolist()
 
 
@@ -1442,39 +1497,61 @@ def _simulate_turnmill(
                     )
                 )
             else:
-                stock.apply_turning_segment(
-                    cur_x,
-                    cur_z,
-                    nx,
-                    nz,
-                    max(tool.nose_radius, 0.2),
-                    is_rapid,
-                    is_internal,
-                    chuck_limit,
-                    op_tp.operation_id,
-                    b_idx,
+                is_lathe_arc = b.motion in {MotionType.ARC_CW, MotionType.ARC_CCW} and (
+                    b.r is not None or b.i is not None or b.k is not None
                 )
-                block_to_frame.setdefault((op_tp.operation_id, b_idx), len(frames))
-                frames.append(
-                    SimulationFrame(
-                        op_id=op_tp.operation_id,
-                        op_name=op_tp.operation_name,
-                        tool_number=op_tp.tool_number,
-                        live_tool=op_tp.live_tool,
-                        is_internal=is_internal,
-                        tool_radius=round(tool.diameter / 2.0, 3),
-                        nose_radius=round(max(tool.nose_radius, 0.2), 3),
-                        motion=b.motion.value,
-                        x=nx,
-                        y=ny,
-                        z=nz,
-                        c=nc,
-                        feed=cur_feed,
-                        spindle_rpm=cur_rpm,
-                        channel=b.channel,
-                        block_index=b_idx,
+                if is_lathe_arc:
+                    from opencam.models.fixture_assembly import expand_arc_segment_points
+
+                    zx_pts = expand_arc_segment_points(
+                        (cur_z, cur_x, 0.0),
+                        (nz, nx, 0.0),
+                        is_cw=(b.motion == MotionType.ARC_CW),
+                        i_off=float(b.k) if b.k is not None else None,
+                        j_off=float(b.i) if b.i is not None else None,
+                        radius=float(b.r) if b.r is not None else None,
+                        step_mm=0.4,
                     )
-                )
+                    turn_pts = [(px_r, pz_r) for (pz_r, px_r, _) in zx_pts]
+                else:
+                    turn_pts = [(nx, nz)]
+
+                block_to_frame.setdefault((op_tp.operation_id, b_idx), len(frames))
+                px_t, pz_t = cur_x, cur_z
+                for tx, tz in turn_pts:
+                    stock.apply_turning_segment(
+                        px_t,
+                        pz_t,
+                        tx,
+                        tz,
+                        max(tool.nose_radius, 0.2),
+                        is_rapid,
+                        is_internal,
+                        chuck_limit,
+                        op_tp.operation_id,
+                        b_idx,
+                    )
+                    frames.append(
+                        SimulationFrame(
+                            op_id=op_tp.operation_id,
+                            op_name=op_tp.operation_name,
+                            tool_number=op_tp.tool_number,
+                            live_tool=op_tp.live_tool,
+                            is_internal=is_internal,
+                            tool_radius=round(tool.diameter / 2.0, 3),
+                            nose_radius=round(max(tool.nose_radius, 0.2), 3),
+                            motion=b.motion.value,
+                            x=round(tx, 4),
+                            y=ny,
+                            z=round(tz, 4),
+                            c=nc,
+                            feed=cur_feed,
+                            spindle_rpm=cur_rpm,
+                            channel=b.channel,
+                            block_index=b_idx,
+                        )
+                    )
+                    px_t, pz_t = tx, tz
 
             cur_x, cur_y, cur_z, cur_c = nx, ny, nz, nc
 
@@ -1522,37 +1599,43 @@ def _simulate_turnmill(
     verts, idxs = stock.to_mesh() if include_mesh else ([], [])
 
     dev_map: Optional[DeviationMapSummary] = None
-    if is_voxel and local_part_mesh is not None and local_part_mesh[0]:
-        dev_raw = json.loads(stock.compute_deviation_json(local_part_mesh[0], deviation_tolerance_mm))
-        dev_map = DeviationMapSummary(**dev_raw)
+    if local_part_mesh is not None and local_part_mesh[0]:
         an_t_cnt, an_t_max = _verify_analytic_turning_gouges(
             setup_tp,
             frames,
             local_part_mesh,
             tolerance_mm=max(deviation_tolerance_mm, 0.08),
         )
-        dev_map.gouge_count = an_t_cnt
-        dev_map.max_gouge_mm = an_t_max
-    elif (
-        include_mesh
-        and local_part_mesh is not None
-        and verts
-        and idxs
-        and HAS_RUST_SIM
-        and hasattr(_rust_sim, "compute_mesh_deviation_json")
-    ):
-        dev_raw = json.loads(
-            _rust_sim.compute_mesh_deviation_json(verts, idxs, local_part_mesh[0], deviation_tolerance_mm)
-        )
-        dev_map = DeviationMapSummary(**dev_raw)
-        an_t_cnt, an_t_max = _verify_analytic_turning_gouges(
-            setup_tp,
-            frames,
-            local_part_mesh,
-            tolerance_mm=max(deviation_tolerance_mm, 0.08),
-        )
-        dev_map.gouge_count = an_t_cnt
-        dev_map.max_gouge_mm = an_t_max
+        if is_voxel:
+            dev_raw = json.loads(stock.compute_deviation_json(local_part_mesh[0], deviation_tolerance_mm))
+            dev_map = DeviationMapSummary(**dev_raw)
+            dev_map.gouge_count = an_t_cnt
+            dev_map.max_gouge_mm = an_t_max
+        elif (
+            include_mesh
+            and verts
+            and idxs
+            and HAS_RUST_SIM
+            and hasattr(_rust_sim, "compute_mesh_deviation_json")
+        ):
+            dev_raw = json.loads(
+                _rust_sim.compute_mesh_deviation_json(verts, idxs, local_part_mesh[0], deviation_tolerance_mm)
+            )
+            dev_map = DeviationMapSummary(**dev_raw)
+            dev_map.gouge_count = an_t_cnt
+            dev_map.max_gouge_mm = an_t_max
+        elif an_t_cnt > 0:
+            n_pv = len(local_part_mesh[0]) // 3
+            dev_map = DeviationMapSummary(
+                tolerance_mm=deviation_tolerance_mm,
+                vertex_count=n_pv,
+                in_tolerance_count=max(0, n_pv - an_t_cnt),
+                in_tolerance_percent=round(100.0 * max(0, n_pv - an_t_cnt) / max(1, n_pv), 2),
+                gouge_count=an_t_cnt,
+                rest_count=0,
+                max_gouge_mm=an_t_max,
+                max_rest_mm=0.0,
+            )
 
     carried_handle = stock.clone_stock() if hasattr(stock, "clone_stock") else None
     rad_profile = stock.radial_profile() if hasattr(stock, "radial_profile") else []
@@ -1664,20 +1747,30 @@ def _simulate_mill_3axis(
                 cur_a, cur_b, cur_c = 0.0, 0.0, 0.0
                 cur_z = z_top + 15.0
                 continue
-            if b.motion == MotionType.DRILL_CYCLE and b.drill_cycle is not None:
-                dc = b.drill_cycle
+            if (
+                b.motion == MotionType.DRILL_CYCLE and b.drill_cycle is not None
+            ) or (
+                b.motion == MotionType.TAP_CYCLE and b.tap_cycle is not None
+            ):
+                cyc_z_bot = float(b.drill_cycle.z_bottom) if b.drill_cycle is not None else float(b.tap_cycle.z_bottom)  # type: ignore[union-attr]
+                cyc_r_pl = float(b.drill_cycle.r_plane) if b.drill_cycle is not None else float(b.tap_cycle.r_plane)  # type: ignore[union-attr]
+                cyc_feed = (
+                    float(b.drill_cycle.feed)
+                    if b.drill_cycle is not None
+                    else float(b.tap_cycle.pitch) * max(1.0, float(b.tap_cycle.rpm or cur_rpm or 400.0))  # type: ignore[union-attr]
+                )
                 if in_tilted:
                     hx = loc_x if b.x is None else float(b.x)
                     hy = loc_y if b.y is None else float(b.y)
                     p_top = (
-                        tilt_origin[0] + hx * tilt_u[0] + hy * tilt_v[0] + dc.r_plane * tilt_n[0],
-                        tilt_origin[1] + hx * tilt_u[1] + hy * tilt_v[1] + dc.r_plane * tilt_n[1],
-                        tilt_origin[2] + hx * tilt_u[2] + hy * tilt_v[2] + dc.r_plane * tilt_n[2],
+                        tilt_origin[0] + hx * tilt_u[0] + hy * tilt_v[0] + cyc_r_pl * tilt_n[0],
+                        tilt_origin[1] + hx * tilt_u[1] + hy * tilt_v[1] + cyc_r_pl * tilt_n[1],
+                        tilt_origin[2] + hx * tilt_u[2] + hy * tilt_v[2] + cyc_r_pl * tilt_n[2],
                     )
                     p_bot = (
-                        tilt_origin[0] + hx * tilt_u[0] + hy * tilt_v[0] + dc.z_bottom * tilt_n[0],
-                        tilt_origin[1] + hx * tilt_u[1] + hy * tilt_v[1] + dc.z_bottom * tilt_n[1],
-                        tilt_origin[2] + hx * tilt_u[2] + hy * tilt_v[2] + dc.z_bottom * tilt_n[2],
+                        tilt_origin[0] + hx * tilt_u[0] + hy * tilt_v[0] + cyc_z_bot * tilt_n[0],
+                        tilt_origin[1] + hx * tilt_u[1] + hy * tilt_v[1] + cyc_z_bot * tilt_n[1],
+                        tilt_origin[2] + hx * tilt_u[2] + hy * tilt_v[2] + cyc_z_bot * tilt_n[2],
                     )
                     block_to_frame.setdefault((op_tp.operation_id, b_idx), len(frames))
                     for m_lbl, pt in (("rapid", p_top), ("drill", p_bot), ("rapid", p_top)):
@@ -1699,18 +1792,18 @@ def _simulate_mill_3axis(
                                 ax=round(tilt_n[0], 5),
                                 ay=round(tilt_n[1], 5),
                                 az=round(tilt_n[2], 5),
-                                feed=dc.feed,
+                                feed=cyc_feed,
                                 spindle_rpm=cur_rpm,
                                 block_index=b_idx,
                             )
                         )
-                    loc_x, loc_y, loc_z = hx, hy, dc.r_plane
+                    loc_x, loc_y, loc_z = hx, hy, cyc_r_pl
                     cur_x, cur_y, cur_z = p_top
                 else:
                     hx = cur_x if b.x is None else float(b.x)
                     hy = cur_y if b.y is None else float(b.y)
-                    p_top = (hx, hy, float(dc.r_plane))
-                    p_bot = (hx, hy, float(dc.z_bottom))
+                    p_top = (hx, hy, cyc_r_pl)
+                    p_bot = (hx, hy, cyc_z_bot)
                     if stock is not None:
                         stock.apply_mill_segment(
                             hx, hy, p_top[2], hx, hy, p_bot[2],
@@ -1736,7 +1829,7 @@ def _simulate_mill_3axis(
                                 ax=0.0,
                                 ay=0.0,
                                 az=1.0,
-                                feed=dc.feed,
+                                feed=cyc_feed,
                                 spindle_rpm=cur_rpm,
                                 block_index=b_idx,
                             )
@@ -1745,37 +1838,57 @@ def _simulate_mill_3axis(
                 continue
             if b.motion not in {MotionType.RAPID, MotionType.LINEAR, MotionType.ARC_CW, MotionType.ARC_CCW}:
                 continue
+            is_arc_blk = b.motion in {MotionType.ARC_CW, MotionType.ARC_CCW} and (
+                b.i is not None or b.j is not None or b.r is not None
+            )
+            arc_step_mm = max(0.35, min(2.0, 0.5 * max(0.5, tool.diameter / 2.0)))
             if in_tilted:
                 nlx = loc_x if b.x is None else float(b.x)
                 nly = loc_y if b.y is None else float(b.y)
                 nlz = loc_z if b.z is None else float(b.z)
-                wx = tilt_origin[0] + nlx * tilt_u[0] + nly * tilt_v[0] + nlz * tilt_n[0]
-                wy = tilt_origin[1] + nlx * tilt_u[1] + nly * tilt_v[1] + nlz * tilt_n[1]
-                wz = tilt_origin[2] + nlx * tilt_u[2] + nly * tilt_v[2] + nlz * tilt_n[2]
-                block_to_frame.setdefault((op_tp.operation_id, b_idx), len(frames))
-                frames.append(
-                    SimulationFrame(
-                        op_id=op_tp.operation_id,
-                        op_name=op_tp.operation_name,
-                        tool_number=op_tp.tool_number,
-                        live_tool=True,
-                        is_ball=is_ball,
-                        tool_radius=round(tool.diameter / 2.0, 3),
-                        motion=b.motion.value,
-                        x=round(wx, 3),
-                        y=round(wy, 3),
-                        z=round(wz, 3),
-                        a=round(cur_a, 3),
-                        b=round(cur_b, 3),
-                        c=round(cur_c, 3),
-                        ax=round(tilt_n[0], 5),
-                        ay=round(tilt_n[1], 5),
-                        az=round(tilt_n[2], 5),
-                        feed=cur_feed,
-                        spindle_rpm=cur_rpm,
-                        block_index=b_idx,
+                if is_arc_blk:
+                    from opencam.models.fixture_assembly import expand_arc_segment_points
+
+                    loc_pts = expand_arc_segment_points(
+                        (loc_x, loc_y, loc_z),
+                        (nlx, nly, nlz),
+                        is_cw=(b.motion == MotionType.ARC_CW),
+                        i_off=float(b.i) if b.i is not None else None,
+                        j_off=float(b.j) if b.j is not None else None,
+                        radius=float(b.r) if b.r is not None else None,
+                        step_mm=arc_step_mm,
                     )
-                )
+                else:
+                    loc_pts = [(nlx, nly, nlz)]
+                block_to_frame.setdefault((op_tp.operation_id, b_idx), len(frames))
+                wx, wy, wz = cur_x, cur_y, cur_z
+                for plx, ply, plz in loc_pts:
+                    wx = tilt_origin[0] + plx * tilt_u[0] + ply * tilt_v[0] + plz * tilt_n[0]
+                    wy = tilt_origin[1] + plx * tilt_u[1] + ply * tilt_v[1] + plz * tilt_n[1]
+                    wz = tilt_origin[2] + plx * tilt_u[2] + ply * tilt_v[2] + plz * tilt_n[2]
+                    frames.append(
+                        SimulationFrame(
+                            op_id=op_tp.operation_id,
+                            op_name=op_tp.operation_name,
+                            tool_number=op_tp.tool_number,
+                            live_tool=True,
+                            is_ball=is_ball,
+                            tool_radius=round(tool.diameter / 2.0, 3),
+                            motion=b.motion.value,
+                            x=round(wx, 3),
+                            y=round(wy, 3),
+                            z=round(wz, 3),
+                            a=round(cur_a, 3),
+                            b=round(cur_b, 3),
+                            c=round(cur_c, 3),
+                            ax=round(tilt_n[0], 5),
+                            ay=round(tilt_n[1], 5),
+                            az=round(tilt_n[2], 5),
+                            feed=cur_feed,
+                            spindle_rpm=cur_rpm,
+                            block_index=b_idx,
+                        )
+                    )
                 loc_x, loc_y, loc_z = nlx, nly, nlz
                 cur_x, cur_y, cur_z = wx, wy, wz
                 continue
@@ -1785,52 +1898,74 @@ def _simulate_mill_3axis(
             na = cur_a if b.a is None else b.a
             nb = cur_b if b.b is None else b.b
             nc = cur_c if b.c is None else b.c
-            if is_5axis:
-                nax = (
-                    b.tool_axis
-                    if b.tool_axis is not None
-                    else forward_tool_axis(na, nb, nc, machine.five_axis_kinematics)
+            if is_arc_blk:
+                from opencam.models.fixture_assembly import expand_arc_segment_points
+
+                w_pts = expand_arc_segment_points(
+                    (cur_x, cur_y, cur_z),
+                    (nx, ny, nz),
+                    is_cw=(b.motion == MotionType.ARC_CW),
+                    i_off=float(b.i) if b.i is not None else None,
+                    j_off=float(b.j) if b.j is not None else None,
+                    radius=float(b.r) if b.r is not None else None,
+                    step_mm=arc_step_mm,
                 )
             else:
-                nax = (0.0, 0.0, 1.0)
-            if stock is not None:
-                stock.apply_mill_segment(
-                    cur_x,
-                    cur_y,
-                    cur_z,
-                    nx,
-                    ny,
-                    nz,
-                    tool.diameter / 2.0,
-                    is_ball,
-                    b.motion == MotionType.RAPID,
-                    op_tp.operation_id,
-                    b_idx,
-                )
+                w_pts = [(nx, ny, nz)]
             block_to_frame.setdefault((op_tp.operation_id, b_idx), len(frames))
-            frames.append(
-                SimulationFrame(
-                    op_id=op_tp.operation_id,
-                    op_name=op_tp.operation_name,
-                    tool_number=op_tp.tool_number,
-                    live_tool=True,
-                    is_ball=is_ball,
-                    tool_radius=round(tool.diameter / 2.0, 3),
-                    motion=b.motion.value,
-                    x=nx,
-                    y=ny,
-                    z=nz,
-                    a=na,
-                    b=nb,
-                    c=nc,
-                    ax=round(nax[0], 5),
-                    ay=round(nax[1], 5),
-                    az=round(nax[2], 5),
-                    feed=cur_feed,
-                    spindle_rpm=cur_rpm,
-                    block_index=b_idx,
+            px_s, py_s, pz_s = cur_x, cur_y, cur_z
+            n_wp = max(1, len(w_pts))
+            for k_wp, (wx_p, wy_p, wz_p) in enumerate(w_pts, start=1):
+                t_wp = k_wp / n_wp
+                ia = cur_a + t_wp * (na - cur_a)
+                ib = cur_b + t_wp * (nb - cur_b)
+                ic = cur_c + t_wp * (nc - cur_c)
+                if is_5axis:
+                    nax = (
+                        b.tool_axis
+                        if b.tool_axis is not None
+                        else forward_tool_axis(ia, ib, ic, machine.five_axis_kinematics)
+                    )
+                else:
+                    nax = (0.0, 0.0, 1.0)
+                if stock is not None:
+                    stock.apply_mill_segment(
+                        px_s,
+                        py_s,
+                        pz_s,
+                        wx_p,
+                        wy_p,
+                        wz_p,
+                        tool.diameter / 2.0,
+                        is_ball,
+                        b.motion == MotionType.RAPID,
+                        op_tp.operation_id,
+                        b_idx,
+                    )
+                frames.append(
+                    SimulationFrame(
+                        op_id=op_tp.operation_id,
+                        op_name=op_tp.operation_name,
+                        tool_number=op_tp.tool_number,
+                        live_tool=True,
+                        is_ball=is_ball,
+                        tool_radius=round(tool.diameter / 2.0, 3),
+                        motion=b.motion.value,
+                        x=round(wx_p, 4),
+                        y=round(wy_p, 4),
+                        z=round(wz_p, 4),
+                        a=round(ia, 4),
+                        b=round(ib, 4),
+                        c=round(ic, 4),
+                        ax=round(nax[0], 5),
+                        ay=round(nax[1], 5),
+                        az=round(nax[2], 5),
+                        feed=cur_feed,
+                        spindle_rpm=cur_rpm,
+                        block_index=b_idx,
+                    )
                 )
-            )
+                px_s, py_s, pz_s = wx_p, wy_p, wz_p
             cur_x, cur_y, cur_z = nx, ny, nz
             cur_a, cur_b, cur_c = na, nb, nc
 
@@ -2035,20 +2170,30 @@ def _simulate_5axis_volumetric(
                 cur_ax = (0.0, 0.0, 1.0)
                 continue
 
-            if b.motion == MotionType.DRILL_CYCLE and b.drill_cycle is not None:
-                dc = b.drill_cycle
+            if (
+                b.motion == MotionType.DRILL_CYCLE and b.drill_cycle is not None
+            ) or (
+                b.motion == MotionType.TAP_CYCLE and b.tap_cycle is not None
+            ):
+                cyc5_z_bot = float(b.drill_cycle.z_bottom) if b.drill_cycle is not None else float(b.tap_cycle.z_bottom)  # type: ignore[union-attr]
+                cyc5_r_pl = float(b.drill_cycle.r_plane) if b.drill_cycle is not None else float(b.tap_cycle.r_plane)  # type: ignore[union-attr]
+                cyc5_feed = (
+                    float(b.drill_cycle.feed)
+                    if b.drill_cycle is not None
+                    else float(b.tap_cycle.pitch) * max(1.0, float(b.tap_cycle.rpm or cur_rpm or 400.0))  # type: ignore[union-attr]
+                )
                 if in_tilted:
                     hx = loc_x if b.x is None else float(b.x)
                     hy = loc_y if b.y is None else float(b.y)
                     p_top = (
-                        tilt_origin[0] + hx * tilt_u[0] + hy * tilt_v[0] + dc.r_plane * tilt_n[0],
-                        tilt_origin[1] + hx * tilt_u[1] + hy * tilt_v[1] + dc.r_plane * tilt_n[1],
-                        tilt_origin[2] + hx * tilt_u[2] + hy * tilt_v[2] + dc.r_plane * tilt_n[2],
+                        tilt_origin[0] + hx * tilt_u[0] + hy * tilt_v[0] + cyc5_r_pl * tilt_n[0],
+                        tilt_origin[1] + hx * tilt_u[1] + hy * tilt_v[1] + cyc5_r_pl * tilt_n[1],
+                        tilt_origin[2] + hx * tilt_u[2] + hy * tilt_v[2] + cyc5_r_pl * tilt_n[2],
                     )
                     p_bot = (
-                        tilt_origin[0] + hx * tilt_u[0] + hy * tilt_v[0] + dc.z_bottom * tilt_n[0],
-                        tilt_origin[1] + hx * tilt_u[1] + hy * tilt_v[1] + dc.z_bottom * tilt_n[1],
-                        tilt_origin[2] + hx * tilt_u[2] + hy * tilt_v[2] + dc.z_bottom * tilt_n[2],
+                        tilt_origin[0] + hx * tilt_u[0] + hy * tilt_v[0] + cyc5_z_bot * tilt_n[0],
+                        tilt_origin[1] + hx * tilt_u[1] + hy * tilt_v[1] + cyc5_z_bot * tilt_n[1],
+                        tilt_origin[2] + hx * tilt_u[2] + hy * tilt_v[2] + cyc5_z_bot * tilt_n[2],
                     )
                     ipw.apply_5axis_sweep(
                         p_top,
@@ -2056,7 +2201,7 @@ def _simulate_5axis_volumetric(
                         p_bot,
                         tilt_n,
                         max(tool.diameter / 2.0, 0.2),
-                        max(assembly.flute_length_mm, abs(dc.r_plane - dc.z_bottom) + 4.0),
+                        max(assembly.flute_length_mm, abs(cyc5_r_pl - cyc5_z_bot) + 4.0),
                         False,
                         False,
                         op_tp.operation_id,
@@ -2082,27 +2227,27 @@ def _simulate_5axis_volumetric(
                                 ax=round(tilt_n[0], 5),
                                 ay=round(tilt_n[1], 5),
                                 az=round(tilt_n[2], 5),
-                                feed=dc.feed,
+                                feed=cyc5_feed,
                                 spindle_rpm=cur_rpm,
                                 block_index=b_idx,
                             )
                         )
-                    loc_x, loc_y, loc_z = hx, hy, dc.r_plane
+                    loc_x, loc_y, loc_z = hx, hy, cyc5_r_pl
                     prev_tilt_world = p_top
                     cur_x, cur_y, cur_z = p_top
                     continue
                 else:
                     hx = cur_x if b.x is None else float(b.x)
                     hy = cur_y if b.y is None else float(b.y)
-                    p_top = (hx, hy, float(dc.r_plane))
-                    p_bot = (hx, hy, float(dc.z_bottom))
+                    p_top = (hx, hy, cyc5_r_pl)
+                    p_bot = (hx, hy, cyc5_z_bot)
                     ipw.apply_5axis_sweep(
                         p_top,
                         (0.0, 0.0, 1.0),
                         p_bot,
                         (0.0, 0.0, 1.0),
                         max(tool.diameter / 2.0, 0.2),
-                        max(assembly.flute_length_mm, abs(dc.r_plane - dc.z_bottom) + 4.0),
+                        max(assembly.flute_length_mm, abs(cyc5_r_pl - cyc5_z_bot) + 4.0),
                         False,
                         False,
                         op_tp.operation_id,
@@ -2128,7 +2273,7 @@ def _simulate_5axis_volumetric(
                                 ax=0.0,
                                 ay=0.0,
                                 az=1.0,
-                                feed=dc.feed,
+                                feed=cyc5_feed,
                                 spindle_rpm=cur_rpm,
                                 block_index=b_idx,
                             )
@@ -2138,54 +2283,74 @@ def _simulate_5axis_volumetric(
 
             if b.motion not in {MotionType.RAPID, MotionType.LINEAR, MotionType.ARC_CW, MotionType.ARC_CCW}:
                 continue
+            is_arc_5x = b.motion in {MotionType.ARC_CW, MotionType.ARC_CCW} and (
+                b.i is not None or b.j is not None or b.r is not None
+            )
+            arc_step_5x = max(0.35, min(2.0, 0.5 * max(0.5, tool.diameter / 2.0)))
 
             if in_tilted:
                 nlx = loc_x if b.x is None else float(b.x)
                 nly = loc_y if b.y is None else float(b.y)
                 nlz = loc_z if b.z is None else float(b.z)
-                wx = tilt_origin[0] + nlx * tilt_u[0] + nly * tilt_v[0] + nlz * tilt_n[0]
-                wy = tilt_origin[1] + nlx * tilt_u[1] + nly * tilt_v[1] + nlz * tilt_n[1]
-                wz = tilt_origin[2] + nlx * tilt_u[2] + nly * tilt_v[2] + nlz * tilt_n[2]
+                if is_arc_5x:
+                    from opencam.models.fixture_assembly import expand_arc_segment_points
+
+                    loc_pts_5x = expand_arc_segment_points(
+                        (loc_x, loc_y, loc_z),
+                        (nlx, nly, nlz),
+                        is_cw=(b.motion == MotionType.ARC_CW),
+                        i_off=float(b.i) if b.i is not None else None,
+                        j_off=float(b.j) if b.j is not None else None,
+                        radius=float(b.r) if b.r is not None else None,
+                        step_mm=arc_step_5x,
+                    )
+                else:
+                    loc_pts_5x = [(nlx, nly, nlz)]
                 is_rapid = b.motion == MotionType.RAPID
-                if prev_tilt_world is not None:
-                    ipw.apply_5axis_sweep(
-                        prev_tilt_world,
-                        tilt_n,
-                        (wx, wy, wz),
-                        tilt_n,
-                        tool.diameter / 2.0,
-                        max(assembly.flute_length_mm, float(tool.flute_length or 0.0)),
-                        is_ball,
-                        is_rapid,
-                        op_tp.operation_id,
-                        b_idx,
-                    )
                 block_to_frame.setdefault((op_tp.operation_id, b_idx), len(frames))
-                frames.append(
-                    SimulationFrame(
-                        op_id=op_tp.operation_id,
-                        op_name=op_tp.operation_name,
-                        tool_number=op_tp.tool_number,
-                        live_tool=True,
-                        is_ball=is_ball,
-                        tool_radius=round(tool.diameter / 2.0, 3),
-                        motion=b.motion.value,
-                        x=round(wx, 3),
-                        y=round(wy, 3),
-                        z=round(wz, 3),
-                        a=round(cur_a, 3),
-                        b=round(cur_b, 3),
-                        c=round(cur_c, 3),
-                        ax=round(tilt_n[0], 5),
-                        ay=round(tilt_n[1], 5),
-                        az=round(tilt_n[2], 5),
-                        feed=cur_feed,
-                        spindle_rpm=cur_rpm,
-                        block_index=b_idx,
+                wx, wy, wz = cur_x, cur_y, cur_z
+                for plx, ply, plz in loc_pts_5x:
+                    wx = tilt_origin[0] + plx * tilt_u[0] + ply * tilt_v[0] + plz * tilt_n[0]
+                    wy = tilt_origin[1] + plx * tilt_u[1] + ply * tilt_v[1] + plz * tilt_n[1]
+                    wz = tilt_origin[2] + plx * tilt_u[2] + ply * tilt_v[2] + plz * tilt_n[2]
+                    if prev_tilt_world is not None:
+                        ipw.apply_5axis_sweep(
+                            prev_tilt_world,
+                            tilt_n,
+                            (wx, wy, wz),
+                            tilt_n,
+                            tool.diameter / 2.0,
+                            max(assembly.flute_length_mm, float(tool.flute_length or 0.0)),
+                            is_ball,
+                            is_rapid,
+                            op_tp.operation_id,
+                            b_idx,
+                        )
+                    frames.append(
+                        SimulationFrame(
+                            op_id=op_tp.operation_id,
+                            op_name=op_tp.operation_name,
+                            tool_number=op_tp.tool_number,
+                            live_tool=True,
+                            is_ball=is_ball,
+                            tool_radius=round(tool.diameter / 2.0, 3),
+                            motion=b.motion.value,
+                            x=round(wx, 3),
+                            y=round(wy, 3),
+                            z=round(wz, 3),
+                            a=round(cur_a, 3),
+                            b=round(cur_b, 3),
+                            c=round(cur_c, 3),
+                            ax=round(tilt_n[0], 5),
+                            ay=round(tilt_n[1], 5),
+                            az=round(tilt_n[2], 5),
+                            feed=cur_feed,
+                            spindle_rpm=cur_rpm,
+                            block_index=b_idx,
+                        )
                     )
-                )
+                    prev_tilt_world = (wx, wy, wz)
                 loc_x, loc_y, loc_z = nlx, nly, nlz
-                prev_tilt_world = (wx, wy, wz)
                 cur_x, cur_y, cur_z = wx, wy, wz
                 continue
 
@@ -2195,51 +2360,73 @@ def _simulate_5axis_volumetric(
             na = cur_a if b.a is None else b.a
             nb = cur_b if b.b is None else b.b
             nc = cur_c if b.c is None else b.c
-            if b.tool_axis is not None:
-                nax = b.tool_axis
-            else:
-                nax = forward_tool_axis(na, nb, nc, machine.five_axis_kinematics)
+            if is_arc_5x:
+                from opencam.models.fixture_assembly import expand_arc_segment_points
 
-            ipw.apply_5axis_sweep(
-                (cur_x, cur_y, cur_z),
-                cur_ax,
-                (nx, ny, nz),
-                nax,
-                tool.diameter / 2.0,
-                max(assembly.flute_length_mm, float(tool.flute_length or 0.0)),
-                is_ball,
-                b.motion == MotionType.RAPID,
-                op_tp.operation_id,
-                b_idx,
-            )
-
-            block_to_frame.setdefault((op_tp.operation_id, b_idx), len(frames))
-            frames.append(
-                SimulationFrame(
-                    op_id=op_tp.operation_id,
-                    op_name=op_tp.operation_name,
-                    tool_number=op_tp.tool_number,
-                    live_tool=True,
-                    is_ball=is_ball,
-                    tool_radius=round(tool.diameter / 2.0, 3),
-                    motion=b.motion.value,
-                    x=nx,
-                    y=ny,
-                    z=nz,
-                    a=na,
-                    b=nb,
-                    c=nc,
-                    ax=round(nax[0], 5),
-                    ay=round(nax[1], 5),
-                    az=round(nax[2], 5),
-                    feed=cur_feed,
-                    spindle_rpm=cur_rpm,
-                    block_index=b_idx,
+                w_pts_5x = expand_arc_segment_points(
+                    (cur_x, cur_y, cur_z),
+                    (nx, ny, nz),
+                    is_cw=(b.motion == MotionType.ARC_CW),
+                    i_off=float(b.i) if b.i is not None else None,
+                    j_off=float(b.j) if b.j is not None else None,
+                    radius=float(b.r) if b.r is not None else None,
+                    step_mm=arc_step_5x,
                 )
-            )
+            else:
+                w_pts_5x = [(nx, ny, nz)]
+            block_to_frame.setdefault((op_tp.operation_id, b_idx), len(frames))
+            px_5, py_5, pz_5 = cur_x, cur_y, cur_z
+            pax_5 = cur_ax
+            n_w5 = max(1, len(w_pts_5x))
+            for k_w5, (wx_5, wy_5, wz_5) in enumerate(w_pts_5x, start=1):
+                t_w5 = k_w5 / n_w5
+                ia_5 = cur_a + t_w5 * (na - cur_a)
+                ib_5 = cur_b + t_w5 * (nb - cur_b)
+                ic_5 = cur_c + t_w5 * (nc - cur_c)
+                if b.tool_axis is not None:
+                    nax = b.tool_axis
+                else:
+                    nax = forward_tool_axis(ia_5, ib_5, ic_5, machine.five_axis_kinematics)
+                ipw.apply_5axis_sweep(
+                    (px_5, py_5, pz_5),
+                    pax_5,
+                    (wx_5, wy_5, wz_5),
+                    nax,
+                    tool.diameter / 2.0,
+                    max(assembly.flute_length_mm, float(tool.flute_length or 0.0)),
+                    is_ball,
+                    b.motion == MotionType.RAPID,
+                    op_tp.operation_id,
+                    b_idx,
+                )
+                frames.append(
+                    SimulationFrame(
+                        op_id=op_tp.operation_id,
+                        op_name=op_tp.operation_name,
+                        tool_number=op_tp.tool_number,
+                        live_tool=True,
+                        is_ball=is_ball,
+                        tool_radius=round(tool.diameter / 2.0, 3),
+                        motion=b.motion.value,
+                        x=round(wx_5, 4),
+                        y=round(wy_5, 4),
+                        z=round(wz_5, 4),
+                        a=round(ia_5, 4),
+                        b=round(ib_5, 4),
+                        c=round(ic_5, 4),
+                        ax=round(nax[0], 5),
+                        ay=round(nax[1], 5),
+                        az=round(nax[2], 5),
+                        feed=cur_feed,
+                        spindle_rpm=cur_rpm,
+                        block_index=b_idx,
+                    )
+                )
+                px_5, py_5, pz_5 = wx_5, wy_5, wz_5
+                pax_5 = nax
             cur_x, cur_y, cur_z = nx, ny, nz
             cur_a, cur_b, cur_c = na, nb, nc
-            cur_ax = nax
+            cur_ax = pax_5
 
     init_v = round(float(ipw.initial_volume_mm3()), 2)
     rem_v = round(float(ipw.removed_volume_mm3()), 2)
