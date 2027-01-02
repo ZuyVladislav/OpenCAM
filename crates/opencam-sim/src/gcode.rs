@@ -242,7 +242,7 @@ pub fn parse_and_verify_gcode(gcode: &str, dialect: &str) -> FastGCodeStats {
                 'Q' => {
                     line_q = Some(val);
                 }
-                'A' | 'B' | 'C' => {
+                'A'..='C' => {
                     line_has_rotary = true;
                 }
                 'X' if !is_machine_home => {
