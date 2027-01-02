@@ -50,6 +50,39 @@ jobs:
           cargo clippy --manifest-path desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
           cargo build --manifest-path desktop/src-tauri/Cargo.toml --release
 
+  rust-v2-core:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo dependencies & target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/opencam-core
+
+      - name: Run Pure Rust v2.0 core & server tests
+        run: cargo test --manifest-path crates/opencam-core/Cargo.toml --locked --features server
+
+      - name: Run Clippy lints (native + server + WASM)
+        run: |
+          cargo clippy --manifest-path crates/opencam-core/Cargo.toml --locked --all-targets --features server -- -D warnings
+          cargo clippy --manifest-path crates/opencam-core/Cargo.toml --locked --target wasm32-unknown-unknown --features wasm -- -D warnings
+
+      - name: Build native opencam-server & browser WASM release artifacts
+        run: |
+          cargo build --manifest-path crates/opencam-core/Cargo.toml --locked --release --features server --bin opencam-server
+          cargo build --manifest-path crates/opencam-core/Cargo.toml --locked --target wasm32-unknown-unknown --release --features wasm
+          ./crates/opencam-core/target/release/opencam-server --health-check
+
   lint-and-test:
     runs-on: ubuntu-latest
     timeout-minutes: 20

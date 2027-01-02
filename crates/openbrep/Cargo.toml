@@ -1,0 +1,35 @@
+[package]
+name = "openbrep"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Pure-Rust Apache-2.0 STEP (ISO 10303-21 AP203/AP214/AP242) B-Rep parser, analytical & NURBS geometry kernel, tessellator, and Automatic Feature Recognition (AFR) with PyO3 and WebAssembly bindings"
+repository = "https://github.com/ZuyVladislav/OpenCAM"
+keywords = ["step", "brep", "cad", "nurbs", "cam"]
+categories = ["science", "graphics", "parsing", "wasm"]
+readme = "README.md"
+
+[lib]
+name = "openbrep"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+python = ["dep:pyo3"]
+wasm = ["dep:wasm-bindgen", "dep:serde-wasm-bindgen"]
+
+[dependencies]
+rustc-hash = "2.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+pyo3 = { version = "0.23", features = ["extension-module", "abi3-py310"], optional = true }
+wasm-bindgen = { version = "0.2", optional = true }
+serde-wasm-bindgen = { version = "0.6", optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rayon = "1.10"
+
+[profile.release]
+strip = "symbols"
+lto = true
+codegen-units = 1
