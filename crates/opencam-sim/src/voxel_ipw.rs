@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::bvh::{v_dot, v_len_sq, v_norm, v_sub, TriangleBvh, Vec3};
+use crate::bvh::{slerp_unit, swept_axis_arc_bounds, v_dot, v_len_sq, v_norm, v_sub, TriangleBvh, Vec3};
 use crate::dexel::{CollisionEvent, MeshData};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -74,26 +74,27 @@ impl RecordedSweep {
     pub(crate) fn from_sweep(sweep: ToolSweep5Axis) -> Self {
         let a0 = v_norm(sweep.axis0);
         let a1 = v_norm(sweep.axis1);
-        let top0 = [
-            sweep.p0[0] + a0[0] * sweep.flute_length,
-            sweep.p0[1] + a0[1] * sweep.flute_length,
-            sweep.p0[2] + a0[2] * sweep.flute_length,
+        let (u_min, u_max) = swept_axis_arc_bounds(a0, a1);
+        let p_min = [
+            sweep.p0[0].min(sweep.p1[0]),
+            sweep.p0[1].min(sweep.p1[1]),
+            sweep.p0[2].min(sweep.p1[2]),
         ];
-        let top1 = [
-            sweep.p1[0] + a1[0] * sweep.flute_length,
-            sweep.p1[1] + a1[1] * sweep.flute_length,
-            sweep.p1[2] + a1[2] * sweep.flute_length,
+        let p_max = [
+            sweep.p0[0].max(sweep.p1[0]),
+            sweep.p0[1].max(sweep.p1[1]),
+            sweep.p0[2].max(sweep.p1[2]),
         ];
         let pad = sweep.tool_radius + 0.05;
         let aabb_min = [
-            sweep.p0[0].min(sweep.p1[0]).min(top0[0]).min(top1[0]) - pad,
-            sweep.p0[1].min(sweep.p1[1]).min(top0[1]).min(top1[1]) - pad,
-            sweep.p0[2].min(sweep.p1[2]).min(top0[2]).min(top1[2]) - pad,
+            p_min[0].min(p_min[0] + sweep.flute_length * u_min[0]) - pad,
+            p_min[1].min(p_min[1] + sweep.flute_length * u_min[1]) - pad,
+            p_min[2].min(p_min[2] + sweep.flute_length * u_min[2]) - pad,
         ];
         let aabb_max = [
-            sweep.p0[0].max(sweep.p1[0]).max(top0[0]).max(top1[0]) + pad,
-            sweep.p0[1].max(sweep.p1[1]).max(top0[1]).max(top1[1]) + pad,
-            sweep.p0[2].max(sweep.p1[2]).max(top0[2]).max(top1[2]) + pad,
+            p_max[0].max(p_max[0] + sweep.flute_length * u_max[0]) + pad,
+            p_max[1].max(p_max[1] + sweep.flute_length * u_max[1]) + pad,
+            p_max[2].max(p_max[2] + sweep.flute_length * u_max[2]) + pad,
         ];
         Self {
             sweep: ToolSweep5Axis {
@@ -195,11 +196,7 @@ impl RecordedSweep {
                 s.p0[1] + t * seg[1],
                 s.p0[2] + t * seg[2],
             ];
-            let ax = v_norm([
-                s.axis0[0] + t * (s.axis1[0] - s.axis0[0]),
-                s.axis0[1] + t * (s.axis1[1] - s.axis0[1]),
-                s.axis0[2] + t * (s.axis1[2] - s.axis0[2]),
-            ]);
+            let ax = slerp_unit(s.axis0, s.axis1, t);
             best = best.min(tool_sdf_at(p, tip, ax, s.tool_radius, s.flute_length, s.is_ball));
         }
         best
@@ -297,10 +294,46 @@ pub(crate) fn closest_point_segment_to_aabb(s0: Vec3, s1: Vec3, bmin: Vec3, bmax
     (best_p, best_q)
 }
 
-/// Return an exact witness point strictly inside the shrunk AABB `[bmin+eps, bmax-eps]`
-/// that penetrates the tool `(base, axis, eff_r, length, is_ball)`, if any exists.
+/// Clip segment `p0..p1` to `[bmin - pad, bmax + pad]` starting at `t >= t_min`.
+pub(crate) fn slab_clip_segment_to_aabb(
+    p0: Vec3,
+    p1: Vec3,
+    bmin: Vec3,
+    bmax: Vec3,
+    pad: f64,
+    t_min: f64,
+) -> Option<(f64, f64)> {
+    let mut t_lo = t_min.clamp(0.0, 1.0);
+    let mut t_hi = 1.0_f64;
+    let d = v_sub(p1, p0);
+    for k in 0..3 {
+        let lo = bmin[k] - pad;
+        let hi = bmax[k] + pad;
+        if d[k].abs() <= 1e-12 {
+            if p0[k] < lo || p0[k] > hi {
+                return None;
+            }
+        } else {
+            let inv = 1.0 / d[k];
+            let mut a = (lo - p0[k]) * inv;
+            let mut b = (hi - p0[k]) * inv;
+            if a > b {
+                std::mem::swap(&mut a, &mut b);
+            }
+            t_lo = t_lo.max(a);
+            t_hi = t_hi.min(b);
+            if t_lo > t_hi {
+                return None;
+            }
+        }
+    }
+    Some((t_lo, t_hi))
+}
+
+/// Evaluate the minimum signed distance from a tool pose `(base, axis, eff_r, length, is_ball)`
+/// to the shrunk AABB `[bmin+eps, bmax-eps]`, returning `(min_sdf, closest_point_in_box)`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn exact_tool_aabb_witness(
+pub(crate) fn exact_tool_aabb_min_sdf(
     base: Vec3,
     axis: Vec3,
     eff_r: f64,
@@ -309,7 +342,7 @@ pub(crate) fn exact_tool_aabb_witness(
     bmin: Vec3,
     bmax: Vec3,
     eps: f64,
-) -> Option<Vec3> {
+) -> Option<(f64, Vec3)> {
     let sx0 = bmin[0] + eps;
     let sx1 = bmax[0] - eps;
     let sy0 = bmin[1] + eps;
@@ -330,9 +363,8 @@ pub(crate) fn exact_tool_aabb_witness(
             base[2] + axis[2] * r_sph,
         ];
         let q_sph = clamp_pt_to_aabb(c_sph, smin, smax);
-        if tool_sdf_at(q_sph, base, axis, eff_r, length, true) < 0.0 {
-            return Some(q_sph);
-        }
+        let mut best_d = tool_sdf_at(q_sph, base, axis, eff_r, length, true);
+        let mut best_q = q_sph;
         if length > r_sph + 1e-4 {
             let s0 = c_sph;
             let s1 = [
@@ -341,14 +373,16 @@ pub(crate) fn exact_tool_aabb_witness(
                 base[2] + axis[2] * length,
             ];
             let (_, q_cyl) = closest_point_segment_to_aabb(s0, s1, smin, smax);
-            if tool_sdf_at(q_cyl, base, axis, eff_r, length, true) < 0.0 {
-                return Some(q_cyl);
+            let d_cyl = tool_sdf_at(q_cyl, base, axis, eff_r, length, true);
+            if d_cyl < best_d {
+                best_d = d_cyl;
+                best_q = q_cyl;
             }
         }
-        None
+        Some((best_d, best_q))
     } else {
-        let h_lo = 0.005_f64.min(length * 0.25);
-        let h_hi = (length - 0.005).max(h_lo);
+        let h_lo = 0.001_f64.min(length * 0.25);
+        let h_hi = (length - 0.001).max(h_lo);
         let s0 = [
             base[0] + axis[0] * h_lo,
             base[1] + axis[1] * h_lo,
@@ -360,9 +394,131 @@ pub(crate) fn exact_tool_aabb_witness(
             base[2] + axis[2] * h_hi,
         ];
         let (_, q_cyl) = closest_point_segment_to_aabb(s0, s1, smin, smax);
-        if tool_sdf_at(q_cyl, base, axis, eff_r, length, false) < 0.0 {
-            return Some(q_cyl);
+        let d_cyl = tool_sdf_at(q_cyl, base, axis, eff_r, length, false);
+        Some((d_cyl, q_cyl))
+    }
+}
+
+/// Return an exact witness point strictly inside the shrunk AABB `[bmin+eps, bmax-eps]`
+/// that penetrates the tool `(base, axis, eff_r, length, is_ball)`, if any exists.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn exact_tool_aabb_witness(
+    base: Vec3,
+    axis: Vec3,
+    eff_r: f64,
+    length: f64,
+    is_ball: bool,
+    bmin: Vec3,
+    bmax: Vec3,
+    eps: f64,
+) -> Option<Vec3> {
+    exact_tool_aabb_min_sdf(base, axis, eff_r, length, is_ball, bmin, bmax, eps)
+        .and_then(|(d, q)| if d < 0.0 { Some(q) } else { None })
+}
+
+/// Continuous analytical sweep penetration witness along a moving 3X/5X tool segment `(p0, u0) -> (p1, u1)`
+/// against AABB `[bmin, bmax]` (resolution-independent: catches arbitrary diagonal corner/edge clips).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn exact_swept_aabb_witness(
+    p0: Vec3,
+    p1: Vec3,
+    u0: Vec3,
+    u1: Vec3,
+    base_offset: f64,
+    eff_r: f64,
+    length: f64,
+    is_ball: bool,
+    bmin: Vec3,
+    bmax: Vec3,
+    eps: f64,
+    t_min: f64,
+) -> Option<(f64, Vec3)> {
+    let reach = base_offset + length + eff_r + 0.05;
+    let (t_lo, t_hi) = slab_clip_segment_to_aabb(p0, p1, bmin, bmax, reach, t_min)?;
+    let dp = v_sub(p1, p0);
+    let ang_deg = v_dot(u0, u1).clamp(-1.0, 1.0).acos().to_degrees();
+
+    let eval_t = |t: f64| -> Option<(f64, Vec3)> {
+        let u = if ang_deg > 1e-4 { slerp_unit(u0, u1, t) } else { u0 };
+        let base = [
+            p0[0] + t * dp[0] + base_offset * u[0],
+            p0[1] + t * dp[1] + base_offset * u[1],
+            p0[2] + t * dp[2] + base_offset * u[2],
+        ];
+        exact_tool_aabb_min_sdf(base, u, eff_r, length, is_ball, bmin, bmax, eps)
+    };
+
+    let n_bins = if ang_deg > 1e-4 {
+        ((ang_deg / 5.0).ceil() as usize).clamp(8, 36)
+    } else {
+        4
+    };
+    let mut best_t = t_lo;
+    let mut best_d = f64::INFINITY;
+    let mut best_q = [0.0; 3];
+
+    let mut check_cand = |tc: f64| {
+        if let Some((d, q)) = eval_t(tc) {
+            if d < best_d {
+                best_d = d;
+                best_t = tc;
+                best_q = q;
+            }
         }
+    };
+
+    for i in 0..=n_bins {
+        let tc = t_lo + (t_hi - t_lo) * (i as f64 / n_bins as f64);
+        check_cand(tc);
+    }
+    // Exact analytical projection of all 8 AABB corners onto segment p0..p1 (catches grazing diagonal corner passes)
+    let dp_sq = v_len_sq(dp);
+    if dp_sq > 1e-12 {
+        for &cx in &[bmin[0] + eps, bmax[0] - eps] {
+            for &cy in &[bmin[1] + eps, bmax[1] - eps] {
+                for &cz in &[bmin[2] + eps, bmax[2] - eps] {
+                    let t_proj = (v_dot(v_sub([cx, cy, cz], p0), dp) / dp_sq).clamp(t_lo, t_hi);
+                    check_cand(t_proj);
+                }
+            }
+        }
+    }
+
+    // Ternary refinement around global minimum on [lo, hi]
+    let span = ((t_hi - t_lo) / n_bins as f64).max(1e-6);
+    let mut lo = (best_t - span).max(t_lo);
+    let mut hi = (best_t + span).min(t_hi);
+    for _ in 0..28 {
+        let m1 = lo + (hi - lo) / 3.0;
+        let m2 = hi - (hi - lo) / 3.0;
+        let r1 = eval_t(m1);
+        let r2 = eval_t(m2);
+        let d1 = r1.map(|v| v.0).unwrap_or(f64::INFINITY);
+        let d2 = r2.map(|v| v.0).unwrap_or(f64::INFINITY);
+        if let Some((d, q)) = r1 {
+            if d < best_d {
+                best_d = d;
+                best_t = m1;
+                best_q = q;
+            }
+        }
+        if let Some((d, q)) = r2 {
+            if d < best_d {
+                best_d = d;
+                best_t = m2;
+                best_q = q;
+            }
+        }
+        if d1 <= d2 {
+            hi = m2;
+        } else {
+            lo = m1;
+        }
+    }
+
+    if best_d < 0.0 {
+        Some((best_t, best_q))
+    } else {
         None
     }
 }
@@ -493,6 +649,97 @@ impl InitialStockShape {
                     let ry = -q[0] * sp + q[1] * cp;
                     if hex_sdf_2d(rx, ry, apothem) < -eps {
                         return Some(q);
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exact_swept_witness(
+        &self,
+        p0: Vec3,
+        p1: Vec3,
+        u0: Vec3,
+        u1: Vec3,
+        base_offset: f64,
+        eff_r: f64,
+        length: f64,
+        is_ball: bool,
+        eps: f64,
+        t_min: f64,
+    ) -> Option<(f64, Vec3)> {
+        match *self {
+            InitialStockShape::Box { bmin, bmax } => exact_swept_aabb_witness(
+                p0, p1, u0, u1, base_offset, eff_r, length, is_ball, bmin, bmax, eps, t_min,
+            ),
+            InitialStockShape::Cylinder {
+                z_min,
+                z_max,
+                radius,
+            } => {
+                let bmin = [-radius, -radius, z_min];
+                let bmax = [radius, radius, z_max];
+                let (t_lo, t_hi) = slab_clip_segment_to_aabb(
+                    p0,
+                    p1,
+                    bmin,
+                    bmax,
+                    base_offset + length + eff_r + 0.05,
+                    t_min,
+                )?;
+                let dp = v_sub(p1, p0);
+                let ang_deg = v_dot(u0, u1).clamp(-1.0, 1.0).acos().to_degrees();
+                let n = ((v_len_sq(dp).sqrt() * (t_hi - t_lo) / (eff_r * 0.05).clamp(0.05, 0.25)).ceil() as usize)
+                    .max((ang_deg / 2.0).ceil() as usize)
+                    .clamp(4, 256);
+                for i in 0..=n {
+                    let t = t_lo + (t_hi - t_lo) * (i as f64 / n as f64);
+                    let u = if ang_deg > 1e-4 { slerp_unit(u0, u1, t) } else { u0 };
+                    let base = [
+                        p0[0] + t * dp[0] + base_offset * u[0],
+                        p0[1] + t * dp[1] + base_offset * u[1],
+                        p0[2] + t * dp[2] + base_offset * u[2],
+                    ];
+                    if let Some(q) = self.exact_tool_witness(base, u, eff_r, length, is_ball, eps) {
+                        return Some((t, q));
+                    }
+                }
+                None
+            }
+            InitialStockShape::HexBar {
+                z_min,
+                z_max,
+                apothem,
+                ..
+            } => {
+                let outer = apothem / std::f64::consts::FRAC_PI_6.cos();
+                let bmin = [-outer, -outer, z_min];
+                let bmax = [outer, outer, z_max];
+                let (t_lo, t_hi) = slab_clip_segment_to_aabb(
+                    p0,
+                    p1,
+                    bmin,
+                    bmax,
+                    base_offset + length + eff_r + 0.05,
+                    t_min,
+                )?;
+                let dp = v_sub(p1, p0);
+                let ang_deg = v_dot(u0, u1).clamp(-1.0, 1.0).acos().to_degrees();
+                let n = ((v_len_sq(dp).sqrt() * (t_hi - t_lo) / (eff_r * 0.05).clamp(0.05, 0.25)).ceil() as usize)
+                    .max((ang_deg / 2.0).ceil() as usize)
+                    .clamp(4, 256);
+                for i in 0..=n {
+                    let t = t_lo + (t_hi - t_lo) * (i as f64 / n as f64);
+                    let u = if ang_deg > 1e-4 { slerp_unit(u0, u1, t) } else { u0 };
+                    let base = [
+                        p0[0] + t * dp[0] + base_offset * u[0],
+                        p0[1] + t * dp[1] + base_offset * u[1],
+                        p0[2] + t * dp[2] + base_offset * u[2],
+                    ];
+                    if let Some(q) = self.exact_tool_witness(base, u, eff_r, length, is_ball, eps) {
+                        return Some((t, q));
                     }
                 }
                 None
@@ -866,18 +1113,18 @@ impl VoxelIpwStock {
         }
 
         // Exact analytical CSG edge & corner check (resolution-independent across 18/36/80+ grids):
-        // catches shallow edge clips (e.g. Y=24.9, Z=-0.1) and corner clips (X=23.4, Y=23.4, Z=-6)
+        // catches shallow edge clips (e.g. Y=24.98, 0.020mm penetration) and corner clips
         // that fall between voxel centers due to trilinear SDF corner rounding.
         if shrink < 0.05 && !self.has_turning_cut && !self.flipped {
             let eff_r = (radius - shrink).max(0.05);
             if let Some(q_witness) =
                 self.initial_shape
-                    .exact_tool_witness(base, axis, eff_r, length, is_ball, 0.015)
+                    .exact_tool_witness(base, axis, eff_r, length, is_ball, 0.001)
             {
                 let cut_away = self
                     .recorded_sweeps
                     .iter()
-                    .any(|sw| sw.contains_point(q_witness) && sw.signed_distance(q_witness) < -0.005);
+                    .any(|sw| sw.contains_point(q_witness) && sw.signed_distance(q_witness) < -0.002);
                 if !cut_away {
                     return true;
                 }
@@ -971,19 +1218,6 @@ impl VoxelIpwStock {
         let ang_cos = v_dot(a0, a1).clamp(-1.0, 1.0);
         let ang_deg = ang_cos.acos().to_degrees();
         let cell_min = self.dx.min(self.dy).min(self.dz).max(0.25);
-        let lin_step = if sweep.is_rapid {
-            (cell_min * 0.7).min(sweep.tool_radius * 0.5).max(0.5)
-        } else {
-            (cell_min * 0.7).max(0.25)
-        };
-        let max_steps = if sweep.is_rapid { 512 } else { 400 };
-        let steps = ((dist / lin_step).ceil() as usize)
-            .max((ang_deg / 3.0).ceil() as usize)
-            .clamp(1, max_steps);
-
-        let voxel_vol = self.dx * self.dy * self.dz;
-        // Inside any finite cutter cylinder/ball, -cutter_sdf <= tool_radius exactly.
-        let max_cut_val = sweep.tool_radius as f32;
         let disp = v_sub(sweep.p1, sweep.p0);
         let axial_disp = v_dot(disp, a0);
         let perp_vec = [
@@ -1001,18 +1235,103 @@ impl VoxelIpwStock {
             self.recorded_sweeps.push(RecordedSweep::from_sweep(sweep));
         }
 
+        // Exact continuous analytical sweep check for non-retract G00 against initial stock shape minus recorded cuts
+        if sweep.is_rapid && !is_pure_retract && !self.has_turning_cut && !self.flipped {
+            let parts: [(&str, f64, f64, f64, bool); 3] = [
+                ("cutter", 0.0, sweep.tool_radius, sweep.flute_length, sweep.is_ball),
+                ("tool shank", sweep.flute_length, extra.shank_radius, extra.shank_length, false),
+                (
+                    "toolholder",
+                    sweep.flute_length + extra.shank_length,
+                    extra.holder_radius,
+                    extra.holder_length,
+                    false,
+                ),
+            ];
+            for &(part_label, base_off, rad, len, is_b) in &parts {
+                if rad <= 1e-4 || len <= 1e-4 {
+                    continue;
+                }
+                let eff_r = (rad - 0.001).max(0.05);
+                if let Some((t_hit, q_witness)) = self.initial_shape.exact_swept_witness(
+                    sweep.p0, sweep.p1, a0, a1, base_off, eff_r, len, is_b, 0.001, 0.0,
+                ) {
+                    let cut_away = self
+                        .recorded_sweeps
+                        .iter()
+                        .any(|sw| sw.contains_point(q_witness) && sw.signed_distance(q_witness) < -0.002);
+                    if !cut_away {
+                        let hit_tip = [
+                            sweep.p0[0] + t_hit * disp[0],
+                            sweep.p0[1] + t_hit * disp[1],
+                            sweep.p0[2] + t_hit * disp[2],
+                        ];
+                        self.collisions.push(CollisionEvent {
+                            severity: "error".into(),
+                            code: "RAPID_IN_STOCK".into(),
+                            operation_id: op_id.into(),
+                            block_index,
+                            x: hit_tip[0],
+                            y: hit_tip[1],
+                            z: hit_tip[2],
+                            message: format!(
+                                "5-axis rapid move ({part_label}) penetrated volumetric IPW at ({:.2}, {:.2}, {:.2})",
+                                hit_tip[0], hit_tip[1], hit_tip[2]
+                            ),
+                        });
+                        return;
+                    }
+                }
+            }
+        }
+
+        let total_reach = sweep.flute_length
+            + extra.shank_length
+            + extra.holder_length
+            + sweep.tool_radius.max(extra.shank_radius).max(extra.holder_radius)
+            + 0.05;
+        let (t_lo, t_hi) = if sweep.is_rapid {
+            match slab_clip_segment_to_aabb(
+                sweep.p0,
+                sweep.p1,
+                [self.x_min, self.y_min, self.z_min],
+                [self.x_max, self.y_max, self.z_max],
+                total_reach,
+                0.0,
+            ) {
+                Some(pair) => pair,
+                None => return,
+            }
+        } else {
+            (0.0, 1.0)
+        };
+        let span_dist = dist * (t_hi - t_lo);
+        let lin_step = if sweep.is_rapid {
+            (sweep.tool_radius * 0.05).min(cell_min * 0.25).clamp(0.05, 0.25)
+        } else {
+            (cell_min * 0.7).max(0.25)
+        };
+        let max_steps = if sweep.is_rapid { 4096 } else { 400 };
+        let steps = ((span_dist / lin_step).ceil() as usize)
+            .max((ang_deg * (t_hi - t_lo) / if sweep.is_rapid { 1.5 } else { 3.0 }).ceil() as usize)
+            .clamp(1, max_steps);
+
+        let voxel_vol = self.dx * self.dy * self.dz;
+        // Inside any finite cutter cylinder/ball, -cutter_sdf <= tool_radius exactly.
+        let max_cut_val = sweep.tool_radius as f32;
+
         for s in 0..=steps {
-            let t = s as f64 / steps as f64;
+            let t = t_lo + (t_hi - t_lo) * (s as f64 / steps as f64);
             let tip = [
                 sweep.p0[0] + t * (sweep.p1[0] - sweep.p0[0]),
                 sweep.p0[1] + t * (sweep.p1[1] - sweep.p0[1]),
                 sweep.p0[2] + t * (sweep.p1[2] - sweep.p0[2]),
             ];
-            let axis = v_norm([
-                a0[0] + t * (a1[0] - a0[0]),
-                a0[1] + t * (a1[1] - a0[1]),
-                a0[2] + t * (a1[2] - a0[2]),
-            ]);
+            let axis = if ang_deg > 1e-4 {
+                slerp_unit(a0, a1, t)
+            } else {
+                a0
+            };
 
             if sweep.is_rapid {
                 let cell_max = self.dx.max(self.dy).max(self.dz).max(0.25);
@@ -1027,11 +1346,11 @@ impl VoxelIpwStock {
                 // On a pure +axis retract out of a freshly cut slot, shrink radial probe by voxel cell
                 // margin so trilinear SDF smearing on the slot's own vertical wall does not false-flag,
                 // while still catching any solid overhang above the cutter. Lateral/plunge/tilted rapids
-                // use strict full-diameter (-0.02 mm) verification across the entire tool volume.
+                // use strict full-diameter (-0.003 mm) verification across the entire tool volume.
                 let (c_shrink, c_thresh) = if is_pure_retract {
                     ((cell_max * 0.75).min(sweep.tool_radius * 0.65), -0.45)
                 } else {
-                    (0.015, -0.02)
+                    (0.001, -0.003)
                 };
                 let cutter_hit = self.segment_intersects_stock(
                     tip,
@@ -1071,8 +1390,8 @@ impl VoxelIpwStock {
                         extra.holder_radius,
                         extra.holder_length,
                         false,
-                        0.015,
-                        -0.02,
+                        0.001,
+                        -0.003,
                     );
                 if cutter_hit || shank_hit || holder_hit {
                     let part_label = if holder_hit && !cutter_hit {
@@ -1998,6 +2317,74 @@ mod tests {
             stock.apply_5axis_sweep(sweep, "lat_g00", 1);
             let has_hit = stock.collisions.iter().any(|c| c.code == "RAPID_IN_STOCK");
             assert_eq!(has_hit, expect_hit, "VoxelIpw lateral G00 at Y={y_pos} mismatch");
+        }
+    }
+
+    #[test]
+    fn test_re_p0_07_voxel_ipw_diagonal_corner_and_002mm_grazing_all_grids() {
+        for &(nx, ny, nz) in &[(18, 18, 12), (36, 36, 18), (80, 80, 40)] {
+            // 1. Diagonal corner clip (0.080 mm penetration across corner (20, 20))
+            let mut st_diag = VoxelIpwStock::new_box(-20.0, 20.0, -20.0, 20.0, -20.0, 0.0, nx, ny, nz);
+            st_diag.apply_5axis_sweep(
+                ToolSweep5Axis {
+                    p0: [16.05434, 30.90359, -0.1],
+                    axis0: [0.0, 0.0, 1.0],
+                    p1: [30.90359, 16.05434, -0.1],
+                    axis1: [0.0, 0.0, 1.0],
+                    tool_radius: 5.0,
+                    flute_length: 25.0,
+                    is_ball: false,
+                    is_rapid: true,
+                },
+                "diag_corner",
+                1,
+            );
+            assert!(
+                st_diag.collisions.iter().any(|c| c.code == "RAPID_IN_STOCK"),
+                "VoxelIpw {nx}x{ny}x{nz} missed 0.08mm diagonal corner G00"
+            );
+
+            // 2. Grazing 0.020 mm edge clip at Y=24.98, Z=-0.1
+            let mut st_edge = VoxelIpwStock::new_box(-20.0, 20.0, -20.0, 20.0, -20.0, 0.0, nx, ny, nz);
+            st_edge.apply_5axis_sweep(
+                ToolSweep5Axis {
+                    p0: [-35.0, 24.98, -0.1],
+                    axis0: [0.0, 0.0, 1.0],
+                    p1: [35.0, 24.98, -0.1],
+                    axis1: [0.0, 0.0, 1.0],
+                    tool_radius: 5.0,
+                    flute_length: 25.0,
+                    is_ball: false,
+                    is_rapid: true,
+                },
+                "edge_002",
+                2,
+            );
+            assert!(
+                st_edge.collisions.iter().any(|c| c.code == "RAPID_IN_STOCK"),
+                "VoxelIpw {nx}x{ny}x{nz} missed 0.020mm grazing edge G00"
+            );
+
+            // 3. Safe clear pass at Y=25.05, Z=-0.1 must PASS
+            let mut st_safe = VoxelIpwStock::new_box(-20.0, 20.0, -20.0, 20.0, -20.0, 0.0, nx, ny, nz);
+            st_safe.apply_5axis_sweep(
+                ToolSweep5Axis {
+                    p0: [-35.0, 25.05, -0.1],
+                    axis0: [0.0, 0.0, 1.0],
+                    p1: [35.0, 25.05, -0.1],
+                    axis1: [0.0, 0.0, 1.0],
+                    tool_radius: 5.0,
+                    flute_length: 25.0,
+                    is_ball: false,
+                    is_rapid: true,
+                },
+                "safe_edge",
+                3,
+            );
+            assert!(
+                st_safe.collisions.is_empty(),
+                "VoxelIpw {nx}x{ny}x{nz} false-flagged safe Y=25.05 G00"
+            );
         }
     }
 }

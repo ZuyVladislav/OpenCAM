@@ -10,13 +10,71 @@ Implements:
 from __future__ import annotations
 
 import math
-from typing import Callable, Literal, Optional
+from functools import lru_cache
+from typing import Any, Callable, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from opencam.models.cldata import MotionType, OperationToolpath, SpindleMode, ToolpathBlock
 
 SurfaceFn = Callable[[float, float], float]
+
+
+def surface_fn_from_mesh(mesh: Any, z_floor: Optional[float] = None) -> SurfaceFn:
+    """Create a 2D surface height callable backed by Rust BatchDropCutter for a trimesh.Trimesh."""
+    from opencam.cam.rust_accel import drop_cutter_batch_mesh
+
+    floor_val = (
+        float(z_floor)
+        if z_floor is not None
+        else (float(mesh.bounds[0][2]) - 1.0 if mesh is not None and len(mesh.vertices) > 0 else -1e6)
+    )
+
+    def _fn(x: float, y: float) -> float:
+        return float(
+            drop_cutter_batch_mesh(
+                mesh, [(float(x), float(y))], tool_type="flat", radius=1e-4, z_min=floor_val
+            )[0]
+        )
+
+    _fn._opencam_mesh = mesh  # type: ignore[attr-defined]
+    _fn._opencam_z_floor = floor_val  # type: ignore[attr-defined]
+    return _fn
+
+
+@lru_cache(maxsize=64)
+def _hex_disk_kernel(r_key: float) -> tuple[float, tuple[tuple[float, float, float, float], ...]]:
+    """Precomputed hexagonal disk sampling stencil `(dx, dy, rho, lift)` with covering radius <= 0.098 mm."""
+    r = max(float(r_key), 1e-4)
+    r2 = r * r
+    # Covering radius of a hexagonal lattice of spacing h is h / sqrt(3) <= 0.098 mm for h <= 0.17 mm,
+    # guaranteeing >= 1 sample strictly inside any narrow boss of radius >= 0.10 mm anywhere in the disk.
+    h = min(0.17, max(0.05, r / 24.0))
+    dy_row = h * (math.sqrt(3.0) * 0.5)
+    n_rows = int(math.ceil(r / dy_row))
+    pts: list[tuple[float, float, float, float]] = []
+    for row in range(-n_rows, n_rows + 1):
+        cdy = row * dy_row
+        cdy2 = cdy * cdy
+        if cdy2 > r2 + 1e-12:
+            continue
+        x_lim = math.sqrt(max(0.0, r2 - cdy2))
+        x_off = (0.5 * h) if (row & 1) else 0.0
+        k_lo = int(math.ceil((-x_lim - x_off) / h))
+        k_hi = int(math.floor((x_lim - x_off) / h))
+        for k in range(k_lo, k_hi + 1):
+            cdx = k * h + x_off
+            rr2 = cdx * cdx + cdy2
+            if rr2 > r2 + 1e-12:
+                continue
+            rho = math.sqrt(rr2)
+            lift = math.sqrt(max(0.0, r2 - rr2)) - r
+            pts.append((cdx, cdy, rho, lift))
+    # Exact boundary rim at 64 angles for sharp vertical walls tangent to disk perimeter
+    for k in range(64):
+        ang = k * (math.tau / 64.0)
+        pts.append((r * math.cos(ang), r * math.sin(ang), r, -r))
+    return h, tuple(pts)
 
 
 class Mold3DConfig(BaseModel):
@@ -87,12 +145,33 @@ def _ball_env_z(fn: SurfaceFn, x: float, y: float, radius: float) -> float:
     iff z_c >= z_s + sqrt(R^2 - (dx^2 + dy^2)). Therefore the lowest safe tip height is:
         z_tip = max_{dx^2 + dy^2 <= R^2} ( z_s(x+dx, y+dy) + sqrt(R^2 - (dx^2 + dy^2)) - R ).
 
-    Combines:
-    1) Analytical tangent-plane contact estimate (exact to machine precision on planar slopes),
-    2) Multi-ring polar global scan (catches ridges, steps, and sharp edges),
-    3) Adaptive local zoom refinement inside the disk r <= R (error < 1e-5 mm on curved surfaces).
+    Dispatches directly to exact analytical Rust `BatchDropCutter` when `fn` is backed by a
+    `trimesh.Trimesh` (`surface_fn_from_mesh` or mesh object), and otherwise combines:
+    1) Analytical tangent-plane contact estimate (exact on planar slopes),
+    2) Dense hexagonal disk scan (covering radius <= 0.098 mm; catches narrow pins/bosses down to R=0.10 mm),
+    3) Multi-seed polar-radial & Cartesian local refinement (error < 1e-4 mm on both smooth surfaces and sharp bosses).
     """
     r = max(float(radius), 1e-4)
+
+    # Direct exact analytical Rust BatchDropCutter path when backed by a 3D mesh
+    mesh_obj = getattr(fn, "_opencam_mesh", None)
+    if mesh_obj is None and hasattr(fn, "vertices") and hasattr(fn, "faces"):
+        mesh_obj = fn
+    if mesh_obj is not None:
+        from opencam.cam.rust_accel import drop_cutter_batch_mesh
+
+        z_fl = getattr(fn, "_opencam_z_floor", None)
+        return float(
+            drop_cutter_batch_mesh(
+                mesh_obj,
+                [(float(x), float(y))],
+                tool_type="ball",
+                radius=r,
+                z_min=z_fl,
+                prefer_rust=True,
+            )[0]
+        )
+
     r2 = r * r
 
     def _eval(dx: float, dy: float) -> float:
@@ -105,9 +184,10 @@ def _ball_env_z(fn: SurfaceFn, x: float, y: float, radius: float) -> float:
         lift = math.sqrt(max(0.0, r2 - d2)) - r
         return float(fn(x + dx, y + dy)) + lift
 
+    z_best = float(fn(x, y))
     best_dx = 0.0
     best_dy = 0.0
-    z_best = float(fn(x, y))
+    seeds: list[tuple[float, float, float]] = [(z_best, 0.0, 0.0)]
 
     # 1) Analytical tangent-plane contact candidate at (x, y)
     h_grad = max(min(r * 0.02, 0.05), 1e-5)
@@ -119,65 +199,147 @@ def _ball_env_z(fn: SurfaceFn, x: float, y: float, radius: float) -> float:
         cand_dx = r_star * (dz_dx / grad)
         cand_dy = r_star * (dz_dy / grad)
         z_cand = _eval(cand_dx, cand_dy)
+        seeds.append((z_cand, cand_dx, cand_dy))
         if z_cand > z_best:
             z_best = z_cand
             best_dx, best_dy = cand_dx, cand_dy
 
-    # 2) Dense uniform 2D disk grid scan (cell half-diagonal <= 0.25 mm) so narrow pins/bosses
-    # anywhere inside radius R (e.g. R=0.4 mm boss at (3.5, 0.45) under R5 ball) are never skipped.
-    grid_h = min(0.35, max(0.15, r / 14.0))
-    n_half = max(4, int(math.ceil(r / grid_h)))
-    step_g = r / n_half
-    for ix in range(-n_half, n_half + 1):
-        cdx = ix * step_g
-        cdx2 = cdx * cdx
-        if cdx2 > r2 + 1e-12:
-            continue
-        max_dy = math.sqrt(max(0.0, r2 - cdx2))
-        iy_max = int(math.floor(max_dy / step_g))
-        for iy in range(-iy_max, iy_max + 1):
-            cdy = iy * step_g
-            rr2 = cdx2 + cdy * cdy
-            if rr2 > r2 + 1e-12:
-                continue
-            lift = math.sqrt(max(0.0, r2 - rr2)) - r
-            z_est = float(fn(x + cdx, y + cdy)) + lift
-            if z_est > z_best:
-                z_best = z_est
-                best_dx, best_dy = cdx, cdy
-    # Also scan exact boundary rim at 32 angles for sharp vertical walls tangent to disk perimeter
-    for k in range(32):
-        ang = k * (math.tau / 32.0)
-        cdx = r * math.cos(ang)
-        cdy = r * math.sin(ang)
-        z_est = float(fn(x + cdx, y + cdy)) - r
+    # 2) Dense hexagonal disk scan (covering radius <= 0.098 mm for R <= 5 mm)
+    h_lat, kernel = _hex_disk_kernel(round(r, 6))
+    top_est: list[tuple[float, float, float]] = []
+    top_raw: list[tuple[float, float, float, float]] = []
+    for cdx, cdy, rho, lift in kernel:
+        z_s = float(fn(x + cdx, y + cdy))
+        z_est = z_s + lift
         if z_est > z_best:
             z_best = z_est
             best_dx, best_dy = cdx, cdy
+        if len(top_est) < 16 or z_est > top_est[-1][0]:
+            top_est.append((z_est, cdx, cdy))
+            top_est.sort(key=lambda item: item[0], reverse=True)
+            if len(top_est) > 16:
+                top_est.pop()
+        # Track highest raw surface elevations that could beat z_best if shifted inward by up to 2.5*h
+        rho_opt = max(0.0, rho - 2.5 * h_lat)
+        z_opt = z_s + (math.sqrt(max(0.0, r2 - rho_opt * rho_opt)) - r)
+        if z_opt > z_best - 1e-6 and (len(top_raw) < 16 or z_opt > top_raw[-1][0]):
+            top_raw.append((z_opt, z_est, cdx, cdy))
+            top_raw.sort(key=lambda item: item[0], reverse=True)
+            if len(top_raw) > 16:
+                top_raw.pop()
 
-    # 3) Adaptive local zoom refinement around the global leader inside r <= R
-    step = r * 0.14
-    for _ in range(7):
-        improved = True
-        while improved:
-            improved = False
-            for k in range(8):
-                ang = k * (math.tau / 8.0)
-                ndx = best_dx + step * math.cos(ang)
-                ndy = best_dy + step * math.sin(ang)
-                nd2 = ndx * ndx + ndy * ndy
-                if nd2 > r2:
-                    sc = r / math.sqrt(nd2)
-                    ndx *= sc
-                    ndy *= sc
-                z_try = _eval(ndx, ndy)
-                if z_try > z_best + 1e-12:
-                    z_best = z_try
-                    best_dx, best_dy = ndx, ndy
-                    improved = True
-        step *= 0.32
-        if step < 1e-5:
-            break
+    # Deduplicate well-separated seed peaks so secondary narrow bosses are always refined too
+    sep2 = (1.5 * h_lat) ** 2
+    refined_seeds: list[tuple[float, float, float]] = [(z_best, best_dx, best_dy)]
+    for cand in sorted(
+        seeds + top_est + [(item[1], item[2], item[3]) for item in top_raw],
+        key=lambda item: item[0],
+        reverse=True,
+    ):
+        _, sx, sy = cand
+        if all((sx - ox) ** 2 + (sy - oy) ** 2 >= sep2 for _, ox, oy in refined_seeds):
+            refined_seeds.append(cand)
+            if len(refined_seeds) >= 6:
+                break
+
+    # 3) Polar-radial boundary bisection + coupled (rho, phi) & Cartesian local refinement per seed
+    for z_seed, sdx, sdy in refined_seeds:
+        cx, cy = sdx, sdy
+        cz = z_seed
+        rho = math.hypot(cx, cy)
+        if rho > 1e-9:
+            phi = math.atan2(cy, cx)
+            # First bisect radially inward toward (0, 0) to snap onto the nearest edge of sharp bosses/steps
+            r_in_hi = rho
+            r_in_lo = max(0.0, rho - max(2.5 * h_lat, 0.25 * r))
+            # Expand inward probe if surface stays elevated all the way across the bracket
+            while r_in_lo > 0.0:
+                z_lo = _eval(r_in_lo * math.cos(phi), r_in_lo * math.sin(phi))
+                if z_lo > cz + 1e-12:
+                    cz = z_lo
+                    cx = r_in_lo * math.cos(phi)
+                    cy = r_in_lo * math.sin(phi)
+                    r_in_hi = r_in_lo
+                    r_in_lo = max(0.0, r_in_lo - max(2.5 * h_lat, 0.25 * r))
+                else:
+                    break
+            # Binary search along the radial ray [r_in_lo, r_in_hi] for the exact step rim
+            lo_r, hi_r = r_in_lo, r_in_hi
+            for _ in range(18):
+                mid_r = 0.5 * (lo_r + hi_r)
+                zm = _eval(mid_r * math.cos(phi), mid_r * math.sin(phi))
+                if zm > cz + 1e-12:
+                    cz = zm
+                    cx = mid_r * math.cos(phi)
+                    cy = mid_r * math.sin(phi)
+                    hi_r = mid_r
+                else:
+                    lo_r = mid_r
+
+            # Coupled polar (phi, rho) rim-tracking: slides tangentially along curved boss rims
+            # while pulling rho inward so arbitrary off-axis narrow circular bosses reach < 1e-6 mm error.
+            step_p = max(h_lat * 0.85, 0.05)
+            for _ in range(18):
+                rho = math.hypot(cx, cy)
+                if rho <= 1e-9:
+                    break
+                phi = math.atan2(cy, cx)
+                dphi = min(0.35, step_p / max(rho, step_p))
+                improved = True
+                iters = 0
+                while improved and iters < 24:
+                    improved = False
+                    iters += 1
+                    best_local = (cz, cx, cy)
+                    for sgn_phi in (-1.0, 0.0, 1.0):
+                        nphi = phi + sgn_phi * dphi
+                        cp, sp = math.cos(nphi), math.sin(nphi)
+                        for dr in (-step_p, -0.35 * step_p, 0.0, 0.35 * step_p):
+                            if sgn_phi == 0.0 and dr == 0.0:
+                                continue
+                            nrho = max(0.0, min(r, rho + dr))
+                            nx_c, ny_c = nrho * cp, nrho * sp
+                            zt = _eval(nx_c, ny_c)
+                            if zt > best_local[0] + 1e-12:
+                                best_local = (zt, nx_c, ny_c)
+                    if best_local[0] > cz + 1e-12:
+                        cz, cx, cy = best_local
+                        rho = math.hypot(cx, cy)
+                        if rho > 1e-9:
+                            phi = math.atan2(cy, cx)
+                        improved = True
+                step_p *= 0.45
+                if step_p < 1e-6:
+                    break
+
+        # Final 8-direction Cartesian polish for smooth/saddle surfaces near origin
+        step_c = max(h_lat * 0.5, 0.02)
+        for _ in range(12):
+            improved = True
+            iters = 0
+            while improved and iters < 16:
+                improved = False
+                iters += 1
+                for k in range(8):
+                    ang = k * (math.tau / 8.0)
+                    ndx = cx + step_c * math.cos(ang)
+                    ndy = cy + step_c * math.sin(ang)
+                    nd2 = ndx * ndx + ndy * ndy
+                    if nd2 > r2:
+                        sc = r / math.sqrt(nd2)
+                        ndx *= sc
+                        ndy *= sc
+                    zt = _eval(ndx, ndy)
+                    if zt > cz + 1e-12:
+                        cz, cx, cy = zt, ndx, ndy
+                        improved = True
+            step_c *= 0.38
+            if step_c < 1e-6:
+                break
+
+        if cz > z_best:
+            z_best = cz
+            best_dx, best_dy = cx, cy
 
     return z_best
 
