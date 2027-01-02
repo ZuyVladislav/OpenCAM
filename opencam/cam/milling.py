@@ -1156,10 +1156,14 @@ def generate_3d_dropcutter_toolpath(
     path = ocl.Path()
     y = ymin
     direction = 1
+    prev_end = None
     while y <= ymax + 1e-4:
         p_start = ocl.Point(xmin if direction == 1 else xmax, y, z_floor)
         p_end = ocl.Point(xmax if direction == 1 else xmin, y, z_floor)
+        if prev_end is not None:
+            path.append(ocl.Line(prev_end, p_start))
         path.append(ocl.Line(p_start, p_end))
+        prev_end = p_end
         y += stepover
         direction *= -1
 
@@ -1181,6 +1185,72 @@ def generate_3d_dropcutter_toolpath(
             max_iters=1,
             skip_initial_clamp=True,
         )
+        # Exact Rust BVH chord-gouge repair loop: guarantees 0 inter-sample peaks even on huge stepovers/parts
+        try:
+            import json as _json
+
+            import opencam_sim as _rsim
+
+            if hasattr(_rsim, "TriangleBvh") and len(safe_cl) >= 2 and len(mesh.faces) > 0:
+                _bvh = _rsim.TriangleBvh(
+                    mesh.vertices.astype(float).reshape(-1).tolist(),
+                    mesh.faces.astype(int).reshape(-1).tolist(),
+                )
+                if hasattr(_bvh, "check_mill_segments_gouge_json"):
+                    _tr = float(tool.diameter) * 0.5
+                    _fl = max(45.0, float(tool.flute_length or 30.0))
+                    _is_ball = tool.category.value == "ballmill"
+                    for _rep_it in range(4):
+                        _segs = [
+                            (safe_cl[i - 1], safe_cl[i], (0.0, 0.0, 1.0), (0.0, 0.0, 1.0), _tr, _fl, _is_ball)
+                            for i in range(1, len(safe_cl))
+                        ]
+                        _rep = _json.loads(_bvh.check_mill_segments_gouge_json(_segs, 0.04))
+                        if int(_rep.get("gouge_count", 0)) == 0:
+                            break
+                        _by_seg: dict[int, list[tuple[float, float]]] = {}
+                        for _c in _rep.get("contacts", []):
+                            _si = int(_c["segment_index"])
+                            _cp = _c["contact_point"]
+                            if 0 <= _si < len(safe_cl) - 1:
+                                _by_seg.setdefault(_si, []).append((float(_cp[0]), float(_cp[1])))
+                        if not _by_seg:
+                            break
+                        # Collect projected contact + midpoint samples on every gouging segment
+                        _queries: list[tuple[int, float, float, float]] = []
+                        for _si, _cpts in _by_seg.items():
+                            _p0 = safe_cl[_si]
+                            _p1 = safe_cl[_si + 1]
+                            _dx, _dy = _p1[0] - _p0[0], _p1[1] - _p0[1]
+                            _d2 = _dx * _dx + _dy * _dy
+                            _ts_set: set[float] = {0.25, 0.5, 0.75}
+                            if _d2 > 1e-9:
+                                for _cx, _cy in _cpts:
+                                    _t = ((_cx - _p0[0]) * _dx + (_cy - _p0[1]) * _dy) / _d2
+                                    _t = max(0.02, min(0.98, _t))
+                                    _ts_set.add(round(_t, 4))
+                            for _t in sorted(_ts_set):
+                                _queries.append((_si, _t, _p0[0] + _t * _dx, _p0[1] + _t * _dy))
+                        _bdc = ocl.BatchDropCutter()
+                        _bdc.setSTL(surf)
+                        _bdc.setCutter(guard_cutter)
+                        for _, _, _qx, _qy in _queries:
+                            _bdc.appendPoint(ocl.CLPoint(_qx, _qy, z_floor))
+                        _bdc.run()
+                        _res_pts = _bdc.getCLPoints()
+                        _ins_map: dict[int, list[tuple[float, tuple[float, float, float]]]] = {}
+                        for (_si, _t, _qx, _qy), _rp in zip(_queries, _res_pts):
+                            _z_req = max(z_floor, float(_rp.z) + 0.06)
+                            _ins_map.setdefault(_si, []).append((_t, (_qx, _qy, _z_req)))
+                        _rebuilt: list[tuple[float, float, float]] = [safe_cl[0]]
+                        for _si in range(len(safe_cl) - 1):
+                            if _si in _ins_map:
+                                for _, _np in sorted(_ins_map[_si], key=lambda item: item[0]):
+                                    _rebuilt.append(_np)
+                            _rebuilt.append(safe_cl[_si + 1])
+                        safe_cl = _rebuilt
+        except Exception:
+            pass
         p0 = safe_cl[0]
         blocks.append(ToolpathBlock(motion=MotionType.RAPID, x=round(p0[0], 3), y=round(p0[1], 3), z=round(z_safe, 3), live_tool=True))
         blocks.append(

@@ -120,6 +120,7 @@ from opencam.postprocessors import (
     apply_post_config_transforms,
     dump_post_definition_yaml,
     evaluate_release_gate,
+    extract_expected_tap_specs,
     get_post_config_preset,
     get_postprocessor,
     list_post_config_presets,
@@ -579,6 +580,27 @@ def _filter_unsafe_3plus2_operations(
             body_res = _bvh_check_capsules_batch(part_bvh, body_caps)
             pen_lim = 0.008 if strict_replan else 0.04
             is_clear = not any(hit and pen > pen_lim for hit, pen, _ in body_res)
+            if is_clear and hasattr(part_bvh, "check_mill_segments_gouge_json") and len(pts_2d) >= 2:
+                # Exact analytical cutter-vs-triangle check along contour edges (matches simulation gate)
+                fl_chk = max(18.0, float(z_top_l - z_bot_l) + 8.0)
+                seg_queries = []
+                for i_pt in range(len(pts_2d)):
+                    pa_u, pa_v = pts_2d[i_pt]
+                    pb_u, pb_v = pts_2d[(i_pt + 1) % len(pts_2d)]
+                    p0_w = (
+                        ox_ + pa_u * u_v[0] + pa_v * v_v[0] + z_bot_l * n_v[0],
+                        oy_ + pa_u * u_v[1] + pa_v * v_v[1] + z_bot_l * n_v[1],
+                        oz_ + pa_u * u_v[2] + pa_v * v_v[2] + z_bot_l * n_v[2],
+                    )
+                    p1_w = (
+                        ox_ + pb_u * u_v[0] + pb_v * v_v[0] + z_bot_l * n_v[0],
+                        oy_ + pb_u * u_v[1] + pb_v * v_v[1] + z_bot_l * n_v[1],
+                        oz_ + pb_u * u_v[2] + pb_v * v_v[2] + z_bot_l * n_v[2],
+                    )
+                    seg_queries.append((p0_w, p1_w, n_v, n_v, float(t_r), fl_chk, False))
+                g_rep = json.loads(part_bvh.check_mill_segments_gouge_json(seg_queries, 0.06))
+                if int(g_rep.get("gouge_count", 0)) > 0:
+                    is_clear = False
             return is_clear, out_poses
 
         def _poses_hit_holder_or_trunnion(
@@ -1289,11 +1311,9 @@ class OpenCAMService:
             adapted_fields_out=adapted_fields,
         )
 
-        # Invalidate cached CLData, simulation & G-code for the mutated setup
+        # Invalidate cached CLData, simulation, fixture & G-code for the mutated setup
         sess.toolpaths.pop(setup.id, None)
-        sess.simulations.pop(setup.id, None)
-        for cache_key in [k for k in sess.gcodes if k.startswith(f"{setup.id}:")]:
-            sess.gcodes.pop(cache_key, None)
+        self._invalidate_setup_verification_cache(sess, setup.id)
 
         return ApplyTemplateResult(
             project_id=project_id,
@@ -3114,7 +3134,8 @@ class OpenCAMService:
             stp_cur = tps.get(setup.id)
             if stp_cur is None:
                 continue
-            fallback_z = max(35.0, float(setup.stock.height) + 15.0)
+            min_safe_z = self._compute_setup_min_safe_z(sess, setup)
+            fallback_z = max(35.0, float(setup.stock.height) + 15.0, min_safe_z + 10.0)
             for op_spec in setup.operations:
                 saved_trims = op_spec.params.get("trim_specs")
                 if not saved_trims or not isinstance(saved_trims, list):
@@ -3125,7 +3146,12 @@ class OpenCAMService:
                 cur_op_tp = stp_cur.operations[op_idx]
                 for raw_ts in saved_trims:
                     ts = ToolpathTrimSpec.model_validate(raw_ts)
-                    cur_op_tp, _ = trim_toolpath_segments(cur_op_tp, ts, fallback_safe_z=fallback_z)
+                    cur_op_tp, _ = trim_toolpath_segments(
+                        cur_op_tp,
+                        ts,
+                        fallback_safe_z=fallback_z,
+                        min_safe_z=min_safe_z,
+                    )
                 stp_cur.operations[op_idx] = cur_op_tp
 
         sess.toolpaths = tps
@@ -3584,7 +3610,13 @@ class OpenCAMService:
             if not isinstance(post, DeclarativePostProcessor):
                 gcode = apply_post_config_transforms(gcode, cfg, dialect=verify_dialect)
             sess.gcodes[f"{setup.id}:{post_key}"] = gcode
-            rep = verify_gcode(gcode, dialect=verify_dialect, machine=machine)
+            expected_taps = extract_expected_tap_specs(stp)
+            rep = verify_gcode(
+                gcode,
+                dialect=verify_dialect,
+                machine=machine,
+                expected_tap_specs=expected_taps or None,
+            )
             iso_rep = verify_iso6983(gcode, dialect=verify_dialect, machine=machine)
 
             # Version-pinned simulation verification: invalidate stale simulation if setup/toolpath/fixtures changed
@@ -3828,7 +3860,13 @@ class OpenCAMService:
                 if not isinstance(post, DeclarativePostProcessor):
                     gcode = apply_post_config_transforms(gcode, cfg, dialect=verify_dialect)
 
-        rep = verify_gcode(gcode, dialect=verify_dialect, machine=machine)
+        expected_taps = extract_expected_tap_specs(stp)
+        rep = verify_gcode(
+            gcode,
+            dialect=verify_dialect,
+            machine=machine,
+            expected_tap_specs=expected_taps or None,
+        )
         iso_rep = verify_iso6983(gcode, dialect=verify_dialect, machine=machine)
         frame_lines: list[Optional[int]] = []
         if setup.id in sess.simulations:
@@ -3985,10 +4023,8 @@ class OpenCAMService:
             )
 
         sess.toolpaths[setup_id] = new_stp
-        # Invalidate simulation and G-code caches for this setup only
-        sess.simulations.pop(setup_id, None)
-        for cache_key in [k for k in sess.gcodes if k.startswith(f"{setup_id}:")]:
-            sess.gcodes.pop(cache_key, None)
+        # Invalidate simulation, fixture-collision and G-code caches for this setup only
+        self._invalidate_setup_verification_cache(sess, setup_id)
 
         recalc_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         setup_summary = self._build_setup_toolpath_summary(new_stp)
@@ -4139,7 +4175,13 @@ class OpenCAMService:
             if gcode is None:
                 gcode = post.post_process(stp, machine, wcs_code=s.wcs.code, config=cfg)
                 sess.gcodes[cache_key] = gcode
-            gcode_reports[s.id] = verify_gcode(gcode, dialect=verify_dialect, machine=machine)
+            expected_taps = extract_expected_tap_specs(stp)
+            gcode_reports[s.id] = verify_gcode(
+                gcode,
+                dialect=verify_dialect,
+                machine=machine,
+                expected_tap_specs=expected_taps or None,
+            )
 
         mat_map = {m.key.lower(): m for m in self.libraries.list_materials()}
         holder_map = {h.id: h for h in self.libraries.list_holders()}
@@ -5306,6 +5348,7 @@ class OpenCAMService:
             op_tp, setup, tool, machine, part_mesh=part_mesh, config=cfg
         )
         stp.operations[op_idx] = opt_tp
+        self._invalidate_setup_verification_cache(sess, setup.id)
         return {
             "project_id": project_id,
             "setup_id": setup.id,
@@ -5382,8 +5425,14 @@ class OpenCAMService:
             raise KeyError(f"Unknown operation_id '{op_id}'")
 
         spec = ToolpathTrimSpec.model_validate(payload or {})
-        fallback_z = max(35.0, float(setup.stock.height) + 15.0)
-        trimmed, stats = trim_toolpath_segments(stp.operations[op_idx], spec, fallback_safe_z=fallback_z)
+        min_safe_z = self._compute_setup_min_safe_z(sess, setup)
+        fallback_z = max(35.0, float(setup.stock.height) + 15.0, min_safe_z + 10.0)
+        trimmed, stats = trim_toolpath_segments(
+            stp.operations[op_idx],
+            spec,
+            fallback_safe_z=fallback_z,
+            min_safe_z=min_safe_z,
+        )
         stp.operations[op_idx] = trimmed
 
         # Persist trim edit in project operation params so save_project() & generate_toolpath() retain it
@@ -5428,6 +5477,28 @@ class OpenCAMService:
                 table_z = round(float(self._parts[sess.part_id].loaded.bbox_min[2]), 3)
             setup.fixture_assembly = FixtureAssemblySpec(setup_id=setup_id, table_z_mm=table_z, components=[])
         return sess, setup, setup.fixture_assembly
+
+    def _compute_setup_min_safe_z(self, sess: _ProjectSession, setup: Any) -> float:
+        """Compute minimum safe Z clearance above workpiece/stock and active fixtures for trim bridges."""
+        from opencam.models.project import StockKind
+
+        face_allow = float(getattr(setup.stock, "face_allowance", 0.0) or 0.0)
+        top_z = 0.0
+        if setup.stock.kind != StockKind.CYLINDER:
+            if sess.part_id and sess.part_id in self._parts:
+                p_rec = self._parts[sess.part_id]
+                top_z = max(top_z, float(p_rec.loaded.bbox_max[2]))
+            top_z = max(top_z, face_allow)
+        if setup.fixture_assembly is not None:
+            for comp in setup.fixture_assembly.components:
+                if not comp.enabled:
+                    continue
+                try:
+                    _bmin, bmax = comp.world_aabb()
+                    top_z = max(top_z, float(bmax[2]))
+                except Exception:
+                    pass
+        return round(top_z + 1.0, 3)
 
     def _invalidate_setup_verification_cache(self, sess: _ProjectSession, setup_id: Optional[str] = None) -> None:
         """Invalidate derived simulation, fixture-collision and G-code caches for one setup or the whole session."""

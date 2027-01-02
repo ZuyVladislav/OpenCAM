@@ -854,12 +854,14 @@ def trim_toolpath_segments(
     spec: ToolpathTrimSpec,
     *,
     fallback_safe_z: float = 35.0,
+    min_safe_z: Optional[float] = None,
 ) -> tuple[OperationToolpath, dict[str, Any]]:
     """Remove selected cutting segments from an OperationToolpath with guaranteed safe retract bridges.
 
     Preserves modal header/state blocks (TOOL_CHANGE, SPINDLE, COOLANT, WCS, RTCP_ON/OFF),
-    never leaves an unsafe rapid move at cutting depth when a retract is trimmed, and guarantees
-    a final safe retract if trimming leaves the tool below safe_z.
+    never leaves an unsafe rapid move at cutting depth when a retract is trimmed, rejects unsafe
+    explicit `safe_retract_z` below cutting/stock clearance, and guarantees a final safe retract
+    if trimming leaves the tool below safe_z.
     """
     before_len = round(float(op_tp.cutting_length_mm), 3)
     before_blocks = len(op_tp.blocks)
@@ -890,11 +892,28 @@ def trim_toolpath_segments(
     cut_types = {MotionType.LINEAR, MotionType.ARC_CW, MotionType.ARC_CCW}
 
     max_z_seen = max((float(b.z) for b in op_tp.blocks if b.z is not None), default=0.0)
-    max_cut_z = max(
-        (float(b.z) for b in op_tp.blocks if b.motion in cut_types and b.z is not None),
-        default=0.0,
+    cut_zs = [float(b.z) for b in op_tp.blocks if b.motion in cut_types and b.z is not None]
+    max_cut_z = max(cut_zs, default=0.0)
+    req_min_safe_z = max(
+        (max_cut_z + 1.0) if cut_zs else float("-inf"),
+        float(min_safe_z) if min_safe_z is not None else float("-inf"),
     )
-    safe_z = float(spec.safe_retract_z) if spec.safe_retract_z is not None else max(fallback_safe_z, max_z_seen + 10.0)
+    if spec.safe_retract_z is not None:
+        req_z = float(spec.safe_retract_z)
+        if not math.isfinite(req_z):
+            raise ValueError(f"Non-finite safe_retract_z: {spec.safe_retract_z}")
+        if req_z < req_min_safe_z - 1e-6:
+            raise ValueError(
+                f"Unsafe safe_retract_z={req_z:.3f} mm is below required clearance "
+                f"{req_min_safe_z:.3f} mm (max_cut_z={max_cut_z:.3f} mm)"
+            )
+        safe_z = req_z
+    else:
+        safe_z = max(
+            fallback_safe_z,
+            max_z_seen + 10.0,
+            req_min_safe_z + 5.0 if math.isfinite(req_min_safe_z) else float("-inf"),
+        )
 
     new_blocks: list[ToolpathBlock] = []
     removed = 0

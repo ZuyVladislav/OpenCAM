@@ -1078,6 +1078,14 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
     retract_mode = "G98"
     initial_z = 50.0
     g76_spring_passes = 2
+    g71_doc = 2.0
+    g71_retract = 1.0
+    g71_consumed_indices: set[int] = set()
+    n_label_to_idx: dict[int, int] = {}
+    for _li, _rl in enumerate(exp.expanded_lines):
+        _m_nl = re.match(r"^\s*N(\d+)\b", _rl.upper())
+        if _m_nl and int(_m_nl.group(1)) not in n_label_to_idx:
+            n_label_to_idx[int(_m_nl.group(1))] = _li
 
     # Resolve 5-axis kinematics from explicit kinematics or machine_key
     resolved_kinematics = (spec.kinematics or "auto").strip()
@@ -1152,7 +1160,8 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
             elif feed_mode == "G93" and cur_feed > 0.05:
                 total_time_s += 60.0 / cur_feed
             else:
-                total_time_s += (dist / max(cur_feed, 50.0)) * 60.0
+                eff_f = cur_feed if cur_feed > 1e-4 else 50.0
+                total_time_s += (dist / eff_f) * 60.0
         frames.append(
             GCodeSimFrame(
                 frame_index=len(frames),
@@ -1166,7 +1175,7 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
                 c_deg=round(c_deg, 3),
                 tool_axis=_current_axis(),
                 tool_number=tool_num,
-                feed_mm_min=round(cur_feed, 1),
+                feed_mm_min=round(cur_feed, 3),
                 rpm=round(rpm, 1),
                 rtcp_active=rtcp_active,
                 tilted_plane_active=tilted_active,
@@ -1198,6 +1207,8 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
         _emit(src_ln, "rapid", cx, cy, z_ret, feed)
 
     for line_idx, raw_line in enumerate(exp.expanded_lines):
+        if line_idx in g71_consumed_indices:
+            continue
         src_ln = exp.source_line_map[line_idx] if line_idx < len(exp.source_line_map) else (line_idx + 1)
         code = _strip_comments_keep_code(raw_line, dialect)
         if not code:
@@ -1617,6 +1628,115 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
         if "F" in word_map:
             feed = word_map["F"] if feed_mode == "G93" else word_map["F"] * unit_scale
 
+        # Fanuc / Haas G71 multi-pass OD/ID rough turning canned cycle (1-line or 2-line)
+        if any(abs(g - 71.0) < 0.05 for g in g_codes) and (
+            "P" in word_map or "Q" in word_map or "U" in word_map or "D" in word_map
+        ):
+            canned_cycles.add("G71")
+            if "P" not in word_map and "Q" not in word_map:
+                # First line of 2-line Fanuc G71: G71 U<doc> R<retract>
+                if "U" in word_map:
+                    g71_doc = max(0.05, abs(word_map["U"]) * unit_scale)
+                if "R" in word_map:
+                    g71_retract = max(0.1, abs(word_map["R"]) * unit_scale)
+                continue
+            if "D" in word_map:
+                g71_doc = max(0.05, abs(word_map["D"]) * unit_scale)
+            allow_x = abs(word_map.get("U", 0.0)) * unit_scale
+            allow_z = abs(word_map.get("W", 0.0)) * unit_scale
+            p_lbl = int(round(word_map.get("P", 0)))
+            q_lbl = int(round(word_map.get("Q", 0)))
+            idx_p = n_label_to_idx.get(p_lbl)
+            idx_q = n_label_to_idx.get(q_lbl)
+            if idx_p is not None and idx_q is not None and idx_q >= idx_p:
+                prof_pts: list[tuple[float, float]] = []
+                px_cur, pz_cur = x, z
+                for ci in range(idx_p, idx_q + 1):
+                    g71_consumed_indices.add(ci)
+                    c_raw = re.sub(r"\([^)]*\)", "", exp.expanded_lines[ci]).split(";", 1)[0].strip().upper()
+                    c_words = {m.group(1): float(m.group(2)) for m in _WORD_RE.finditer(c_raw)}
+                    if "X" in c_words or "Z" in c_words:
+                        px_cur = (c_words["X"] * unit_scale) if "X" in c_words else px_cur
+                        pz_cur = (c_words["Z"] * unit_scale) if "Z" in c_words else pz_cur
+                        prof_pts.append((px_cur, pz_cur))
+                if prof_pts:
+                    x_start_g71, z_start_g71 = x, z
+                    prof_xs = [pt[0] for pt in prof_pts]
+                    prof_zs = [pt[1] for pt in prof_pts]
+                    min_px, max_px = min(prof_xs), max(prof_xs)
+                    min_pz = min(prof_zs)
+                    is_id_rough = x_start_g71 <= min_px + 0.5
+                    # G71 U<doc> is radial depth per pass -> 2*doc in diametric X programming
+                    step_x = max(0.1, 2.0 * g71_doc)
+                    rough_feed = (feed * rpm) if (rpm > 0.0 and 0.0 < feed <= 10.0) else (feed if feed > 0.0 else 100.0)
+                    if not is_id_rough:
+                        x_tgt_min = min_px + allow_x
+                        n_passes = max(1, min(200, int(math.ceil(max(0.0, x_start_g71 - x_tgt_min) / step_x))))
+                        for pi in range(1, n_passes + 1):
+                            xp = max(x_tgt_min, x_start_g71 - pi * step_x)
+                            # Compute axial Z stop where profile reaches/exceeds xp
+                            z_stop = min_pz + allow_z
+                            for si in range(len(prof_pts) - 1):
+                                ax0, az0 = prof_pts[si]
+                                ax1, az1 = prof_pts[si + 1]
+                                ax0_eff = ax0 + allow_x
+                                ax1_eff = ax1 + allow_x
+                                if ax0_eff <= xp <= ax1_eff and abs(ax1_eff - ax0_eff) > 1e-9:
+                                    t_hit = (xp - ax0_eff) / (ax1_eff - ax0_eff)
+                                    z_stop = az0 + t_hit * (az1 - az0) + allow_z
+                                    break
+                                if ax0_eff >= xp and si > 0:
+                                    z_stop = az0 + allow_z
+                                    break
+                            _emit(src_ln, "rapid", xp, y, z_start_g71, rough_feed)
+                            _emit(src_ln, "linear", xp, y, z_stop, rough_feed)
+                            _emit(src_ln, "linear", xp + 2.0 * g71_retract, y, z_stop + g71_retract, rough_feed)
+                            _emit(src_ln, "rapid", xp + 2.0 * g71_retract, y, z_start_g71, rough_feed)
+                    else:
+                        x_tgt_max = max_px - allow_x
+                        n_passes = max(1, min(200, int(math.ceil(max(0.0, x_tgt_max - x_start_g71) / step_x))))
+                        for pi in range(1, n_passes + 1):
+                            xp = min(x_tgt_max, x_start_g71 + pi * step_x)
+                            z_stop = min_pz + allow_z
+                            for si in range(len(prof_pts) - 1):
+                                ax0, az0 = prof_pts[si]
+                                ax1, az1 = prof_pts[si + 1]
+                                ax0_eff = ax0 - allow_x
+                                ax1_eff = ax1 - allow_x
+                                if ax1_eff <= xp <= ax0_eff and abs(ax1_eff - ax0_eff) > 1e-9:
+                                    t_hit = (xp - ax0_eff) / (ax1_eff - ax0_eff)
+                                    z_stop = az0 + t_hit * (az1 - az0) + allow_z
+                                    break
+                            _emit(src_ln, "rapid", xp, y, z_start_g71, rough_feed)
+                            _emit(src_ln, "linear", xp, y, z_stop, rough_feed)
+                            _emit(src_ln, "linear", xp - 2.0 * g71_retract, y, z_stop + g71_retract, rough_feed)
+                            _emit(src_ln, "rapid", xp - 2.0 * g71_retract, y, z_start_g71, rough_feed)
+                    _emit(src_ln, "rapid", x_start_g71, y, z_start_g71, rough_feed)
+                    x, z = x_start_g71, z_start_g71
+            continue
+
+        # Fanuc / Haas G70 finishing pass following P..Q contour
+        if any(abs(g - 70.0) < 0.05 for g in g_codes) and "P" in word_map and "Q" in word_map:
+            canned_cycles.add("G70")
+            p_lbl = int(round(word_map["P"]))
+            q_lbl = int(round(word_map["Q"]))
+            idx_p = n_label_to_idx.get(p_lbl)
+            idx_q = n_label_to_idx.get(q_lbl)
+            if idx_p is not None and idx_q is not None and idx_q >= idx_p:
+                x_s70, z_s70 = x, z
+                px_cur, pz_cur = x, z
+                fin_feed = (feed * rpm) if (rpm > 0.0 and 0.0 < feed <= 10.0) else (feed if feed > 0.0 else 100.0)
+                for ci in range(idx_p, idx_q + 1):
+                    c_raw = re.sub(r"\([^)]*\)", "", exp.expanded_lines[ci]).split(";", 1)[0].strip().upper()
+                    c_words = {m.group(1): float(m.group(2)) for m in _WORD_RE.finditer(c_raw)}
+                    if "X" in c_words or "Z" in c_words:
+                        px_cur = (c_words["X"] * unit_scale) if "X" in c_words else px_cur
+                        pz_cur = (c_words["Z"] * unit_scale) if "Z" in c_words else pz_cur
+                        _emit(src_ln, "linear", px_cur, y, pz_cur, fin_feed)
+                _emit(src_ln, "rapid", x_s70, y, z_s70, fin_feed)
+                x, z = x_s70, z_s70
+            continue
+
         # Fanuc / Haas G76 multi-pass threading canned cycle (1-line or 2-line)
         if any(abs(g - 76.0) < 0.05 for g in g_codes):
             canned_cycles.add("G76")
@@ -1650,7 +1770,11 @@ def simulate_gcode_kinematic(spec: GCodeSimSpec) -> GCodeSimResult:
             x_start_th = x_tgt + sign * 2.0 * th_depth
             x_clear = x_start_th + sign * 1.5
             z_start_th = z
-            th_feed = max(feed, 50.0)
+            pitch_val = (word_map["E"] * unit_scale) if "E" in word_map else feed
+            if pitch_val > 0.0:
+                th_feed = (pitch_val * rpm) if (rpm > 0.0 and pitch_val <= 25.0) else pitch_val
+            else:
+                th_feed = 50.0
             for p_i in range(1, n_rough + 1):
                 frac = math.sqrt(p_i / n_rough)
                 xp = x_start_th - sign * 2.0 * th_depth * frac

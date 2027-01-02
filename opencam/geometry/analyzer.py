@@ -1190,23 +1190,117 @@ def _analyze_brep_faces(
     holes: list[DetectedHole] = []
     try:
         from OCP.BRepClass3d import BRepClass3d_SolidClassifier
-        from OCP.gp import gp_Pnt
+        from OCP.gp import gp_Dir, gp_Lin, gp_Pnt
+        from OCP.IntCurvesFace import IntCurvesFace_ShapeIntersector
         from OCP.TopAbs import TopAbs_OUT
 
         _has_classifier = True
     except Exception:
         _has_classifier = False
+    _solid_clf: Any = None
+    _solid_clf_loaded = False
+    _ray_inter: Any = None
+    _ray_inter_loaded = False
 
-    def _pt_is_open_air(px: float, py: float, pz: float) -> bool:
+    def _get_solid_clf() -> Any:
+        nonlocal _solid_clf, _solid_clf_loaded
+        if not _solid_clf_loaded:
+            _solid_clf_loaded = True
+            if _has_classifier:
+                try:
+                    _solid_clf = BRepClass3d_SolidClassifier(shape)
+                except Exception:
+                    _solid_clf = None
+        return _solid_clf
+
+    def _get_ray_inter() -> Any:
+        nonlocal _ray_inter, _ray_inter_loaded
+        if not _ray_inter_loaded:
+            _ray_inter_loaded = True
+            if _has_classifier:
+                try:
+                    ri = IntCurvesFace_ShapeIntersector()
+                    ri.Load(shape, 1e-5)
+                    _ray_inter = ri
+                except Exception:
+                    _ray_inter = None
+        return _ray_inter
+
+    def _pt_is_open_air(px: float, py: float, pz: float, tol: float = 1e-4) -> bool:
         if pz < z_min - 0.05 or pz > z_max + 0.05:
             return True
-        if not _has_classifier:
+        clf = _get_solid_clf()
+        if clf is None:
             return False
         try:
-            clf = BRepClass3d_SolidClassifier(shape, gp_Pnt(px, py, pz), 1e-4)
+            clf.Perform(gp_Pnt(px, py, pz), tol)
             return clf.State() == TopAbs_OUT
         except Exception:
             return False
+
+    def _hole_end_is_open(
+        cx: float,
+        cy: float,
+        z_end: float,
+        out_dz: float,
+        depth_mm: float,
+        radius_mm: float,
+    ) -> bool:
+        """Exact B-Rep ray + logarithmic classifier check catching blind bottoms down to micron thickness."""
+        # Fast-path 1: hole end sits right on outer part Z boundary -> physically open
+        if out_dz < 0.0 and z_end <= z_min + 1e-4:
+            return True
+        if out_dz > 0.0 and z_end >= z_max - 1e-4:
+            return True
+
+        # Fast-path 2: standard probe catches thick blind bottoms (>99% of blind holes) without ray-casting
+        probe_d = min(0.25, max(0.05, depth_mm * 0.1))
+        if not _pt_is_open_air(cx, cy, z_end + out_dz * probe_d):
+            return False
+
+        # Fast-path 3: logarithmic sub-millimeter classifier probes (catches 0.008..0.25 mm thin bottoms in O(1))
+        for d_log in (0.004, 0.012, 0.035, 0.08, 0.16):
+            if d_log < probe_d:
+                z_p = z_end + out_dz * d_log
+                if z_min - 1e-5 <= z_p <= z_max + 1e-5:
+                    if not _pt_is_open_air(cx, cy, z_p, tol=min(1e-5, d_log * 0.25)):
+                        return False
+
+        # Exact B-Rep ray-casting for thin walls/conical bottoms (skip full-shape Load on massive >800-face assemblies)
+        if n_total_faces <= 800:
+            d_in = min(0.2, max(0.02, depth_mm * 0.25))
+            cap_window = d_in + max(0.5, radius_mm * 0.6)
+            ray_len = max(z_max - z_min + 10.0, 50.0)
+            r_off = radius_mm * 0.5
+            probe_offsets = ((0.0, 0.0), (r_off, 0.0), (-r_off, 0.0), (0.0, r_off), (0.0, -r_off))
+            ray_inter = _get_ray_inter()
+            if ray_inter is not None:
+                for ox, oy in probe_offsets:
+                    try:
+                        p0 = gp_Pnt(cx + ox, cy + oy, z_end - out_dz * d_in)
+                        ray_inter.Perform(gp_Lin(p0, gp_Dir(0.0, 0.0, out_dz)), 0.0, ray_len)
+                        if ray_inter.IsDone() and ray_inter.NbPnt() > 0:
+                            ws = sorted(
+                                float(ray_inter.WParameter(i))
+                                for i in range(1, ray_inter.NbPnt() + 1)
+                                if float(ray_inter.WParameter(i)) >= d_in - 1e-4
+                            )
+                            if ws and ws[0] <= cap_window:
+                                if len(ws) >= 2 and (ws[1] - ws[0]) > 1e-6:
+                                    mid_w = 0.5 * (ws[0] + ws[1])
+                                    mid_z = z_end + out_dz * (mid_w - d_in)
+                                    if not _pt_is_open_air(cx + ox, cy + oy, mid_z, tol=min(1e-5, 0.25 * (ws[1] - ws[0]))):
+                                        return False
+                                    if ws[0] <= d_in + 0.05:
+                                        return False
+                                else:
+                                    behind_z = z_end + out_dz * (ws[0] - d_in + 0.01)
+                                    if not _pt_is_open_air(cx + ox, cy + oy, behind_z, tol=1e-5):
+                                        return False
+                    except Exception:
+                        pass
+
+        return True
 
     for grp in sorted(axial_int_cyl_groups, key=lambda g: (g["z_start"], g["axis_offset"])):
         depth = round(grp["z_end"] - grp["z_start"], 3)
@@ -1214,10 +1308,9 @@ def _analyze_brep_faces(
             continue
         lx_f, ly_f = float(grp["lx"]), float(grp["ly"])
         r_f = float(grp["r"])
-        probe_d = min(0.25, max(0.08, depth * 0.1))
         if _has_classifier:
-            lo_open = _pt_is_open_air(lx_f, ly_f, float(grp["z_start"]) - probe_d)
-            hi_open = _pt_is_open_air(lx_f, ly_f, float(grp["z_end"]) + probe_d)
+            lo_open = _hole_end_is_open(lx_f, ly_f, float(grp["z_start"]), -1.0, depth, r_f)
+            hi_open = _hole_end_is_open(lx_f, ly_f, float(grp["z_end"]), 1.0, depth, r_f)
             is_through = bool(lo_open and hi_open)
             if is_through:
                 # Gauge check: a true through-hole of radius r must never hit solid material

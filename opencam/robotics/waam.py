@@ -405,6 +405,7 @@ def plan_waam_thermal_and_overhang(spec: WaamThermalOverhangSpec) -> WaamThermal
 
     for li in range(spec.layers):
         z_mm = (li + 1) * lh
+        r_prev = r_cur
         if spec.overhang_profile_deg and li < len(spec.overhang_profile_deg):
             ov_deg = max(0.0, min(80.0, float(spec.overhang_profile_deg[li])))
         else:
@@ -413,6 +414,7 @@ def plan_waam_thermal_and_overhang(spec: WaamThermalOverhangSpec) -> WaamThermal
 
         if li > 0 and ov_deg > 1e-4:
             r_cur = r_cur + lh * math.tan(math.radians(ov_deg))
+        actual_dr_mm = abs(r_cur - r_prev) if li > 0 else 0.0
 
         bead_len_mm = 2.0 * math.pi * r_cur
         # Layer cross-section area (m^2) and mass (kg)
@@ -505,10 +507,9 @@ def plan_waam_thermal_and_overhang(spec: WaamThermalOverhangSpec) -> WaamThermal
                     max_tilt_applied = max(max_tilt_applied, tilt_applied)
 
         eff_ov = max(0.0, ov_deg - tilt_applied)
-        # Geometric bead-overlap check (P1-17): lateral layer step must not exceed 65% of bead width
-        # (prevents physically detached beads such as lh=2.2 mm, bw=1.0 mm, ov=45 deg -> step=2.2 mm!)
-        step_r_eff_mm = lh * math.tan(math.radians(eff_ov)) if li > 0 else 0.0
-        bead_overlap_ok = step_r_eff_mm <= bw * 0.65 + 1e-6
+        # RE-P1-05: True geometric bead-overlap check against ACTUAL emitted layer radii (dr = |r_i - r_{i-1}|),
+        # never masked by effective tilt angle when layer geometry itself remains physically detached!
+        bead_overlap_ok = actual_dr_mm <= bw * 0.65 + 1e-6
         layer_support_free = (eff_ov <= spec.max_overhang_deg + 1e-4) and bead_overlap_ok
 
         layer_states.append(

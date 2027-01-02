@@ -5,6 +5,44 @@ All notable changes to **OpenCAM Studio** are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 While OpenCAM is in active pre-1.0 engineering development and shop-floor validation, releases follow the `0.x.y` series.
 
+## [0.9.7] - 2027-01-02 (Pre-1.0 Beta / Release Candidate — Strict Safety Gate & Blind-Spot-Free Geometry Core)
+
+### Added
+- **SHA-256 Version-Pinned Monotonic Release Gate (`opencam/service.py`, `postprocessors/verifier.py`, `api/server.py`, `mcp/server.py`):**
+  - Pinned simulation, fixture collision, and postprocessing results to a canonical SHA-256 digest of toolpaths, tools, stock, and active fixture assemblies; mutating setup/fixtures/trim or missing verification automatically invalidates stale caches and yields `NOT_VERIFIED` (never `PASS`).
+  - Enforced monotonic status priority (`FAIL > UNSUPPORTED > INCOMPLETE > NOT_VERIFIED > PASS`) so no downstream component can upgrade a negative status back to `PASS`.
+  - Added strict boolean parsing for `allow_draft` across REST and MCP (string `"false"` or non-bool values are rejected/blocked; production exports strip `gcode` and return `HTTP 422` / `RELEASE_GATE_BLOCKED`).
+- **Exact Analytical BVH Cutter-vs-Triangle Gouge Engine (`crates/opencam-sim/src/bvh.rs`, `simulation/engine.py`, `gcode_simulator.py`):**
+  - Added `TriangleBvh::check_mill_segments_gouge` with scale-normalized Moller-Trumbore axial pierce + segment-triangle distance, eliminating large-triangle sampling blind spots (catches exact `4.0 mm` gouges on `100×100 mm` single triangles and `100×100×20 mm` boxes with `FAIL` / `HTTP 422`).
+  - Added resolution-independent exact CSG edge/corner `G00` witness checks in Rust `TriDexelStock` and `VoxelIpwStock` (catches `Y=24.9, Z=-0.1` and corner `X=23.4, Y=23.4, Z=-6` across resolutions `18`, `36`, and `80`).
+- **Strict Regression Suites (`tests/test_milestone62_strict_go_gate_geometry.py`, `tests/test_milestone62_strict_go_posts_cam.py`):**
+  - Added 61 targeted regression tests covering every gate bypass, geometric blind spot, postprocessor synchronization edge case, CAM/CAD/robotics counterexample, and strengthened full-radius unwrapped `A/C` impeller swept tests (`0.005 mm` threshold).
+
+### Fixed
+- **Safety Gate & Geometry Core (#181):**
+  - Removed global name-based gouge suppression (`_setup_has_nominal_step_undercut_ops`); turning/drilling allowances are scoped strictly by `OperationKind` and never disable sibling milling operations (`pre-drill` gouge gets `FAIL` / `HTTP 422`).
+  - Isolated `custom_frames` in `check_fixture_assembly_collisions_in_setup` so ad-hoc frame queries never overwrite official setup fixture reports.
+  - Enabled `TriDexelStock` verification on single-frame programs (`len(frames) >= 1`) and forced `NOT_VERIFIED` / `valid=False` whenever requested material verification did not execute.
+  - Added continuous swept `G02/G03` arc subdivision and cross-`op_id` collision checking in `fixture_assembly.py`, `service.py`, and `machine_tree.rs`.
+  - Upgraded `impeller_5axis.py` to an 8-tier continuous conical/ball/holder envelope covering the lower 22% flute without step caps or `0.02 mm` discounts (`0` penetrations across `D4..D8 × 5..7` blade matrix) and upgraded direct `insert_5axis_rewind_retract_moves` in `five_axis.py` to lift safely over clamps.
+  - Fixed scale-normalized determinant threshold in `bvh.rs` `segment_triangle_distance`/`ray_triangle_intersect`, added exact contour-edge BVH guard in 3+2 replanner (`service.py`), and added Rust BVH chord-gouge repair loop in `generate_3d_dropcutter_toolpath` (`milling.py`).
+- **Postprocessors, CAM, CAD, Robotics & Packaging:**
+  - `cam/hsm.py`, `cam/mold_3d.py`: adaptive G02/G03 arc sampling (`<= 0.8 mm`, `<= 2 deg`) for HSM boss clearance and uniform 2D disk grid (`<= 0.35 mm`) in `_ball_env_z`.
+  - `postprocessors/*`: synchronized modal spindle `S` and feed `F` before `G84`/`G74`/`G77`/`G78`/`CYCLE84`/`CYCL DEF 207` across all 9 posts (including `ctx.spindle_rpm` updates in `brother.py` and `sinumerik.py`) and enforced final-NC tapping `S`/`F` pitch checks in `verifier.py`.
+  - `cam/swiss_turn.py`: required physical material-removal proof for `part_off` confirmation (parting tool identity, part cutoff Z window, positive feed `F > 0`, non-zero continuous radial sweep without `G00` crash).
+  - `cam/five_axis_pro.py`: fixed polar singularity cone detection (`hypot(A, B) < cone`) so explicit `B=0` with nonzero `A` on `AC_TABLE` never distorts `C` or `tool_axis`.
+  - `cam/turning.py`: ensured `check_boring_bar_clearance=False` / `strict_boring_clearance=False` can never silence `BORING_BAR_COLLISION` warnings, forcing `release_gate="FAIL"` (draft-only via explicit `allow_draft=True`).
+  - `robotics/kinematics.py`, `robotics/postprocessors.py`: added SHA-256 `target_poses_digest` and strict length/alignment checks across all 5 robot postprocessors (`zip(..., strict=True)`) so truncated IK trajectories can never drop unreachable tails.
+  - `simulation/gcode_simulator.py`: added 1/2-line `G71` multi-pass roughing expansion and `G70` finishing replay, and fixed `G76` threading feedrate (`pitch * RPM` without clamping `max(feed, 50.0)`).
+  - `cam/shopfloor_edit.py`, `service.py`: evicted `f"{setup_id}:{dialect}"` G-code cache keys on trim and rejected unsafe `safe_retract_z` below cutting/stock/fixture clearance.
+  - `geometry/analyzer.py`, `cad/step_doctor.py`: exact B-Rep ray-casting + logarithmic solid-classifier probing with reusable `BRepClass3d_SolidClassifier` catching thin blind-hole bottoms down to `0.01 mm`.
+  - `cam/wire_edm.py`: added short local `G01 G40` lead-out + wire cut (`M50`/`M21`/`T95`) + dry `G00` + re-thread (`M60`/`M20`/`T94`) around glue tabs (eliminating interior diagonal cutting moves).
+  - `robotics/waam.py`: checked physical bead overlap directly against actual emitted layer radial step `|r_i - r_{i-1}| <= 0.65 * bw` regardless of effective tilt angle.
+  - `THIRD_PARTY_LICENSES.md`, `README.md`, `impeller_5axis.py`: separated `OpenBLAS (BSD-3-Clause)` from `libgfortran / GCC runtime (GPL-3.0-or-later WITH GCC-exception-3.1)`; generated dynamic default impeller/port names reflecting actual `blade_count` and `bend_angle_deg`.
+
+### Verified (`v0.9.7`)
+- `pytest -n auto --dist loadscope -q --tb=short`: **`946 passed, 1 skipped, 0 failed`**; `cargo test --features wasm --locked` **`20/20 PASS`**, `clippy -D warnings` (native + wasm32 + desktop) **`0` warnings**; `ruff` & `node --check` **`0` errors**; **`133/133` (`100%`) REST ↔ MCP parity (`134` MCP tools)**; `CIMCO Light` **`36/36 PASS`** (`0` collisions); `AFR 988` **`99.19%`** (`0` regressions); `hard988` **`988/988`** + `web1000` **`991/991`** (**`17,811/17,811`** NC programs PASS, `col_files=0`, `gouge_files=0`); `opencam-desktop.exe --smoke-test` **`9/9 PASS`**; **`0`** local path strings in `opencam_sim.wasm`, `opencam-desktop.exe`, `opencam_sim-0.9.7` wheel, and `opencam-0.9.7` wheel (`iso1832_catalog.yaml` verified); Chrome `1440×900` (`--headless=new`, `v0.9.7`, `346` DOM IDs, `0` console errors, `0` horizontal overflow) verified.
+
 ## [0.9.6] - 2026-12-31 (Pre-1.0 Beta / Release Candidate — CNC Safety Hardening)
 
 ### Added

@@ -31,7 +31,9 @@ def test_brep_face_and_edge_metadata_and_create_ops(tmp_path) -> None:
     assert len(top_face["boundary_xy"]) >= 3
     assert top_face["x_max"] > top_face["x_min"]
 
-    edge0 = edges[0]
+    top_edges = [e for e in edges if float(e["z_min"]) >= float(top_face["z_max"]) - 0.5]
+    assert len(top_edges) >= 2, "Expected at least two top-face accessible edges on pocket_plate"
+    edge0 = top_edges[0]
     assert "z_min" in edge0 and "z_max" in edge0
     assert "mill_chamfer" in edge0["suggested_ops"]
 
@@ -78,8 +80,8 @@ def test_brep_face_and_edge_metadata_and_create_ops(tmp_path) -> None:
     assert "boundary" in bd["updated_fields"]
     assert len(bd["project"]["setups"][0]["operations"]) == init_ops + 2
 
-    # 4. Bind chamfer operation to a different edge
-    edge1 = edges[min(1, len(edges) - 1)]
+    # 4. Bind chamfer operation to a different accessible top edge
+    edge1 = top_edges[1]
     r_bind_e = client.post(
         f"/api/projects/{proj_id}/setups/{setup_id}/operations/{added_chamf['id']}/bind-geometry",
         json={"edge_id": edge1["edge_id"]},

@@ -480,11 +480,32 @@ def _emit_wire_edm_gcode(
             ]
         )
 
-    # Emit rough + skim passes with exact arc-length glue-tab intervals (P1-16)
+    if dialect in {"fanuc", "agiecharmilles"}:
+        wire_cut_cmd = "M50 (WIRE CUT)"
+        wire_thread_cmd = "M60 (AWT THREAD)"
+    elif dialect == "mitsubishi":
+        wire_cut_cmd = "M21 (WIRE CUT)"
+        wire_thread_cmd = "M20 (AWT THREAD)"
+    else:  # sodick
+        wire_cut_cmd = "T95 (SODICK WIRE CUT)"
+        wire_thread_cmd = "T94 (SODICK AWT THREAD)"
+
+    def _local_lead_pt(pt: WireEdmSyncedPoint, lead_mm: float = 0.3) -> tuple[float, float]:
+        """Short safe lead-in/lead-out point within <= lead_mm of contour (never crosses interior)."""
+        dx = sx - pt.x
+        dy = sy - pt.y
+        dist = math.hypot(dx, dy)
+        if dist <= 1e-6:
+            return (pt.x, pt.y)
+        step = min(lead_mm, dist * 0.25)
+        return (pt.x + dx * (step / dist), pt.y + dy * (step / dist))
+
+    # Emit rough + skim passes with exact arc-length glue-tab intervals (P1-16 / RE-P1-04)
     cum_s: list[float] = [0.0]
     for i in range(1, len(synced)):
         cum_s.append(cum_s[-1] + math.hypot(synced[i].x - synced[i - 1].x, synced[i].y - synced[i - 1].y))
     tab_intervals = _compute_glue_tab_intervals(synced, spec.glue_tabs_count, spec.tab_width_mm) if has_tab else []
+    wire_threaded = True
 
     for p_idx, off_mm in enumerate(offsets, start=1):
         is_rough = p_idx == 1
@@ -507,6 +528,11 @@ def _emit_wire_edm_gcode(
             comp_on = f"G41 H00{p_idx}"
 
         first = synced[0]
+        if not wire_threaded:
+            lines.append(f"G00 X{sx:.4f} Y{sy:.4f} U0.0000 V0.0000")
+            lines.append(wire_thread_cmd)
+            wire_threaded = True
+
         if is_rough and tab_intervals:
             s_cur = 0.0
             lines.append(f"G01 {comp_on} X{first.x:.4f} Y{first.y:.4f} U{first.u:.4f} V{first.v:.4f}")
@@ -514,31 +540,56 @@ def _emit_wire_edm_gcode(
                 seg_pts = _collect_arc_subpath(synced, cum_s, s_cur, t_iv["s_start"], t_iv["pt_start"])
                 for pt in seg_pts:
                     lines.append(f"G01 X{pt.x:.4f} Y{pt.y:.4f} U{pt.u:.4f} V{pt.v:.4f}")
+                pt_hold = t_iv["pt_start"]
+                lo_x, lo_y = _local_lead_pt(pt_hold)
                 lines.append(
                     f"(HOLD GLUE TAB {t_iv['index']} W={t_iv['width_mm']:.2f} MM S={t_iv['s_start']:.2f}..{t_iv['s_end']:.2f})"
                 )
+                lines.append(f"G01 G40 X{lo_x:.4f} Y{lo_y:.4f} U{pt_hold.u:.4f} V{pt_hold.v:.4f}")
+                lines.append(wire_cut_cmd)
+                wire_threaded = False
                 if t_iv["s_end"] < cum_s[-1] - 1e-4:
-                    lines.append(f"G01 G40 X{sx:.4f} Y{sy:.4f} U0.0000 V0.0000")
                     nxt_pt = t_iv["pt_end"]
-                    lines.append(f"G00 X{nxt_pt.x:.4f} Y{nxt_pt.y:.4f} U{nxt_pt.u:.4f} V{nxt_pt.v:.4f}")
+                    nlo_x, nlo_y = _local_lead_pt(nxt_pt)
+                    lines.append(f"G00 X{nlo_x:.4f} Y{nlo_y:.4f} U0.0000 V0.0000")
+                    lines.append(wire_thread_cmd)
+                    wire_threaded = True
                     lines.append(f"G01 {comp_on} X{nxt_pt.x:.4f} Y{nxt_pt.y:.4f} U{nxt_pt.u:.4f} V{nxt_pt.v:.4f}")
                 s_cur = t_iv["s_end"]
             if s_cur < cum_s[-1] - 1e-4:
+                if not wire_threaded:
+                    tail_start = tab_intervals[-1]["pt_end"]
+                    tlo_x, tlo_y = _local_lead_pt(tail_start)
+                    lines.append(f"G00 X{tlo_x:.4f} Y{tlo_y:.4f} U0.0000 V0.0000")
+                    lines.append(wire_thread_cmd)
+                    wire_threaded = True
+                    lines.append(
+                        f"G01 {comp_on} X{tail_start.x:.4f} Y{tail_start.y:.4f} U{tail_start.u:.4f} V{tail_start.v:.4f}"
+                    )
                 tail_pts = _collect_arc_subpath(synced, cum_s, s_cur, cum_s[-1], synced[-1])
                 for pt in tail_pts:
                     lines.append(f"G01 X{pt.x:.4f} Y{pt.y:.4f} U{pt.u:.4f} V{pt.v:.4f}")
-            lines.append(f"G01 G40 X{sx:.4f} Y{sy:.4f} U0.0000 V0.0000")
+                end_lo_x, end_lo_y = _local_lead_pt(synced[-1])
+                lines.append(f"G01 G40 X{end_lo_x:.4f} Y{end_lo_y:.4f} U{synced[-1].u:.4f} V{synced[-1].v:.4f}")
+                lines.append(wire_cut_cmd)
+                wire_threaded = False
             lines.append(f"(SLUG RETENTION TAB {spec.tab_width_mm:.2f} MM x {len(tab_intervals)})")
             lines.append("M00 (STOP: SECURE SLUG BEFORE TAB CUTOFF)")
             for t_iv in tab_intervals:
                 ps = t_iv["pt_start"]
                 pe = t_iv["pt_end"]
-                lines.append(f"G00 X{ps.x:.4f} Y{ps.y:.4f} U{ps.u:.4f} V{ps.v:.4f}")
+                ps_lo_x, ps_lo_y = _local_lead_pt(ps)
+                pe_lo_x, pe_lo_y = _local_lead_pt(pe)
+                lines.append(f"G00 X{ps_lo_x:.4f} Y{ps_lo_y:.4f} U0.0000 V0.0000")
+                lines.append(wire_thread_cmd)
+                wire_threaded = True
                 lines.append(f"G01 {comp_on} X{ps.x:.4f} Y{ps.y:.4f} U{ps.u:.4f} V{ps.v:.4f}")
                 tab_pts = _collect_arc_subpath(synced, cum_s, t_iv["s_start"], t_iv["s_end"], pe)
                 for pt in tab_pts:
                     lines.append(f"G01 X{pt.x:.4f} Y{pt.y:.4f} U{pt.u:.4f} V{pt.v:.4f}")
-                lines.append(f"G01 G40 X{sx:.4f} Y{sy:.4f} U0.0000 V0.0000")
+                lines.append(f"G01 G40 X{pe_lo_x:.4f} Y{pe_lo_y:.4f} U{pe.u:.4f} V{pe.v:.4f}")
+                lines.append(wire_cut_cmd)
+                wire_threaded = False
         else:
             lines.append(f"G01 {comp_on} X{first.x:.4f} Y{first.y:.4f} U{first.u:.4f} V{first.v:.4f}")
             for pt in synced[1:]:
@@ -546,12 +597,8 @@ def _emit_wire_edm_gcode(
             lines.append(f"G01 G40 X{sx:.4f} Y{sy:.4f} U0.0000 V0.0000")
 
     # Wire cut & program end
-    if dialect == "fanuc" or dialect == "agiecharmilles":
-        lines.append("M50 (WIRE CUT)")
-    elif dialect == "mitsubishi":
-        lines.append("M21 (WIRE CUT)")
-    else:
-        lines.append("T95 (SODICK WIRE CUT)")
+    if wire_threaded:
+        lines.append(wire_cut_cmd)
     lines.extend(["M02", "%"])
     return "\n".join(lines) + "\n"
 

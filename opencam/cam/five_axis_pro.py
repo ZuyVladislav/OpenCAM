@@ -107,6 +107,10 @@ def apply_singularity_avoidance(
     prev_c: float | None = None
     prev_raw_c: float | None = None
 
+    # Infer primary tilt axis across the trajectory so explicit B=0 on an AC machine never falsely triggers BC pole!
+    has_nonzero_a = any(b.a is not None and abs(float(b.a)) > 1e-4 for b in out)
+    has_nonzero_b = any(b.b is not None and abs(float(b.b)) > 1e-4 for b in out)
+
     for bl in out:
         if bl.c is None:
             continue
@@ -129,25 +133,32 @@ def apply_singularity_avoidance(
             delta += 360.0
             stats.c_unwraps += 1
 
-        near_pole = (
-            (bl.b is not None and abs(float(bl.b)) < singularity_cone_deg)
-            or (bl.b is None and bl.a is not None and abs(float(bl.a)) < singularity_cone_deg)
-        )
+        # True polar singularity exists ONLY when total tilt away from +Z (combining A and B) is inside the cone!
+        has_tilt_word = (bl.a is not None) or (bl.b is not None)
+        a_val = float(bl.a) if bl.a is not None else 0.0
+        b_val = float(bl.b) if bl.b is not None else 0.0
+        tilt_from_pole_deg = math.hypot(a_val, b_val)
+        near_pole = has_tilt_word and (tilt_from_pole_deg < singularity_cone_deg)
         c_damped = False
         if near_pole and abs(delta) > max_c_step_deg:
-            # Smoothly clamp C rotation ONLY inside polar singularity cone (|B| or |A| < singularity_cone_deg)
+            # Smoothly clamp C rotation ONLY inside true polar singularity cone (hypot(A, B) < singularity_cone_deg)
             delta = math.copysign(max_c_step_deg, delta)
             stats.singular_points_smoothed += 1
             c_damped = True
 
         new_c = prev_c + delta
         bl.c = round(new_c, 4)
-        # Keep stored tool_axis strictly consistent with forward kinematics whenever C is damped
+        # Keep stored tool_axis strictly consistent with active machine kinematics whenever C is damped
         if c_damped:
-            if bl.b is not None:
-                fk_axis = _bc_deg_to_axis(float(bl.b), bl.c)
+            use_bc = (has_nonzero_b and not has_nonzero_a) or (
+                not has_nonzero_a and bl.b is not None and bl.a is None
+            )
+            if use_bc and bl.b is not None:
+                fk_axis = _bc_deg_to_axis(b_val, bl.c)
             elif bl.a is not None:
-                fk_axis = _ac_deg_to_axis(float(bl.a), bl.c)
+                fk_axis = _ac_deg_to_axis(a_val, bl.c)
+            elif bl.b is not None:
+                fk_axis = _bc_deg_to_axis(b_val, bl.c)
             else:
                 fk_axis = None
             if fk_axis is not None:

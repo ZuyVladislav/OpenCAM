@@ -417,8 +417,9 @@ def _guard_25d_linear_blocks_against_mesh(
         nz = cz if b.z is None else float(b.z)
         if b.motion == MotionType.LINEAR and have_xy:
             d_xy = math.hypot(nx - cx, ny - cy)
-            if d_xy > 1.4:
-                n_s = min(96, int(math.ceil(d_xy / 1.2)))
+            lin_step = max(0.35, min(0.8, guard_tool.diameter * 0.08))
+            if d_xy > lin_step:
+                n_s = min(512, int(math.ceil(d_xy / lin_step)))
                 for k_s in range(1, n_s):
                     t_s = k_s / n_s
                     dense.append(
@@ -445,12 +446,31 @@ def _guard_25d_linear_blocks_against_mesh(
                 )
             else:
                 dense.append(b.model_copy(update={"x": round(nx, 3), "y": round(ny, 3), "z": round(nz, 3)}))
-        elif b.motion in {MotionType.ARC_CW, MotionType.ARC_CCW} and have_xy and (b.i is not None or b.j is not None):
-            # Sample 12 points around helical/circular arc to verify full arc circumference against 3D mesh
-            acx = cx + float(b.i or 0.0)
-            acy = cy + float(b.j or 0.0)
-            arad = math.hypot(cx - acx, cy - acy)
-            if arad > 1e-4:
+        elif b.motion in {MotionType.ARC_CW, MotionType.ARC_CCW} and have_xy and (
+            b.i is not None or b.j is not None or b.r is not None
+        ):
+            # Adaptive chordal arc sampling (<= 0.8 mm & <= 2 deg) so narrow bosses on G02/G03 arcs are never skipped
+            acx: Optional[float] = None
+            acy: Optional[float] = None
+            arad = 0.0
+            if b.i is not None or b.j is not None:
+                acx = cx + float(b.i or 0.0)
+                acy = cy + float(b.j or 0.0)
+                arad = math.hypot(cx - acx, cy - acy)
+            elif b.r is not None and abs(float(b.r)) > 1e-6:
+                r_s = float(b.r)
+                arad = abs(r_s)
+                dx_a, dy_a = nx - cx, ny - cy
+                ch_a = math.hypot(dx_a, dy_a)
+                if ch_a > 1e-6 and ch_a <= 2.0 * arad + 1e-4:
+                    h_a = math.sqrt(max(0.0, arad * arad - (0.5 * ch_a) ** 2))
+                    mx_a, my_a = 0.5 * (cx + nx), 0.5 * (cy + ny)
+                    ux_a, uy_a = -dy_a / ch_a, dx_a / ch_a
+                    choose_left = (b.motion == MotionType.ARC_CCW) if r_s > 0.0 else (b.motion == MotionType.ARC_CW)
+                    sgn = 1.0 if choose_left else -1.0
+                    acx = mx_a + sgn * h_a * ux_a
+                    acy = my_a + sgn * h_a * uy_a
+            if acx is not None and acy is not None and arad > 1e-4:
                 a0 = math.atan2(cy - acy, cx - acx)
                 a1 = math.atan2(ny - acy, nx - acx)
                 if b.motion == MotionType.ARC_CCW:
@@ -461,9 +481,19 @@ def _guard_25d_linear_blocks_against_mesh(
                     da = -((a0 - a1) % math.tau)
                     if abs(da) < 1e-5:
                         da = -math.tau
+                arc_step = max(0.35, min(0.8, guard_tool.diameter * 0.08))
+                n_arc = max(
+                    24,
+                    int(math.ceil(abs(da) * arad / arc_step)),
+                    int(math.ceil(math.degrees(abs(da)) / 2.0)),
+                )
+                n_arc = min(n_arc, 720)
                 arc_ring = [
-                    (acx + arad * math.cos(a0 + da * (k_a / 12.0)), acy + arad * math.sin(a0 + da * (k_a / 12.0)))
-                    for k_a in range(13)
+                    (
+                        acx + arad * math.cos(a0 + da * (k_a / n_arc)),
+                        acy + arad * math.sin(a0 + da * (k_a / n_arc)),
+                    )
+                    for k_a in range(n_arc + 1)
                 ]
                 arc_cl = max(_drop_cutter_guard_z(mesh, arc_ring, guard_tool, z_floor)) + 0.04
                 if min(cz, nz) < arc_cl:
@@ -480,13 +510,13 @@ def _guard_25d_linear_blocks_against_mesh(
                                 live_tool=b.live_tool,
                             )
                         )
-                    for k_a in range(1, 13):
+                    for k_a in range(1, n_arc + 1):
                         ax_k, ay_k = arc_ring[k_a]
                         dense.append(
                             ToolpathBlock(
                                 motion=MotionType.LINEAR,
-                                x=round(nx if k_a == 12 else ax_k, 3),
-                                y=round(ny if k_a == 12 else ay_k, 3),
+                                x=round(nx if k_a == n_arc else ax_k, 3),
+                                y=round(ny if k_a == n_arc else ay_k, 3),
                                 z=safe_az,
                                 feed=b.feed if (k_a == 1 and cz >= safe_az - 1e-4) else None,
                                 coolant=b.coolant if (k_a == 1 and cz >= safe_az - 1e-4) else None,

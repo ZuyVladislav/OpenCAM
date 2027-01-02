@@ -211,13 +211,16 @@ fn closest_point_on_segment(p: Vec3, s0: Vec3, s1: Vec3) -> Vec3 {
 
 /// Exact distance squared between segment s0..s1 and triangle (a, b, c) with contact point on triangle.
 pub fn segment_triangle_distance(s0: Vec3, s1: Vec3, a: Vec3, b: Vec3, c: Vec3) -> (f64, Vec3) {
-    // 1. Check direct ray-triangle intersection (Moller-Trumbore) => distance 0
+    // 1. Check direct non-coplanar ray-triangle intersection (Moller-Trumbore) => distance 0
+    // Normalize determinant against |e1 x e2| * |dir| so nearly-parallel vertical faces never divide by noise!
     let dir = v_sub(s1, s0);
     let e1 = v_sub(b, a);
     let e2 = v_sub(c, a);
+    let cr_len = v_len_sq(v_cross(e1, e2)).sqrt();
+    let dir_len = v_len_sq(dir).sqrt();
     let h = v_cross(dir, e2);
     let det = v_dot(e1, h);
-    if det.abs() > 1e-12 {
+    if cr_len > 1e-9 && dir_len > 1e-9 && det.abs() > 1e-7 * cr_len * dir_len {
         let f = 1.0 / det;
         let s = v_sub(s0, a);
         let u = f * v_dot(s, h);
@@ -227,7 +230,17 @@ pub fn segment_triangle_distance(s0: Vec3, s1: Vec3, a: Vec3, b: Vec3, c: Vec3) 
             if v >= 0.0 && u + v <= 1.0 {
                 let t = f * v_dot(e2, q);
                 if (0.0..=1.0).contains(&t) {
-                    return (0.0, v_add(s0, v_scale(dir, t)));
+                    let hit = v_add(s0, v_scale(dir, t));
+                    let tb = Aabb::from_triangle(a, b, c).expanded(1e-4);
+                    if hit[0] >= tb.min[0]
+                        && hit[0] <= tb.max[0]
+                        && hit[1] >= tb.min[1]
+                        && hit[1] <= tb.max[1]
+                        && hit[2] >= tb.min[2]
+                        && hit[2] <= tb.max[2]
+                    {
+                        return (0.0, hit);
+                    }
                 }
             }
         }
@@ -379,9 +392,11 @@ fn ray_triangle_intersect(
 ) -> Option<(f64, Vec3)> {
     let e1 = v_sub(b, a);
     let e2 = v_sub(c, a);
+    let cr_len = v_len_sq(v_cross(e1, e2)).sqrt();
+    let dir_len = v_len_sq(dir).sqrt();
     let pvec = v_cross(dir, e2);
     let det = v_dot(e1, pvec);
-    if det.abs() < 1e-12 {
+    if cr_len <= 1e-9 || dir_len <= 1e-9 || det.abs() <= 1e-7 * cr_len * dir_len {
         return None;
     }
     let inv_det = 1.0 / det;
@@ -397,7 +412,19 @@ fn ray_triangle_intersect(
     }
     let h = v_dot(e2, qvec) * inv_det;
     if h >= h_min && h <= h_max {
-        Some((h, v_add(origin, v_scale(dir, h))))
+        let hit = v_add(origin, v_scale(dir, h));
+        let tb = Aabb::from_triangle(a, b, c).expanded(1e-4);
+        if hit[0] >= tb.min[0]
+            && hit[0] <= tb.max[0]
+            && hit[1] >= tb.min[1]
+            && hit[1] <= tb.max[1]
+            && hit[2] >= tb.min[2]
+            && hit[2] <= tb.max[2]
+        {
+            Some((h, hit))
+        } else {
+            None
+        }
     } else {
         None
     }

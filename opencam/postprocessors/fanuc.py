@@ -23,6 +23,7 @@ from .base import (
     has_active_g43,
     normalize_surface_normal,
     register_postprocessor,
+    resolve_tap_rpm,
     restore_g94_if_g93,
     sanitize_comment,
     sync_mill_feed_mode,
@@ -376,15 +377,16 @@ class FanucPostProcessor(PostProcessor):
                 ctx.lines.append(b.feed_mode)
                 ctx.modal_feed_mode = b.feed_mode
                 ctx.modal_f = None
-            eff_tap_rpm = int(round(tc.rpm if (tc.rpm and tc.rpm > 0) else (ctx.spindle_rpm or 400)))
+            eff_tap_rpm = resolve_tap_rpm(tc.rpm, ctx)
             ctx.lines.append(f"M29 S{eff_tap_rpm}")
+            ctx.spindle_rpm = float(eff_tap_rpm)
             g_tap = "G84" if tc.right_hand else "G74"
             parts = [g_tap]
             if (is_mill or ctx.tilted_plane_active) and b.x is not None:
                 parts.append(f"X{fmt_num(b.x)}")
             if (is_mill or ctx.tilted_plane_active) and b.y is not None:
                 parts.append(f"Y{fmt_num(b.y)}")
-            tap_feed = compute_tap_feed(tc.pitch, tc.rpm, ctx, is_mill=is_mill, block_feed_mode=b.feed_mode)
+            tap_feed = compute_tap_feed(tc.pitch, eff_tap_rpm, ctx, is_mill=is_mill, block_feed_mode=b.feed_mode)
             parts.extend([f"Z{fmt_num(tc.z_bottom)}", f"R{fmt_num(tc.r_plane)}", f"F{fmt_num(tap_feed)}"])
             if b.coolant == CoolantMode.FLOOD and not ctx.coolant_on:
                 parts.append("M08")

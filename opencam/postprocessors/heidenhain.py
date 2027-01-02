@@ -20,6 +20,7 @@ from .base import (
     PostProcessorConfig,
     normalize_surface_normal,
     register_postprocessor,
+    resolve_tap_rpm,
     sanitize_comment,
     tilted_plane_zyx_angles,
 )
@@ -255,7 +256,9 @@ class HeidenhainPostProcessor(PostProcessor):
             else:
                 ctx.lines.append("L Z+0 R0 FMAX M91")
             tnum = b.tool_number or 1
-            ctx.lines.append(f"TOOL CALL {tnum} Z S{max(1, tool_rpm)}")
+            eff_rpm = max(1, tool_rpm)
+            ctx.lines.append(f"TOOL CALL {tnum} Z S{eff_rpm}")
+            ctx.spindle_rpm = float(eff_rpm)
             if b.comment:
                 ctx.lines.append(f"; {sanitize_comment(b.comment)}")
             ctx.reset_motion_modals()
@@ -383,6 +386,10 @@ class HeidenhainPostProcessor(PostProcessor):
 
         if m == MotionType.TAP_CYCLE and b.tap_cycle:
             tc = b.tap_cycle
+            eff_tap_rpm = resolve_tap_rpm(tc.rpm, ctx)
+            if int(round(ctx.spindle_rpm or 0.0)) != eff_tap_rpm:
+                ctx.lines.append(f"TOOL CALL Z S{eff_tap_rpm}")
+                ctx.spindle_rpm = float(eff_tap_rpm)
             if b.coolant == CoolantMode.FLOOD and not ctx.coolant_on:
                 ctx.lines.append("M8")
                 ctx.coolant_on = True
