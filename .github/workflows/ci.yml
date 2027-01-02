@@ -50,6 +50,60 @@ jobs:
           cargo clippy --manifest-path desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
           cargo build --manifest-path desktop/src-tauri/Cargo.toml --release
 
+  rust-openbrep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo dependencies & target (openbrep)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/openbrep
+
+      - name: Run openbrep Rust unit & doc tests (--locked)
+        run: cargo test --manifest-path crates/openbrep/Cargo.toml --locked -- --nocapture
+
+      - name: Run Clippy & WASM checks (native + wasm32)
+        run: |
+          cargo clippy --manifest-path crates/openbrep/Cargo.toml --all-targets -- -D warnings
+          cargo check --manifest-path crates/openbrep/Cargo.toml --target wasm32-unknown-unknown --features wasm
+          cargo clippy --manifest-path crates/openbrep/Cargo.toml --target wasm32-unknown-unknown --features wasm -- -D warnings
+          cargo build --manifest-path crates/openbrep/Cargo.toml --target wasm32-unknown-unknown --release --features wasm
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install system OpenGL/X11 libraries for OpenCASCADE parity tests
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libgl1 libxrender1 libxext6 libglu1-mesa
+
+      - name: Build openbrep PyO3 wheel (abi3-py310) & run Milestone 67 + 68 tests
+        env:
+          OPENCAM_REQUIRE_OPENBREP: "1"
+        run: |
+          python -m pip install --upgrade pip maturin
+          pip install -e ".[full,dev]"
+          cargo clippy --manifest-path crates/openbrep/Cargo.toml --features python --lib -- -D warnings
+          maturin build --release --features python --manifest-path crates/openbrep/Cargo.toml --out dist-openbrep
+          pip install --force-reinstall dist-openbrep/*.whl
+          python -c "import openbrep; print('openbrep exports:', dir(openbrep))"
+          ruff check opencam/geometry/openbrep_rust.py tests/test_milestone67_openbrep_stage1.py tests/test_milestone68_openbrep_full_cad.py
+          pytest tests/test_milestone67_openbrep_stage1.py tests/test_milestone68_openbrep_full_cad.py -q --tb=short
+
   lint-and-test:
     runs-on: ubuntu-latest
     timeout-minutes: 20
