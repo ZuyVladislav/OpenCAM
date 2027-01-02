@@ -8,7 +8,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from opencam.models.cldata import SetupToolpath
 from opencam.models.machines import MachineProfile
@@ -231,6 +231,19 @@ def tilted_plane_zyx_angles(
     return (round(a_out, 3), round(b_out, 3), round(c_out, 3))
 
 
+_COOLANT_CODE_RE = re.compile(r"^(?:[Mm]\d{1,3}(?:\s+[Mm]\d{1,3})*)?$")
+_UNSAFE_MOTION_COORD_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:G0*[0-3](?!\d)|G8[1-9](?!\d)|G7[0-9](?!\d)|[XYZABCUVWRIJKFS][+-]?\d)",
+    re.IGNORECASE,
+)
+_SAFE_MACHINE_HOME_RE = re.compile(r"\b(?:G28|G30|G53|SUPA)\b", re.IGNORECASE)
+
+
+def _strip_nc_comments(line: str) -> str:
+    no_paren = re.sub(r"\([^)]*\)", " ", line)
+    return no_paren.split(";", 1)[0].strip()
+
+
 class PostProcessorConfig(BaseModel):
     """Shop-customizable CNC postprocessor formatting, retract, arc & HSM smoothing options."""
 
@@ -250,6 +263,35 @@ class PostProcessorConfig(BaseModel):
     coolant_off_code: str = "M09"
     program_header_lines: list[str] = Field(default_factory=list)
     program_footer_lines: list[str] = Field(default_factory=list)
+
+    @field_validator("coolant_on_code", "coolant_off_code")
+    @classmethod
+    def _validate_coolant_code(cls, v: str) -> str:
+        raw = str(v)
+        if "\n" in raw or "\r" in raw or ";" in raw:
+            raise ValueError("Coolant code must be a single-line M-code token without newlines or comments")
+        s = raw.strip().upper()
+        if not _COOLANT_CODE_RE.match(s):
+            raise ValueError(
+                f"Invalid coolant code '{raw}': only empty string or M-codes (e.g. 'M08', 'M09', 'M88') are allowed"
+            )
+        return s
+
+    @field_validator("program_header_lines", "program_footer_lines")
+    @classmethod
+    def _validate_header_footer_lines(cls, v: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        for ln in v:
+            raw = str(ln)
+            if "\n" in raw or "\r" in raw:
+                raise ValueError("Header/footer lines must be single-line entries without embedded newlines")
+            code = _strip_nc_comments(raw)
+            if code and not _SAFE_MACHINE_HOME_RE.search(code) and _UNSAFE_MOTION_COORD_RE.search(code):
+                raise ValueError(
+                    f"Unsafe motion/coordinate command rejected in program header/footer: '{raw}'"
+                )
+            cleaned.append(raw)
+        return cleaned
 
 
 POST_CONFIG_PRESETS: dict[str, PostProcessorConfig] = {

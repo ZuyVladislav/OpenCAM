@@ -136,6 +136,7 @@ class RobotTrajectorySolution(BaseModel):
     max_gravity_angle_deg: float = 0.0
     mean_gravity_angle_deg: float = 0.0
     estimated_cycle_time_sec: float
+    tool_length_mm: Optional[float] = None
     target_poses_digest: Optional[str] = None
     waypoints: list[TrajectoryWaypointState] = Field(default_factory=list)
 
@@ -1512,6 +1513,7 @@ def plan_robot_joint_trajectory(
         max_gravity_angle_deg=round(max(grav_vals), 3),
         mean_gravity_angle_deg=round(sum(grav_vals) / max(len(grav_vals), 1), 3),
         estimated_cycle_time_sec=round(cycle_sec, 2),
+        tool_length_mm=float(tool_length_mm),
         target_poses_digest=compute_robot_poses_digest(poses),
         waypoints=waypoints,
     )

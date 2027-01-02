@@ -93,9 +93,9 @@ def _calculate_operation_raw(
     if k == OperationKind.LATHE_FACE:
         return generate_face_toolpath(op, setup, tool, same_tool_as_prev=same_tool_as_prev)
     if k == OperationKind.LATHE_OD_ROUGH:
-        return generate_od_rough_toolpath(op, setup, tool, same_tool_as_prev=same_tool_as_prev)
+        return generate_od_rough_toolpath(op, setup, tool, same_tool_as_prev=same_tool_as_prev, mesh=mesh)
     if k == OperationKind.LATHE_OD_FINISH:
-        return generate_od_finish_toolpath(op, setup, tool, same_tool_as_prev=same_tool_as_prev)
+        return generate_od_finish_toolpath(op, setup, tool, same_tool_as_prev=same_tool_as_prev, mesh=mesh)
     if k == OperationKind.LATHE_ID_BORE:
         return generate_id_bore_toolpath(op, setup, tool, same_tool_as_prev=same_tool_as_prev)
     if k == OperationKind.LATHE_OD_GROOVE:

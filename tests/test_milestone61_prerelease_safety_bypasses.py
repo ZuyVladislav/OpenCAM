@@ -141,8 +141,8 @@ def test_impeller_continuous_interframe_swept_zero_penetration(
                 swept_caps.append(
                     ((float(p_c[0]), float(p_c[1]), float(p_c[2])), (float(p_c[0]), float(p_c[1]), float(p_c[2])), r_c)
                 )
-            hp0 = pm + axm * (flute_l + 2.0)
-            hp1 = pm + axm * (flute_l + 26.0)
+            hp0 = pm + axm * (flute_l + 0.2)
+            hp1 = pm + axm * (flute_l + 30.0)
             swept_caps.append(
                 ((float(hp0[0]), float(hp0[1]), float(hp0[2])), (float(hp1[0]), float(hp1[1]), float(hp1[2])), holder_r)
             )

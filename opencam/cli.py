@@ -14,10 +14,26 @@ from opencam.cam import NestingConfig, build_auto_project, calculate_project
 from opencam.compat import inspect_stcp
 from opencam.geometry import FittingParams, analyze_part, generate_fitting_step, load_part
 from opencam.models import CostParameters, get_machine_profile
-from opencam.postprocessors import get_postprocessor, verify_gcode
+from opencam.postprocessors import get_postprocessor, verify_gcode, verify_iso6983
+from opencam.postprocessors.verifier import evaluate_release_gate, extract_expected_tap_specs
 from opencam.service import OpenCAMService
 from opencam.simulation import render_simulation_snapshot, simulate_setup
 from opencam.simulation.backplotter import SUPPORTED_BACKPLOT_DIALECTS
+
+
+def _mesh_to_part_tuple(mesh: object) -> tuple[list[float], list[int]] | None:
+    if mesh is None or not hasattr(mesh, "vertices") or not hasattr(mesh, "faces"):
+        return None
+    verts = getattr(mesh, "vertices", None)
+    faces = getattr(mesh, "faces", None)
+    if verts is None or faces is None or len(verts) == 0:
+        return None
+    import numpy as np
+
+    return (
+        np.asarray(verts, dtype=np.float32).ravel().tolist(),
+        np.asarray(faces, dtype=np.uint32).ravel().tolist(),
+    )
 
 
 def _cmd_demo(args: argparse.Namespace) -> int:
@@ -40,20 +56,61 @@ def _cmd_demo(args: argparse.Namespace) -> int:
     )
     proj.save(out_dir / "fitting_m27.ocam.json")
     tps = calculate_project(proj, mesh=loaded.mesh)
+    part_mesh_tuple = _mesh_to_part_tuple(loaded.mesh)
+    allow_draft = bool(getattr(args, "allow_draft", False))
+    any_blocked = False
 
     for setup in proj.setups:
         stp = tps[setup.id]
         nc = post.post_process(stp, machine, wcs_code=setup.wcs.code)
-        nc_path = out_dir / f"fitting_m27_{setup.id}{post.file_extension}"
-        nc_path.write_text(nc, encoding="utf-8")
-        rep = verify_gcode(nc, dialect=post_key, machine=machine)
-        sim = simulate_setup(setup, stp, proj, machine, include_mesh=True)
-        snap = render_simulation_snapshot(sim, out_dir / f"fitting_m27_{setup.id}.png")
-        print(
-            f"[OK] {setup.name}: {nc_path.name} ({rep.line_count} lines, valid={rep.valid}, "
-            f"removed={sim.removal_percent:.1f}%, collisions={len(sim.collisions)}, snapshot={snap.name})"
+        expected_taps = extract_expected_tap_specs(stp)
+        rep = verify_gcode(nc, dialect=post_key, machine=machine, expected_tap_specs=expected_taps or None)
+        iso_rep = verify_iso6983(nc, dialect=post_key, machine=machine)
+        sim = simulate_setup(setup, stp, proj, machine, include_mesh=True, part_mesh=part_mesh_tuple)
+        syntax_errs = [f"{i.code}: {i.message}" for i in rep.issues if i.severity == "error"]
+        iso_errs = [f"{i.code}: {i.message}" for i in iso_rep.issues if i.severity == "error"]
+        op_warns = [w for op in stp.operations for w in (op.warnings or [])]
+        extra_fail = [
+            w
+            for w in op_warns
+            if any(
+                tok in w.upper()
+                for tok in ("BORING_BAR_COLLISION", "UNREACHABLE", "REWIND_COLLISION_BLOCKED", "COLLISION BLOCK(S)")
+            )
+        ]
+        gate_status, gate_reasons = evaluate_release_gate(
+            syntax_valid=rep.valid,
+            syntax_errors=syntax_errs,
+            iso_valid=iso_rep.valid,
+            iso_errors=iso_errs,
+            simulation_run=bool(getattr(sim, "native_rust_verified", True)) and sim.release_gate != "NOT_VERIFIED",
+            collision_free=bool(sim.collision_free) and len(sim.collisions) == 0,
+            collision_messages=[f"{c.code}: {c.message}" for c in sim.collisions[:10]],
+            gouge_free=bool(sim.gouge_free),
+            gouge_count=int(sim.deviation_map.gouge_count) if sim.deviation_map is not None else 0,
+            max_gouge_mm=float(sim.deviation_map.max_gouge_mm) if sim.deviation_map is not None else 0.0,
+            extra_fail_reasons=extra_fail,
+            upstream_gate=sim.release_gate,  # type: ignore[arg-type]
+            upstream_reasons=list(sim.release_gate_reasons),
         )
-    return 0
+        blocked = (gate_status != "PASS") and not allow_draft
+        snap = render_simulation_snapshot(sim, out_dir / f"fitting_m27_{setup.id}.png")
+        if not blocked:
+            nc_path = out_dir / f"fitting_m27_{setup.id}{post.file_extension}"
+            nc_path.write_text(nc, encoding="utf-8")
+            print(
+                f"[OK] {setup.name}: {nc_path.name} ({rep.line_count} lines, valid={rep.valid}, "
+                f"gate={gate_status}, removed={sim.removal_percent:.1f}%, "
+                f"collisions={len(sim.collisions)}, snapshot={snap.name})"
+            )
+        else:
+            any_blocked = True
+            print(
+                f"[BLOCKED] {setup.name}: release_gate={gate_status} "
+                f"(reasons={gate_reasons[:3]}, collisions={len(sim.collisions)}, snapshot={snap.name})",
+                file=sys.stderr,
+            )
+    return 2 if any_blocked else 0
 
 
 def _cmd_inspect(args: argparse.Namespace) -> int:
@@ -90,29 +147,73 @@ def _cmd_process(args: argparse.Namespace) -> int:
     )
     proj.save(out_dir / f"{p.stem}.ocam.json")
     tps = calculate_project(proj, mesh=loaded.mesh)
+    part_mesh_tuple = _mesh_to_part_tuple(loaded.mesh)
+    allow_draft = bool(getattr(args, "allow_draft", False))
+    any_blocked = False
 
     summary = []
     for setup in proj.setups:
         stp = tps[setup.id]
+        # NEW-P0-09: Verify G-code, run full simulation (with part_mesh), and evaluate release_gate
+        # BEFORE ever writing .nc to disk. Never emit unverified/colliding NC unless --allow-draft is set.
         nc = post.post_process(stp, machine, wcs_code=setup.wcs.code)
-        nc_path = out_dir / f"{p.stem}_{setup.id}{post.file_extension}"
-        nc_path.write_text(nc, encoding="utf-8")
-        rep = verify_gcode(nc, dialect=post_key, machine=machine)
-        sim = simulate_setup(setup, stp, proj, machine, include_mesh=True)
+        expected_taps = extract_expected_tap_specs(stp)
+        rep = verify_gcode(nc, dialect=post_key, machine=machine, expected_tap_specs=expected_taps or None)
+        iso_rep = verify_iso6983(nc, dialect=post_key, machine=machine)
+        sim = simulate_setup(setup, stp, proj, machine, include_mesh=True, part_mesh=part_mesh_tuple)
+        syntax_errs = [f"{i.code}: {i.message}" for i in rep.issues if i.severity == "error"]
+        iso_errs = [f"{i.code}: {i.message}" for i in iso_rep.issues if i.severity == "error"]
+        op_warns = [w for op in stp.operations for w in (op.warnings or [])]
+        extra_fail = [
+            w
+            for w in op_warns
+            if any(
+                tok in w.upper()
+                for tok in ("BORING_BAR_COLLISION", "UNREACHABLE", "REWIND_COLLISION_BLOCKED", "COLLISION BLOCK(S)")
+            )
+        ]
+        gate_status, gate_reasons = evaluate_release_gate(
+            syntax_valid=rep.valid,
+            syntax_errors=syntax_errs,
+            iso_valid=iso_rep.valid,
+            iso_errors=iso_errs,
+            simulation_run=bool(getattr(sim, "native_rust_verified", True)) and sim.release_gate != "NOT_VERIFIED",
+            collision_free=bool(sim.collision_free) and len(sim.collisions) == 0,
+            collision_messages=[f"{c.code}: {c.message}" for c in sim.collisions[:10]],
+            gouge_free=bool(sim.gouge_free),
+            gouge_count=int(sim.deviation_map.gouge_count) if sim.deviation_map is not None else 0,
+            max_gouge_mm=float(sim.deviation_map.max_gouge_mm) if sim.deviation_map is not None else 0.0,
+            extra_fail_reasons=extra_fail,
+            upstream_gate=sim.release_gate,  # type: ignore[arg-type]
+            upstream_reasons=list(sim.release_gate_reasons),
+        )
+        blocked = (gate_status != "PASS") and not allow_draft
+        nc_written: str | None = None
+        if not blocked:
+            nc_path = out_dir / f"{p.stem}_{setup.id}{post.file_extension}"
+            nc_path.write_text(nc, encoding="utf-8")
+            nc_written = str(nc_path)
+        else:
+            any_blocked = True
+
         render_simulation_snapshot(sim, out_dir / f"{p.stem}_{setup.id}.png")
         summary.append(
             {
                 "setup": setup.id,
-                "nc": str(nc_path),
+                "nc": nc_written,
+                "gcode_blocked": blocked,
+                "release_gate": gate_status,
+                "release_gate_reasons": gate_reasons,
                 "lines": rep.line_count,
-                "valid": rep.valid,
+                "valid": bool(rep.valid and gate_status == "PASS"),
                 "cycle_time_sec": stp.total_time_sec,
                 "removal_percent": sim.removal_percent,
                 "collisions": len(sim.collisions),
+                "gouge_free": bool(sim.gouge_free),
             }
         )
     print(json.dumps(summary, indent=2))
-    return 0
+    return 2 if any_blocked else 0
 
 
 def _cmd_batch(args: argparse.Namespace) -> int:
@@ -335,6 +436,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_demo.add_argument("--machine", default="haas_sl30")
     p_demo.add_argument("--post", default=None)
     p_demo.add_argument("--engrave", default="OC-2026")
+    p_demo.add_argument("--allow-draft", action="store_true", help="Write NC file even when release_gate != PASS")
     p_demo.add_argument("--out", default="out/demo")
     p_demo.set_defaults(func=_cmd_demo)
 
@@ -350,6 +452,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_proc.add_argument("--engrave", default="OC-2026")
     p_proc.add_argument("--g71", action="store_true")
     p_proc.add_argument("--g76", action="store_true")
+    p_proc.add_argument("--allow-draft", action="store_true", help="Write NC file even when release_gate != PASS")
     p_proc.add_argument("--out", default="out/process")
     p_proc.set_defaults(func=_cmd_process)
 

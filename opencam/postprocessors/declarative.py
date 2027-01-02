@@ -96,6 +96,10 @@ class DeclarativePostDefinition(BaseModel):
     @field_validator("code_replacements")
     @classmethod
     def _validate_replacements(cls, v: dict[str, str]) -> dict[str, str]:
+        _geom_motion_re = re.compile(
+            r"(?<![A-Za-z0-9_])(?:G0*[0-3](?!\d)|G8[1-9](?!\d)|G7[0-9](?!\d)|[XYZABCUVWRIJKFS][+-]?\d)",
+            re.IGNORECASE,
+        )
         cleaned: dict[str, str] = {}
         for src, dst in v.items():
             s_src = str(src).strip()
@@ -104,6 +108,11 @@ class DeclarativePostDefinition(BaseModel):
                 raise ValueError("code_replacements cannot contain an empty source token")
             if "\n" in s_src or "\r" in s_src or "\n" in s_dst or "\r" in s_dst:
                 raise ValueError("code_replacements keys/values must be single-line tokens")
+            if _geom_motion_re.search(s_src) or _geom_motion_re.search(s_dst):
+                raise ValueError(
+                    f"code_replacements cannot modify or inject motion/coordinate/cycle/feed/spindle tokens: "
+                    f"'{s_src}' -> '{s_dst}'"
+                )
             cleaned[s_src] = s_dst
         return cleaned
 

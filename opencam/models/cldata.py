@@ -148,6 +148,21 @@ class ToolpathBlock(BaseModel):
     rough_cycle: Optional[CycleRoughTurnData] = None
 
 
+def parse_strict_bool(value: object, default: bool = False, field_name: str = "allow_draft") -> bool:
+    """Strictly parse a boolean flag, rejecting ambiguous strings and preventing bool('false') == True."""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low == "true":
+            return True
+        if low == "false":
+            return False
+    raise ValueError(f"Field '{field_name}' must be a boolean (true/false), got {value!r}")
+
+
 class OperationToolpath(BaseModel):
     """Computed CLData for one CAM operation."""
 
@@ -166,6 +181,8 @@ class OperationToolpath(BaseModel):
     cutting_length_mm: float = 0.0
     rapid_length_mm: float = 0.0
     estimated_time_sec: float = 0.0
+    collision_free: bool = True
+    rewind_blocked: bool = False
     warnings: list[str] = Field(default_factory=list)
 
     def recompute_metrics(self, rapid_mm_min: float = 24000.0) -> None:
