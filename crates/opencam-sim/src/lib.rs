@@ -5,7 +5,9 @@
 
 pub mod bvh;
 pub mod dexel;
+pub mod drop_cutter;
 pub mod gcode;
+pub mod hsm_engagement;
 pub mod machine_tree;
 pub mod tri_dexel;
 pub mod voxel_ipw;
@@ -14,7 +16,12 @@ pub mod wasm;
 
 pub use bvh::{CapsuleHit, TriangleBvh};
 pub use dexel::{CollisionEvent, LatheDexelStock, MeshData, MillDexelStock};
+pub use drop_cutter::{drop_cutter_batch, DropCutterTool, RustBatchDropCutter};
 pub use gcode::{parse_and_verify_gcode, FastGCodeStats};
+pub use hsm_engagement::{
+    compute_adaptive_feed_factor, compute_hsm_engagement_profile, HsmEngagementConfig,
+    HsmEngagementProfile, RustHsmEngagement,
+};
 pub use machine_tree::{
     CollisionPairRule, JointKind, LocalBox, MachineCollisionTree, MachineLinkSpec, MachinePose,
     MachinePoseCheckReport, MachineTreeCollisionEvent, MachineTreeSpec, NodeRole,
@@ -819,6 +826,116 @@ mod py_bindings {
         }
     }
 
+    #[pyclass(name = "BatchDropCutter")]
+    pub struct PyBatchDropCutter {
+        inner: RustBatchDropCutter,
+    }
+
+    #[pymethods]
+    impl PyBatchDropCutter {
+        #[new]
+        fn new(vertices: Vec<f32>, indices: Vec<u32>) -> Self {
+            Self {
+                inner: RustBatchDropCutter::from_mesh(&vertices, &indices),
+            }
+        }
+
+        fn triangle_count(&self) -> usize {
+            self.inner.triangle_count()
+        }
+
+        #[pyo3(signature = (points_xy, tool_type="ball", radius=5.0, corner_radius=0.0, z_min=-1_000_000.0))]
+        fn drop_batch(
+            &self,
+            py: Python<'_>,
+            points_xy: Vec<(f64, f64)>,
+            tool_type: &str,
+            radius: f64,
+            corner_radius: f64,
+            z_min: f64,
+        ) -> PyResult<Vec<f64>> {
+            if !z_min.is_finite() {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "Invalid z_min: {z_min} (must be finite)"
+                )));
+            }
+            let tool = DropCutterTool::from_params(tool_type, radius, corner_radius)
+                .map_err(pyo3::exceptions::PyValueError::new_err)?;
+            let out = py.allow_threads(|| self.inner.drop_cutter_batch(&points_xy, tool, z_min));
+            Ok(out)
+        }
+    }
+
+    #[pyfunction]
+    #[pyo3(signature = (vertices, indices, points_xy, tool_type="ball", radius=5.0, corner_radius=0.0, z_min=-1_000_000.0))]
+    #[allow(clippy::too_many_arguments)]
+    fn rust_drop_cutter_batch(
+        py: Python<'_>,
+        vertices: Vec<f32>,
+        indices: Vec<u32>,
+        points_xy: Vec<(f64, f64)>,
+        tool_type: &str,
+        radius: f64,
+        corner_radius: f64,
+        z_min: f64,
+    ) -> PyResult<Vec<f64>> {
+        if !z_min.is_finite() {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "Invalid z_min: {z_min} (must be finite)"
+            )));
+        }
+        let tool = DropCutterTool::from_params(tool_type, radius, corner_radius)
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        let out = py.allow_threads(|| {
+            let bdc = RustBatchDropCutter::from_mesh(&vertices, &indices);
+            bdc.drop_cutter_batch(&points_xy, tool, z_min)
+        });
+        Ok(out)
+    }
+
+    #[pyfunction]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (points_xy, tool_radius, stock_bounds=None, target_engagement_deg=45.0, cell_size_mm=0.25, min_feed_factor=0.25, max_feed_factor=1.5, air_cut_feed_factor=1.8, max_grid_dim=1024))]
+    fn rust_hsm_engagement_profile<'py>(
+        py: Python<'py>,
+        points_xy: Vec<(f64, f64)>,
+        tool_radius: f64,
+        stock_bounds: Option<(f64, f64, f64, f64)>,
+        target_engagement_deg: f64,
+        cell_size_mm: f64,
+        min_feed_factor: f64,
+        max_feed_factor: f64,
+        air_cut_feed_factor: f64,
+        max_grid_dim: usize,
+    ) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
+        let cfg = HsmEngagementConfig {
+            tool_radius,
+            stock_bounds: stock_bounds.map(|(x0, x1, y0, y1)| [x0, x1, y0, y1]),
+            target_engagement_deg,
+            cell_size_mm,
+            min_feed_factor,
+            max_feed_factor,
+            air_cut_feed_factor,
+            max_grid_dim,
+        };
+        let prof = py
+            .allow_threads(|| compute_hsm_engagement_profile(&points_xy, &cfg))
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+
+        let dict = pyo3::types::PyDict::new(py);
+        dict.set_item("engagement_angles_deg", prof.engagement_angles_deg)?;
+        dict.set_item("avg_engagement_angles_deg", prof.avg_engagement_angles_deg)?;
+        dict.set_item("adaptive_feed_factors", prof.adaptive_feed_factors)?;
+        dict.set_item("max_engagement_deg", prof.max_engagement_deg)?;
+        dict.set_item("mean_engagement_deg", prof.mean_engagement_deg)?;
+        dict.set_item("air_cut_segments", prof.air_cut_segments)?;
+        dict.set_item("overload_segments", prof.overload_segments)?;
+        dict.set_item("grid_nx", prof.grid_nx)?;
+        dict.set_item("grid_ny", prof.grid_ny)?;
+        dict.set_item("cell_size_mm", prof.cell_size_mm)?;
+        Ok(dict)
+    }
+
     #[pyfunction]
     #[pyo3(signature = (gcode, dialect="haas"))]
     fn verify_gcode_fast(gcode: &str, dialect: &str) -> String {
@@ -833,9 +950,12 @@ mod py_bindings {
         m.add_class::<PyVoxelIpwStock>()?;
         m.add_class::<PyTriDexelStock>()?;
         m.add_class::<PyTriangleBvh>()?;
+        m.add_class::<PyBatchDropCutter>()?;
         m.add_class::<PyMachineCollisionTree>()?;
         m.add_function(wrap_pyfunction!(verify_gcode_fast, m)?)?;
         m.add_function(wrap_pyfunction!(compute_mesh_deviation_json, m)?)?;
+        m.add_function(wrap_pyfunction!(rust_drop_cutter_batch, m)?)?;
+        m.add_function(wrap_pyfunction!(rust_hsm_engagement_profile, m)?)?;
         Ok(())
     }
 }
